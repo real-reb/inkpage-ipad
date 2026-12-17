@@ -109,6 +109,23 @@ enum EraserMode: String, Codable, CaseIterable, Identifiable {
     var title: String { self == .whole ? "整笔" : "局部" }
 }
 
+/// Notability-style 4 stroke styles: uniform solid, variable calligraphic, dashed, dotted.
+enum StrokeLineStyle: String, Codable, CaseIterable, Identifiable {
+    case uniform    // 均匀实线
+    case variable   // 压感笔锋
+    case dashed     // 虚线
+    case dotted     // 点线
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .uniform: return "均匀"
+        case .variable: return "笔锋"
+        case .dashed: return "虚线"
+        case .dotted: return "点线"
+        }
+    }
+}
+
 enum PageTemplate: String, Codable, CaseIterable, Identifiable {
     case none, lined, grid, dotted
     var id: String { rawValue }
@@ -143,9 +160,12 @@ enum ShapeKind: String, Codable, CaseIterable, Identifiable {
         case .triangle: return "triangle"
         }
     }
+    var supportsCornerStyle: Bool {
+        self == .rectangle || self == .triangle
+    }
 }
 
-// MARK: - Stroke data (vector ink, stored per page in PDF points)
+// MARK: - Stroke data (vector ink, stored per page in PDF/world points)
 
 struct InkPoint: Codable, Equatable {
     var x: Double
@@ -172,6 +192,9 @@ struct InkStroke: Codable, Identifiable, Equatable {
     var layerID: UUID?
     var tiltShading: Bool?
     var minWidthFactor: Double?
+    var shapeKind: ShapeKind?
+    var shapeRoundedCorners: Bool?
+    var lineStyle: StrokeLineStyle?
 }
 
 struct TextAnnotation: Codable, Identifiable, Equatable {
@@ -380,6 +403,9 @@ struct ToolSettings: Codable, Equatable {
     var selectedTool: ToolKind = .fountainPen
     var colors: [String: String] = [:]
     var widths: [String: Double] = [:]
+    var widthPresets: [String: [Double]] = [:]
+    var activeWidthSlot: [String: Int] = [:]
+    var lineStyles: [String: StrokeLineStyle] = [:]
     var stabilization: Double = 0.35       // 0...1, One Euro smoothing strength
     var pressureSensitivity: Double = 0.55 // 0...1
     var nibAngleDegrees: Double = 45
@@ -388,21 +414,45 @@ struct ToolSettings: Codable, Equatable {
     var eraserMode: EraserMode = .partial
     var eraserHighlighterOnly: Bool = false
     var fingerDrawing: Bool = false        // default: finger scrolls, pencil draws
+    var palmRejection: Bool = true         // optional palm / accidental zoom rejection
     var shapeKind: ShapeKind = .rectangle
+    var shapeRoundedCorners: Bool = false  // sharp vs rounded corners for rectangle/triangle
     var shapeSnapEnabled: Bool = true      // draw-and-hold shape recognition
     var textBold: Bool = false
     var favorites: [FavoritePreset?] = [nil, nil, nil]
-    var tiltShading: Bool = true        // pencil tilt shading
-    var minWidthFactor: Double = 0.25   // lightest-pressure width ratio
+    var tiltShading: Bool = true           // pencil tilt shading
+    var minWidthFactor: Double = 0.25      // lightest-pressure width ratio
     var recentColors: [String] = []
+    var glassOpacity: Double = 0.34        // toolbar & navbar glass opacity (lower = more transparent)
+    var toolbarOrder: [ToolKind] = ToolKind.allCases
+    var hiddenTools: Set<ToolKind> = []
+
+    static let sharedKey = "inkpage.toolSettings.v1"
+
+    static func loadFromDefaults() -> ToolSettings {
+        if let data = UserDefaults.standard.data(forKey: sharedKey),
+           let decoded = try? JSONDecoder().decode(ToolSettings.self, from: data) {
+            return decoded
+        }
+        return ToolSettings()
+    }
+
+    func saveToDefaults() {
+        if let data = try? JSONEncoder().encode(self) {
+            UserDefaults.standard.set(data, forKey: Self.sharedKey)
+        }
+    }
 
     init() {}
 
     private enum CodingKeys: String, CodingKey {
-        case selectedTool, colors, widths, stabilization, pressureSensitivity
+        case selectedTool, colors, widths, widthPresets, activeWidthSlot, lineStyles
+        case stabilization, pressureSensitivity
         case nibAngleDegrees, tipSharpness, velocityThinning, eraserMode
-        case eraserHighlighterOnly, fingerDrawing, shapeKind, shapeSnapEnabled
+        case eraserHighlighterOnly, fingerDrawing, palmRejection
+        case shapeKind, shapeRoundedCorners, shapeSnapEnabled
         case textBold, favorites, tiltShading, minWidthFactor, recentColors
+        case glassOpacity, toolbarOrder, hiddenTools
     }
 
     init(from decoder: Decoder) throws {
@@ -410,6 +460,9 @@ struct ToolSettings: Codable, Equatable {
         selectedTool = try c.decodeIfPresent(ToolKind.self, forKey: .selectedTool) ?? .fountainPen
         colors = try c.decodeIfPresent([String: String].self, forKey: .colors) ?? [:]
         widths = try c.decodeIfPresent([String: Double].self, forKey: .widths) ?? [:]
+        widthPresets = try c.decodeIfPresent([String: [Double]].self, forKey: .widthPresets) ?? [:]
+        activeWidthSlot = try c.decodeIfPresent([String: Int].self, forKey: .activeWidthSlot) ?? [:]
+        lineStyles = try c.decodeIfPresent([String: StrokeLineStyle].self, forKey: .lineStyles) ?? [:]
         stabilization = try c.decodeIfPresent(Double.self, forKey: .stabilization) ?? 0.35
         pressureSensitivity = try c.decodeIfPresent(Double.self, forKey: .pressureSensitivity) ?? 0.55
         nibAngleDegrees = try c.decodeIfPresent(Double.self, forKey: .nibAngleDegrees) ?? 45
@@ -418,13 +471,43 @@ struct ToolSettings: Codable, Equatable {
         eraserMode = try c.decodeIfPresent(EraserMode.self, forKey: .eraserMode) ?? .partial
         eraserHighlighterOnly = try c.decodeIfPresent(Bool.self, forKey: .eraserHighlighterOnly) ?? false
         fingerDrawing = try c.decodeIfPresent(Bool.self, forKey: .fingerDrawing) ?? false
+        palmRejection = try c.decodeIfPresent(Bool.self, forKey: .palmRejection) ?? true
         shapeKind = try c.decodeIfPresent(ShapeKind.self, forKey: .shapeKind) ?? .rectangle
+        shapeRoundedCorners = try c.decodeIfPresent(Bool.self, forKey: .shapeRoundedCorners) ?? false
         shapeSnapEnabled = try c.decodeIfPresent(Bool.self, forKey: .shapeSnapEnabled) ?? true
         textBold = try c.decodeIfPresent(Bool.self, forKey: .textBold) ?? false
-        favorites = try c.decodeIfPresent([FavoritePreset?].self, forKey: .favorites) ?? [nil, nil, nil]
+        let decodedFavorites = try c.decodeIfPresent([FavoritePreset?].self, forKey: .favorites) ?? [nil, nil, nil]
+        favorites = decodedFavorites.isEmpty ? [nil, nil, nil] : decodedFavorites
         tiltShading = try c.decodeIfPresent(Bool.self, forKey: .tiltShading) ?? true
         minWidthFactor = try c.decodeIfPresent(Double.self, forKey: .minWidthFactor) ?? 0.25
         recentColors = try c.decodeIfPresent([String].self, forKey: .recentColors) ?? []
+        glassOpacity = try c.decodeIfPresent(Double.self, forKey: .glassOpacity) ?? 0.34
+        let rawOrder = try c.decodeIfPresent([ToolKind].self, forKey: .toolbarOrder) ?? ToolKind.allCases
+        toolbarOrder = Self.normalizeOrder(rawOrder)
+        hiddenTools = try c.decodeIfPresent(Set<ToolKind>.self, forKey: .hiddenTools) ?? []
+        if visibleOrderedTools.isEmpty {
+            hiddenTools.removeAll()
+        }
+    }
+
+    static func normalizeOrder(_ order: [ToolKind]) -> [ToolKind] {
+        var seen: [ToolKind] = []
+        for kind in order where !seen.contains(kind) {
+            seen.append(kind)
+        }
+        for kind in ToolKind.allCases where !seen.contains(kind) {
+            seen.append(kind)
+        }
+        return seen
+    }
+
+    var normalizedToolbarOrder: [ToolKind] {
+        Self.normalizeOrder(toolbarOrder)
+    }
+
+    var visibleOrderedTools: [ToolKind] {
+        let filtered = normalizedToolbarOrder.filter { !hiddenTools.contains($0) }
+        return filtered.isEmpty ? [ToolKind.fountainPen] : filtered
     }
 
     func colorHex(for tool: ToolKind) -> String {
@@ -440,7 +523,63 @@ struct ToolSettings: Codable, Equatable {
     }
 
     mutating func setWidth(_ width: Double, for tool: ToolKind) {
-        widths[tool.rawValue] = min(max(width, tool.widthRange.lowerBound), tool.widthRange.upperBound)
+        let clamped = min(max(width, tool.widthRange.lowerBound), tool.widthRange.upperBound)
+        widths[tool.rawValue] = clamped
+        var presets = presetsFor(tool)
+        let slot = selectedWidthSlot(for: tool)
+        if presets.indices.contains(slot) {
+            presets[slot] = clamped
+            widthPresets[tool.rawValue] = presets
+        }
+    }
+
+    static func defaultWidthPresets(for tool: ToolKind) -> [Double] {
+        switch tool {
+        case .fountainPen: return [1.5, 2.5, 4.2]
+        case .ballpoint: return [1.2, 2.0, 3.4]
+        case .pencil: return [2.0, 3.4, 6.0]
+        case .highlighter: return [10, 16, 26]
+        case .eraser: return [10, 20, 38]
+        case .shape: return [1.6, 2.6, 4.5]
+        case .tape: return [18, 28, 42]
+        case .text: return [14, 18, 26]
+        case .lasso, .hand: return [1, 1, 1]
+        }
+    }
+
+    func presetsFor(_ tool: ToolKind) -> [Double] {
+        if let saved = widthPresets[tool.rawValue], saved.count == 3 {
+            return saved
+        }
+        return Self.defaultWidthPresets(for: tool)
+    }
+
+    func selectedWidthSlot(for tool: ToolKind) -> Int {
+        if let slot = activeWidthSlot[tool.rawValue], (0..<3).contains(slot) {
+            return slot
+        }
+        let current = width(for: tool)
+        let presets = presetsFor(tool)
+        return presets.enumerated().min(by: { abs($0.element - current) < abs($1.element - current) })?.offset ?? 1
+    }
+
+    mutating func selectWidthSlot(_ slot: Int, for tool: ToolKind) {
+        guard (0..<3).contains(slot) else { return }
+        let presets = presetsFor(tool)
+        activeWidthSlot[tool.rawValue] = slot
+        widths[tool.rawValue] = presets[slot]
+    }
+
+    func lineStyle(for tool: ToolKind) -> StrokeLineStyle {
+        if let saved = lineStyles[tool.rawValue] { return saved }
+        switch tool {
+        case .fountainPen, .pencil: return .variable
+        default: return .uniform
+        }
+    }
+
+    mutating func setLineStyle(_ style: StrokeLineStyle, for tool: ToolKind) {
+        lineStyles[tool.rawValue] = style
     }
 }
 
@@ -453,23 +592,26 @@ struct LibraryItem: Codable, Identifiable, Equatable {
     var modifiedAt: Date = Date()
     var pageCount: Int = 1
     var isNotebook: Bool = false
+    var isWhiteboard: Bool = false
     /// Subject folder path, e.g. "电机学/电机学II".
     var folder: String = "未分类"
 
     init(id: UUID = UUID(), title: String, createdAt: Date = Date(),
          modifiedAt: Date = Date(), pageCount: Int = 1,
-         isNotebook: Bool = false, folder: String = "未分类") {
+         isNotebook: Bool = false, isWhiteboard: Bool = false,
+         folder: String = "未分类") {
         self.id = id
         self.title = title
         self.createdAt = createdAt
         self.modifiedAt = modifiedAt
         self.pageCount = pageCount
         self.isNotebook = isNotebook
+        self.isWhiteboard = isWhiteboard
         self.folder = folder
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, title, createdAt, modifiedAt, pageCount, isNotebook, folder
+        case id, title, createdAt, modifiedAt, pageCount, isNotebook, isWhiteboard, folder
     }
 
     init(from decoder: Decoder) throws {
@@ -480,6 +622,8 @@ struct LibraryItem: Codable, Identifiable, Equatable {
         modifiedAt = try container.decodeIfPresent(Date.self, forKey: .modifiedAt) ?? Date()
         pageCount = try container.decodeIfPresent(Int.self, forKey: .pageCount) ?? 1
         isNotebook = try container.decodeIfPresent(Bool.self, forKey: .isNotebook) ?? false
+        isWhiteboard = try container.decodeIfPresent(Bool.self, forKey: .isWhiteboard)
+            ?? (title.hasPrefix("白板"))
         folder = try container.decodeIfPresent(String.self, forKey: .folder) ?? "未分类"
     }
 }

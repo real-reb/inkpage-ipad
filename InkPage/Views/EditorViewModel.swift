@@ -3,41 +3,63 @@ import PDFKit
 import Vision
 import SwiftUI
 
+struct SelectionScaleEvent: Equatable {
+    var token: Int
+    var factor: Double
+    var center: CGPoint
+}
+
 final class EditorViewModel: ObservableObject {
     @Published var item: LibraryItem
     @Published var document: PDFDocument?
     @Published var ink: DocumentInkData
     @Published var settings: ToolSettings {
-        didSet { saveSettings() }
+        didSet {
+            if !isSyncingSettings {
+                settings.saveToDefaults()
+                onSettingsChanged?(settings)
+            }
+        }
     }
     @Published var currentPage: Int = 0
     @Published var pageCount: Int = 1
-    /// Bumped whenever ink changes outside the canvas (undo, page ops…).
     @Published var inkVersion: Int = 0
-    /// Set to ask the PDF view to jump to a page; consumed by the representable.
     @Published var requestedPage: Int?
+    @Published var requestedFocusPage: Int?
+    @Published var requestedFocusRect: CGRect?
     @Published var errorMessage: String?
     @Published var canUndo = false
     @Published var canRedo = false
-    /// Current lasso selection (any page), for the selection action bar.
     @Published var selection: LassoSelection?
-    /// Bump to force canvases to drop their selection.
     @Published var selectionClearToken: Int = 0
-    /// Text annotation being edited (nil + pendingTextPoint = new text).
+    @Published var selectionScaleEvent: SelectionScaleEvent?
     @Published var editingText: TextAnnotation?
     @Published var editingTextPage: Int = 0
     @Published var pendingTextPoint: CGPoint?
     @Published var showTextEditor = false
-    /// Audio-sync highlight cutoff date while a recording plays.
     @Published var audioHighlightUntil: Date?
+
+    // Live zoom indicator badge state (shown below toolbar while zooming).
+    @Published var zoomPercentage: Int = 100
+    @Published var isShowingZoomBadge: Bool = false
+    @Published var zoomResetToken: Int = 0
+
+    /// Current visible world rect of an infinite whiteboard, used when placing inserted images.
+    var whiteboardViewportRect: CGRect = CGRect(x: -400, y: -300, width: 800, height: 600)
+
+    /// Hook used in dual-note split view to keep shared tool settings synchronized across panes.
+    var onSettingsChanged: ((ToolSettings) -> Void)?
+    private var isSyncingSettings = false
 
     private let store: DocumentStore
     private var undoStack: [DocumentInkData] = []
     private var redoStack: [DocumentInkData] = []
     private var toolBeforeEraser: ToolKind?
     private var toolBeforeSqueeze: ToolKind?
-
-    private static let settingsKey = "inkpage.toolSettings.v1"
+    private var isCanvasTouchActive = false
+    private var pendingSqueezeRestore = false
+    private var zoomHideWorkItem: DispatchWorkItem?
+    private var scaleTokenCounter = 0
 
     init(item: LibraryItem, store: DocumentStore) {
         self.item = item
@@ -45,20 +67,54 @@ final class EditorViewModel: ObservableObject {
         let loadedDocument = store.loadDocument(for: item)
         self.document = loadedDocument
         self.ink = store.loadInk(for: item)
-        self.pageCount = loadedDocument?.pageCount ?? item.pageCount
-        if let data = UserDefaults.standard.data(forKey: Self.settingsKey),
-           let decoded = try? JSONDecoder().decode(ToolSettings.self, from: data) {
-            self.settings = decoded
-        } else {
-            self.settings = ToolSettings()
-        }
+        self.pageCount = item.isWhiteboard ? 1 : (loadedDocument?.pageCount ?? item.pageCount)
+        self.settings = ToolSettings.loadFromDefaults()
     }
 
-    // MARK: Settings persistence
+    func receiveSyncedSettings(_ newSettings: ToolSettings) {
+        guard settings != newSettings else { return }
+        isSyncingSettings = true
+        settings = newSettings
+        isSyncingSettings = false
+    }
 
-    private func saveSettings() {
-        if let data = try? JSONEncoder().encode(settings) {
-            UserDefaults.standard.set(data, forKey: Self.settingsKey)
+    // MARK: Zoom indicator
+
+    func reportZoomChanged(percentage: Int, interactive: Bool) {
+        let clamped = max(10, min(999, percentage))
+        if zoomPercentage != clamped {
+            zoomPercentage = clamped
+        }
+        guard interactive else { return }
+        if !isShowingZoomBadge {
+            withAnimation(.easeOut(duration: 0.16)) {
+                isShowingZoomBadge = true
+            }
+        }
+        zoomHideWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            withAnimation(.easeOut(duration: 0.28)) {
+                self?.isShowingZoomBadge = false
+            }
+        }
+        zoomHideWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4, execute: work)
+    }
+
+    func resetZoom() {
+        zoomResetToken += 1
+    }
+
+    // MARK: Active touch tracking (prevents premature squeeze-eraser exit)
+
+    func setCanvasTouchActive(_ active: Bool) {
+        isCanvasTouchActive = active
+        if !active && pendingSqueezeRestore {
+            pendingSqueezeRestore = false
+            if let previous = toolBeforeSqueeze {
+                settings.selectedTool = previous
+                toolBeforeSqueeze = nil
+            }
         }
     }
 
@@ -88,9 +144,9 @@ final class EditorViewModel: ObservableObject {
     func addStroke(page: Int, stroke: InkStroke) {
         snapshotForUndo()
         var stroke = stroke
-        stroke.layerID = ink.activeLayer.id
-        stroke.tiltShading = settings.tiltShading
-        stroke.minWidthFactor = settings.minWidthFactor
+        if stroke.layerID == nil { stroke.layerID = ink.activeLayer.id }
+        if stroke.tiltShading == nil { stroke.tiltShading = settings.tiltShading }
+        if stroke.minWidthFactor == nil { stroke.minWidthFactor = settings.minWidthFactor }
         var strokes = ink.strokes(for: page)
         strokes.append(stroke)
         ink.setStrokes(strokes, for: page)
@@ -133,6 +189,8 @@ final class EditorViewModel: ObservableObject {
         guard let previous = undoStack.popLast() else { return }
         redoStack.append(ink)
         ink = previous
+        selection = nil
+        selectionClearToken += 1
         inkVersion += 1
         updateUndoFlags()
         persistInk()
@@ -142,6 +200,8 @@ final class EditorViewModel: ObservableObject {
         guard let next = redoStack.popLast() else { return }
         undoStack.append(ink)
         ink = next
+        selection = nil
+        selectionClearToken += 1
         inkVersion += 1
         updateUndoFlags()
         persistInk()
@@ -162,6 +222,7 @@ final class EditorViewModel: ObservableObject {
     }
 
     func addBlankPageAfterCurrent() {
+        guard !item.isWhiteboard else { return }
         guard let newDocument = store.insertBlankPage(in: item, after: currentPage) else {
             errorMessage = store.errorMessage ?? "添加页面失败。"
             return
@@ -176,6 +237,7 @@ final class EditorViewModel: ObservableObject {
     }
 
     func deleteCurrentPage() {
+        guard !item.isWhiteboard else { return }
         guard pageCount > 1 else {
             errorMessage = "至少保留一页。"
             return
@@ -194,6 +256,7 @@ final class EditorViewModel: ObservableObject {
     }
 
     func duplicateCurrentPage() {
+        guard !item.isWhiteboard else { return }
         guard let newDocument = store.duplicatePage(in: item, at: currentPage) else {
             errorMessage = store.errorMessage ?? "复制页面失败。"
             return
@@ -256,9 +319,7 @@ final class EditorViewModel: ObservableObject {
                 return copy
             }
         }
-        var updated = moved
-        updated.bounds = moved.bounds.offsetBy(dx: dx, dy: dy)
-        selection = updated
+        selection = moved
     }
 
     func deleteSelection() {
@@ -322,17 +383,17 @@ final class EditorViewModel: ObservableObject {
         }
     }
 
-    /// Scales selection around its bounds center. factor 1 = unchanged.
+    /// Scales selection around its bounds center while keeping the lasso selection active.
     func scaleSelection(factor: Double) {
-        guard let selection, factor > 0, abs(factor - 1) > 0.01 else { return }
-        let centerX = selection.bounds.midX
-        let centerY = selection.bounds.midY
+        guard var currentSelection = selection, factor > 0, abs(factor - 1) > 0.01 else { return }
+        let centerX = currentSelection.bounds.midX
+        let centerY = currentSelection.bounds.midY
         func scaled(_ value: Double, center: Double) -> Double {
             center + (value - center) * factor
         }
-        mutateContent(page: selection.pageIndex) { content in
+        mutateContent(page: currentSelection.pageIndex) { content in
             content.strokes = content.strokes.map { stroke in
-                guard selection.strokeIDs.contains(stroke.id) else { return stroke }
+                guard currentSelection.strokeIDs.contains(stroke.id) else { return stroke }
                 var copy = stroke
                 copy.baseWidth = stroke.baseWidth * factor
                 copy.points = stroke.points.map {
@@ -344,7 +405,7 @@ final class EditorViewModel: ObservableObject {
                 return copy
             }
             content.texts = content.texts.map { text in
-                guard selection.textIDs.contains(text.id) else { return text }
+                guard currentSelection.textIDs.contains(text.id) else { return text }
                 var copy = text
                 copy.x = scaled(text.x, center: centerX)
                 copy.y = scaled(text.y, center: centerY)
@@ -353,7 +414,7 @@ final class EditorViewModel: ObservableObject {
                 return copy
             }
             content.images = content.images.map { image in
-                guard selection.imageIDs.contains(image.id) else { return image }
+                guard currentSelection.imageIDs.contains(image.id) else { return image }
                 var copy = image
                 copy.x = scaled(image.x, center: centerX)
                 copy.y = scaled(image.y, center: centerY)
@@ -362,7 +423,7 @@ final class EditorViewModel: ObservableObject {
                 return copy
             }
             content.tapes = content.tapes.map { tape in
-                guard selection.tapeIDs.contains(tape.id) else { return tape }
+                guard currentSelection.tapeIDs.contains(tape.id) else { return tape }
                 var copy = tape
                 copy.width = tape.width * factor
                 copy.points = tape.points.map {
@@ -374,7 +435,17 @@ final class EditorViewModel: ObservableObject {
                 return copy
             }
         }
-        clearSelection()
+        let newW = currentSelection.bounds.width * factor
+        let newH = currentSelection.bounds.height * factor
+        currentSelection.bounds = CGRect(x: centerX - newW / 2, y: centerY - newH / 2,
+                                         width: newW, height: newH)
+        selection = currentSelection
+        scaleTokenCounter += 1
+        selectionScaleEvent = SelectionScaleEvent(
+            token: scaleTokenCounter,
+            factor: factor,
+            center: CGPoint(x: centerX, y: centerY)
+        )
     }
 
     // MARK: Text annotations
@@ -382,8 +453,7 @@ final class EditorViewModel: ObservableObject {
     func textTap(page: Int, point: CGPoint) {
         let texts = ink.texts(for: page)
         if let hit = texts.last(where: { text in
-            CGRect(x: text.x, y: text.y, width: text.width,
-                   height: StrokeRenderer.textHeight(text)).contains(point)
+            StrokeRenderer.actualTextRect(text).insetBy(dx: -8, dy: -6).contains(point)
         }) {
             editingText = hit
             pendingTextPoint = nil
@@ -412,7 +482,7 @@ final class EditorViewModel: ObservableObject {
             let annotation = TextAnnotation(
                 text: trimmed,
                 x: point.x, y: point.y,
-                width: 280,
+                width: 320,
                 fontSize: settings.width(for: .text),
                 colorHex: settings.colorHex(for: .text),
                 bold: settings.textBold,
@@ -441,7 +511,7 @@ final class EditorViewModel: ObservableObject {
 
     func addTape(page: Int, tape: TapeAnnotation) {
         var tape = tape
-        tape.layerID = ink.activeLayer.id
+        if tape.layerID == nil { tape.layerID = ink.activeLayer.id }
         mutateContent(page: page) { content in
             content.tapes.append(tape)
         }
@@ -458,10 +528,8 @@ final class EditorViewModel: ObservableObject {
     // MARK: Image insert
 
     func insertImage(_ image: UIImage) {
-        guard let document, let page = document.page(at: currentPage) else { return }
-        let pageSize = page.bounds(for: .cropBox).size
         let maxDimension: CGFloat = 1600
-        let scale = min(1, maxDimension / max(image.size.width, image.size.height))
+        let scale = min(1, maxDimension / max(image.size.width, image.size.height, 1))
         let resized: UIImage
         if scale < 1 {
             let size = CGSize(width: image.size.width * scale,
@@ -474,16 +542,32 @@ final class EditorViewModel: ObservableObject {
         } else {
             resized = image
         }
-        guard let data = resized.jpegData(compressionQuality: 0.82) else {
+        guard let data = resized.jpegData(compressionQuality: 0.84) else {
             errorMessage = "图片处理失败。"
             return
         }
-        let width = min(pageSize.width * 0.45, 320)
+
         let aspect = image.size.height / max(image.size.width, 1)
+        let targetX: CGFloat
+        let targetY: CGFloat
+        let width: CGFloat
+
+        if item.isWhiteboard {
+            width = min(max(whiteboardViewportRect.width * 0.36, 220), 420)
+            let height = width * aspect
+            targetX = whiteboardViewportRect.midX - width / 2
+            targetY = whiteboardViewportRect.midY - height / 2
+        } else {
+            let pSize = pageSize(currentPage)
+            width = min(pSize.width * 0.45, 320)
+            targetX = (pSize.width - width) / 2
+            targetY = pSize.height * 0.22
+        }
+
         let annotation = ImageAnnotation(
             imageBase64: data.base64EncodedString(),
-            x: (pageSize.width - width) / 2,
-            y: pageSize.height * 0.22,
+            x: targetX,
+            y: targetY,
             width: width,
             height: width * aspect,
             layerID: ink.activeLayer.id)
@@ -526,7 +610,6 @@ final class EditorViewModel: ObservableObject {
         persistInk()
     }
 
-    /// Deletes a layer and its content on every page.
     func deleteLayer(_ layer: InkLayer) {
         guard ink.layers.count > 1 else { return }
         snapshotForUndo()
@@ -558,22 +641,22 @@ final class EditorViewModel: ObservableObject {
         return count
     }
 
-    // MARK: Search (PDF text + handwriting OCR)
+    // MARK: Search (PDF text + TextAnnotation boxes + Handwriting OCR & region locating)
 
     struct SearchHit: Identifiable {
         var id = UUID()
         var page: Int
         var snippet: String
         var source: String
-        /// Highlight rects in top-left page coordinates.
         var rects: [CGRect] = []
     }
 
-    /// Search result highlights shown on pages (page index -> rects).
     @Published var searchHighlights: [Int: [CGRect]] = [:]
 
     func showSearchHit(_ hit: SearchHit) {
         searchHighlights = [hit.page: hit.rects]
+        requestedFocusPage = hit.page
+        requestedFocusRect = hit.rects.first
         inkVersion += 1
         goToPage(hit.page)
     }
@@ -583,34 +666,53 @@ final class EditorViewModel: ObservableObject {
         inkVersion += 1
     }
 
-    func searchPDFText(_ query: String) -> [SearchHit] {
-        guard let document, !query.isEmpty else { return [] }
-        return document.findString(query, withOptions: [.caseInsensitive]).compactMap { selection in
-            guard let page = selection.pages.first else { return nil }
-            let index = document.index(for: page)
-            let pageBounds = page.bounds(for: .cropBox)
-            let rect = selection.bounds(for: page)
-            // PDF coordinates are bottom-left; ink uses top-left.
-            let highlight = CGRect(
-                x: rect.minX - pageBounds.minX,
-                y: pageBounds.height - (rect.maxY - pageBounds.minY),
-                width: rect.width, height: rect.height)
-            return SearchHit(page: index,
-                             snippet: selection.string ?? query,
-                             source: "PDF 文本",
-                             rects: [highlight])
+    func searchTextAndPDF(_ query: String) -> [SearchHit] {
+        guard !query.isEmpty else { return [] }
+        var results: [SearchHit] = []
+
+        // 1) TextAnnotation boxes across all pages / infinite whiteboard.
+        for page in 0..<pageCount {
+            for text in ink.texts(for: page)
+            where text.text.localizedCaseInsensitiveContains(query) {
+                let rect = StrokeRenderer.actualTextRect(text)
+                results.append(SearchHit(
+                    page: page,
+                    snippet: text.text,
+                    source: "文本框",
+                    rects: [rect]
+                ))
+            }
         }
+
+        // 2) Original PDF text layer (for imported PDFs).
+        if !item.isWhiteboard, let document {
+            let pdfHits = document.findString(query, withOptions: [.caseInsensitive]).compactMap { selection -> SearchHit? in
+                guard let page = selection.pages.first else { return nil }
+                let index = document.index(for: page)
+                let pageBounds = page.bounds(for: .cropBox)
+                let rect = selection.bounds(for: page)
+                let highlight = CGRect(
+                    x: rect.minX - pageBounds.minX,
+                    y: pageBounds.height - (rect.maxY - pageBounds.minY),
+                    width: rect.width, height: rect.height)
+                return SearchHit(page: index,
+                                 snippet: selection.string ?? query,
+                                 source: "PDF 文本",
+                                 rects: [highlight])
+            }
+            results.append(contentsOf: pdfHits)
+        }
+        return results
     }
 
-    /// Search handwriting with ML Kit Digital Ink, line by line.
+    /// Search handwriting with ML Kit Digital Ink, line/cluster by line/cluster.
     func searchHandwritingMLKit(_ keyword: String) async -> [SearchHit] {
         var hits: [SearchHit] = []
         for page in 0..<pageCount {
             let strokes = ink.strokes(for: page)
                 .filter { $0.tool != .highlighter && $0.tool != .shape }
             for line in DigitalInkService.lines(from: strokes) {
-                guard let text = await DigitalInkService.shared
-                    .recognizeLine(line),
+                guard let text = await DigitalInkService.shared.recognizeLine(line),
                       text.localizedCaseInsensitiveContains(keyword) else {
                     continue
                 }
@@ -622,13 +724,26 @@ final class EditorViewModel: ObservableObject {
         return hits
     }
 
+    /// Renders either a PDF page or the infinite whiteboard's stroke world bounds for Vision OCR fallback.
+    func renderRegionForOCR(page: Int) -> (UIImage, CGRect)? {
+        if item.isWhiteboard {
+            let worldRect = DocumentStore.whiteboardWorldRect(ink: ink, padding: 40)
+            guard let img = store.renderWhiteboardImage(ink: ink, maxDimension: 2200, includeBackground: true) else {
+                return nil
+            }
+            return (img, worldRect)
+        } else {
+            let size = pageSize(page)
+            guard let img = store.renderPageImage(item: item, ink: ink, page: page, scale: 2) else {
+                return nil
+            }
+            return (img, CGRect(origin: .zero, size: size))
+        }
+    }
+
     func pageSize(_ page: Int) -> CGSize {
         document?.page(at: page)?.bounds(for: .cropBox).size
             ?? CGSize(width: 595, height: 842)
-    }
-
-    func pageImageForOCR(_ page: Int) -> UIImage? {
-        store.renderPageImage(item: item, ink: ink, page: page, scale: 2)
     }
 
     func thumbnail(page: Int) -> UIImage? {
@@ -639,17 +754,17 @@ final class EditorViewModel: ObservableObject {
 
     // MARK: Handwriting recognition (Chinese)
 
-    /// OCR the lasso-selected strokes with Apple Vision (zh-Hans + en).
-    /// Stroke-order engines (e.g. ML Kit Digital Ink zh-Hani) would be the
-    /// next step for higher Chinese handwriting accuracy.
     func recognizeSelectionText() async -> String {
         guard let selection else { return "" }
         let content = ink.content(for: selection.pageIndex)
         let strokes = content.strokes.filter { selection.strokeIDs.contains($0.id) }
-        guard !strokes.isEmpty else { return "" }
+        let texts = content.texts.filter { selection.textIDs.contains($0.id) }.map(\.text)
+        if strokes.isEmpty {
+            return texts.joined(separator: "\n")
+        }
         let bounds = selection.bounds.insetBy(dx: -24, dy: -24)
         let scale: CGFloat = 3
-        let size = CGSize(width: bounds.width * scale, height: bounds.height * scale)
+        let size = CGSize(width: max(20, bounds.width * scale), height: max(20, bounds.height * scale))
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         format.opaque = true
@@ -663,13 +778,13 @@ final class EditorViewModel: ObservableObject {
                 StrokeRenderer.draw(stroke, context: cg, includeGrain: false)
             }
         }
-        // ML Kit Digital Ink (stroke trajectories) first; Vision OCR fallback.
         if let text = await DigitalInkService.shared.recognize(strokes: strokes),
            !text.isEmpty {
-            return text
+            return (texts + [text]).joined(separator: "\n")
         }
-        guard let cgImage = image.cgImage else { return "" }
-        return await Self.recognizeHandwriting(in: cgImage)
+        guard let cgImage = image.cgImage else { return texts.joined(separator: "\n") }
+        let ocr = await Self.recognizeHandwriting(in: cgImage)
+        return (texts + (ocr.isEmpty ? [] : [ocr])).joined(separator: "\n")
     }
 
     static func recognizeHandwriting(in cgImage: CGImage) async -> String {
@@ -702,7 +817,7 @@ final class EditorViewModel: ObservableObject {
         }
     }
 
-    // MARK: Favorites
+    // MARK: Favorites (apply / save / delete on long press)
 
     func applyFavorite(slot: Int) {
         guard settings.favorites.indices.contains(slot),
@@ -716,7 +831,7 @@ final class EditorViewModel: ObservableObject {
 
     func saveFavorite(slot: Int) {
         guard settings.favorites.indices.contains(slot),
-              settings.selectedTool.isDrawingTool else { return }
+              settings.selectedTool.usesColorAndWidth else { return }
         var updated = settings
         updated.favorites[slot] = FavoritePreset(
             tool: settings.selectedTool,
@@ -726,9 +841,57 @@ final class EditorViewModel: ObservableObject {
         settings = updated
     }
 
+    func removeFavorite(slot: Int) {
+        guard settings.favorites.indices.contains(slot) else { return }
+        var updated = settings
+        updated.favorites[slot] = nil
+        settings = updated
+    }
+
+    // MARK: Toolbar ordering & visibility customization
+
+    func moveToolbarTools(from source: IndexSet, to destination: Int) {
+        var order = settings.normalizedToolbarOrder
+        order.move(fromOffsets: source, toOffset: destination)
+        settings.toolbarOrder = order
+    }
+
+    func moveToolbarTool(_ kind: ToolKind, up: Bool) {
+        var order = settings.normalizedToolbarOrder
+        guard let idx = order.firstIndex(of: kind) else { return }
+        let dest = up ? idx - 1 : idx + 1
+        guard order.indices.contains(dest) else { return }
+        order.swapAt(idx, dest)
+        settings.toolbarOrder = order
+    }
+
+    func setToolbarToolVisible(_ kind: ToolKind, visible: Bool) {
+        var updated = settings
+        if visible {
+            updated.hiddenTools.remove(kind)
+        } else {
+            // Keep at least one tool visible on the toolbar!
+            let remaining = updated.normalizedToolbarOrder.filter {
+                $0 != kind && !updated.hiddenTools.contains($0)
+            }
+            guard !remaining.isEmpty else { return }
+            updated.hiddenTools.insert(kind)
+            if updated.selectedTool == kind, let firstVisible = remaining.first {
+                updated.selectedTool = firstVisible
+            }
+        }
+        settings = updated
+    }
+
+    func resetToolbarCustomization() {
+        var updated = settings
+        updated.toolbarOrder = ToolKind.allCases
+        updated.hiddenTools = []
+        settings = updated
+    }
+
     // MARK: Apple Pencil gestures
 
-    /// Double-tap: toggle eraser.
     func pencilDoubleTap() {
         if settings.selectedTool == .eraser {
             settings.selectedTool = toolBeforeEraser ?? .fountainPen
@@ -740,15 +903,22 @@ final class EditorViewModel: ObservableObject {
     }
 
     /// Pencil Pro squeeze: hold for eraser, release to return.
+    /// If the Pencil tip is still touching the screen erasing when squeeze is released,
+    /// stay in eraser mode until the Pencil tip lifts from the canvas!
     func pencilSqueeze(began: Bool) {
         if began {
+            pendingSqueezeRestore = false
             if settings.selectedTool != .eraser {
                 toolBeforeSqueeze = settings.selectedTool
                 settings.selectedTool = .eraser
             }
-        } else if let previous = toolBeforeSqueeze {
-            settings.selectedTool = previous
-            toolBeforeSqueeze = nil
+        } else {
+            if isCanvasTouchActive {
+                pendingSqueezeRestore = true
+            } else if let previous = toolBeforeSqueeze {
+                settings.selectedTool = previous
+                toolBeforeSqueeze = nil
+            }
         }
     }
 
@@ -758,9 +928,21 @@ final class EditorViewModel: ObservableObject {
         export(kind: .annotatedPDFAllPages)
     }
 
+    func exportCustomURLs(_ options: DocumentStore.ExportOptions) -> [URL] {
+        let urls = store.exportCustomURLs(item: item, ink: ink, options: options)
+        if urls.isEmpty { errorMessage = store.errorMessage ?? "导出失败。" }
+        return urls
+    }
+
     func exportCustom(_ options: DocumentStore.ExportOptions) -> URL? {
-        let url = store.exportCustom(item: item, ink: ink, options: options)
-        if url == nil { errorMessage = store.errorMessage ?? "导出失败。" }
+        exportCustomURLs(options).first
+    }
+
+    func export(kind: DocumentStore.ExportKind) -> URL? {
+        let url = store.export(item: item, ink: ink, kind: kind, currentPage: currentPage)
+        if url == nil {
+            errorMessage = store.errorMessage ?? "导出失败。"
+        }
         return url
     }
 
@@ -798,13 +980,5 @@ final class EditorViewModel: ObservableObject {
     func deleteOutlineItem(_ item: OutlineItem) {
         ink.outline.removeAll { $0.id == item.id }
         persistInk()
-    }
-
-    func export(kind: DocumentStore.ExportKind) -> URL? {
-        let url = store.export(item: item, ink: ink, kind: kind, currentPage: currentPage)
-        if url == nil {
-            errorMessage = store.errorMessage ?? "导出失败。"
-        }
-        return url
     }
 }

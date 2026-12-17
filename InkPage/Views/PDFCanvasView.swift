@@ -3,17 +3,19 @@ import SwiftUI
 import UIKit
 
 /// PDFView with a per-page InkCanvasView overlay (PDFKit overlay API, iOS 16+).
+/// - Prevents Apple Pencil strokes from triggering PDFView double-tap zoom / pinch zoom.
+/// - Implements optional palm rejection guard while writing rapidly with Apple Pencil.
+/// - Dynamically scales InkCanvasView backing store when zoomed in so ink stays razor sharp.
 struct PDFCanvasView: UIViewRepresentable {
     @ObservedObject var viewModel: EditorViewModel
+    var onActivate: (() -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(viewModel: viewModel)
+        Coordinator(viewModel: viewModel, onActivate: onActivate)
     }
 
     func makeUIView(context: Context) -> PDFView {
         let pdfView = PDFView()
-        // Overlay provider must be set before the document, otherwise
-        // PDFKit never asks for per-page overlay views.
         pdfView.pageOverlayViewProvider = context.coordinator
         pdfView.autoScales = true
         pdfView.displayMode = .singlePageContinuous
@@ -21,11 +23,23 @@ struct PDFCanvasView: UIViewRepresentable {
         pdfView.pageShadowsEnabled = true
         pdfView.backgroundColor = .secondarySystemBackground
         pdfView.minScaleFactor = 0.4
-        pdfView.maxScaleFactor = 6
+        pdfView.maxScaleFactor = 6.0
         pdfView.document = viewModel.document
         pdfView.layoutDocumentView()
         context.coordinator.pdfView = pdfView
+        context.coordinator.captureBaselineScaleIfNeeded(pdfView)
         context.coordinator.startObserving(pdfView)
+        context.coordinator.configureGestures(pdfView)
+
+        let tapActivate = UITapGestureRecognizer(
+            target: context.coordinator,
+            action: #selector(Coordinator.handleContainerTap)
+        )
+        tapActivate.cancelsTouchesInView = false
+        tapActivate.delaysTouchesBegan = false
+        tapActivate.delegate = context.coordinator
+        pdfView.addGestureRecognizer(tapActivate)
+        context.coordinator.activationTapRecognizer = tapActivate
 
         let pencilInteraction = UIPencilInteraction()
         pencilInteraction.delegate = context.coordinator
@@ -34,36 +48,113 @@ struct PDFCanvasView: UIViewRepresentable {
     }
 
     func updateUIView(_ pdfView: PDFView, context: Context) {
+        context.coordinator.viewModel = viewModel
+        context.coordinator.onActivate = onActivate
+
         if pdfView.document !== viewModel.document {
             pdfView.document = viewModel.document
             pdfView.layoutDocumentView()
+            context.coordinator.resetBaselineScale(pdfView)
         }
+        context.coordinator.captureBaselineScaleIfNeeded(pdfView)
         context.coordinator.configureGestures(pdfView)
         context.coordinator.refreshCanvases()
 
+        if viewModel.zoomResetToken != context.coordinator.lastZoomResetToken {
+            context.coordinator.lastZoomResetToken = viewModel.zoomResetToken
+            context.coordinator.resetZoomToFit(pdfView)
+        }
+
         if let requested = viewModel.requestedPage,
            let document = pdfView.document,
-           requested < document.pageCount,
+           requested >= 0, requested < document.pageCount,
            let page = document.page(at: requested) {
+            let focusRect = (viewModel.requestedFocusPage == requested) ? viewModel.requestedFocusRect : nil
             pdfView.go(to: page)
-            DispatchQueue.main.async { viewModel.requestedPage = nil }
+            if let focusRect {
+                let pageBounds = page.bounds(for: .cropBox)
+                let pdfRect = CGRect(
+                    x: pageBounds.minX + focusRect.minX,
+                    y: pageBounds.minY + (pageBounds.height - focusRect.maxY),
+                    width: max(focusRect.width, 20),
+                    height: max(focusRect.height, 20)
+                ).insetBy(dx: -40, dy: -40)
+                pdfView.go(to: pdfRect, on: page)
+            }
+            DispatchQueue.main.async {
+                viewModel.requestedPage = nil
+                viewModel.requestedFocusRect = nil
+                viewModel.requestedFocusPage = nil
+            }
         }
     }
 
-    final class Coordinator: NSObject, PDFPageOverlayViewProvider, UIPencilInteractionDelegate {
-        private weak var viewModel: EditorViewModel?
+    final class Coordinator: NSObject, PDFPageOverlayViewProvider, UIPencilInteractionDelegate, UIGestureRecognizerDelegate {
+        weak var viewModel: EditorViewModel?
+        var onActivate: (() -> Void)?
         weak var pdfView: PDFView?
+        weak var activationTapRecognizer: UITapGestureRecognizer?
         private var canvases: [Int: InkCanvasView] = [:]
         private var pageObserver: NSObjectProtocol?
+        private var scaleObserver: NSObjectProtocol?
+        private var zoomSettleWorkItem: DispatchWorkItem?
+        private var palmGuardWorkItem: DispatchWorkItem?
+        private var baselineScaleFactor: CGFloat = 0
+        private var isProgrammaticZoom = false
+        var lastZoomResetToken = 0
 
-        init(viewModel: EditorViewModel) {
+        init(viewModel: EditorViewModel, onActivate: (() -> Void)?) {
             self.viewModel = viewModel
+            self.onActivate = onActivate
         }
 
         deinit {
-            if let pageObserver {
-                NotificationCenter.default.removeObserver(pageObserver)
+            if let pageObserver { NotificationCenter.default.removeObserver(pageObserver) }
+            if let scaleObserver { NotificationCenter.default.removeObserver(scaleObserver) }
+            zoomSettleWorkItem?.cancel()
+            palmGuardWorkItem?.cancel()
+        }
+
+        @objc func handleContainerTap() {
+            onActivate?()
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                               shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+            true
+        }
+
+        func captureBaselineScaleIfNeeded(_ pdfView: PDFView) {
+            if baselineScaleFactor <= 0.01 {
+                let fit = pdfView.scaleFactorForSizeToFit
+                if fit > 0.05 {
+                    baselineScaleFactor = fit
+                } else if pdfView.scaleFactor > 0.05 {
+                    baselineScaleFactor = pdfView.scaleFactor
+                }
             }
+        }
+
+        func resetBaselineScale(_ pdfView: PDFView) {
+            baselineScaleFactor = 0
+            captureBaselineScaleIfNeeded(pdfView)
+        }
+
+        func resetZoomToFit(_ pdfView: PDFView) {
+            isProgrammaticZoom = true
+            let fit = pdfView.scaleFactorForSizeToFit > 0.05
+                ? pdfView.scaleFactorForSizeToFit
+                : (baselineScaleFactor > 0.05 ? baselineScaleFactor : 1.0)
+            baselineScaleFactor = fit
+            UIView.animate(withDuration: 0.22) {
+                pdfView.scaleFactor = fit
+            }
+            pdfView.autoScales = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                self?.isProgrammaticZoom = false
+                self?.updateCanvasZoomScales()
+            }
+            viewModel?.reportZoomChanged(percentage: 100, interactive: true)
         }
 
         func startObserving(_ pdfView: PDFView) {
@@ -74,8 +165,43 @@ struct PDFCanvasView: UIViewRepresentable {
                       let document = pdfView.document,
                       let page = pdfView.currentPage else { return }
                 let index = document.index(for: page)
-                Task { @MainActor in
-                    self.viewModel?.pageChanged(to: index)
+                self.viewModel?.pageChanged(to: index)
+                self.updateCanvasZoomScales()
+            }
+
+            scaleObserver = NotificationCenter.default.addObserver(
+                forName: .PDFViewScaleChanged, object: pdfView, queue: .main
+            ) { [weak self] _ in
+                guard let self, let pdfView = self.pdfView else { return }
+                self.captureBaselineScaleIfNeeded(pdfView)
+                let base = max(self.baselineScaleFactor, 0.1)
+                let pct = max(10, min(999, Int(round((pdfView.scaleFactor / base) * 100))))
+                if !self.isProgrammaticZoom {
+                    let isPinching = Self.findScrollView(in: pdfView)?.isZooming ?? true
+                    self.viewModel?.reportZoomChanged(percentage: pct, interactive: isPinching || abs(pct - 100) > 1)
+                }
+                self.scheduleZoomSharpnessRefresh()
+            }
+        }
+
+        private func scheduleZoomSharpnessRefresh() {
+            zoomSettleWorkItem?.cancel()
+            let item = DispatchWorkItem { [weak self] in
+                self?.updateCanvasZoomScales()
+            }
+            zoomSettleWorkItem = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: item)
+        }
+
+        private func updateCanvasZoomScales() {
+            guard let pdfView, let document = pdfView.document else { return }
+            let visibleIndices = Set(pdfView.visiblePages.map { document.index(for: $0) })
+            let factor = max(1.0, pdfView.scaleFactor)
+            for (index, canvas) in canvases {
+                if visibleIndices.contains(index) {
+                    canvas.setZoomRenderScale(factor)
+                } else {
+                    canvas.setZoomRenderScale(1.0)
                 }
             }
         }
@@ -87,46 +213,58 @@ struct PDFCanvasView: UIViewRepresentable {
             let index = document.index(for: page)
             let canvas = canvases[index] ?? InkCanvasView()
             canvases[index] = canvas
+            canvas.isInfiniteWhiteboard = false
             canvas.pageIndex = index
             canvas.pageSize = page.bounds(for: .cropBox).size
             canvas.template = viewModel.ink.template
             canvas.layers = viewModel.ink.layers
+            canvas.activeLayerID = viewModel.ink.activeLayer.id
             let content = viewModel.ink.content(for: index)
             if canvas.content != content {
                 canvas.content = content
             }
+            canvas.setZoomRenderScale(max(1.0, view.scaleFactor))
             canvas.highlightUntil = viewModel.audioHighlightUntil
             canvas.searchHighlightRects = viewModel.searchHighlights[index] ?? []
             canvas.settingsProvider = { [weak viewModel] in
                 viewModel?.settings ?? ToolSettings()
             }
+            canvas.onPaneActivated = { [weak self] in
+                self?.onActivate?()
+            }
+            canvas.onPencilActivity = { [weak self] in
+                self?.engagePalmRejectionGuardIfNeeded()
+            }
+            canvas.onTouchActiveChanged = { [weak viewModel] active in
+                viewModel?.setCanvasTouchActive(active)
+            }
+            // Synchronous main-thread callbacks eliminate 1-frame ink disappearance flicker!
             canvas.onStrokeFinished = { [weak viewModel] page, stroke in
-                Task { @MainActor in viewModel?.addStroke(page: page, stroke: stroke) }
+                viewModel?.addStroke(page: page, stroke: stroke)
             }
             canvas.onEraseBegan = { [weak viewModel] page in
-                Task { @MainActor in viewModel?.eraseBegan(page: page) }
+                viewModel?.eraseBegan(page: page)
             }
             canvas.onEraseEnded = { [weak viewModel] page, strokes in
-                Task { @MainActor in viewModel?.eraseEnded(page: page, strokes: strokes) }
+                viewModel?.eraseEnded(page: page, strokes: strokes)
             }
             canvas.onSelectionChanged = { [weak viewModel] selection in
-                Task { @MainActor in viewModel?.selectionChanged(selection) }
+                viewModel?.selectionChanged(selection)
             }
             canvas.onSelectionMoved = { [weak viewModel] page, selection, dx, dy in
-                Task { @MainActor in
-                    viewModel?.moveSelection(page: page, selection: selection, dx: dx, dy: dy)
-                }
+                viewModel?.moveSelection(page: page, selection: selection, dx: dx, dy: dy)
             }
             canvas.onTextTap = { [weak viewModel] page, point in
-                Task { @MainActor in viewModel?.textTap(page: page, point: point) }
+                viewModel?.textTap(page: page, point: point)
             }
             canvas.onTapeFinished = { [weak viewModel] page, tape in
-                Task { @MainActor in viewModel?.addTape(page: page, tape: tape) }
+                viewModel?.addTape(page: page, tape: tape)
             }
             canvas.onTapeToggle = { [weak viewModel] page, tapeID in
-                Task { @MainActor in viewModel?.toggleTape(page: page, tapeID: tapeID) }
+                viewModel?.toggleTape(page: page, tapeID: tapeID)
             }
             canvas.isUserInteractionEnabled = true
+            configureGestures(view)
             return canvas
         }
 
@@ -138,43 +276,126 @@ struct PDFCanvasView: UIViewRepresentable {
         }
 
         private var lastSelectionClearToken = 0
+        private var lastSelectionScaleToken = 0
 
         func refreshCanvases() {
             guard let viewModel else { return }
             let clearSelection = viewModel.selectionClearToken != lastSelectionClearToken
             lastSelectionClearToken = viewModel.selectionClearToken
+
+            let scaleEvent = viewModel.selectionScaleEvent
+            let shouldScaleLasso = scaleEvent != nil && scaleEvent!.token != lastSelectionScaleToken
+            if let scaleEvent { lastSelectionScaleToken = scaleEvent.token }
+
             for (index, canvas) in canvases {
                 canvas.template = viewModel.ink.template
                 canvas.layers = viewModel.ink.layers
-                let content = viewModel.ink.content(for: index)
-                if canvas.content != content {
-                    canvas.content = content
+                canvas.activeLayerID = viewModel.ink.activeLayer.id
+
+                // NEVER overwrite canvas.content while an active touch (e.g. squeeze-to-eraser or drawing) is in progress!
+                if !canvas.hasActiveTouch {
+                    let content = viewModel.ink.content(for: index)
+                    if canvas.content != content {
+                        canvas.content = content
+                    }
+                    if shouldScaleLasso, let scaleEvent, viewModel.selection?.pageIndex == index {
+                        canvas.applyScaleToLasso(factor: scaleEvent.factor, center: scaleEvent.center)
+                    }
+                    if clearSelection || viewModel.settings.selectedTool != .lasso {
+                        canvas.clearSelection()
+                    }
                 }
+
                 canvas.highlightUntil = viewModel.audioHighlightUntil
                 canvas.searchHighlightRects = viewModel.searchHighlights[index] ?? []
-            canvas.searchHighlightRects = viewModel.searchHighlights[index] ?? []
-                if clearSelection || viewModel.settings.selectedTool != .lasso {
-                    canvas.clearSelection()
-                }
                 canvas.isUserInteractionEnabled = true
                 canvas.setNeedsDisplay()
             }
         }
 
-        /// Finger scrolls/zooms; pencil draws. With finger drawing on, the
-        /// pan gesture is disabled in draw mode (use the hand tool to scroll).
-        func configureGestures(_ pdfView: PDFView) {
-            guard let viewModel,
-                  let scrollView = Self.findScrollView(in: pdfView) else { return }
-            let direct = NSNumber(value: UITouch.TouchType.direct.rawValue)
-            let drawing = viewModel.settings.selectedTool != .hand
-            if drawing && viewModel.settings.fingerDrawing {
-                scrollView.panGestureRecognizer.isEnabled = false
-            } else {
-                scrollView.panGestureRecognizer.isEnabled = true
-                scrollView.panGestureRecognizer.allowedTouchTypes = [direct]
+        // MARK: Gesture isolation & Palm Rejection
+
+        private func engagePalmRejectionGuardIfNeeded() {
+            guard let pdfView, let viewModel, viewModel.settings.palmRejection else { return }
+            configureGestures(pdfView)
+            palmGuardWorkItem?.cancel()
+            let item = DispatchWorkItem { [weak self] in
+                guard let self, let pdfView = self.pdfView else { return }
+                self.configureGestures(pdfView)
             }
-            scrollView.pinchGestureRecognizer?.allowedTouchTypes = [direct]
+            palmGuardWorkItem = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.56, execute: item)
+        }
+
+        /// Restricts ALL PDFView internal zoom/tap/scroll/selection recognizers strictly away from
+        /// Apple Pencil touches so rapid handwriting NEVER triggers double-tap zoom, and pauses
+        /// finger pan/pinch while Apple Pencil is actively writing when palm rejection is enabled.
+        func configureGestures(_ pdfView: PDFView) {
+            guard let viewModel else { return }
+            let settings = viewModel.settings
+            let directOnly = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+            let drawingMode = settings.selectedTool != .hand
+            let palmBlocking = drawingMode && settings.palmRejection && InkCanvasView.isPencilRecentlyActive
+
+            if let scrollView = Self.findScrollView(in: pdfView) {
+                scrollView.delaysContentTouches = false
+                scrollView.canCancelContentTouches = !drawingMode
+                if (drawingMode && settings.fingerDrawing) || palmBlocking {
+                    scrollView.panGestureRecognizer.isEnabled = false
+                } else {
+                    scrollView.panGestureRecognizer.isEnabled = true
+                    scrollView.panGestureRecognizer.allowedTouchTypes = directOnly
+                }
+                if let pinch = scrollView.pinchGestureRecognizer {
+                    pinch.allowedTouchTypes = directOnly
+                    pinch.isEnabled = !palmBlocking
+                }
+            }
+
+            Self.restrictGesturesRecursively(
+                in: pdfView,
+                directOnly: directOnly,
+                drawingMode: drawingMode,
+                palmRejection: settings.palmRejection,
+                palmBlocking: palmBlocking,
+                keepRecognizer: activationTapRecognizer
+            )
+        }
+
+        private static func restrictGesturesRecursively(
+            in view: UIView,
+            directOnly: [NSNumber],
+            drawingMode: Bool,
+            palmRejection: Bool,
+            palmBlocking: Bool,
+            keepRecognizer: UIGestureRecognizer?
+        ) {
+            if let recognizers = view.gestureRecognizers {
+                for recognizer in recognizers where recognizer !== keepRecognizer {
+                    // Never allow Apple Pencil touches to trigger PDFView tap-zoom, pinch, pan, or text-selection loupe!
+                    if drawingMode {
+                        recognizer.allowedTouchTypes = directOnly
+                    }
+                    if let tap = recognizer as? UITapGestureRecognizer, tap.numberOfTapsRequired >= 2 {
+                        // Disable double-tap-to-zoom completely in drawing mode when palm rejection is on,
+                        // and always block it while Pencil is active.
+                        tap.isEnabled = !(drawingMode && (palmRejection || palmBlocking))
+                    } else if recognizer is UILongPressGestureRecognizer, drawingMode {
+                        // Prevent accidental palm long-press PDF text selection while writing.
+                        recognizer.isEnabled = !palmBlocking
+                    }
+                }
+            }
+            for subview in view.subviews where !(subview is InkCanvasView) {
+                restrictGesturesRecursively(
+                    in: subview,
+                    directOnly: directOnly,
+                    drawingMode: drawingMode,
+                    palmRejection: palmRejection,
+                    palmBlocking: palmBlocking,
+                    keepRecognizer: keepRecognizer
+                )
+            }
         }
 
         private static func findScrollView(in view: UIView) -> UIScrollView? {
@@ -188,7 +409,8 @@ struct PDFCanvasView: UIViewRepresentable {
         // MARK: Apple Pencil gestures
 
         func pencilInteractionDidTap(_ interaction: UIPencilInteraction) {
-            Task { @MainActor in viewModel?.pencilDoubleTap() }
+            onActivate?()
+            viewModel?.pencilDoubleTap()
         }
 
         @available(iOS 17.5, *)
@@ -197,7 +419,8 @@ struct PDFCanvasView: UIViewRepresentable {
             let began = squeeze.phase == .began
             let ended = squeeze.phase == .ended || squeeze.phase == .cancelled
             guard began || ended else { return }
-            Task { @MainActor in viewModel?.pencilSqueeze(began: began) }
+            onActivate?()
+            viewModel?.pencilSqueeze(began: began)
         }
     }
 }

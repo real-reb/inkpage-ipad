@@ -25,7 +25,11 @@ jobs:
           base64 -D -i InkPage/Assets.xcassets/AppIcon.appiconset/icon-1024.png.b64 -o InkPage/Assets.xcassets/AppIcon.appiconset/icon-1024.png
 
       - name: Generate Xcode project
-        run: xcodegen generate
+        run: |
+          xcodegen generate
+          grep -q "NSMicrophoneUsageDescription" InkPage/Info.plist
+          grep -q "NSPhotoLibraryUsageDescription" InkPage/Info.plist
+          grep -q "NSCameraUsageDescription" InkPage/Info.plist
 
       - name: Build unsigned app
         run: |

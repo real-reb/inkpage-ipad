@@ -41,7 +41,11 @@
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Markable 使用麦克风录制与笔记同步的录音。</string>
 	<key>NSPhotoLibraryUsageDescription</key>
-	<string>Markable 从照片图库插入图片到笔记。</string>
+	<string>Markable 从照片图库读取并插入图片到笔记。</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>Markable 将导出的笔记图片保存到系统相册。</string>
+	<key>NSCameraUsageDescription</key>
+	<string>Markable 使用相机扫描纸质文档导入为笔记。</string>
 	<key>UIFileSharingEnabled</key>
 	<true/>
 	<key>LSSupportsOpeningDocumentsInPlace</key>

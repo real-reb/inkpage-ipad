@@ -1,0 +1,341 @@
+import SwiftUI
+import UIKit
+
+/// Unbounded 2D infinite whiteboard canvas (`-∞ ... +∞` in all directions).
+/// Finger pan & pinch navigate the infinite space (respecting palm rejection),
+/// Apple Pencil writes at full Retina viewport clarity at any zoom (15%...800%),
+/// and search hits smoothly pan/zoom directly to the matched world region.
+struct WhiteboardCanvasView: UIViewRepresentable {
+    @ObservedObject var viewModel: EditorViewModel
+    var onActivate: (() -> Void)? = nil
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(viewModel: viewModel, onActivate: onActivate)
+    }
+
+    func makeUIView(context: Context) -> InkCanvasView {
+        let canvas = InkCanvasView()
+        canvas.isInfiniteWhiteboard = true
+        canvas.pageIndex = 0
+        canvas.whiteboardZoom = 1.0
+        context.coordinator.canvas = canvas
+        context.coordinator.attachGestures(to: canvas)
+        context.coordinator.bindCallbacks(to: canvas)
+        return canvas
+    }
+
+    func updateUIView(_ canvas: InkCanvasView, context: Context) {
+        context.coordinator.viewModel = viewModel
+        context.coordinator.onActivate = onActivate
+        context.coordinator.initializeCameraIfNeeded(canvas)
+        context.coordinator.updateGestureStates()
+
+        canvas.template = viewModel.ink.template
+        canvas.layers = viewModel.ink.layers
+        canvas.activeLayerID = viewModel.ink.activeLayer.id
+
+        let clearSelection = viewModel.selectionClearToken != context.coordinator.lastSelectionClearToken
+        context.coordinator.lastSelectionClearToken = viewModel.selectionClearToken
+
+        let scaleEvent = viewModel.selectionScaleEvent
+        let shouldScaleLasso = scaleEvent != nil && scaleEvent!.token != context.coordinator.lastSelectionScaleToken
+        if let scaleEvent { context.coordinator.lastSelectionScaleToken = scaleEvent.token }
+
+        if !canvas.hasActiveTouch {
+            let content = viewModel.ink.content(for: 0)
+            if canvas.content != content {
+                canvas.content = content
+            }
+            if shouldScaleLasso, let scaleEvent {
+                canvas.applyScaleToLasso(factor: scaleEvent.factor, center: scaleEvent.center)
+            }
+            if clearSelection || viewModel.settings.selectedTool != .lasso {
+                canvas.clearSelection()
+            }
+        }
+
+        canvas.highlightUntil = viewModel.audioHighlightUntil
+        canvas.searchHighlightRects = viewModel.searchHighlights[0] ?? []
+
+        if viewModel.zoomResetToken != context.coordinator.lastZoomResetToken {
+            context.coordinator.lastZoomResetToken = viewModel.zoomResetToken
+            context.coordinator.resetZoom(canvas)
+        }
+
+        if let focusRect = viewModel.requestedFocusRect {
+            context.coordinator.focus(on: focusRect, in: canvas)
+            DispatchQueue.main.async {
+                viewModel.requestedFocusRect = nil
+                viewModel.requestedFocusPage = nil
+                viewModel.requestedPage = nil
+            }
+        }
+
+        canvas.setNeedsDisplay()
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate, UIPencilInteractionDelegate {
+        weak var viewModel: EditorViewModel?
+        var onActivate: (() -> Void)?
+        weak var canvas: InkCanvasView?
+
+        private var panGesture: UIPanGestureRecognizer?
+        private var pinchGesture: UIPinchGestureRecognizer?
+        private var didInitializeCamera = false
+        private var panStartOffset: CGPoint = .zero
+        private var pinchStartZoom: CGFloat = 1.0
+        private var palmGuardWorkItem: DispatchWorkItem?
+        var lastSelectionClearToken = 0
+        var lastSelectionScaleToken = 0
+        var lastZoomResetToken = 0
+
+        init(viewModel: EditorViewModel, onActivate: (() -> Void)?) {
+            self.viewModel = viewModel
+            self.onActivate = onActivate
+        }
+
+        func initializeCameraIfNeeded(_ canvas: InkCanvasView) {
+            guard !didInitializeCamera, canvas.bounds.width > 10, canvas.bounds.height > 10 else { return }
+            didInitializeCamera = true
+            // Center world origin (0, 0) nicely in the upper-left/center workspace,
+            // or center on existing content if this whiteboard already has notes.
+            let content = viewModel?.ink.content(for: 0) ?? PageContent()
+            if let existingBounds = Self.contentBounds(of: content), !existingBounds.isNull {
+                canvas.cameraOffset = CGPoint(
+                    x: canvas.bounds.width / 2 - existingBounds.midX,
+                    y: canvas.bounds.height / 2 - existingBounds.midY
+                )
+            } else {
+                canvas.cameraOffset = CGPoint(x: canvas.bounds.width * 0.5,
+                                              y: canvas.bounds.height * 0.5)
+            }
+            viewModel?.whiteboardViewportRect = canvas.visibleWorldRect
+        }
+
+        static func contentBounds(of content: PageContent) -> CGRect? {
+            var rect = CGRect.null
+            for s in content.strokes {
+                rect = rect.union(InkGeometry.strokeBounds(s))
+            }
+            for t in content.texts {
+                rect = rect.union(StrokeRenderer.actualTextRect(t))
+            }
+            for img in content.images {
+                rect = rect.union(CGRect(x: img.x, y: img.y, width: img.width, height: img.height))
+            }
+            for tape in content.tapes {
+                rect = rect.union(InkGeometry.bounds(of: tape.points.map(\.cgPoint)))
+            }
+            return rect.isNull ? nil : rect
+        }
+
+        func attachGestures(to canvas: InkCanvasView) {
+            let pan = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
+            pan.maximumNumberOfTouches = 2
+            pan.delegate = self
+            canvas.addGestureRecognizer(pan)
+            self.panGesture = pan
+
+            let pinch = UIPinchGestureRecognizer(target: self, action: #selector(handlePinch(_:)))
+            pinch.delegate = self
+            canvas.addGestureRecognizer(pinch)
+            self.pinchGesture = pinch
+
+            let tap = UITapGestureRecognizer(target: self, action: #selector(handleActivateTap))
+            tap.cancelsTouchesInView = false
+            tap.delaysTouchesBegan = false
+            tap.delegate = self
+            canvas.addGestureRecognizer(tap)
+
+            let pencilInteraction = UIPencilInteraction()
+            pencilInteraction.delegate = self
+            canvas.addInteraction(pencilInteraction)
+
+            updateGestureStates()
+        }
+
+        func bindCallbacks(to canvas: InkCanvasView) {
+            canvas.settingsProvider = { [weak self] in
+                self?.viewModel?.settings ?? ToolSettings()
+            }
+            canvas.onPaneActivated = { [weak self] in
+                self?.onActivate?()
+            }
+            canvas.onPencilActivity = { [weak self] in
+                self?.engagePalmRejectionGuardIfNeeded()
+            }
+            canvas.onTouchActiveChanged = { [weak self] active in
+                self?.viewModel?.setCanvasTouchActive(active)
+            }
+            canvas.onStrokeFinished = { [weak self] page, stroke in
+                self?.viewModel?.addStroke(page: page, stroke: stroke)
+            }
+            canvas.onEraseBegan = { [weak self] page in
+                self?.viewModel?.eraseBegan(page: page)
+            }
+            canvas.onEraseEnded = { [weak self] page, strokes in
+                self?.viewModel?.eraseEnded(page: page, strokes: strokes)
+            }
+            canvas.onSelectionChanged = { [weak self] selection in
+                self?.viewModel?.selectionChanged(selection)
+            }
+            canvas.onSelectionMoved = { [weak self] page, selection, dx, dy in
+                self?.viewModel?.moveSelection(page: page, selection: selection, dx: dx, dy: dy)
+            }
+            canvas.onTextTap = { [weak self] page, point in
+                self?.viewModel?.textTap(page: page, point: point)
+            }
+            canvas.onTapeFinished = { [weak self] page, tape in
+                self?.viewModel?.addTape(page: page, tape: tape)
+            }
+            canvas.onTapeToggle = { [weak self] page, tapeID in
+                self?.viewModel?.toggleTape(page: page, tapeID: tapeID)
+            }
+        }
+
+        private func engagePalmRejectionGuardIfNeeded() {
+            guard let viewModel, viewModel.settings.palmRejection else { return }
+            updateGestureStates()
+            palmGuardWorkItem?.cancel()
+            let item = DispatchWorkItem { [weak self] in
+                self?.updateGestureStates()
+            }
+            palmGuardWorkItem = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.56, execute: item)
+        }
+
+        func updateGestureStates() {
+            guard let viewModel else { return }
+            let settings = viewModel.settings
+            let directOnly = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+            let allTouches = [
+                NSNumber(value: UITouch.TouchType.direct.rawValue),
+                NSNumber(value: UITouch.TouchType.pencil.rawValue)
+            ]
+            let isHand = settings.selectedTool == .hand
+            let palmBlocking = !isHand && settings.palmRejection && InkCanvasView.isPencilRecentlyActive
+
+            if let pan = panGesture {
+                pan.allowedTouchTypes = isHand ? allTouches : directOnly
+                if isHand {
+                    pan.minimumNumberOfTouches = 1
+                    pan.isEnabled = true
+                } else if settings.fingerDrawing {
+                    // When finger drawing is on, 2 fingers pan; 1 finger draws.
+                    pan.minimumNumberOfTouches = 2
+                    pan.isEnabled = !palmBlocking
+                } else {
+                    pan.minimumNumberOfTouches = 1
+                    pan.isEnabled = !palmBlocking
+                }
+            }
+            if let pinch = pinchGesture {
+                pinch.allowedTouchTypes = directOnly
+                pinch.isEnabled = !palmBlocking
+            }
+        }
+
+        @objc private func handleActivateTap() {
+            onActivate?()
+        }
+
+        @objc private func handlePan(_ gesture: UIPanGestureRecognizer) {
+            guard let canvas else { return }
+            onActivate?()
+            switch gesture.state {
+            case .began:
+                panStartOffset = canvas.cameraOffset
+                canvas.isNavigatingWhiteboard = true
+            case .changed:
+                let delta = gesture.translation(in: canvas)
+                canvas.cameraOffset = CGPoint(x: panStartOffset.x + delta.x,
+                                              y: panStartOffset.y + delta.y)
+            case .ended, .cancelled, .failed:
+                canvas.isNavigatingWhiteboard = false
+                viewModel?.whiteboardViewportRect = canvas.visibleWorldRect
+            default:
+                break
+            }
+        }
+
+        @objc private func handlePinch(_ gesture: UIPinchGestureRecognizer) {
+            guard let canvas else { return }
+            onActivate?()
+            switch gesture.state {
+            case .began:
+                pinchStartZoom = canvas.whiteboardZoom
+                canvas.isNavigatingWhiteboard = true
+            case .changed:
+                let anchorView = gesture.location(in: canvas)
+                let worldBefore = canvas.pagePoint(from: anchorView)
+                let newZoom = max(0.15, min(8.0, pinchStartZoom * gesture.scale))
+                canvas.whiteboardZoom = newZoom
+                canvas.cameraOffset = CGPoint(
+                    x: anchorView.x - worldBefore.x * newZoom,
+                    y: anchorView.y - worldBefore.y * newZoom
+                )
+                let pct = Int(round(newZoom * 100))
+                viewModel?.reportZoomChanged(percentage: pct, interactive: true)
+            case .ended, .cancelled, .failed:
+                canvas.isNavigatingWhiteboard = false
+                let pct = Int(round(canvas.whiteboardZoom * 100))
+                viewModel?.reportZoomChanged(percentage: pct, interactive: true)
+                viewModel?.whiteboardViewportRect = canvas.visibleWorldRect
+            default:
+                break
+            }
+        }
+
+        func resetZoom(_ canvas: InkCanvasView) {
+            let centerView = CGPoint(x: canvas.bounds.midX, y: canvas.bounds.midY)
+            let worldCenter = canvas.pagePoint(from: centerView)
+            canvas.whiteboardZoom = 1.0
+            canvas.cameraOffset = CGPoint(
+                x: centerView.x - worldCenter.x,
+                y: centerView.y - worldCenter.y
+            )
+            viewModel?.reportZoomChanged(percentage: 100, interactive: true)
+        }
+
+        func focus(on worldRect: CGRect, in canvas: InkCanvasView) {
+            guard canvas.bounds.width > 10, canvas.bounds.height > 10 else { return }
+            let padded = worldRect.insetBy(dx: -80, dy: -80)
+            let fitX = canvas.bounds.width / max(padded.width, 160)
+            let fitY = canvas.bounds.height / max(padded.height, 160)
+            let targetZoom = max(0.5, min(1.6, min(fitX, fitY)))
+            canvas.whiteboardZoom = targetZoom
+            canvas.cameraOffset = CGPoint(
+                x: canvas.bounds.width / 2 - worldRect.midX * targetZoom,
+                y: canvas.bounds.height / 2 - worldRect.midY * targetZoom
+            )
+            viewModel?.reportZoomChanged(percentage: Int(round(targetZoom * 100)), interactive: true)
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                               shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+            if (gestureRecognizer === panGesture && otherGestureRecognizer === pinchGesture)
+                || (gestureRecognizer === pinchGesture && otherGestureRecognizer === panGesture) {
+                return true
+            }
+            if gestureRecognizer is UITapGestureRecognizer || otherGestureRecognizer is UITapGestureRecognizer {
+                return true
+            }
+            return false
+        }
+
+        func pencilInteractionDidTap(_ interaction: UIPencilInteraction) {
+            onActivate?()
+            viewModel?.pencilDoubleTap()
+        }
+
+        @available(iOS 17.5, *)
+        func pencilInteraction(_ interaction: UIPencilInteraction,
+                               didReceiveSqueeze squeeze: UIPencilInteraction.Squeeze) {
+            let began = squeeze.phase == .began
+            let ended = squeeze.phase == .ended || squeeze.phase == .cancelled
+            guard began || ended else { return }
+            onActivate?()
+            viewModel?.pencilSqueeze(began: began)
+        }
+    }
+}

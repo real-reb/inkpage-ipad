@@ -2,11 +2,30 @@ import SwiftUI
 import UniformTypeIdentifiers
 import VisionKit
 
-/// Notability-style library: subject sidebar on the left, note cards on the
-/// right, glass "新建" menu in the top-right corner.
+enum LibrarySortMode: String, CaseIterable, Identifiable {
+    case modifiedDesc = "最近修改"
+    case createdDesc = "创建时间"
+    case titleAsc = "名称 A-Z"
+    var id: String { rawValue }
+}
+
+/// Notability-style library: subject sidebar on the left, uniformly-sized note
+/// cards on the right, working settings / tips / sort / batch actions, and
+/// "新建" menu supporting Infinite Whiteboards, Notebooks, PDFs, Photos & Scans.
 struct LibraryView: View {
     @EnvironmentObject private var store: DocumentStore
     @State private var showingImporter = false
+    @State private var showingPhotoImporter = false
+    @State private var showingScanner = false
+    @State private var showingSettings = false
+    @State private var showingTips = false
+
+    @State private var sortMode: LibrarySortMode = .modifiedDesc
+    @State private var isListMode = false
+    @State private var isSelecting = false
+    @State private var selectedItemIDs: Set<UUID> = []
+    @State private var confirmingBatchDelete = false
+
     @State private var renameTarget: LibraryItem?
     @State private var renameText = ""
     @State private var deleteTarget: LibraryItem?
@@ -15,21 +34,30 @@ struct LibraryView: View {
     @State private var expandedFolders: Set<String> = []
     @State private var showingNewFolder = false
     @State private var newFolderName = ""
+    @State private var renameFolderTarget: String?
+    @State private var renameFolderText = ""
     @State private var deleteFolderTarget: String?
-    @State private var showingScanner = false
 
-    private let columns = [GridItem(.adaptive(minimum: 230, maximum: 300), spacing: 22)]
+    private let columns = [GridItem(.adaptive(minimum: 225, maximum: 280), spacing: 20)]
     private let folderColors: [Color] = [.teal, .blue, .purple, .orange,
                                          .pink, .green, .indigo, .brown]
 
     private var visibleItems: [LibraryItem] {
-        store.items.filter { item in
+        let filtered = store.items.filter { item in
             let inFolder = selectedFolder == nil
                 || item.folder == selectedFolder
                 || item.folder.hasPrefix((selectedFolder ?? "") + "/")
             let matchesSearch = searchText.isEmpty
                 || item.title.localizedCaseInsensitiveContains(searchText)
             return inFolder && matchesSearch
+        }
+        switch sortMode {
+        case .modifiedDesc:
+            return filtered.sorted { $0.modifiedAt > $1.modifiedAt }
+        case .createdDesc:
+            return filtered.sorted { $0.createdAt > $1.createdAt }
+        case .titleAsc:
+            return filtered.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
         }
     }
 
@@ -50,7 +78,7 @@ struct LibraryView: View {
         NavigationStack {
             HStack(spacing: 0) {
                 sidebar
-                    .frame(width: 340)
+                    .frame(width: 310)
                 Divider()
                 mainContent
             }
@@ -69,13 +97,32 @@ struct LibraryView: View {
                     store.errorMessage = "导入失败：\(error.localizedDescription)"
                 }
             }
+            .sheet(isPresented: $showingPhotoImporter) {
+                PhotoLibraryPicker(
+                    selectionLimit: 12,
+                    onPick: { images in
+                        _ = store.importScannedImages(
+                            images,
+                            titlePrefix: "图片笔记",
+                            folder: selectedFolder ?? "未分类"
+                        )
+                    },
+                    onError: { message in
+                        store.errorMessage = message
+                    }
+                )
+                .ignoresSafeArea()
+            }
             .sheet(isPresented: $showingScanner) {
                 DocumentScannerView { images in
                     showingScanner = false
                     _ = store.importScannedImages(
-                        images, folder: selectedFolder ?? "未分类")
+                        images, titlePrefix: "扫描", folder: selectedFolder ?? "未分类")
                 }
                 .ignoresSafeArea()
+            }
+            .sheet(isPresented: $showingSettings) {
+                LibrarySettingsSheet()
             }
             .alert("重命名", isPresented: Binding(
                 get: { renameTarget != nil },
@@ -95,13 +142,40 @@ struct LibraryView: View {
                 TextField("主题名称，如 电机学/电机学II", text: $newFolderName)
                 Button("取消", role: .cancel) { newFolderName = "" }
                 Button("创建") {
-                    store.addFolder(newFolderName)
-                    selectedFolder = newFolderName
-                        .trimmingCharacters(in: .whitespaces)
+                    let cleaned = newFolderName
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                        .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                    if !cleaned.isEmpty {
+                        store.addFolder(cleaned)
+                        if let parent = cleaned.components(separatedBy: "/").first,
+                           cleaned.contains("/") {
+                            expandedFolders.insert(parent)
+                        }
+                        selectedFolder = cleaned
+                    }
                     newFolderName = ""
                 }
             } message: {
                 Text("用 / 可以建子主题，例如 电机学/电机学II")
+            }
+            .alert("重命名主题", isPresented: Binding(
+                get: { renameFolderTarget != nil },
+                set: { if !$0 { renameFolderTarget = nil } }
+            )) {
+                TextField("主题名称", text: $renameFolderText)
+                Button("取消", role: .cancel) { renameFolderTarget = nil }
+                Button("保存") {
+                    if let old = renameFolderTarget {
+                        let cleaned = renameFolderText
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                        if !cleaned.isEmpty {
+                            store.renameFolder(from: old, to: cleaned)
+                            if selectedFolder == old { selectedFolder = cleaned }
+                        }
+                    }
+                    renameFolderTarget = nil
+                }
             }
             .confirmationDialog("删除这份文档？批注会一起删除。", isPresented: Binding(
                 get: { deleteTarget != nil },
@@ -112,6 +186,17 @@ struct LibraryView: View {
                     deleteTarget = nil
                 }
                 Button("取消", role: .cancel) { deleteTarget = nil }
+            }
+            .confirmationDialog("删除已勾选的 \(selectedItemIDs.count) 份笔记？此操作不可恢复。",
+                                isPresented: $confirmingBatchDelete,
+                                titleVisibility: .visible) {
+                Button("删除 \(selectedItemIDs.count) 份笔记", role: .destructive) {
+                    let targets = store.items.filter { selectedItemIDs.contains($0.id) }
+                    for item in targets { store.delete(item) }
+                    selectedItemIDs.removeAll()
+                    isSelecting = false
+                }
+                Button("取消", role: .cancel) {}
             }
             .confirmationDialog("删除这个主题？里面的笔记会移到未分类。",
                                 isPresented: Binding(
@@ -129,7 +214,7 @@ struct LibraryView: View {
                 }
                 Button("取消", role: .cancel) { deleteFolderTarget = nil }
             }
-            .alert("出错了", isPresented: Binding(
+            .alert("提示", isPresented: Binding(
                 get: { store.errorMessage != nil },
                 set: { if !$0 { store.errorMessage = nil } }
             )) {
@@ -140,34 +225,58 @@ struct LibraryView: View {
         }
     }
 
-    // MARK: Sidebar (subjects)
+    // MARK: - Sidebar (Subjects)
 
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 14) {
-                Image(systemName: "gearshape")
-                    .font(.title3)
-                    .foregroundStyle(.secondary)
+            HStack(spacing: 12) {
+                Button {
+                    showingSettings = true
+                } label: {
+                    Image(systemName: "gearshape")
+                        .font(.title3)
+                        .foregroundStyle(.primary.opacity(0.75))
+                        .frame(width: 36, height: 36)
+                        .background(Color.white.opacity(0.55), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("全局设置")
+
                 Text("Markable")
                     .font(.headline)
+
                 Spacer()
-                Button { showingNewFolder = true } label: {
+
+                Button {
+                    newFolderName = ""
+                    showingNewFolder = true
+                } label: {
                     Image(systemName: "folder.badge.plus")
                         .font(.title3)
+                        .foregroundStyle(Color(red: 0, green: 0.42, blue: 0.46))
+                        .frame(width: 36, height: 36)
                 }
+                .buttonStyle(.plain)
                 .accessibilityLabel("新建主题")
             }
-            .padding(.horizontal, 18)
+            .padding(.horizontal, 16)
             .padding(.vertical, 14)
 
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
                     .foregroundStyle(.secondary)
-                TextField("搜索", text: $searchText)
+                TextField("搜索笔记标题", text: $searchText)
                     .textFieldStyle(.plain)
+                if !searchText.isEmpty {
+                    Button { searchText = "" } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
             }
             .padding(.horizontal, 14)
-            .padding(.vertical, 11)
+            .padding(.vertical, 10)
             .background(Color.white.opacity(0.9),
                         in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             .overlay {
@@ -178,7 +287,7 @@ struct LibraryView: View {
             .padding(.bottom, 12)
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: 3) {
                     folderRow(title: "全部笔记", path: nil,
                               color: .gray, indent: 0,
                               count: store.items.count, expandable: false)
@@ -195,7 +304,7 @@ struct LibraryView: View {
                                         .dropFirst().joined(separator: "/"),
                                     path: sub,
                                     color: folderColors[index % folderColors.count],
-                                    indent: 26, count: store.count(in: sub),
+                                    indent: 24, count: store.count(in: sub),
                                     expandable: false)
                             }
                         }
@@ -229,10 +338,10 @@ struct LibraryView: View {
                            expandable: Bool) -> some View {
         let selected = selectedFolder == path
         return HStack(spacing: 10) {
-            Image(systemName: "triangle.fill")
-                .font(.system(size: 11))
+            Image(systemName: path == nil ? "tray.full.fill" : "folder.fill")
+                .font(.system(size: 14))
                 .foregroundStyle(color)
-                .frame(width: 16)
+                .frame(width: 18)
             Text(title)
                 .font(.body.weight(selected ? .semibold : .regular))
                 .lineLimit(1)
@@ -243,40 +352,55 @@ struct LibraryView: View {
                     .foregroundStyle(.secondary)
             }
             if expandable, let path {
-                Image(systemName: expandedFolders.contains(path)
-                      ? "chevron.down" : "chevron.right")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
+                Button {
+                    if expandedFolders.contains(path) {
+                        expandedFolders.remove(path)
+                    } else {
+                        expandedFolders.insert(path)
+                    }
+                } label: {
+                    Image(systemName: expandedFolders.contains(path)
+                          ? "chevron.down" : "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                }
+                .buttonStyle(.plain)
             }
         }
         .padding(.leading, 12 + indent)
-        .padding(.trailing, 12)
-        .padding(.vertical, 10)
+        .padding(.trailing, 10)
+        .padding(.vertical, 9)
         .background {
             if selected {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(Color.white.opacity(0.65))
+                    .fill(Color.white.opacity(0.70))
                     .overlay {
                         RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(Color.white.opacity(0.8), lineWidth: 1)
+                            .strokeBorder(Color.white.opacity(0.85), lineWidth: 1)
                     }
             }
         }
         .contentShape(Rectangle())
         .onTapGesture {
             selectedFolder = path
-            if expandable, let path {
-                if expandedFolders.contains(path) {
-                    expandedFolders.remove(path)
-                } else {
-                    expandedFolders.insert(path)
-                }
+            if expandable, let path, !expandedFolders.contains(path) {
+                expandedFolders.insert(path)
             }
         }
         .contextMenu {
             if let path {
-                Button { showingNewFolder = true } label: {
+                Button {
+                    newFolderName = "\(path)/"
+                    showingNewFolder = true
+                } label: {
                     Label("新建子主题", systemImage: "folder.badge.plus")
+                }
+                Button {
+                    renameFolderTarget = path
+                    renameFolderText = path
+                } label: {
+                    Label("重命名主题", systemImage: "pencil")
                 }
                 Button(role: .destructive) {
                     deleteFolderTarget = path
@@ -287,89 +411,255 @@ struct LibraryView: View {
         }
     }
 
-    // MARK: Main grid
+    // MARK: - Main Grid / List
 
     private var mainContent: some View {
         VStack(spacing: 0) {
-            HStack(alignment: .center) {
+            HStack(alignment: .center, spacing: 10) {
                 Text(selectedFolder?.components(separatedBy: "/").last ?? "全部笔记")
-                    .font(.system(size: 34, weight: .bold))
+                    .font(.system(size: 32, weight: .bold))
+                    .lineLimit(1)
+
                 Spacer()
-                Image(systemName: "bell")
-                    .frame(width: 42, height: 42)
-                    .liquidGlass(cornerRadius: 999, interactive: true)
-                Image(systemName: "ellipsis")
-                    .frame(width: 42, height: 42)
-                    .liquidGlass(cornerRadius: 999, interactive: true)
-                newMenu
+
+                if isSelecting {
+                    batchSelectionBar
+                } else {
+                    // Functional Gesture & Feature Guide Button (was dead bell Image!)
+                    Button {
+                        showingTips = true
+                    } label: {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 16, weight: .semibold))
+                            .frame(width: 40, height: 40)
+                            .liquidGlass(cornerRadius: 999, interactive: true)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("手势与使用技巧")
+                    .popover(isPresented: $showingTips) {
+                        QuickTipsPopover()
+                            .frame(width: 340)
+                    }
+
+                    // Functional Sort / Layout / Batch Select Menu (was dead ellipsis Image!)
+                    Menu {
+                        Section("排序方式") {
+                            ForEach(LibrarySortMode.allCases) { mode in
+                                Button {
+                                    sortMode = mode
+                                } label: {
+                                    if sortMode == mode {
+                                        Label(mode.rawValue, systemImage: "checkmark")
+                                    } else {
+                                        Text(mode.rawValue)
+                                    }
+                                }
+                            }
+                        }
+                        Section("布局与管理") {
+                            Button {
+                                withAnimation(.easeOut(duration: 0.20)) {
+                                    isListMode.toggle()
+                                }
+                            } label: {
+                                Label(isListMode ? "切换为网格预览" : "切换为紧凑列表",
+                                      systemImage: isListMode ? "square.grid.2x2" : "list.bullet")
+                            }
+                            if !visibleItems.isEmpty {
+                                Button {
+                                    selectedItemIDs.removeAll()
+                                    isSelecting = true
+                                } label: {
+                                    Label("批量选择笔记", systemImage: "checkmark.circle")
+                                }
+                            }
+                            Button {
+                                showingSettings = true
+                            } label: {
+                                Label("全局设置与工具栏排序", systemImage: "slider.horizontal.3")
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 16, weight: .semibold))
+                            .frame(width: 40, height: 40)
+                            .liquidGlass(cornerRadius: 999, interactive: true)
+                    }
+                    .accessibilityLabel("排序与视图菜单")
+
+                    newMenu
+                }
             }
-            .padding(.horizontal, 28)
-            .padding(.top, 22)
+            .padding(.horizontal, 26)
+            .padding(.top, 20)
             .padding(.bottom, 14)
 
             if visibleItems.isEmpty {
                 emptyState
+            } else if isListMode {
+                listContent
             } else {
-                ScrollView {
-                    LazyVGrid(columns: columns, spacing: 22) {
-                        ForEach(visibleItems) { item in
-                            NavigationLink {
-                                EditorView(item: item, store: store)
-                            } label: {
-                                DocumentCard(item: item,
-                                             thumbnail: store.thumbnail(for: item))
-                            }
-                            .buttonStyle(.plain)
-                            .contextMenu {
-                                Button {
-                                    renameTarget = item
-                                    renameText = item.title
-                                } label: {
-                                    Label("重命名", systemImage: "pencil")
-                                }
-                                Menu {
-                                    ForEach(store.folders, id: \.self) { folder in
-                                        Button {
-                                            store.move(item, to: folder)
-                                        } label: {
-                                            if item.folder == folder {
-                                                Label(folder, systemImage: "checkmark")
-                                            } else {
-                                                Text(folder)
-                                            }
-                                        }
-                                    }
-                                } label: {
-                                    Label("移动到主题", systemImage: "folder")
-                                }
-                                Button(role: .destructive) {
-                                    deleteTarget = item
-                                } label: {
-                                    Label("删除", systemImage: "trash")
-                                }
-                            }
-                        }
-                    }
-                    .padding(.horizontal, 28)
-                    .padding(.bottom, 32)
+                gridContent
+            }
+        }
+    }
+
+    private var batchSelectionBar: some View {
+        HStack(spacing: 10) {
+            Text("已选 \(selectedItemIDs.count) 项")
+                .font(.subheadline.weight(.semibold))
+            Button(selectedItemIDs.count == visibleItems.count ? "取消全选" : "全选") {
+                if selectedItemIDs.count == visibleItems.count {
+                    selectedItemIDs.removeAll()
+                } else {
+                    selectedItemIDs = Set(visibleItems.map(\.id))
                 }
             }
+            .buttonStyle(.bordered)
+
+            Menu {
+                ForEach(store.folders, id: \.self) { folder in
+                    Button(folder) {
+                        let targets = store.items.filter { selectedItemIDs.contains($0.id) }
+                        for item in targets { store.move(item, to: folder) }
+                        selectedItemIDs.removeAll()
+                        isSelecting = false
+                    }
+                }
+            } label: {
+                Label("移动", systemImage: "folder")
+            }
+            .buttonStyle(.bordered)
+            .disabled(selectedItemIDs.isEmpty)
+
+            Button(role: .destructive) {
+                confirmingBatchDelete = true
+            } label: {
+                Label("删除", systemImage: "trash")
+            }
+            .buttonStyle(.bordered)
+            .disabled(selectedItemIDs.isEmpty)
+
+            Button("完成") {
+                selectedItemIDs.removeAll()
+                isSelecting = false
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(Color(red: 0, green: 0.45, blue: 0.48))
+        }
+    }
+
+    private var gridContent: some View {
+        ScrollView {
+            LazyVGrid(columns: columns, spacing: 22) {
+                ForEach(visibleItems) { item in
+                    if isSelecting {
+                        let checked = selectedItemIDs.contains(item.id)
+                        Button {
+                            if checked { selectedItemIDs.remove(item.id) }
+                            else { selectedItemIDs.insert(item.id) }
+                        } label: {
+                            DocumentCard(
+                                item: item,
+                                thumbnail: store.thumbnail(for: item),
+                                selectionState: checked
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    } else {
+                        NavigationLink {
+                            EditorView(item: item, store: store)
+                        } label: {
+                            DocumentCard(
+                                item: item,
+                                thumbnail: store.thumbnail(for: item),
+                                selectionState: nil
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .contextMenu {
+                            itemContextMenu(item)
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 26)
+            .padding(.bottom, 32)
+        }
+    }
+
+    private var listContent: some View {
+        List {
+            ForEach(visibleItems) { item in
+                NavigationLink {
+                    EditorView(item: item, store: store)
+                } label: {
+                    HStack(spacing: 14) {
+                        Image(systemName: item.isWhiteboard
+                              ? "rectangle.dashed"
+                              : (item.isNotebook ? "note.text" : "doc.richtext"))
+                            .font(.title3)
+                            .foregroundStyle(Color(red: 0, green: 0.45, blue: 0.48))
+                            .frame(width: 32)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(item.title)
+                                .font(.headline)
+                            Text("\(item.folder) · \(item.isWhiteboard ? "无限白板" : "\(item.pageCount) 页")")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Text(item.modifiedAt.formatted(.dateTime.year().month().day()))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 4)
+                }
+                .contextMenu {
+                    itemContextMenu(item)
+                }
+            }
+        }
+        .listStyle(.insetGrouped)
+    }
+
+    @ViewBuilder
+    private func itemContextMenu(_ item: LibraryItem) -> some View {
+        Button {
+            renameTarget = item
+            renameText = item.title
+        } label: {
+            Label("重命名", systemImage: "pencil")
+        }
+        Menu {
+            ForEach(store.folders, id: \.self) { folder in
+                Button {
+                    store.move(item, to: folder)
+                } label: {
+                    if item.folder == folder {
+                        Label(folder, systemImage: "checkmark")
+                    } else {
+                        Text(folder)
+                    }
+                }
+            }
+        } label: {
+            Label("移动到主题", systemImage: "folder")
+        }
+        Button(role: .destructive) {
+            deleteTarget = item
+        } label: {
+            Label("删除", systemImage: "trash")
         }
     }
 
     private var newMenu: some View {
         Menu {
             Button {
-                _ = store.createNotebook(template: .none,
-                                         folder: selectedFolder ?? "未分类")
+                _ = store.createWhiteboard(template: .dotted,
+                                           folder: selectedFolder ?? "未分类")
             } label: {
-                Label("白板", systemImage: "rectangle.dashed")
-            }
-            Button { showingImporter = true } label: {
-                Label("导入", systemImage: "square.and.arrow.down")
-            }
-            Button { showingImporter = true } label: {
-                Label("批量导入", systemImage: "square.and.arrow.down.on.square")
+                Label("无限白板", systemImage: "rectangle.dashed")
             }
             Menu {
                 ForEach(PageTemplate.allCases) { template in
@@ -378,16 +668,27 @@ struct LibraryView: View {
                             template: template,
                             folder: selectedFolder ?? "未分类")
                     } label: {
-                        Label("\(template.title)纸", systemImage: "note.text")
+                        Label("\(template.title)笔记", systemImage: "note.text")
                     }
                 }
             } label: {
-                Label("模板", systemImage: "doc.richtext")
+                Label("新建笔记（选纸张）", systemImage: "doc.richtext")
+            }
+            Divider()
+            Button { showingImporter = true } label: {
+                Label("导入 PDF（支持多选）", systemImage: "square.and.arrow.down")
+            }
+            Button { showingPhotoImporter = true } label: {
+                Label("从相册导入图片", systemImage: "photo.on.rectangle")
             }
             Button { showingScanner = true } label: {
-                Label("文件扫描", systemImage: "doc.viewfinder")
+                Label("相机扫描文档", systemImage: "doc.viewfinder")
             }
-            Button { showingNewFolder = true } label: {
+            Divider()
+            Button {
+                newFolderName = selectedFolder.map { "\($0)/" } ?? ""
+                showingNewFolder = true
+            } label: {
                 Label("新建主题", systemImage: "folder.badge.plus")
             }
         } label: {
@@ -398,19 +699,19 @@ struct LibraryView: View {
                 .background(Color(red: 0, green: 0.45, blue: 0.48),
                             in: Capsule())
                 .foregroundStyle(.white)
-                .shadow(color: .black.opacity(0.18), radius: 8, y: 3)
+                .shadow(color: .black.opacity(0.16), radius: 8, y: 3)
         }
     }
 
     private var emptyState: some View {
         VStack(spacing: 16) {
             Spacer()
-            Image(systemName: "pen.nib")
-                .font(.system(size: 54))
-                .foregroundStyle(Color.accentColor)
-            Text("把 PDF 变成可以手写的纸")
+            Image(systemName: "scribble.variable")
+                .font(.system(size: 52))
+                .foregroundStyle(Color(red: 0, green: 0.45, blue: 0.48))
+            Text("把 PDF 与无限白板变成顺滑的纸")
                 .font(.title2.weight(.semibold))
-            Text("导入一份 PDF，或新建一本笔记。\n钢笔、铅笔、荧光笔、套索都在本地运行，没有广告和订阅。")
+            Text("导入 PDF、新建纸张笔记或无限大白板。\n钢笔防抖、荧光笔、形状、套索、录音同步全部本地运行。")
                 .multilineTextAlignment(.center)
                 .foregroundStyle(.secondary)
             HStack(spacing: 12) {
@@ -418,12 +719,23 @@ struct LibraryView: View {
                     Label("导入 PDF", systemImage: "doc.badge.plus")
                 }
                 .buttonStyle(.borderedProminent)
+                .tint(Color(red: 0, green: 0.45, blue: 0.48))
+
                 Button {
                     _ = store.createNotebook(
                         template: .lined,
                         folder: selectedFolder ?? "未分类")
                 } label: {
                     Label("新建笔记", systemImage: "square.and.pencil")
+                }
+                .buttonStyle(.bordered)
+
+                Button {
+                    _ = store.createWhiteboard(
+                        template: .dotted,
+                        folder: selectedFolder ?? "未分类")
+                } label: {
+                    Label("无限白板", systemImage: "rectangle.dashed")
                 }
                 .buttonStyle(.bordered)
             }
@@ -434,47 +746,237 @@ struct LibraryView: View {
     }
 }
 
+// MARK: - Strictly Uniform Document Card (Zero Overflow across PDF / PPT / Whiteboard)
+
 private struct DocumentCard: View {
     let item: LibraryItem
     let thumbnail: UIImage?
+    /// `nil` = normal browse mode; `Bool` = selected state in batch selection mode.
+    let selectionState: Bool?
+
+    private let tealAccent = Color(red: 0, green: 0.45, blue: 0.48)
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            ZStack {
-                Color.white
-                if let thumbnail {
-                    Image(uiImage: thumbnail)
-                        .resizable()
-                        .scaledToFill()
-                } else {
-                    Image(systemName: item.isNotebook ? "note.text" : "doc.richtext")
-                        .font(.system(size: 44))
-                        .foregroundStyle(.secondary)
+            // Fixed-ratio sizing base + .overlay + .clipped guarantees 100% identical
+            // preview box dimensions for portrait A4, landscape slides, and whiteboards,
+            // and completely prevents any image from overflowing the card boundary!
+            Color(red: 0.93, green: 0.95, blue: 0.96)
+                .aspectRatio(1.24, contentMode: .fit)
+                .overlay {
+                    if let thumbnail {
+                        Image(uiImage: thumbnail)
+                            .resizable()
+                            .scaledToFit()
+                            .background(Color.white)
+                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .strokeBorder(Color.black.opacity(0.07), lineWidth: 0.6)
+                            )
+                            .shadow(color: .black.opacity(0.08), radius: 5, y: 2)
+                            .padding(10)
+                    } else {
+                        Image(systemName: item.isWhiteboard
+                              ? "rectangle.dashed"
+                              : (item.isNotebook ? "note.text" : "doc.richtext"))
+                            .font(.system(size: 38))
+                            .foregroundStyle(.secondary)
+                    }
                 }
-            }
-            .aspectRatio(1.25, contentMode: .fit)
-            .clipped()
+                .overlay(alignment: .bottomTrailing) {
+                    Text(item.isWhiteboard ? "无限白板" : "\(item.pageCount) 页")
+                        .font(.system(size: 11, weight: .semibold))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .foregroundStyle(.secondary)
+                        .padding(8)
+                }
+                .overlay(alignment: .topTrailing) {
+                    if let checked = selectionState {
+                        Image(systemName: checked ? "checkmark.circle.fill" : "circle")
+                            .font(.system(size: 23, weight: .semibold))
+                            .foregroundStyle(checked ? tealAccent : .secondary)
+                            .background(Circle().fill(Color.white).padding(2))
+                            .padding(10)
+                    }
+                }
+                .clipped()
+
+            Divider()
 
             VStack(alignment: .leading, spacing: 3) {
                 Text(item.title)
                     .font(.headline)
                     .lineLimit(1)
                     .foregroundStyle(.primary)
-                Text(item.modifiedAt.formatted(
-                    .dateTime.year().month().day()))
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                HStack(spacing: 6) {
+                    Text(item.modifiedAt.formatted(.dateTime.year().month().day()))
+                    Text("·")
+                    Text(item.folder.components(separatedBy: "/").last ?? item.folder)
+                        .lineLimit(1)
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 11)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(Color.white)
         }
         .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .shadow(color: .black.opacity(0.10), radius: 12, y: 4)
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(selectionState == true ? tealAccent : Color.black.opacity(0.05),
+                              lineWidth: selectionState == true ? 2.5 : 0.8)
+        )
+        .shadow(color: .black.opacity(0.08), radius: 10, y: 4)
     }
 }
 
+// MARK: - Home Screen Global Settings & Quick Tips
+
+private struct LibrarySettingsSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var settings: ToolSettings = ToolSettings.loadFromDefaults()
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("输入与 Apple Pencil 防误触") {
+                    Toggle("Apple Pencil 手掌防误触", isOn: $settings.palmRejection)
+                    Toggle("允许手指书写", isOn: $settings.fingerDrawing)
+                    Toggle("画完停顿自动吸附规整形状", isOn: $settings.shapeSnapEnabled)
+                }
+
+                Section("导航栏与工具栏外观") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("导航栏与工具栏不透明度")
+                            Spacer()
+                            Text("\(Int(settings.glassOpacity * 100))%")
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                        }
+                        Slider(value: $settings.glassOpacity, in: 0.14...0.85)
+                    }
+                }
+
+                Section("工具栏工具排序与隐藏") {
+                    ForEach(Array(settings.normalizedToolbarOrder.enumerated()), id: \.element) { index, kind in
+                        let isVisible = !settings.hiddenTools.contains(kind)
+                        let visibleCount = settings.visibleOrderedTools.count
+                        HStack(spacing: 12) {
+                            Image(systemName: kind.systemImage)
+                                .frame(width: 24)
+                                .foregroundStyle(isVisible ? Color(red: 0, green: 0.45, blue: 0.48) : .secondary)
+                            Text(kind.title)
+                                .foregroundStyle(isVisible ? .primary : .secondary)
+                            Spacer()
+                            Button {
+                                var order = settings.normalizedToolbarOrder
+                                guard index > 0 else { return }
+                                order.swapAt(index, index - 1)
+                                settings.toolbarOrder = order
+                            } label: {
+                                Image(systemName: "arrow.up")
+                                    .font(.caption.weight(.semibold))
+                                    .frame(width: 28, height: 28)
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(index == 0)
+
+                            Button {
+                                var order = settings.normalizedToolbarOrder
+                                guard index + 1 < order.count else { return }
+                                order.swapAt(index, index + 1)
+                                settings.toolbarOrder = order
+                            } label: {
+                                Image(systemName: "arrow.down")
+                                    .font(.caption.weight(.semibold))
+                                    .frame(width: 28, height: 28)
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(index == settings.normalizedToolbarOrder.count - 1)
+
+                            Toggle("", isOn: Binding(
+                                get: { isVisible },
+                                set: { show in
+                                    if show {
+                                        settings.hiddenTools.remove(kind)
+                                    } else if visibleCount > 1 {
+                                        settings.hiddenTools.insert(kind)
+                                        if settings.selectedTool == kind,
+                                           let first = settings.visibleOrderedTools.first {
+                                            settings.selectedTool = first
+                                        }
+                                    }
+                                }
+                            ))
+                            .labelsHidden()
+                            .disabled(isVisible && visibleCount <= 1)
+                        }
+                    }
+
+                    Button("恢复默认工具顺序与显示") {
+                        settings.toolbarOrder = ToolKind.allCases
+                        settings.hiddenTools = []
+                    }
+                }
+            }
+            .onChange(of: settings) { updated in
+                updated.saveToDefaults()
+            }
+            .navigationTitle("Markable 设置")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") {
+                        settings.saveToDefaults()
+                        dismiss()
+                    }
+                }
+            }
+        }
+    }
+}
+
+private struct QuickTipsPopover: View {
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("使用与手势指南")
+                .font(.headline)
+            tipRow(icon: "scribble.variable", title: "笔刷防抖与样式",
+                   detail: "在笔记中点击笔刷栏右侧的波浪线按钮（或再次点按当前笔），即可调整样式与防抖。")
+            tipRow(icon: "pencil.tip.crop.circle", title: "Apple Pencil 快捷橡皮",
+                   detail: "双击切换橡皮；Pencil Pro 挤压按住擦除时，只要笔尖未离开屏幕就会一直保持橡皮状态。")
+            tipRow(icon: "star", title: "收藏预设管理",
+                   detail: "点击星号保存常用笔刷；长按已收藏的笔刷可取消收藏或替换参数。")
+            tipRow(icon: "rectangle.dashed", title: "无限白板与搜索定位",
+                   detail: "白板可向四周无限延展，点击放大镜可按手写或文本搜索并自动聚焦到对应区域。")
+            tipRow(icon: "rectangle.split.2x1", title: "单导航栏双开",
+                   detail: "开启双开后共享顶部单一工具栏，点击或书写哪一侧即自动操作哪一侧。")
+        }
+        .padding(18)
+    }
+
+    private func tipRow(icon: String, title: String, detail: String) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: icon)
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(Color(red: 0, green: 0.45, blue: 0.48))
+                .frame(width: 22)
+                .padding(.top, 2)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.subheadline.weight(.semibold))
+                Text(detail).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+// MARK: - Document Camera Scanner
 
 struct DocumentScannerView: UIViewControllerRepresentable {
     var onFinish: ([UIImage]) -> Void

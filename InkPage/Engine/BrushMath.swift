@@ -31,10 +31,6 @@ enum BrushMath {
 
     // MARK: Width model
 
-    /// Width (PDF points) for one resampled point of a stroke.
-    /// - Parameters:
-    ///   - direction: stroke direction angle in radians at this point.
-    ///   - velocity: speed in points/second at this point.
     static func width(for stroke: InkStroke, point: InkPoint,
                       direction: Double, velocity: Double) -> Double {
         let p = shapedPressure(point.pressure, sensitivity: stroke.pressureSensitivity)
@@ -55,11 +51,22 @@ enum BrushMath {
                 ? clamp(1 - point.altitude / (Double.pi / 2), 0, 1) : 0
             return stroke.baseWidth * (0.55 + 0.75 * p) * (1 + 0.8 * tilt)
         case .highlighter:
-            let nib = stroke.nibAngleDegrees * Double.pi / 180
-            let nibFactor = 0.85 + 0.15 * abs(sin(direction - nib))
-            return stroke.baseWidth * nibFactor
+            return stroke.baseWidth
         case .eraser, .hand, .lasso, .text, .shape, .tape:
             return stroke.baseWidth
+        }
+    }
+
+    /// Conservative maximum rendered half-width of a stroke so eraser hit-testing
+    /// never leaves slivers on pressure-bloomed fountain pen or tilted pencil strokes.
+    static func effectiveHalfWidth(for stroke: InkStroke) -> Double {
+        switch stroke.tool {
+        case .fountainPen:
+            return stroke.baseWidth * 0.9
+        case .pencil:
+            return stroke.baseWidth * 1.15
+        default:
+            return stroke.baseWidth * 0.55
         }
     }
 
@@ -119,10 +126,8 @@ enum BrushMath {
 
     // MARK: Ribbon polygon
 
-    /// Computes per-point widths (with end taper) for resampled points.
     static func widths(for stroke: InkStroke, resampled points: [InkPoint]) -> [Double] {
         guard !points.isEmpty else { return [] }
-        // Cumulative arc length for taper.
         var lengths: [Double] = [0]
         for i in 1..<points.count {
             lengths.append(lengths[i - 1] + hypot(points[i].x - points[i - 1].x,
@@ -148,7 +153,6 @@ enum BrushMath {
         }
     }
 
-    /// Left/right offset outline of the stroke as a closed polygon.
     static func ribbonPolygon(points: [InkPoint], widths: [Double]) -> [CGPoint] {
         guard points.count >= 2, points.count == widths.count else { return [] }
         var left: [CGPoint] = []
@@ -164,14 +168,13 @@ enum BrushMath {
             dx /= length
             dy /= length
             let half = widths[i] / 2
-            // Normal vector (-dy, dx)
             left.append(CGPoint(x: points[i].x - dy * half, y: points[i].y + dx * half))
             right.append(CGPoint(x: points[i].x + dy * half, y: points[i].y - dx * half))
         }
         return left + right.reversed()
     }
 
-    // MARK: Geometry helpers (eraser hit testing)
+    // MARK: Geometry helpers (eraser hit testing & exact clipping)
 
     static func distance(from point: CGPoint, toSegment a: CGPoint, _ b: CGPoint) -> Double {
         let abx = b.x - a.x
@@ -187,7 +190,7 @@ enum BrushMath {
     }
 
     static func strokeHit(_ stroke: InkStroke, center: CGPoint, radius: Double) -> Bool {
-        let reach = radius + stroke.baseWidth
+        let reach = radius + effectiveHalfWidth(for: stroke)
         guard stroke.points.count >= 2 else {
             guard let only = stroke.points.first else { return false }
             return hypot(center.x - only.x, center.y - only.y) <= reach
@@ -200,6 +203,42 @@ enum BrushMath {
             }
         }
         return false
+    }
+
+    static func interpolatePoint(_ a: InkPoint, _ b: InkPoint, t: Double) -> InkPoint {
+        InkPoint(
+            x: lerp(a.x, b.x, t),
+            y: lerp(a.y, b.y, t),
+            pressure: clamp(lerp(a.pressure, b.pressure, t), 0, 1),
+            altitude: lerp(a.altitude, b.altitude, t),
+            azimuth: lerp(a.azimuth, b.azimuth, t),
+            time: lerp(a.time, b.time, t)
+        )
+    }
+
+    /// Returns parameter interval `(tEnter, tExit)` in `[0, 1]` where segment `a -> b`
+    /// lies inside circle `(center, radius)`, or `nil` if the segment stays outside.
+    static func circleIntersectionInterval(a: InkPoint, b: InkPoint,
+                                           center: CGPoint, radius: Double) -> (Double, Double)? {
+        let dx = b.x - a.x
+        let dy = b.y - a.y
+        let fx = a.x - Double(center.x)
+        let fy = a.y - Double(center.y)
+        let qa = dx * dx + dy * dy
+        if qa < 1e-9 {
+            return hypot(fx, fy) <= radius ? (0, 1) : nil
+        }
+        let qb = 2 * (fx * dx + fy * dy)
+        let qc = fx * fx + fy * fy - radius * radius
+        let disc = qb * qb - 4 * qa * qc
+        if disc <= 0 { return nil }
+        let sqrtDisc = sqrt(disc)
+        let t1 = (-qb - sqrtDisc) / (2 * qa)
+        let t2 = (-qb + sqrtDisc) / (2 * qa)
+        let enter = max(0, t1)
+        let exit = min(1, t2)
+        guard exit > enter + 1e-6 else { return nil }
+        return (enter, exit)
     }
 }
 
@@ -242,7 +281,6 @@ struct OneEuroFilter {
         return 1.0 / (1.0 + tau / dt)
     }
 
-    /// Maps the user-facing stabilization slider (0...1) to filter params.
     static func parameters(stabilization: Double) -> (minCutoff: Double, beta: Double) {
         let s = BrushMath.clamp(stabilization, 0, 1)
         return (minCutoff: BrushMath.lerp(6.0, 0.7, s),
@@ -269,6 +307,17 @@ struct SplitMix64 {
 // MARK: - Geometry helpers (lasso / shapes)
 
 enum InkGeometry {
+    /// Returns a closed polygon by connecting the last point back to the first if open.
+    static func closedPolygon(_ polygon: [CGPoint]) -> [CGPoint] {
+        guard polygon.count >= 3, let first = polygon.first, let last = polygon.last else {
+            return polygon
+        }
+        if hypot(last.x - first.x, last.y - first.y) > 0.5 {
+            return polygon + [first]
+        }
+        return polygon
+    }
+
     static func pointInPolygon(_ point: CGPoint, polygon: [CGPoint]) -> Bool {
         guard polygon.count > 2 else { return false }
         var inside = false
@@ -285,6 +334,91 @@ enum InkGeometry {
         return inside
     }
 
+    static func segmentsIntersect(_ a: CGPoint, _ b: CGPoint,
+                                  _ c: CGPoint, _ d: CGPoint) -> Bool {
+        func ccw(_ p1: CGPoint, _ p2: CGPoint, _ p3: CGPoint) -> Double {
+            (p2.x - p1.x) * (p3.y - p1.y) - (p2.y - p1.y) * (p3.x - p1.x)
+        }
+        let d1 = ccw(a, b, c)
+        let d2 = ccw(a, b, d)
+        let d3 = ccw(c, d, a)
+        let d4 = ccw(c, d, b)
+        return ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0))
+            && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0))
+    }
+
+    /// True if `rect` is enclosed by or substantially overlaps `polygon` (closed automatically).
+    static func polygonSelectsRect(_ polygon: [CGPoint], rect: CGRect) -> Bool {
+        let closed = closedPolygon(polygon)
+        guard closed.count >= 3 else { return false }
+        let polyBounds = bounds(of: closed)
+        guard polyBounds.intersects(rect) else { return false }
+
+        // Test center, 4 corners, and 4 edge midpoints of rect.
+        let candidates = [
+            CGPoint(x: rect.midX, y: rect.midY),
+            CGPoint(x: rect.minX, y: rect.minY),
+            CGPoint(x: rect.maxX, y: rect.minY),
+            CGPoint(x: rect.maxX, y: rect.maxY),
+            CGPoint(x: rect.minX, y: rect.maxY),
+            CGPoint(x: rect.midX, y: rect.minY),
+            CGPoint(x: rect.midX, y: rect.maxY),
+            CGPoint(x: rect.minX, y: rect.midY),
+            CGPoint(x: rect.maxX, y: rect.midY)
+        ]
+        if candidates.contains(where: { pointInPolygon($0, polygon: closed) }) {
+            return true
+        }
+        // Or if polygon vertices lie inside rect or edges intersect rect edges.
+        if closed.contains(where: { rect.contains($0) }) {
+            return true
+        }
+        let rectCorners = [
+            CGPoint(x: rect.minX, y: rect.minY),
+            CGPoint(x: rect.maxX, y: rect.minY),
+            CGPoint(x: rect.maxX, y: rect.maxY),
+            CGPoint(x: rect.minX, y: rect.maxY)
+        ]
+        for i in 0..<(closed.count - 1) {
+            let p1 = closed[i]
+            let p2 = closed[i + 1]
+            for r in 0..<4 {
+                if segmentsIntersect(p1, p2, rectCorners[r], rectCorners[(r + 1) % 4]) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    /// True if any point or interpolated segment point of `points` falls inside `polygon`.
+    static func polygonSelectsPolyline(_ polygon: [CGPoint], points: [CGPoint]) -> Bool {
+        let closed = closedPolygon(polygon)
+        guard closed.count >= 3, !points.isEmpty else { return false }
+        let polyBounds = bounds(of: closed)
+        guard polyBounds.intersects(bounds(of: points).insetBy(dx: -2, dy: -2)) else {
+            return false
+        }
+        if points.contains(where: { pointInPolygon($0, polygon: closed) }) {
+            return true
+        }
+        guard points.count >= 2 else { return false }
+        for i in 0..<(points.count - 1) {
+            let a = points[i]
+            let b = points[i + 1]
+            let len = hypot(b.x - a.x, b.y - a.y)
+            let steps = max(2, min(20, Int(ceil(len / 8))))
+            for s in 1..<steps {
+                let t = CGFloat(s) / CGFloat(steps)
+                let p = CGPoint(x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t)
+                if pointInPolygon(p, polygon: closed) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     static func bounds(of points: [CGPoint]) -> CGRect {
         guard let first = points.first else { return .zero }
         var rect = CGRect(origin: first, size: .zero)
@@ -295,11 +429,15 @@ enum InkGeometry {
     }
 
     static func strokeBounds(_ stroke: InkStroke) -> CGRect {
-        bounds(of: stroke.points.map(\.cgPoint))
+        let half = BrushMath.effectiveHalfWidth(for: stroke)
+        return bounds(of: stroke.points.map(\.cgPoint)).insetBy(dx: -half, dy: -half)
     }
 
-    /// Perimeter points for a shape dragged from `start` to `end`.
-    static func shapePoints(kind: ShapeKind, from start: CGPoint, to end: CGPoint) -> [CGPoint] {
+    /// Exact geometric perimeter points for a shape dragged from `start` to `end`.
+    /// Supports both sharp corners (`roundedCorners == false`) and smooth circular-arc
+    /// rounded corners (`roundedCorners == true`) for rectangles and triangles.
+    static func shapePoints(kind: ShapeKind, from start: CGPoint, to end: CGPoint,
+                            roundedCorners: Bool = false) -> [CGPoint] {
         let rect = CGRect(x: min(start.x, end.x), y: min(start.y, end.y),
                           width: abs(end.x - start.x), height: abs(end.y - start.y))
         switch kind {
@@ -308,40 +446,122 @@ enum InkGeometry {
         case .arrow:
             let angle = atan2(end.y - start.y, end.x - start.x)
             let head = max(14, min(34, hypot(end.x - start.x, end.y - start.y) * 0.22))
-            let left = CGPoint(x: end.x - head * cos(angle - 0.45),
-                               y: end.y - head * sin(angle - 0.45))
-            let right = CGPoint(x: end.x - head * cos(angle + 0.45),
-                                y: end.y - head * sin(angle + 0.45))
+            let left = CGPoint(x: end.x - head * cos(angle - 0.48),
+                               y: end.y - head * sin(angle - 0.48))
+            let right = CGPoint(x: end.x - head * cos(angle + 0.48),
+                                y: end.y - head * sin(angle + 0.48))
             return [start, end, left, end, right]
         case .rectangle:
-            return [CGPoint(x: rect.minX, y: rect.minY),
-                    CGPoint(x: rect.maxX, y: rect.minY),
-                    CGPoint(x: rect.maxX, y: rect.maxY),
-                    CGPoint(x: rect.minX, y: rect.maxY),
-                    CGPoint(x: rect.minX, y: rect.minY)]
+            let vertices = [
+                CGPoint(x: rect.minX, y: rect.minY),
+                CGPoint(x: rect.maxX, y: rect.minY),
+                CGPoint(x: rect.maxX, y: rect.maxY),
+                CGPoint(x: rect.minX, y: rect.maxY)
+            ]
+            if roundedCorners, rect.width > 8, rect.height > 8 {
+                let radius = min(22, min(rect.width, rect.height) * 0.22)
+                return roundedPolygonPoints(vertices: vertices, cornerRadius: radius)
+            }
+            return vertices + [vertices[0]]
         case .ellipse:
             let center = CGPoint(x: rect.midX, y: rect.midY)
-            return (0...48).map { step in
-                let angle = Double(step) / 48 * 2 * .pi
+            let steps = 72
+            return (0...steps).map { step in
+                let angle = Double(step) / Double(steps) * 2 * .pi
                 return CGPoint(x: center.x + rect.width / 2 * cos(angle),
                                y: center.y + rect.height / 2 * sin(angle))
             }
         case .triangle:
-            return [CGPoint(x: rect.midX, y: rect.minY),
-                    CGPoint(x: rect.maxX, y: rect.maxY),
-                    CGPoint(x: rect.minX, y: rect.maxY),
-                    CGPoint(x: rect.midX, y: rect.minY)]
+            let vertices = [
+                CGPoint(x: rect.midX, y: rect.minY),
+                CGPoint(x: rect.maxX, y: rect.maxY),
+                CGPoint(x: rect.minX, y: rect.maxY)
+            ]
+            if roundedCorners, rect.width > 12, rect.height > 12 {
+                let radius = min(18, min(rect.width, rect.height) * 0.18)
+                return roundedPolygonPoints(vertices: vertices, cornerRadius: radius)
+            }
+            return vertices + [vertices[0]]
         }
     }
 
+    /// Generates exact circular-arc rounded corners for any convex polygon (rectangle, triangle…).
+    private static func roundedPolygonPoints(vertices: [CGPoint], cornerRadius: CGFloat) -> [CGPoint] {
+        let n = vertices.count
+        guard n >= 3 else { return vertices }
+        var output: [CGPoint] = []
+        let arcSteps = 10
+
+        for i in 0..<n {
+            let prev = vertices[(i - 1 + n) % n]
+            let curr = vertices[i]
+            let next = vertices[(i + 1) % n]
+
+            let v1 = CGPoint(x: prev.x - curr.x, y: prev.y - curr.y)
+            let v2 = CGPoint(x: next.x - curr.x, y: next.y - curr.y)
+            let len1 = hypot(v1.x, v1.y)
+            let len2 = hypot(v2.x, v2.y)
+            guard len1 > 0.001, len2 > 0.001 else {
+                output.append(curr)
+                continue
+            }
+            let u1 = CGPoint(x: v1.x / len1, y: v1.y / len1)
+            let u2 = CGPoint(x: v2.x / len2, y: v2.y / len2)
+            let cosAngle = max(-0.999, min(0.999, u1.x * u2.x + u1.y * u2.y))
+            let halfAngle = acos(cosAngle) / 2
+            let tanHalf = tan(halfAngle)
+            guard tanHalf > 0.001 else {
+                output.append(curr)
+                continue
+            }
+
+            let maxOffset = min(len1, len2) * 0.42
+            let offset = min(cornerRadius / tanHalf, maxOffset)
+            let actualRadius = offset * tanHalf
+
+            let pStart = CGPoint(x: curr.x + u1.x * offset, y: curr.y + u1.y * offset)
+            let pEnd = CGPoint(x: curr.x + u2.x * offset, y: curr.y + u2.y * offset)
+
+            // Bisector direction toward the arc center.
+            let bx = u1.x + u2.x
+            let by = u1.y + u2.y
+            let bLen = hypot(bx, by)
+            guard bLen > 0.001, sin(halfAngle) > 0.001 else {
+                output.append(curr)
+                continue
+            }
+            let centerDist = actualRadius / sin(halfAngle)
+            let center = CGPoint(x: curr.x + (bx / bLen) * centerDist,
+                                 y: curr.y + (by / bLen) * centerDist)
+
+            let startAngle = atan2(pStart.y - center.y, pStart.x - center.x)
+            var endAngle = atan2(pEnd.y - center.y, pEnd.x - center.x)
+            var delta = endAngle - startAngle
+            while delta > .pi { delta -= 2 * .pi }
+            while delta < -.pi { delta += 2 * .pi }
+            endAngle = startAngle + delta
+
+            for s in 0...arcSteps {
+                let t = CGFloat(s) / CGFloat(arcSteps)
+                let a = startAngle + delta * t
+                output.append(CGPoint(x: center.x + cos(a) * actualRadius,
+                                      y: center.y + sin(a) * actualRadius))
+            }
+        }
+        if let first = output.first {
+            output.append(first)
+        }
+        return output
+    }
+
     /// Draw-and-hold recognition: straight line, ellipse or rectangle.
-    /// Returns replacement points, or nil to keep the freehand stroke.
-    static func recognizedShapePoints(from points: [CGPoint]) -> [CGPoint]? {
+    /// Returns recognized `(ShapeKind, [CGPoint])`, or nil to keep the freehand stroke.
+    static func recognizedShape(from points: [CGPoint],
+                                roundedCorners: Bool = false) -> (ShapeKind, [CGPoint])? {
         guard points.count > 4, let first = points.first, let last = points.last else { return nil }
         let rect = bounds(of: points)
         guard rect.width > 18 || rect.height > 18 else { return nil }
 
-        // Straightness: max distance from the chord vs chord length.
         let chord = hypot(last.x - first.x, last.y - first.y)
         if chord > 30 {
             var maxDistance: Double = 0
@@ -352,11 +572,10 @@ enum InkGeometry {
                 maxDistance = max(maxDistance, distance)
             }
             if maxDistance < max(4, chord * 0.035) {
-                return [first, last]
+                return (.line, [first, last])
             }
         }
 
-        // Closed loop -> ellipse or rectangle by corner sharpness.
         let closing = hypot(last.x - first.x, last.y - first.y)
         let diagonal = hypot(rect.width, rect.height)
         guard closing < diagonal * 0.35, rect.width > 24, rect.height > 24 else { return nil }
@@ -377,13 +596,12 @@ enum InkGeometry {
             }
             index += step
         }
+        let topLeft = CGPoint(x: rect.minX, y: rect.minY)
+        let bottomRight = CGPoint(x: rect.maxX, y: rect.maxY)
         if sharpCorners >= 3 {
-            return shapePoints(kind: .rectangle,
-                               from: CGPoint(x: rect.minX, y: rect.minY),
-                               to: CGPoint(x: rect.maxX, y: rect.maxY))
+            return (.rectangle, shapePoints(kind: .rectangle, from: topLeft, to: bottomRight,
+                                            roundedCorners: roundedCorners))
         }
-        return shapePoints(kind: .ellipse,
-                           from: CGPoint(x: rect.minX, y: rect.minY),
-                           to: CGPoint(x: rect.maxX, y: rect.maxY))
+        return (.ellipse, shapePoints(kind: .ellipse, from: topLeft, to: bottomRight))
     }
 }

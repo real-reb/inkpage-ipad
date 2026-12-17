@@ -1,71 +1,250 @@
-import PhotosUI
 import SwiftUI
 import UIKit
 import Vision
 
+enum SplitPaneSide {
+    case primary
+    case secondary
+}
+
+/// Holds the secondary note's ViewModel and AudioService during dual-note split view.
+final class SecondaryNoteSession: Identifiable {
+    let id: UUID
+    let item: LibraryItem
+    let viewModel: EditorViewModel
+    let audio: AudioService
+
+    init(item: LibraryItem, store: DocumentStore, initialSettings: ToolSettings) {
+        self.id = UUID()
+        self.item = item
+        let vm = EditorViewModel(item: item, store: store)
+        vm.receiveSyncedSettings(initialSettings)
+        self.viewModel = vm
+        self.audio = AudioService(folder: store.audioFolderURL(for: item))
+    }
+}
+
+/// Top-level Editor container managing single-note and dual-note split view
+/// with a SINGLE unified navigation bar & toolbox that operates on whichever side is active.
 struct EditorView: View {
-    @StateObject private var viewModel: EditorViewModel
+    @StateObject private var primaryViewModel: EditorViewModel
+    @StateObject private var primaryAudio: AudioService
+    @State private var secondarySession: SecondaryNoteSession?
+    @State private var activeSide: SplitPaneSide = .primary
+
+    let store: DocumentStore
+
+    init(item: LibraryItem, store: DocumentStore) {
+        self.store = store
+        _primaryViewModel = StateObject(wrappedValue: EditorViewModel(item: item, store: store))
+        _primaryAudio = StateObject(wrappedValue: AudioService(folder: store.audioFolderURL(for: item)))
+    }
+
+    private var activeViewModel: EditorViewModel {
+        if activeSide == .secondary, let secondarySession {
+            return secondarySession.viewModel
+        }
+        return primaryViewModel
+    }
+
+    private var activeAudio: AudioService {
+        if activeSide == .secondary, let secondarySession {
+            return secondarySession.audio
+        }
+        return primaryAudio
+    }
+
+    var body: some View {
+        EditorWorkspaceView(
+            activeViewModel: activeViewModel,
+            activeAudio: activeAudio,
+            primaryViewModel: primaryViewModel,
+            primaryAudio: primaryAudio,
+            secondarySession: $secondarySession,
+            activeSide: $activeSide,
+            store: store,
+            onOpenSplit: { splitTarget in
+                let session = SecondaryNoteSession(
+                    item: splitTarget,
+                    store: store,
+                    initialSettings: primaryViewModel.settings
+                )
+                wireSettingsSync(secondary: session.viewModel)
+                secondarySession = session
+                activeSide = .secondary
+            },
+            onCloseSplit: {
+                secondarySession?.audio.stopRecording()
+                secondarySession?.audio.stopPlayback()
+                secondarySession = nil
+                activeSide = .primary
+            }
+        )
+        .onAppear {
+            if let sec = secondarySession?.viewModel {
+                wireSettingsSync(secondary: sec)
+            }
+        }
+        .onDisappear {
+            primaryAudio.stopRecording()
+            primaryAudio.stopPlayback()
+            secondarySession?.audio.stopRecording()
+            secondarySession?.audio.stopPlayback()
+        }
+    }
+
+    private func wireSettingsSync(secondary: EditorViewModel) {
+        primaryViewModel.onSettingsChanged = { [weak secondary] updated in
+            secondary?.receiveSyncedSettings(updated)
+        }
+        secondary.onSettingsChanged = { [weak primaryViewModel] updated in
+            primaryViewModel?.receiveSyncedSettings(updated)
+        }
+    }
+}
+
+// MARK: - Unified Workspace View (observes activeViewModel & activeAudio live)
+
+private struct EditorWorkspaceView: View {
+    @ObservedObject var activeViewModel: EditorViewModel
+    @ObservedObject var activeAudio: AudioService
+    @ObservedObject var primaryViewModel: EditorViewModel
+    @ObservedObject var primaryAudio: AudioService
+    @Binding var secondarySession: SecondaryNoteSession?
+    @Binding var activeSide: SplitPaneSide
+    let store: DocumentStore
+    let onOpenSplit: (LibraryItem) -> Void
+    let onCloseSplit: () -> Void
+
     @Environment(\.dismiss) private var dismiss
-    @State private var showingSettings = false
-    @State private var exportItem: ExportItem?
+    @State private var showingGlobalSettings = false
+    @State private var showingBrushPopover = false
+    @State private var showingWidthFinePopover = false
+    @State private var exportPayload: ExportActivityPayload?
     @State private var confirmingClearPage = false
     @State private var confirmingDeletePage = false
     @State private var showingThumbnails = false
     @State private var showingAudio = false
     @State private var showingSearch = false
     @State private var showingExportOptions = false
-    @State private var photoItem: PhotosPickerItem?
     @State private var showingPhotoPicker = false
     @State private var showingLayers = false
     @State private var showingPalette = false
-    @State private var showColorRow = false
-    @State private var splitItem: LibraryItem?
+    @State private var showColorRow = true
     @State private var showingSplitPicker = false
     @State private var recognizedText: String?
     @State private var sidebarTab = 0
-    @State var showingAddOutline = false
+    @State private var showingAddOutline = false
     @State private var newOutlineTitle = ""
-    @StateObject private var audio: AudioService
-    let store: DocumentStore
-    let isSecondary: Bool
+    @State private var containerWidth: CGFloat = 1200
 
-    init(item: LibraryItem, store: DocumentStore, isSecondary: Bool = false) {
-        self.store = store
-        self.isSecondary = isSecondary
-        _viewModel = StateObject(wrappedValue: EditorViewModel(item: item, store: store))
-        _audio = StateObject(wrappedValue: AudioService(folder: store.audioFolderURL(for: item)))
-    }
-
-    private var settings: ToolSettings { viewModel.settings }
+    private var settings: ToolSettings { activeViewModel.settings }
     private var tool: ToolKind { settings.selectedTool }
+    private var isSplit: Bool { secondarySession != nil }
 
     var body: some View {
-        Group {
-            if let splitItem, !isSecondary {
+        HStack(spacing: 0) {
+            ZStack {
+                // Canvas area: single note or side-by-side split notes under ONE top bar.
                 HStack(spacing: 0) {
-                    editorContent
-                    Divider()
-                    ZStack(alignment: .topTrailing) {
-                        EditorView(item: splitItem, store: store, isSecondary: true)
-                        Button {
-                            self.splitItem = nil
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(.subheadline.weight(.semibold))
-                                .frame(width: 32, height: 32)
-                                .liquidGlass(cornerRadius: 999, interactive: true)
-                        }
-                        .buttonStyle(.plain)
-                        .padding(10)
-                        .accessibilityLabel("关闭双开")
+                    notePane(
+                        viewModel: primaryViewModel,
+                        side: .primary,
+                        isSplit: isSplit,
+                        isActive: !isSplit || activeSide == .primary,
+                        onClosePane: nil
+                    )
+                    if let secondary = secondarySession {
+                        Rectangle()
+                            .fill(Color.secondary.opacity(0.28))
+                            .frame(width: 1.5)
+                            .ignoresSafeArea()
+                        notePane(
+                            viewModel: secondary.viewModel,
+                            side: .secondary,
+                            isSplit: true,
+                            isActive: activeSide == .secondary,
+                            onClosePane: onCloseSplit
+                        )
+                        .id(secondary.id)
                     }
                 }
-            } else {
-                editorContent
+                .ignoresSafeArea(edges: .bottom)
+
+                // Single unified top chrome, zoom indicator, lasso bar, and page pill.
+                VStack(spacing: 8) {
+                    unifiedTopBar
+                    if activeViewModel.isShowingZoomBadge {
+                        zoomBadge
+                    }
+                    if activeViewModel.selection != nil {
+                        selectionBar
+                    }
+                    Spacer()
+                    if !activeViewModel.item.isWhiteboard {
+                        HStack {
+                            Spacer()
+                            pageIndicator
+                        }
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.top, 6)
+                .padding(.bottom, 14)
             }
+
+            if showingThumbnails {
+                Divider()
+                thumbnailSidebar
+                    .transition(.move(edge: .trailing))
+            }
+        }
+        .environment(\.glassSurfaceOpacity, settings.glassOpacity)
+        .animation(.easeOut(duration: 0.24), value: showingThumbnails)
+        .animation(.easeOut(duration: 0.20), value: activeViewModel.selection != nil)
+        .animation(.easeOut(duration: 0.18), value: activeViewModel.isShowingZoomBadge)
+        .navigationBarHidden(true)
+        .sheet(item: $exportPayload) { payload in
+            ActivityView(items: payload.urls)
         }
         .sheet(isPresented: $showingSplitPicker) {
             splitPicker
+        }
+        .sheet(isPresented: $showingGlobalSettings) {
+            EditorSettingsSheet(viewModel: activeViewModel)
+        }
+        .sheet(isPresented: $showingExportOptions) {
+            ExportOptionsView(viewModel: activeViewModel) { urls in
+                showingExportOptions = false
+                if !urls.isEmpty {
+                    exportPayload = ExportActivityPayload(urls: urls)
+                }
+            }
+            .presentationDetents([.large])
+        }
+        .sheet(isPresented: Binding(
+            get: { activeViewModel.showTextEditor },
+            set: { activeViewModel.showTextEditor = $0 }
+        )) {
+            TextAnnotationEditor(viewModel: activeViewModel)
+                .presentationDetents([.medium])
+        }
+        .sheet(isPresented: $showingSearch) {
+            SearchView(viewModel: activeViewModel)
+        }
+        .sheet(isPresented: $showingPhotoPicker) {
+            PhotoLibraryPicker(
+                selectionLimit: 1,
+                onPick: { images in
+                    if let first = images.first {
+                        activeViewModel.insertImage(first)
+                    }
+                },
+                onError: { message in
+                    activeViewModel.errorMessage = message
+                }
+            )
+            .ignoresSafeArea()
         }
         .sheet(item: Binding(
             get: { recognizedText.map { RecognizedTextItem(text: $0) } },
@@ -73,21 +252,1073 @@ struct EditorView: View {
         )) { item in
             recognizedTextSheet(item.text)
         }
+        .alert("出错了", isPresented: Binding(
+            get: { activeViewModel.errorMessage != nil },
+            set: { if !$0 { activeViewModel.errorMessage = nil } }
+        )) {
+            Button("好", role: .cancel) { activeViewModel.errorMessage = nil }
+        } message: {
+            Text(activeViewModel.errorMessage ?? "")
+        }
+        .confirmationDialog("清空本页所有批注？", isPresented: $confirmingClearPage,
+                            titleVisibility: .visible) {
+            Button("清空本页", role: .destructive) { activeViewModel.clearCurrentPage() }
+            Button("取消", role: .cancel) {}
+        }
+        .confirmationDialog("删除当前页？此操作不能撤销。", isPresented: $confirmingDeletePage,
+                            titleVisibility: .visible) {
+            Button("删除本页", role: .destructive) { activeViewModel.deleteCurrentPage() }
+            Button("取消", role: .cancel) {}
+        }
+        .alert("添加大纲条目", isPresented: $showingAddOutline) {
+            TextField("标题", text: $newOutlineTitle)
+            Button("添加") {
+                let title = newOutlineTitle.trimmingCharacters(in: .whitespaces)
+                if !title.isEmpty {
+                    activeViewModel.addOutlineItem(title: title, level: 0)
+                }
+                newOutlineTitle = ""
+            }
+            Button("取消", role: .cancel) { newOutlineTitle = "" }
+        } message: {
+            Text("将添加到第 \(activeViewModel.currentPage + 1) 页")
+        }
+        .onChange(of: primaryAudio.playbackTime) { _ in
+            primaryViewModel.audioHighlightUntil = primaryAudio.highlightDate()
+        }
+        .onChange(of: primaryAudio.playingURL) { _ in
+            primaryViewModel.audioHighlightUntil = primaryAudio.highlightDate()
+        }
+        .onChange(of: activeAudio.playbackTime) { _ in
+            activeViewModel.audioHighlightUntil = activeAudio.highlightDate()
+        }
+        .onChange(of: activeAudio.playingURL) { _ in
+            activeViewModel.audioHighlightUntil = activeAudio.highlightDate()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
+            // Safe checkpoint already persisted per stroke.
+        }
     }
+
+    // MARK: - Note Pane (Single or Split Half)
+
+    @ViewBuilder
+    private func notePane(
+        viewModel: EditorViewModel,
+        side: SplitPaneSide,
+        isSplit: Bool,
+        isActive: Bool,
+        onClosePane: (() -> Void)?
+    ) -> some View {
+        ZStack(alignment: .bottomLeading) {
+            Group {
+                if viewModel.item.isWhiteboard {
+                    WhiteboardCanvasView(viewModel: viewModel) {
+                        if activeSide != side { activeSide = side }
+                    }
+                } else {
+                    PDFCanvasView(viewModel: viewModel) {
+                        if activeSide != side { activeSide = side }
+                    }
+                }
+            }
+            .overlay(alignment: .top) {
+                if isSplit {
+                    Rectangle()
+                        .fill(isActive
+                              ? Color(red: 0, green: 0.45, blue: 0.48).opacity(0.85)
+                              : Color.clear)
+                        .frame(height: 3)
+                        .allowsHitTesting(false)
+                }
+            }
+
+            if isSplit {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(isActive ? Color(red: 0, green: 0.48, blue: 0.50) : Color.secondary.opacity(0.4))
+                        .frame(width: 7, height: 7)
+                    Text(viewModel.item.title)
+                        .font(.caption.weight(isActive ? .semibold : .regular))
+                        .lineLimit(1)
+                        .frame(maxWidth: 160)
+                    if let onClosePane {
+                        Button(action: onClosePane) {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("关闭双开")
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .liquidGlass(cornerRadius: 999, interactive: true)
+                .padding(.leading, 12)
+                .padding(.bottom, 14)
+                .onTapGesture {
+                    activeSide = side
+                }
+            }
+        }
+        .contentShape(Rectangle())
+    }
+
+    // MARK: - Top Navigation Bar & Floating Notability Toolbox
+
+    private var unifiedTopBar: some View {
+        let twoRowLayout = containerWidth < 960
+        let showTitleInCapsule = containerWidth >= 1240
+        let compactExport = containerWidth < 1180
+        return Group {
+            if twoRowLayout {
+                VStack(spacing: 6) {
+                    HStack {
+                        leftNavCapsule(showTitle: true)
+                        Spacer(minLength: 8)
+                        rightNavCapsule(compactExport: true)
+                    }
+                    toolPalette
+                }
+            } else {
+                ZStack(alignment: .top) {
+                    HStack(alignment: .top, spacing: 8) {
+                        leftNavCapsule(showTitle: showTitleInCapsule)
+                        Spacer(minLength: 0)
+                        rightNavCapsule(compactExport: compactExport)
+                    }
+                    toolPalette
+                }
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .background(
+            GeometryReader { geo in
+                Color.clear
+                    .onAppear { containerWidth = geo.size.width }
+                    .onChange(of: geo.size.width) { containerWidth = $0 }
+            }
+        )
+    }
+
+    private func leftNavCapsule(showTitle: Bool) -> some View {
+        HStack(spacing: 4) {
+            Button { dismiss() } label: {
+                Image(systemName: "chevron.left")
+                    .font(.headline)
+                    .frame(width: 32, height: 36)
+            }
+            .accessibilityLabel("返回")
+
+            if showTitle {
+                Text(activeViewModel.item.title)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                    .frame(maxWidth: 90, alignment: .leading)
+            }
+
+            Button { activeViewModel.undo() } label: {
+                Image(systemName: "arrow.uturn.backward")
+                    .frame(width: 32, height: 36)
+            }
+            .disabled(!activeViewModel.canUndo)
+            .accessibilityLabel("撤销")
+
+            Button { activeViewModel.redo() } label: {
+                Image(systemName: "arrow.uturn.forward")
+                    .frame(width: 32, height: 36)
+            }
+            .disabled(!activeViewModel.canRedo)
+            .accessibilityLabel("重做")
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .liquidGlass(cornerRadius: 999, interactive: true)
+    }
+
+    private func rightNavCapsule(compactExport: Bool) -> some View {
+        HStack(spacing: 2) {
+            // 1) Layers (restored!)
+            Button { showingLayers = true } label: {
+                Image(systemName: "square.3.layers.3d")
+                    .frame(width: 34, height: 36)
+            }
+            .accessibilityLabel("图层")
+            .popover(isPresented: $showingLayers) {
+                LayersPanel(viewModel: activeViewModel)
+                    .frame(width: 340, height: 480)
+            }
+
+            // 2) Settings (palm rejection, toolbar opacity, tool order/hide, full brush params)
+            Button { showingGlobalSettings = true } label: {
+                Image(systemName: "slider.horizontal.3")
+                    .frame(width: 34, height: 36)
+            }
+            .accessibilityLabel("偏好与工具栏设置")
+
+            // 3) Page / Canvas menu
+            Menu {
+                if !activeViewModel.item.isWhiteboard {
+                    Button { activeViewModel.addBlankPageAfterCurrent() } label: {
+                        Label("添加页面（在后面）", systemImage: "doc.badge.plus")
+                    }
+                    Button { activeViewModel.duplicateCurrentPage() } label: {
+                        Label("复制当前页（含批注）", systemImage: "doc.on.doc")
+                    }
+                    Button { activeViewModel.toggleBookmarkCurrentPage() } label: {
+                        Label(activeViewModel.ink.bookmarks.contains {
+                                  $0.page == activeViewModel.currentPage
+                              } ? "移除本页页签" : "为本页添加页签",
+                              systemImage: "bookmark")
+                    }
+                    Button { showingAddOutline = true } label: {
+                        Label("添加大纲条目", systemImage: "list.bullet.indent")
+                    }
+                    Button(role: .destructive) {
+                        confirmingDeletePage = true
+                    } label: {
+                        Label("删除当前页", systemImage: "trash")
+                    }
+                    Divider()
+                }
+                Menu {
+                    ForEach(PageTemplate.allCases) { template in
+                        Button {
+                            activeViewModel.setTemplate(template)
+                        } label: {
+                            if activeViewModel.ink.template == template {
+                                Label(template.title, systemImage: "checkmark")
+                            } else {
+                                Text(template.title)
+                            }
+                        }
+                    }
+                } label: {
+                    Label(activeViewModel.item.isWhiteboard ? "白板背景网格" : "纸张模板",
+                          systemImage: "square.grid.3x3")
+                }
+                Button { showingSearch = true } label: {
+                    Label("搜索文本与手写内容", systemImage: "magnifyingglass")
+                }
+                Button(role: .destructive) {
+                    confirmingClearPage = true
+                } label: {
+                    Label(activeViewModel.item.isWhiteboard ? "清空当前图层白板" : "清空本页批注",
+                          systemImage: "xmark.circle")
+                }
+            } label: {
+                Image(systemName: "ellipsis.circle")
+                    .frame(width: 34, height: 36)
+            }
+            .accessibilityLabel("页面操作")
+
+            // 4) Dual-note split toggle
+            Button {
+                if isSplit {
+                    showingSplitPicker = true
+                } else {
+                    showingSplitPicker = true
+                }
+            } label: {
+                Image(systemName: isSplit ? "rectangle.split.2x1.fill" : "rectangle.split.2x1")
+                    .foregroundStyle(isSplit ? Color(red: 0, green: 0.45, blue: 0.48) : Color.primary)
+                    .frame(width: 34, height: 36)
+            }
+            .accessibilityLabel("双开笔记")
+
+            // 5) Right sidebar (Pages / Bookmarks / Outline / Layers / Search)
+            Button {
+                withAnimation(.easeOut(duration: 0.24)) {
+                    showingThumbnails.toggle()
+                }
+            } label: {
+                Image(systemName: "sidebar.right")
+                    .frame(width: 34, height: 36)
+            }
+            .accessibilityLabel("侧栏")
+
+            // 6) Export
+            Button { showingExportOptions = true } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "square.and.arrow.up")
+                    if !compactExport {
+                        Text("导出")
+                    }
+                }
+                .font(.subheadline.weight(.semibold))
+                .padding(.horizontal, compactExport ? 10 : 12)
+                .frame(height: 34)
+                .background(Color(red: 0, green: 0.45, blue: 0.48).opacity(0.88),
+                            in: Capsule())
+                .foregroundStyle(.white)
+            }
+            .accessibilityLabel("导出")
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .liquidGlass(cornerRadius: 999, interactive: true)
+    }
+
+    // MARK: - Zoom Percentage Indicator Below Toolbar
+
+    private var zoomBadge: some View {
+        Button {
+            activeViewModel.resetZoom()
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "magnifyingglass")
+                    .font(.caption2.weight(.semibold))
+                Text("\(activeViewModel.zoomPercentage)%")
+                    .font(.caption.monospacedDigit().weight(.semibold))
+            }
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 5)
+            .liquidGlass(cornerRadius: 999, interactive: true)
+        }
+        .buttonStyle(.plain)
+        .transition(.opacity.combined(with: .move(edge: .top)))
+        .accessibilityLabel("缩放比例 \(activeViewModel.zoomPercentage)%，点按重置为 100%")
+    }
+
+    // MARK: - Floating Notability-Style Toolbox
+
+    private var toolPalette: some View {
+        VStack(spacing: 7) {
+            // Row 1: Customizable ordered visible tools + Insert Image + Audio + Expand toggle
+            HStack(spacing: 3) {
+                ForEach(settings.visibleOrderedTools) { kind in
+                    toolButton(kind)
+                }
+                Divider().frame(height: 22)
+                Button { showingPhotoPicker = true } label: {
+                    Image(systemName: "plus.circle")
+                        .font(.system(size: 18))
+                        .frame(width: 32, height: 34)
+                }
+                .accessibilityLabel("插入相册图片")
+
+                Button { showingAudio = true } label: {
+                    Image(systemName: activeAudio.isRecording ? "record.circle.fill" : "mic")
+                        .font(.system(size: 18))
+                        .foregroundStyle(activeAudio.isRecording ? Color.red : Color.primary)
+                        .frame(width: 32, height: 34)
+                }
+                .accessibilityLabel("录音")
+                .popover(isPresented: $showingAudio) {
+                    AudioNotesView(audio: activeAudio)
+                        .frame(width: 360, height: 430)
+                }
+
+                Button { showingSearch = true } label: {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 17))
+                        .frame(width: 32, height: 34)
+                }
+                .accessibilityLabel("搜索手写与文本")
+
+                Button {
+                    withAnimation(.easeOut(duration: 0.20)) {
+                        showColorRow.toggle()
+                    }
+                } label: {
+                    Image(systemName: showColorRow ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 28, height: 34)
+                }
+                .accessibilityLabel(showColorRow ? "收起笔刷栏" : "展开笔刷栏")
+            }
+
+            // Row 2: Notability-style Color Dots | 3 Thickness Dots | Wavy Style+Stabilization Button | Favorites
+            if showColorRow && tool.usesColorAndWidth {
+                HStack(spacing: 10) {
+                    colorPalette
+                    Divider().frame(height: 22)
+                    if tool == .text {
+                        fontSizeSlider
+                        Toggle("粗体", isOn: Binding(
+                            get: { settings.textBold },
+                            set: { activeViewModel.settings.textBold = $0 }
+                        ))
+                        .toggleStyle(.button)
+                        .font(.caption.weight(.semibold))
+                    } else {
+                        notabilityThicknessDots
+                        Divider().frame(height: 22)
+                        notabilityWaveStyleButton
+                    }
+                    Divider().frame(height: 22)
+                    favoritesBar
+                }
+            }
+
+            // Row 3 (Shape tool): Shape kind + Sharp/Rounded corner selector
+            if showColorRow && tool == .shape {
+                HStack(spacing: 10) {
+                    Picker("形状", selection: Binding(
+                        get: { settings.shapeKind },
+                        set: { activeViewModel.settings.shapeKind = $0 }
+                    )) {
+                        ForEach(ShapeKind.allCases) { kind in
+                            Text(kind.title).tag(kind)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(width: 280)
+
+                    Divider().frame(height: 20)
+
+                    // Sharp vs Rounded corners free choice button for Rectangle & Triangle
+                    HStack(spacing: 4) {
+                        cornerStyleButton(title: "方角", systemImage: "square", rounded: false)
+                        cornerStyleButton(title: "圆角", systemImage: "app", rounded: true)
+                    }
+                    .opacity(settings.shapeKind.supportsCornerStyle ? 1.0 : 0.45)
+                }
+            }
+
+            // Row 2 (Eraser tool): Partial/Whole mode | 3 Eraser thickness dots | Highlighter-only toggle
+            if showColorRow && tool == .eraser {
+                HStack(spacing: 10) {
+                    Picker("橡皮擦模式", selection: Binding(
+                        get: { settings.eraserMode },
+                        set: { activeViewModel.settings.eraserMode = $0 }
+                    )) {
+                        ForEach(EraserMode.allCases) { mode in
+                            Text(mode.title).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(width: 120)
+
+                    Divider().frame(height: 22)
+                    notabilityThicknessDots
+                    Divider().frame(height: 22)
+
+                    Toggle("仅擦荧光笔", isOn: Binding(
+                        get: { settings.eraserHighlighterOnly },
+                        set: { activeViewModel.settings.eraserHighlighterOnly = $0 }
+                    ))
+                    .toggleStyle(.button)
+                    .font(.caption)
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .liquidGlass(cornerRadius: 24, interactive: true)
+        .animation(.easeOut(duration: 0.20), value: tool)
+        .animation(.easeOut(duration: 0.20), value: showColorRow)
+    }
+
+    private func cornerStyleButton(title: String, systemImage: String, rounded: Bool) -> some View {
+        let isSelected = settings.shapeRoundedCorners == rounded
+        return Button {
+            activeViewModel.settings.shapeRoundedCorners = rounded
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: systemImage)
+                    .font(.caption.weight(.semibold))
+                Text(title)
+                    .font(.caption.weight(.semibold))
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background {
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(isSelected ? Color(red: 0, green: 0.45, blue: 0.48).opacity(0.16) : Color.secondary.opacity(0.10))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .strokeBorder(isSelected ? Color(red: 0, green: 0.45, blue: 0.48) : Color.clear, lineWidth: 1.4)
+                    }
+            }
+            .foregroundStyle(isSelected ? Color(red: 0, green: 0.36, blue: 0.40) : Color.primary)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func toolButton(_ kind: ToolKind) -> some View {
+        let selected = tool == kind
+        return Button {
+            if selected {
+                if kind.isDrawingTool {
+                    if !showColorRow {
+                        withAnimation(.easeOut(duration: 0.20)) { showColorRow = true }
+                    } else {
+                        showingBrushPopover = true
+                    }
+                } else {
+                    withAnimation(.easeOut(duration: 0.20)) {
+                        showColorRow.toggle()
+                    }
+                }
+            } else {
+                activeViewModel.settings.selectedTool = kind
+                if kind.usesColorAndWidth || kind == .eraser {
+                    showColorRow = true
+                }
+            }
+        } label: {
+            Image(systemName: kind.systemImage)
+                .font(.system(size: 19, weight: .semibold))
+                .frame(width: 35, height: 34)
+                .background {
+                    if selected {
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(Color.white.opacity(0.88))
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .strokeBorder(Color(red: 0, green: 0.45, blue: 0.48), lineWidth: 1.8)
+                            }
+                            .shadow(color: Color.black.opacity(0.16), radius: 4, y: 1)
+                    }
+                }
+                .foregroundStyle(selected ? Color(red: 0, green: 0.32, blue: 0.36) : Color.primary)
+        }
+        .accessibilityLabel(kind.title)
+    }
+
+    // MARK: - Notability Color Swatches + Palette Button
+
+    private var colorPalette: some View {
+        let hexes = ["#1C1C1E", "#0A5CFF", "#FF3B30", "#34C759",
+                     "#FF9500", "#AF52DE", "#FFD60A"]
+        return HStack(spacing: 7) {
+            ForEach(hexes, id: \.self) { hex in
+                let selected = settings.colorHex(for: tool).uppercased() == hex
+                Button {
+                    activeViewModel.settings.setColorHex(hex, for: tool)
+                } label: {
+                    Circle()
+                        .fill(Color(hex: hex))
+                        .frame(width: 22, height: 22)
+                        .overlay(
+                            Circle()
+                                .strokeBorder(Color.white, lineWidth: selected ? 2 : 0)
+                        )
+                        .overlay(
+                            Circle()
+                                .stroke(selected ? Color(red: 0, green: 0.45, blue: 0.48) : Color.primary.opacity(0.15),
+                                        lineWidth: selected ? 2 : 0.8)
+                                .padding(selected ? -2 : 0)
+                        )
+                }
+                .accessibilityLabel("颜色 \(hex)")
+            }
+            Button { showingPalette = true } label: {
+                ZStack {
+                    Circle()
+                        .fill(Color.secondary.opacity(0.16))
+                        .frame(width: 23, height: 23)
+                    Image(systemName: "plus")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .accessibilityLabel("更多颜色")
+            .popover(isPresented: $showingPalette) {
+                PalettePanel(viewModel: activeViewModel)
+                    .frame(width: 360, height: 460)
+            }
+        }
+    }
+
+    // MARK: - Notability 3-Dot Thickness Selector (tap active dot to fine-tune)
+
+    private var notabilityThicknessDots: some View {
+        let activeSlot = settings.selectedWidthSlot(for: tool)
+        let dotVisualSizes: [CGFloat] = [7, 11.5, 16.5]
+        let dotColor: Color = tool == .eraser
+            ? Color.primary.opacity(0.75)
+            : Color(hex: settings.colorHex(for: tool))
+
+        return HStack(spacing: 10) {
+            ForEach(0..<3, id: \.self) { slot in
+                let isSelected = activeSlot == slot
+                Button {
+                    if isSelected {
+                        showingWidthFinePopover = true
+                    } else {
+                        activeViewModel.settings.selectWidthSlot(slot, for: tool)
+                    }
+                } label: {
+                    ZStack {
+                        if isSelected {
+                            Circle()
+                                .stroke(Color(red: 0, green: 0.45, blue: 0.48), lineWidth: 1.5)
+                                .frame(width: 24, height: 24)
+                        }
+                        Circle()
+                            .fill(dotColor)
+                            .frame(width: dotVisualSizes[slot], height: dotVisualSizes[slot])
+                    }
+                    .frame(width: 25, height: 25)
+                    .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("预设粗细 \(slot + 1)，再次点击微调")
+            }
+        }
+        .popover(isPresented: $showingWidthFinePopover) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("\(tool.title)粗细")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Text(String(format: "%.1f pt", settings.width(for: tool)))
+                        .font(.subheadline.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                Slider(
+                    value: Binding(
+                        get: { settings.width(for: tool) },
+                        set: { activeViewModel.settings.setWidth($0, for: tool) }
+                    ),
+                    in: tool.widthRange
+                )
+                .tint(Color(red: 0, green: 0.45, blue: 0.48))
+            }
+            .padding(16)
+            .frame(width: 260)
+        }
+    }
+
+    private var fontSizeSlider: some View {
+        HStack(spacing: 6) {
+            Text("字号")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Slider(
+                value: Binding(
+                    get: { settings.width(for: .text) },
+                    set: { activeViewModel.settings.setWidth($0, for: .text) }
+                ),
+                in: ToolKind.text.widthRange
+            )
+            .frame(width: 100)
+            Text("\(Int(settings.width(for: .text)))")
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .frame(width: 24)
+        }
+    }
+
+    // MARK: - Notability Wavy Stroke Preview Button & Brush Popover
+
+    private var notabilityWaveStyleButton: some View {
+        Button {
+            showingBrushPopover.toggle()
+        } label: {
+            NotabilityWaveShapeView(
+                style: settings.lineStyle(for: tool),
+                color: Color(hex: settings.colorHex(for: tool))
+            )
+            .frame(width: 46, height: 24)
+            .padding(.horizontal, 4)
+            .padding(.vertical, 2)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(showingBrushPopover ? Color.secondary.opacity(0.14) : Color.clear)
+            )
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("笔刷样式与防抖设置")
+        .popover(isPresented: $showingBrushPopover, arrowEdge: .top) {
+            NotabilityBrushPopover(viewModel: activeViewModel)
+        }
+    }
+
+    // MARK: - Favorites Bar (Tap to apply/save, Long-press context menu to Delete or Update)
+
+    private var favoritesBar: some View {
+        HStack(spacing: 5) {
+            ForEach(0..<settings.favorites.count, id: \.self) { slot in
+                let favorite = settings.favorites[slot]
+                if let favorite {
+                    let isCurrent = settings.selectedTool == favorite.tool
+                        && settings.colorHex(for: favorite.tool).uppercased() == favorite.colorHex.uppercased()
+                        && abs(settings.width(for: favorite.tool) - favorite.width) < 0.15
+                    Button {
+                        activeViewModel.applyFavorite(slot: slot)
+                    } label: {
+                        ZStack(alignment: .bottomTrailing) {
+                            Image(systemName: favorite.tool.systemImage)
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(Color(hex: favorite.colorHex))
+                                .frame(width: 28, height: 28)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .fill(isCurrent
+                                              ? Color(red: 0, green: 0.45, blue: 0.48).opacity(0.15)
+                                              : Color.secondary.opacity(0.10))
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .strokeBorder(isCurrent
+                                                      ? Color(red: 0, green: 0.45, blue: 0.48)
+                                                      : Color.clear, lineWidth: 1.2)
+                                )
+                            Circle()
+                                .fill(Color(hex: favorite.colorHex))
+                                .frame(width: 7, height: 7)
+                                .offset(x: 1, y: 1)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .contextMenu {
+                        Button {
+                            activeViewModel.saveFavorite(slot: slot)
+                        } label: {
+                            Label("替换为当前笔刷", systemImage: "arrow.triangle.2.circlepath")
+                        }
+                        Button(role: .destructive) {
+                            activeViewModel.removeFavorite(slot: slot)
+                        } label: {
+                            Label("取消收藏（删除）", systemImage: "trash")
+                        }
+                    }
+                    .accessibilityLabel("收藏笔刷 \(slot + 1)，长按可取消收藏")
+                } else {
+                    Button {
+                        activeViewModel.saveFavorite(slot: slot)
+                    } label: {
+                        Image(systemName: "star")
+                            .font(.system(size: 13))
+                            .frame(width: 28, height: 28)
+                            .foregroundStyle(Color.secondary.opacity(0.75))
+                            .background(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .strokeBorder(Color.secondary.opacity(0.22),
+                                                  style: StrokeStyle(lineWidth: 1, dash: [3, 2]))
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("空收藏位 \(slot + 1)，点击收藏当前笔刷")
+                }
+            }
+        }
+    }
+
+    // MARK: - Page Indicator & Lasso Action Bar
+
+    private var pageIndicator: some View {
+        VStack(spacing: 6) {
+            Button { activeViewModel.goToPage(activeViewModel.currentPage - 1) } label: {
+                Image(systemName: "chevron.up")
+            }
+            .disabled(activeViewModel.currentPage <= 0)
+            Text("\(activeViewModel.currentPage + 1)")
+                .font(.subheadline.monospacedDigit().weight(.semibold))
+            Rectangle()
+                .fill(Color.secondary.opacity(0.4))
+                .frame(width: 16, height: 1)
+            Text("\(activeViewModel.pageCount)")
+                .font(.subheadline.monospacedDigit())
+                .foregroundStyle(.secondary)
+            Button { activeViewModel.goToPage(activeViewModel.currentPage + 1) } label: {
+                Image(systemName: "chevron.down")
+            }
+            .disabled(activeViewModel.currentPage >= activeViewModel.pageCount - 1)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 12)
+        .liquidGlass(cornerRadius: 999, interactive: true)
+    }
+
+    private var selectionBar: some View {
+        HStack(spacing: 14) {
+            Text("已选 \(activeViewModel.selection?.count ?? 0) 项")
+                .font(.caption.weight(.semibold))
+            Button(role: .destructive) { activeViewModel.deleteSelection() } label: {
+                Label("删除", systemImage: "trash")
+            }
+            Button { activeViewModel.duplicateSelection() } label: {
+                Label("复制", systemImage: "plus.square.on.square")
+            }
+            Button {
+                Task {
+                    recognizedText = await activeViewModel.recognizeSelectionText()
+                }
+            } label: {
+                Label("转文字", systemImage: "text.viewfinder")
+            }
+            Menu {
+                ForEach(["#1C1C1E", "#0A5CFF", "#FF3B30", "#34C759",
+                         "#FF9500", "#AF52DE"], id: \.self) { hex in
+                    Button {
+                        activeViewModel.recolorSelection(hex: hex)
+                    } label: {
+                        Label(hex, systemImage: "circle.fill")
+                    }
+                }
+            } label: {
+                Label("改色", systemImage: "paintpalette")
+            }
+            HStack(spacing: 8) {
+                Button { activeViewModel.scaleSelection(factor: 0.85) } label: {
+                    Image(systemName: "minus.magnifyingglass")
+                }
+                Button { activeViewModel.scaleSelection(factor: 1.18) } label: {
+                    Image(systemName: "plus.magnifyingglass")
+                }
+            }
+            Button { activeViewModel.clearSelection() } label: {
+                Label("完成", systemImage: "checkmark")
+            }
+        }
+        .font(.caption)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 9)
+        .liquidGlass(cornerRadius: 999, interactive: true, tint: .blue)
+    }
+
+    // MARK: - Right Sidebar (Pages / Bookmarks / Outline / Layers + Search)
+
+    private var thumbnailSidebar: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Button { showingSearch = true } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "magnifyingglass")
+                            .foregroundStyle(.secondary)
+                        Text("搜索")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .liquidGlass(cornerRadius: 999, interactive: true)
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    withAnimation(.easeOut(duration: 0.24)) {
+                        showingThumbnails = false
+                    }
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption.weight(.bold))
+                        .frame(width: 30, height: 30)
+                        .liquidGlass(cornerRadius: 999, interactive: true)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 12)
+
+            Picker("", selection: $sidebarTab) {
+                Text("页面").tag(0)
+                Text("页签").tag(1)
+                Text("大纲").tag(2)
+                Text("图层").tag(3)
+            }
+            .pickerStyle(.segmented)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+
+            Divider()
+
+            if sidebarTab == 0 {
+                sidebarPagesTab
+            } else if sidebarTab == 1 {
+                bookmarkList
+            } else if sidebarTab == 2 {
+                outlineList
+            } else {
+                LayersPanel(viewModel: activeViewModel)
+            }
+        }
+        .frame(width: 260)
+        .background(.ultraThinMaterial)
+    }
+
+    private var sidebarPagesTab: some View {
+        ScrollView {
+            LazyVStack(spacing: 14) {
+                if activeViewModel.item.isWhiteboard {
+                    VStack(spacing: 8) {
+                        if let image = activeViewModel.thumbnail(page: 0) {
+                            Image(uiImage: image)
+                                .resizable()
+                                .scaledToFit()
+                                .frame(width: 180)
+                                .clipShape(RoundedRectangle(cornerRadius: 8))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 8)
+                                        .stroke(Color(red: 0, green: 0.45, blue: 0.48), lineWidth: 2)
+                                )
+                        }
+                        Text("无限白板（可向任意方向自由拖动扩展）")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                        Button {
+                            activeViewModel.resetZoom()
+                        } label: {
+                            Label("重置为 100% 比例", systemImage: "1.magnifyingglass")
+                                .font(.caption)
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                    .padding(.horizontal, 14)
+                } else {
+                    ForEach(0..<activeViewModel.pageCount, id: \.self) { page in
+                        Button { activeViewModel.goToPage(page) } label: {
+                            VStack(spacing: 4) {
+                                if let image = activeViewModel.thumbnail(page: page) {
+                                    Image(uiImage: image)
+                                        .resizable()
+                                        .scaledToFit()
+                                        .frame(width: 160)
+                                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 6)
+                                                .stroke(page == activeViewModel.currentPage
+                                                        ? Color(red: 0, green: 0.45, blue: 0.48)
+                                                        : Color.secondary.opacity(0.3),
+                                                        lineWidth: page == activeViewModel.currentPage ? 2.5 : 1)
+                                        )
+                                } else {
+                                    RoundedRectangle(cornerRadius: 6)
+                                        .fill(Color.secondary.opacity(0.15))
+                                        .frame(width: 160, height: 210)
+                                }
+                                HStack(spacing: 4) {
+                                    if activeViewModel.ink.bookmarks.contains(where: { $0.page == page }) {
+                                        Image(systemName: "bookmark.fill")
+                                            .font(.caption2)
+                                            .foregroundStyle(.orange)
+                                    }
+                                    Text("\(page + 1)")
+                                }
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(page == activeViewModel.currentPage
+                                                 ? Color(red: 0, green: 0.45, blue: 0.48)
+                                                 : Color.secondary)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    Button { activeViewModel.addBlankPageAfterCurrent() } label: {
+                        Label("添加页", systemImage: "plus")
+                            .font(.caption)
+                    }
+                    .padding(.bottom, 16)
+                }
+            }
+            .padding(.vertical, 14)
+            .frame(maxWidth: .infinity)
+        }
+    }
+
+    private var bookmarkList: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 10) {
+                if activeViewModel.ink.bookmarks.isEmpty {
+                    Text("还没有页签。在右上角页面菜单里可为当前页添加页签。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                ForEach(activeViewModel.ink.bookmarks) { bookmark in
+                    HStack {
+                        Button { activeViewModel.goToPage(bookmark.page) } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "bookmark.fill")
+                                    .foregroundStyle(Color(hex: bookmark.colorHex))
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(bookmark.title).foregroundStyle(.primary)
+                                    Text("第 \(bookmark.page + 1) 页")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        Button(role: .destructive) {
+                            activeViewModel.deleteBookmark(bookmark)
+                        } label: {
+                            Image(systemName: "trash").font(.caption)
+                        }
+                    }
+                }
+            }
+            .padding(16)
+        }
+    }
+
+    private var outlineList: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 10) {
+                if activeViewModel.ink.outline.isEmpty {
+                    Text("还没有大纲。在页面菜单里添加大纲条目。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                ForEach(activeViewModel.ink.outline) { entry in
+                    HStack {
+                        Button { activeViewModel.goToPage(entry.page) } label: {
+                            HStack(spacing: 8) {
+                                Text(entry.title)
+                                    .foregroundStyle(.primary)
+                                    .padding(.leading, CGFloat(entry.level) * 16)
+                                Spacer()
+                                Text("\(entry.page + 1)")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        Button(role: .destructive) {
+                            activeViewModel.deleteOutlineItem(entry)
+                        } label: {
+                            Image(systemName: "trash").font(.caption)
+                        }
+                    }
+                }
+                if !activeViewModel.item.isWhiteboard {
+                    Button { showingAddOutline = true } label: {
+                        Label("在本页添加大纲", systemImage: "plus")
+                            .font(.caption)
+                    }
+                }
+            }
+            .padding(16)
+        }
+    }
+
+    // MARK: - Split Picker & OCR Result Sheet
 
     private var splitPicker: some View {
         NavigationStack {
-            List(store.items) { item in
-                Button {
-                    splitItem = item
-                    showingSplitPicker = false
-                } label: {
-                    HStack {
-                        Image(systemName: item.isNotebook ? "note.text" : "doc.richtext")
-                        VStack(alignment: .leading) {
-                            Text(item.title).foregroundStyle(.primary)
-                            Text(item.folder)
-                                .font(.caption).foregroundStyle(.secondary)
+            List {
+                if isSplit {
+                    Section {
+                        Button(role: .destructive) {
+                            showingSplitPicker = false
+                            onCloseSplit()
+                        } label: {
+                            Label("关闭右侧双开笔记", systemImage: "xmark.circle")
+                        }
+                    }
+                }
+                Section("选择要在右侧打开的笔记或白板") {
+                    ForEach(store.items) { candidate in
+                        Button {
+                            showingSplitPicker = false
+                            onOpenSplit(candidate)
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: candidate.isWhiteboard
+                                      ? "rectangle.dashed"
+                                      : (candidate.isNotebook ? "note.text" : "doc.richtext"))
+                                    .foregroundStyle(Color(red: 0, green: 0.45, blue: 0.48))
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(candidate.title).foregroundStyle(.primary)
+                                    Text(candidate.folder)
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
                         }
                     }
                 }
@@ -127,712 +1358,370 @@ struct EditorView: View {
         }
         .presentationDetents([.medium])
     }
-
-    private var editorContent: some View {
-        HStack(spacing: 0) {
-            ZStack {
-                PDFCanvasView(viewModel: viewModel)
-                    .ignoresSafeArea(edges: .bottom)
-                VStack(spacing: 8) {
-                    toolbar
-                    if viewModel.selection != nil {
-                        selectionBar
-                    }
-                    Spacer()
-                    HStack {
-                        Spacer()
-                        pageIndicator
-                    }
-                }
-                .padding(.horizontal, 12)
-                .padding(.top, 6)
-                .padding(.bottom, 14)
-            }
-            if showingThumbnails {
-                Divider()
-                thumbnailSidebar
-                    .transition(.move(edge: .trailing))
-            }
-        }
-        .animation(.easeOut(duration: 0.25), value: showingThumbnails)
-        .animation(.easeOut(duration: 0.22), value: viewModel.selection != nil)
-        .navigationBarHidden(true)
-        .sheet(item: $exportItem) { item in
-            ActivityView(items: [item.url])
-        }
-        .alert("出错了", isPresented: Binding(
-            get: { viewModel.errorMessage != nil },
-            set: { if !$0 { viewModel.errorMessage = nil } }
-        )) {
-            Button("好", role: .cancel) { viewModel.errorMessage = nil }
-        } message: {
-            Text(viewModel.errorMessage ?? "")
-        }
-        .confirmationDialog("清空本页所有批注？", isPresented: $confirmingClearPage,
-                            titleVisibility: .visible) {
-            Button("清空本页", role: .destructive) { viewModel.clearCurrentPage() }
-            Button("取消", role: .cancel) {}
-        }
-        .confirmationDialog("删除当前页？此操作不能撤销。", isPresented: $confirmingDeletePage,
-                            titleVisibility: .visible) {
-            Button("删除本页", role: .destructive) { viewModel.deleteCurrentPage() }
-            Button("取消", role: .cancel) {}
-        }
-        .sheet(isPresented: $showingExportOptions) {
-            ExportOptionsView(viewModel: viewModel) { url in
-                showingExportOptions = false
-                exportItem = ExportItem(url: url)
-            }
-            .presentationDetents([.medium, .large])
-        }
-        .sheet(isPresented: $viewModel.showTextEditor) {
-            TextAnnotationEditor(viewModel: viewModel)
-                .presentationDetents([.medium])
-        }
-        .sheet(isPresented: $showingSearch) {
-            SearchView(viewModel: viewModel)
-        }
-        .photosPicker(isPresented: $showingPhotoPicker, selection: $photoItem,
-                      matching: .images)
-        .onChange(of: photoItem) { newItem in
-            guard let newItem else { return }
-            Task {
-                if let data = try? await newItem.loadTransferable(type: Data.self),
-                   let image = UIImage(data: data) {
-                    await MainActor.run { viewModel.insertImage(image) }
-                }
-            }
-        }
-        .onChange(of: audio.playbackTime) { _ in
-            viewModel.audioHighlightUntil = audio.highlightDate()
-        }
-        .onChange(of: audio.playingURL) { _ in
-            viewModel.audioHighlightUntil = audio.highlightDate()
-        }
-    }
-
-    private func export(_ kind: DocumentStore.ExportKind) {
-        if let url = viewModel.export(kind: kind) {
-            exportItem = ExportItem(url: url)
-        }
-    }
-
-    // MARK: Toolbar
-
-    /// Split top bar: left capsule (back/title/undo), toolbox centered,
-    /// right capsule (layers/settings/page menu/dual/export/sidebar).
-    private var toolbar: some View {
-        GeometryReader { geo in
-        let compact = geo.size.width < 1150
-        ZStack {
-            HStack(spacing: 10) {
-                HStack(spacing: 6) {
-                    Button { dismiss() } label: {
-                        Image(systemName: "chevron.left")
-                            .font(.headline)
-                            .frame(width: 34, height: 36)
-                    }
-                    .accessibilityLabel("返回")
-                    if !compact {
-                        Text(viewModel.item.title)
-                            .font(.subheadline.weight(.semibold))
-                            .lineLimit(1)
-                            .frame(maxWidth: 72, alignment: .leading)
-                    }
-                    Button { viewModel.undo() } label: {
-                        Image(systemName: "arrow.uturn.backward")
-                            .frame(width: 32, height: 36)
-                    }
-                    .disabled(!viewModel.canUndo)
-                    Button { viewModel.redo() } label: {
-                        Image(systemName: "arrow.uturn.forward")
-                            .frame(width: 32, height: 36)
-                    }
-                    .disabled(!viewModel.canRedo)
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .liquidGlass(cornerRadius: 999, interactive: true)
-
-                Spacer(minLength: 0)
-
-                HStack(spacing: 2) {
-                    Menu {
-                        Button { viewModel.addBlankPageAfterCurrent() } label: {
-                            Label("添加页面（在后面）", systemImage: "doc.badge.plus")
-                        }
-                        Button { viewModel.duplicateCurrentPage() } label: {
-                            Label("复制当前页（含批注）", systemImage: "doc.on.doc")
-                        }
-                        Button { viewModel.toggleBookmarkCurrentPage() } label: {
-                            Label(viewModel.ink.bookmarks.contains {
-                                      $0.page == viewModel.currentPage
-                                  } ? "移除本页页签" : "为本页添加页签",
-                                  systemImage: "bookmark")
-                        }
-                        Button { showingAddOutline = true } label: {
-                            Label("添加大纲条目", systemImage: "list.bullet.indent")
-                        }
-                        Button(role: .destructive) {
-                            confirmingDeletePage = true
-                        } label: {
-                            Label("删除当前页", systemImage: "trash")
-                        }
-                        Divider()
-                        Menu {
-                            ForEach(PageTemplate.allCases) { template in
-                                Button {
-                                    viewModel.setTemplate(template)
-                                } label: {
-                                    if viewModel.ink.template == template {
-                                        Label(template.title, systemImage: "checkmark")
-                                    } else {
-                                        Text(template.title)
-                                    }
-                                }
-                            }
-                        } label: {
-                            Label("纸张模板", systemImage: "square.grid.3x3")
-                        }
-                        Button(role: .destructive) {
-                            confirmingClearPage = true
-                        } label: {
-                            Label("清空本页批注", systemImage: "xmark.circle")
-                        }
-                    } label: {
-                        Image(systemName: "ellipsis.circle")
-                            .frame(width: 36, height: 36)
-                    }
-                    .accessibilityLabel("页面操作")
-                    if !isSecondary {
-                        Button { showingSplitPicker = true } label: {
-                            Image(systemName: "rectangle.split.2x1")
-                                .frame(width: 36, height: 36)
-                        }
-                        .accessibilityLabel("双开笔记")
-                    }
-                    Button {
-                        withAnimation(.easeOut(duration: 0.25)) {
-                            showingThumbnails.toggle()
-                        }
-                    } label: {
-                        Image(systemName: "sidebar.right")
-                            .frame(width: 36, height: 36)
-                    }
-                    .accessibilityLabel("页面侧栏")
-                    Button { showingExportOptions = true } label: {
-                        Label(compact ? "" : "导出",
-                              systemImage: "square.and.arrow.up")
-                            .font(.subheadline.weight(.semibold))
-                            .padding(.horizontal, 12)
-                            .frame(height: 36)
-                            .background(Color(red: 0, green: 0.45, blue: 0.48),
-                                        in: Capsule())
-                            .foregroundStyle(.white)
-                    }
-                }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .liquidGlass(cornerRadius: 999, interactive: true)
-            }
-            toolPalette
-        }
-        .alert("添加大纲条目", isPresented: $showingAddOutline) {
-            TextField("标题", text: $newOutlineTitle)
-            Button("添加") {
-                let title = newOutlineTitle.trimmingCharacters(in: .whitespaces)
-                if !title.isEmpty {
-                    viewModel.addOutlineItem(title: title, level: 0)
-                }
-                newOutlineTitle = ""
-            }
-            Button("取消", role: .cancel) { newOutlineTitle = "" }
-        } message: {
-            Text("将添加到第 \(viewModel.currentPage + 1) 页")
-        }
-        }
-        .frame(height: 54)
-    }
-
-    /// Floating toolbox (Notability-style): tools on top, color/width below.
-    private var toolPalette: some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 4) {
-                ForEach(ToolKind.allCases) { kind in
-                    toolButton(kind)
-                }
-                Divider().frame(height: 24)
-                Button { showingAudio = true } label: {
-                    Image(systemName: audio.isRecording ? "record.circle.fill" : "mic")
-                        .font(.system(size: 19))
-                        .foregroundStyle(audio.isRecording ? Color.red : Color.primary)
-                        .frame(width: 34, height: 36)
-                }
-                .accessibilityLabel("录音")
-                .popover(isPresented: $showingAudio) {
-                    AudioNotesView(audio: audio)
-                        .frame(width: 360, height: 420)
-                }
-                Button { showingPhotoPicker = true } label: {
-                    Image(systemName: "plus.circle")
-                        .font(.system(size: 19))
-                        .frame(width: 34, height: 36)
-                }
-                .accessibilityLabel("插入图片")
-                Button {
-                    withAnimation(.easeOut(duration: 0.22)) {
-                        showColorRow.toggle()
-                    }
-                } label: {
-                    HStack(spacing: 3) {
-                        Circle()
-                            .fill(Color(hex: settings.colorHex(for: tool)))
-                            .frame(width: 18, height: 18)
-                            .overlay(Circle().stroke(
-                                Color.secondary.opacity(0.35), lineWidth: 1))
-                        Image(systemName: showColorRow
-                              ? "chevron.up" : "chevron.down")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                    }
-                    .frame(width: 40, height: 36)
-                }
-                .accessibilityLabel(showColorRow ? "收起颜色栏" : "展开颜色栏")
-            }
-            if showColorRow && tool.usesColorAndWidth {
-                HStack(spacing: 12) {
-                    colorPalette
-                    Divider().frame(height: 24)
-                    widthControl
-                    Divider().frame(height: 24)
-                    favoritesBar
-                    if tool == .text {
-                        Toggle("粗体", isOn: Binding(
-                            get: { settings.textBold },
-                            set: { viewModel.settings.textBold = $0 }
-                        ))
-                        .toggleStyle(.button)
-                        .font(.caption)
-                    }
-                }
-            }
-            if showColorRow && tool == .shape {
-                Picker("形状", selection: Binding(
-                    get: { settings.shapeKind },
-                    set: { viewModel.settings.shapeKind = $0 }
-                )) {
-                    ForEach(ShapeKind.allCases) { kind in
-                        Label(kind.title, systemImage: kind.systemImage).tag(kind)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .frame(width: 380)
-            }
-            if showColorRow && tool == .eraser {
-                HStack(spacing: 12) {
-                    Picker("橡皮擦模式", selection: Binding(
-                        get: { settings.eraserMode },
-                        set: { viewModel.settings.eraserMode = $0 }
-                    )) {
-                        ForEach(EraserMode.allCases) { mode in
-                            Text(mode.title).tag(mode)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .frame(width: 130)
-                    widthControl
-                }
-            }
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .liquidGlass(cornerRadius: 24, interactive: true)
-        .animation(.easeOut(duration: 0.22), value: tool)
-        .animation(.easeOut(duration: 0.22), value: showColorRow)
-    }
-
-    private func toolButton(_ kind: ToolKind) -> some View {
-        let selected = tool == kind
-        return Button {
-            if selected {
-                withAnimation(.easeOut(duration: 0.22)) {
-                    showColorRow.toggle()
-                }
-            } else {
-                viewModel.settings.selectedTool = kind
-            }
-        } label: {
-            Image(systemName: kind.systemImage)
-                .font(.system(size: 21, weight: .semibold))
-                .frame(width: 38, height: 36)
-            .background {
-                if selected {
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .fill(Color.white)
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .strokeBorder(Color(red: 0, green: 0.45, blue: 0.48), lineWidth: 2)
-                        }
-                        .shadow(color: Color.black.opacity(0.25), radius: 6, y: 2)
-                }
-            }
-            .foregroundStyle(selected ? Color(red: 0, green: 0.32, blue: 0.36) : Color.primary)
-        }
-        .accessibilityLabel(kind.title)
-    }
-
-    private var colorPalette: some View {
-        let hexes = ["#1C1C1E", "#0A5CFF", "#FF3B30", "#34C759",
-                     "#FF9500", "#AF52DE", "#FFD60A", "#64D2FF"]
-        return HStack(spacing: 6) {
-            ForEach(hexes, id: \.self) { hex in
-                let selected = settings.colorHex(for: tool).uppercased() == hex
-                Button {
-                    viewModel.settings.setColorHex(hex, for: tool)
-                } label: {
-                    Circle()
-                        .fill(Color(hex: hex))
-                        .frame(width: 22, height: 22)
-                        .overlay(
-                            Circle().stroke(Color.primary.opacity(selected ? 0.7 : 0.12),
-                                            lineWidth: selected ? 2 : 1)
-                        )
-                }
-                .accessibilityLabel("颜色 \(hex)")
-            }
-            Button { showingPalette = true } label: {
-                ZStack {
-                    Circle()
-                        .fill(AngularGradient(
-                            colors: [.red, .orange, .yellow, .green, .blue, .purple, .red],
-                            center: .center))
-                        .frame(width: 24, height: 24)
-                    Image(systemName: "plus")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(.white)
-                }
-            }
-            .accessibilityLabel("调色盘")
-            .popover(isPresented: $showingPalette) {
-                PalettePanel(viewModel: viewModel)
-                    .frame(width: 360, height: 460)
-            }
-        }
-    }
-
-    private var widthControl: some View {
-        HStack(spacing: 6) {
-            Circle()
-                .fill(tool == .eraser ? Color.secondary : Color(hex: settings.colorHex(for: tool)))
-                .frame(width: min(max(settings.width(for: tool), 3), 22),
-                       height: min(max(settings.width(for: tool), 3), 22))
-                .frame(width: 24, height: 24)
-            Slider(
-                value: Binding(
-                    get: { settings.width(for: tool) },
-                    set: { viewModel.settings.setWidth($0, for: tool) }
-                ),
-                in: tool.widthRange
-            )
-            .frame(width: 110)
-            Text(String(format: "%.1f", settings.width(for: tool)))
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(.secondary)
-                .frame(width: 30, alignment: .leading)
-        }
-    }
-
-    private var favoritesBar: some View {
-        HStack(spacing: 4) {
-            ForEach(0..<3, id: \.self) { slot in
-                let favorite = settings.favorites[slot]
-                Button {
-                    if favorite != nil {
-                        viewModel.applyFavorite(slot: slot)
-                    } else {
-                        viewModel.saveFavorite(slot: slot)
-                    }
-                } label: {
-                    Image(systemName: favorite == nil ? "star" : "star.fill")
-                        .font(.system(size: 14))
-                        .frame(width: 30, height: 30)
-                        .foregroundStyle(favorite == nil ? Color.secondary : Color.orange)
-                }
-                .simultaneousGesture(LongPressGesture().onEnded { _ in
-                    viewModel.saveFavorite(slot: slot)
-                })
-                .accessibilityLabel("收藏笔 \(slot + 1)，长按保存当前笔")
-            }
-        }
-    }
-
-    private var pageIndicator: some View {
-        VStack(spacing: 6) {
-            Button { viewModel.goToPage(viewModel.currentPage - 1) } label: {
-                Image(systemName: "chevron.up")
-            }
-            .disabled(viewModel.currentPage <= 0)
-            Text("\(viewModel.currentPage + 1)")
-                .font(.subheadline.monospacedDigit().weight(.semibold))
-            Rectangle()
-                .fill(Color.secondary.opacity(0.4))
-                .frame(width: 16, height: 1)
-            Text("\(viewModel.pageCount)")
-                .font(.subheadline.monospacedDigit())
-                .foregroundStyle(.secondary)
-            Button { viewModel.goToPage(viewModel.currentPage + 1) } label: {
-                Image(systemName: "chevron.down")
-            }
-            .disabled(viewModel.currentPage >= viewModel.pageCount - 1)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 12)
-        .liquidGlass(cornerRadius: 999, interactive: true)
-    }
-
-    // MARK: Selection action bar (lasso)
-
-    private var selectionBar: some View {
-        HStack(spacing: 14) {
-            Text("已选 \(viewModel.selection?.count ?? 0) 项")
-                .font(.caption.weight(.semibold))
-            Button(role: .destructive) { viewModel.deleteSelection() } label: {
-                Label("删除", systemImage: "trash")
-            }
-            Button { viewModel.duplicateSelection() } label: {
-                Label("复制", systemImage: "plus.square.on.square")
-            }
-            Button {
-                Task {
-                    recognizedText = await viewModel.recognizeSelectionText()
-                }
-            } label: {
-                Label("转文字", systemImage: "text.viewfinder")
-            }
-            Menu {
-                ForEach(["#1C1C1E", "#0A5CFF", "#FF3B30", "#34C759",
-                         "#FF9500", "#AF52DE"], id: \.self) { hex in
-                    Button {
-                        viewModel.recolorSelection(hex: hex)
-                    } label: {
-                        Label(hex, systemImage: "circle.fill")
-                    }
-                }
-            } label: {
-                Label("改色", systemImage: "paintpalette")
-            }
-            HStack(spacing: 6) {
-                Button { viewModel.scaleSelection(factor: 0.85) } label: {
-                    Image(systemName: "minus.magnifyingglass")
-                }
-                Button { viewModel.scaleSelection(factor: 1.18) } label: {
-                    Image(systemName: "plus.magnifyingglass")
-                }
-            }
-            Button { viewModel.clearSelection() } label: {
-                Label("完成", systemImage: "checkmark")
-            }
-        }
-        .font(.caption)
-        .padding(.horizontal, 16)
-        .padding(.vertical, 9)
-        .liquidGlass(cornerRadius: 999, interactive: true, tint: .blue)
-    }
-
-    // MARK: Thumbnail sidebar
-
-    private var thumbnailSidebar: some View {
-        VStack(spacing: 0) {
-            Button { showingSearch = true } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: "magnifyingglass")
-                        .foregroundStyle(.secondary)
-                    Text("搜索")
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .liquidGlass(cornerRadius: 999, interactive: true)
-            }
-            .buttonStyle(.plain)
-            .padding(.horizontal, 16)
-            .padding(.top, 14)
-            Picker("", selection: $sidebarTab) {
-                Text("页面").tag(0)
-                Text("页签").tag(1)
-                Text("大纲").tag(2)
-            }
-            .pickerStyle(.segmented)
-            .padding(.horizontal, 16)
-            .padding(.top, 10)
-            if sidebarTab == 1 {
-                bookmarkList
-            } else if sidebarTab == 2 {
-                outlineList
-            }
-            if sidebarTab == 0 {
-            HStack {
-                Text("所有页面")
-                    .font(.headline)
-                Image(systemName: "chevron.down")
-                    .font(.caption.weight(.semibold))
-                Spacer()
-                Button {
-                    withAnimation(.easeOut(duration: 0.25)) {
-                        showingThumbnails = false
-                    }
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.subheadline.weight(.semibold))
-                        .frame(width: 30, height: 30)
-                        .liquidGlass(cornerRadius: 999, interactive: true)
-                }
-                .buttonStyle(.plain)
-            }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 12)
-            ScrollView {
-            LazyVStack(spacing: 14) {
-                ForEach(0..<viewModel.pageCount, id: \.self) { page in
-                    Button { viewModel.goToPage(page) } label: {
-                        VStack(spacing: 4) {
-                            if let image = viewModel.thumbnail(page: page) {
-                                Image(uiImage: image)
-                                    .resizable()
-                                    .scaledToFit()
-                                    .frame(width: 150)
-                                    .clipShape(RoundedRectangle(cornerRadius: 6))
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 6)
-                                            .stroke(page == viewModel.currentPage
-                                                    ? Color(red: 0, green: 0.45, blue: 0.48)
-                                                    : Color.secondary.opacity(0.3),
-                                                    lineWidth: page == viewModel.currentPage ? 2.5 : 1)
-                                    )
-                            } else {
-                                RoundedRectangle(cornerRadius: 6)
-                                    .fill(Color.secondary.opacity(0.15))
-                                    .frame(width: 150, height: 200)
-                            }
-                            HStack(spacing: 4) {
-                                if viewModel.ink.bookmarks.contains(
-                                    where: { $0.page == page }) {
-                                    Image(systemName: "bookmark.fill")
-                                        .font(.caption2)
-                                        .foregroundStyle(.orange)
-                                }
-                                Text("\(page + 1)")
-                            }
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(page == viewModel.currentPage
-                                                 ? Color.accentColor : Color.secondary)
-                        }
-                    }
-                    .buttonStyle(.plain)
-                }
-                Button { viewModel.addBlankPageAfterCurrent() } label: {
-                    Label("添加页", systemImage: "plus")
-                        .font(.caption)
-                }
-                .padding(.bottom, 16)
-            }
-            .padding(.vertical, 14)
-            .frame(width: 190)
-            }
-            }
-        }
-        .frame(width: 220)
-        .background(Color(.systemGroupedBackground))
-    }
-
 }
 
-// MARK: Brush settings popover
+// MARK: - Notability-Style Wave Icon & Brush Settings Popover
 
-struct BrushSettingsView: View {
-    @ObservedObject var viewModel: EditorViewModel
+struct NotabilityWaveShapeView: View {
+    let style: StrokeLineStyle
+    var color: Color = .primary
 
     var body: some View {
-        Form {
-            Section("书写手感") {
-                sliderRow(title: "笔画稳定器", value: binding(\.stabilization),
-                          hint: "越高越平滑，太高会拖尾")
-                sliderRow(title: "压感灵敏度", value: binding(\.pressureSensitivity),
-                          hint: "越高轻压越容易出粗线")
-                sliderRow(title: "笔尖锐度", value: binding(\.tipSharpness),
-                          hint: "起笔收笔的收锋程度")
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Text("钢笔笔尖角度")
-                        Spacer()
-                        Text("\(Int(viewModel.settings.nibAngleDegrees))°")
+        Canvas { context, size in
+            let midY = size.height / 2
+            let leftX: CGFloat = 5
+            let rightX: CGFloat = size.width - 5
+            let span = max(10, rightX - leftX)
+
+            if style == .variable {
+                // Thick-to-thin calligraphic ribbon sine wave matching Notability's fountain pen icon
+                var upper: [CGPoint] = []
+                var lower: [CGPoint] = []
+                let steps = 32
+                for i in 0...steps {
+                    let t = CGFloat(i) / CGFloat(steps)
+                    let x = leftX + span * t
+                    let angle = t * 2 * .pi
+                    let y = midY - sin(angle) * (size.height * 0.24)
+                    let dy = -cos(angle) * (size.height * 0.24) * (2 * .pi / span)
+                    let nx = -dy
+                    let ny: CGFloat = 1
+                    let nLen = max(0.001, hypot(nx, ny))
+                    // Swell thick on the downward middle stroke, taper at ends
+                    let taper = sin(t * .pi)
+                    let halfThickness = 0.7 + 2.3 * taper * (0.45 + 0.55 * max(0, -cos(angle)))
+                    upper.append(CGPoint(x: x + (nx / nLen) * halfThickness,
+                                         y: y + (ny / nLen) * halfThickness))
+                    lower.append(CGPoint(x: x - (nx / nLen) * halfThickness,
+                                         y: y - (ny / nLen) * halfThickness))
+                }
+                var ribbon = Path()
+                if let first = upper.first {
+                    ribbon.move(to: first)
+                    for pt in upper.dropFirst() { ribbon.addLine(to: pt) }
+                    for pt in lower.reversed() { ribbon.addLine(to: pt) }
+                    ribbon.closeSubpath()
+                }
+                context.fill(ribbon, with: .color(color))
+            } else {
+                var wave = Path()
+                let steps = 32
+                for i in 0...steps {
+                    let t = CGFloat(i) / CGFloat(steps)
+                    let x = leftX + span * t
+                    let y = midY - sin(t * 2 * .pi) * (size.height * 0.23)
+                    if i == 0 { wave.move(to: CGPoint(x: x, y: y)) }
+                    else { wave.addLine(to: CGPoint(x: x, y: y)) }
+                }
+                let strokeStyle: StrokeStyle
+                switch style {
+                case .uniform, .variable:
+                    strokeStyle = StrokeStyle(lineWidth: 1.9, lineCap: .round, lineJoin: .round)
+                case .dashed:
+                    strokeStyle = StrokeStyle(lineWidth: 1.9, lineCap: .round, dash: [4.5, 3.5])
+                case .dotted:
+                    strokeStyle = StrokeStyle(lineWidth: 2.1, lineCap: .round, dash: [0.1, 4.0])
+                }
+                context.stroke(wave, with: .color(color), style: strokeStyle)
+            }
+        }
+    }
+}
+
+/// Notability-inspired brush settings popover:
+/// Top card section "样式" (4 visual wave style pills) + Bottom section "防抖" (slider + level + wave badge),
+/// plus an optional collapsible "高级笔锋参数" disclosure for power tuning.
+struct NotabilityBrushPopover: View {
+    @ObservedObject var viewModel: EditorViewModel
+    @State private var showAdvanced = false
+
+    private let tealAccent = Color(red: 0, green: 0.45, blue: 0.48)
+    private var tool: ToolKind { viewModel.settings.selectedTool }
+    private var currentStyle: StrokeLineStyle { viewModel.settings.lineStyle(for: tool) }
+
+    private var stabilizationLabel: String {
+        let s = viewModel.settings.stabilization
+        if s < 0.05 { return "关" }
+        if s < 0.35 { return "低" }
+        if s < 0.68 { return "中" }
+        return "高"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            // 1) 样式 (Stroke Style — 4 Notability wave cards)
+            VStack(alignment: .leading, spacing: 10) {
+                Text("样式")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+
+                HStack(spacing: 10) {
+                    ForEach(StrokeLineStyle.allCases) { style in
+                        let selected = currentStyle == style
+                        Button {
+                            viewModel.settings.setLineStyle(style, for: tool)
+                        } label: {
+                            NotabilityWaveShapeView(
+                                style: style,
+                                color: selected ? Color(red: 0, green: 0.25, blue: 0.30) : .primary.opacity(0.82)
+                            )
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 36)
+                            .background(
+                                Capsule()
+                                    .fill(selected
+                                          ? tealAccent.opacity(0.13)
+                                          : Color.secondary.opacity(0.11))
+                            )
+                            .overlay(
+                                Capsule()
+                                    .strokeBorder(selected ? tealAccent.opacity(0.75) : Color.clear,
+                                                  lineWidth: 1.5)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(style.title)
+                    }
+                }
+            }
+
+            Divider()
+
+            // 2) 防抖 (Stabilization slider + level text + wave circle badge)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("防抖")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Text(stabilizationLabel)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+
+                HStack(spacing: 12) {
+                    Slider(
+                        value: Binding(
+                            get: { viewModel.settings.stabilization },
+                            set: { viewModel.settings.stabilization = $0 }
+                        ),
+                        in: 0...1
+                    )
+                    .tint(tealAccent)
+
+                    ZStack {
+                        Circle()
+                            .fill(Color.secondary.opacity(0.12))
+                            .frame(width: 32, height: 32)
+                        Image(systemName: "scribble.variable")
+                            .font(.system(size: 15, weight: .semibold))
                             .foregroundStyle(.secondary)
-                            .monospacedDigit()
-                    }
-                    Slider(value: Binding(
-                        get: { viewModel.settings.nibAngleDegrees },
-                        set: { viewModel.settings.nibAngleDegrees = $0 }
-                    ), in: -90...90, step: 5)
-                }
-                Picker("压感曲线", selection: Binding(
-                    get: { viewModel.settings.pressureSensitivity },
-                    set: { viewModel.settings.pressureSensitivity = $0 }
-                )) {
-                    Text("柔和").tag(0.25)
-                    Text("标准").tag(0.55)
-                    Text("强劲").tag(0.85)
-                }
-                .pickerStyle(.segmented)
-                sliderRow(title: "最细线宽比例", value: binding(\.minWidthFactor),
-                          hint: "轻压时钢笔的最细程度")
-                Toggle("铅笔倾斜阴影", isOn: Binding(
-                    get: { viewModel.settings.tiltShading },
-                    set: { viewModel.settings.tiltShading = $0 }
-                ))
-                Toggle("速度变细", isOn: Binding(
-                    get: { viewModel.settings.velocityThinning },
-                    set: { viewModel.settings.velocityThinning = $0 }
-                ))
-                Toggle("画完停顿自动变形状", isOn: Binding(
-                    get: { viewModel.settings.shapeSnapEnabled },
-                    set: { viewModel.settings.shapeSnapEnabled = $0 }
-                ))
-            }
-            Section("橡皮擦") {
-                Picker("模式", selection: Binding(
-                    get: { viewModel.settings.eraserMode },
-                    set: { viewModel.settings.eraserMode = $0 }
-                )) {
-                    ForEach(EraserMode.allCases) { mode in
-                        Text(mode.title).tag(mode)
                     }
                 }
-                Toggle("整笔模式仅擦荧光笔", isOn: Binding(
-                    get: { viewModel.settings.eraserHighlighterOnly },
-                    set: { viewModel.settings.eraserHighlighterOnly = $0 }
-                ))
             }
-            Section("输入") {
-                Toggle("手指也可以书写", isOn: Binding(
-                    get: { viewModel.settings.fingerDrawing },
-                    set: { viewModel.settings.fingerDrawing = $0 }
-                ))
-                Text("关闭时手指滚动/缩放页面，Apple Pencil 书写，防误触最好。双击 Pencil 切换橡皮擦，Pencil Pro 挤压按住为橡皮擦。")
-                    .font(.footnote)
+
+            // 3) Expandable advanced fountain-pen / pencil parameters
+            if tool == .fountainPen || tool == .pencil {
+                Divider()
+                DisclosureGroup(isExpanded: $showAdvanced) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        compactSlider(title: "压感灵敏度", value: Binding(
+                            get: { viewModel.settings.pressureSensitivity },
+                            set: { viewModel.settings.pressureSensitivity = $0 }
+                        ))
+                        compactSlider(title: "起收笔锐度", value: Binding(
+                            get: { viewModel.settings.tipSharpness },
+                            set: { viewModel.settings.tipSharpness = $0 }
+                        ))
+                        if tool == .fountainPen {
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack {
+                                    Text("笔尖角度").font(.caption)
+                                    Spacer()
+                                    Text("\(Int(viewModel.settings.nibAngleDegrees))°")
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                                Slider(value: Binding(
+                                    get: { viewModel.settings.nibAngleDegrees },
+                                    set: { viewModel.settings.nibAngleDegrees = $0 }
+                                ), in: -90...90, step: 5)
+                                .tint(tealAccent)
+                            }
+                            Toggle("书写速度变细", isOn: Binding(
+                                get: { viewModel.settings.velocityThinning },
+                                set: { viewModel.settings.velocityThinning = $0 }
+                            ))
+                            .font(.caption)
+                        }
+                        if tool == .pencil {
+                            Toggle("铅笔倾斜阴影", isOn: Binding(
+                                get: { viewModel.settings.tiltShading },
+                                set: { viewModel.settings.tiltShading = $0 }
+                            ))
+                            .font(.caption)
+                        }
+                    }
+                    .padding(.top, 8)
+                } label: {
+                    Text("更多笔锋与压感参数")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .padding(16)
+        .frame(width: 320)
+    }
+
+    private func compactSlider(title: String, value: Binding<Double>) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack {
+                Text(title).font(.caption)
+                Spacer()
+                Text("\(Int(value.wrappedValue * 100))%")
+                    .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
+            }
+            Slider(value: value, in: 0...1)
+                .tint(tealAccent)
+        }
+    }
+}
+
+// MARK: - Full Preferences & Toolbar Ordering/Hiding Sheet
+
+struct EditorSettingsSheet: View {
+    @ObservedObject var viewModel: EditorViewModel
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    Toggle("Apple Pencil 手掌防误触", isOn: Binding(
+                        get: { viewModel.settings.palmRejection },
+                        set: { viewModel.settings.palmRejection = $0 }
+                    ))
+                    Toggle("允许手指书写", isOn: Binding(
+                        get: { viewModel.settings.fingerDrawing },
+                        set: { viewModel.settings.fingerDrawing = $0 }
+                    ))
+                    Toggle("画完停顿自动吸附规整形状", isOn: Binding(
+                        get: { viewModel.settings.shapeSnapEnabled },
+                        set: { viewModel.settings.shapeSnapEnabled = $0 }
+                    ))
+                } header: {
+                    Text("输入与防误触")
+                } footer: {
+                    Text("开启防误触后，Apple Pencil 快速连续书写不会误触发双击或手掌缩放；松开笔 0.5 秒后手指即可正常滚动与双指缩放。按住 Pencil Pro 挤压擦除时，只要笔尖未离开屏幕就会保持橡皮擦状态。")
+                }
+
+                Section {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("导航栏与工具栏不透明度")
+                            Spacer()
+                            Text("\(Int(viewModel.settings.glassOpacity * 100))%")
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                        }
+                        Slider(
+                            value: Binding(
+                                get: { viewModel.settings.glassOpacity },
+                                set: { viewModel.settings.glassOpacity = $0 }
+                            ),
+                            in: 0.14...0.85
+                        )
+                        Text("向左调低可让顶部导航栏和工具栏更加通透清澈。")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                } header: {
+                    Text("界面外观")
+                }
+
+                Section {
+                    ForEach(Array(viewModel.settings.normalizedToolbarOrder.enumerated()), id: \.element) { index, kind in
+                        let isVisible = !viewModel.settings.hiddenTools.contains(kind)
+                        let visibleCount = viewModel.settings.visibleOrderedTools.count
+                        HStack(spacing: 12) {
+                            Image(systemName: kind.systemImage)
+                                .frame(width: 24)
+                                .foregroundStyle(isVisible ? Color(red: 0, green: 0.45, blue: 0.48) : .secondary)
+                            Text(kind.title)
+                                .foregroundStyle(isVisible ? .primary : .secondary)
+                            Spacer()
+                            Button {
+                                viewModel.moveToolbarTool(kind, up: true)
+                            } label: {
+                                Image(systemName: "arrow.up")
+                                    .font(.caption.weight(.semibold))
+                                    .frame(width: 28, height: 28)
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(index == 0)
+
+                            Button {
+                                viewModel.moveToolbarTool(kind, up: false)
+                            } label: {
+                                Image(systemName: "arrow.down")
+                                    .font(.caption.weight(.semibold))
+                                    .frame(width: 28, height: 28)
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(index == viewModel.settings.normalizedToolbarOrder.count - 1)
+
+                            Toggle("", isOn: Binding(
+                                get: { isVisible },
+                                set: { viewModel.setToolbarToolVisible(kind, visible: $0) }
+                            ))
+                            .labelsHidden()
+                            .disabled(isVisible && visibleCount <= 1)
+                        }
+                    }
+                    .onMove { source, destination in
+                        viewModel.moveToolbarTools(from: source, to: destination)
+                    }
+
+                    Button("恢复默认工具顺序与显示") {
+                        viewModel.resetToolbarCustomization()
+                    }
+                } header: {
+                    Text("工具栏工具排序与隐藏")
+                } footer: {
+                    Text("可自由上下调整工具顺序，或隐藏不常用的工具（至少保留 1 个显示工具）。")
+                }
+
+                Section("书写手感总览") {
+                    sliderRow(title: "笔画防抖稳定器", value: Binding(
+                        get: { viewModel.settings.stabilization },
+                        set: { viewModel.settings.stabilization = $0 }
+                    ))
+                    sliderRow(title: "压感灵敏度", value: Binding(
+                        get: { viewModel.settings.pressureSensitivity },
+                        set: { viewModel.settings.pressureSensitivity = $0 }
+                    ))
+                    sliderRow(title: "起收笔尖锐度", value: Binding(
+                        get: { viewModel.settings.tipSharpness },
+                        set: { viewModel.settings.tipSharpness = $0 }
+                    ))
+                    sliderRow(title: "轻压最细线宽比例", value: Binding(
+                        get: { viewModel.settings.minWidthFactor },
+                        set: { viewModel.settings.minWidthFactor = $0 }
+                    ))
+                }
+            }
+            .navigationTitle("设置与工具栏自定义")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
             }
         }
     }
 
-    private func binding(_ keyPath: WritableKeyPath<ToolSettings, Double>) -> Binding<Double> {
-        Binding(
-            get: { viewModel.settings[keyPath: keyPath] },
-            set: { viewModel.settings[keyPath: keyPath] = $0 }
-        )
-    }
-
-    private func sliderRow(title: String, value: Binding<Double>, hint: String) -> some View {
+    private func sliderRow(title: String, value: Binding<Double>) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
                 Text(title)
@@ -842,14 +1731,11 @@ struct BrushSettingsView: View {
                     .monospacedDigit()
             }
             Slider(value: value, in: 0...1)
-            Text(hint)
-                .font(.footnote)
-                .foregroundStyle(.secondary)
         }
     }
 }
 
-// MARK: Share sheet
+// MARK: - Share Sheet
 
 struct ActivityView: UIViewControllerRepresentable {
     let items: [Any]
@@ -859,12 +1745,12 @@ struct ActivityView: UIViewControllerRepresentable {
     func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }
 
-struct ExportItem: Identifiable {
-    let url: URL
-    var id: String { url.path }
+struct ExportActivityPayload: Identifiable {
+    let id = UUID()
+    let urls: [URL]
 }
 
-// MARK: Text annotation editor
+// MARK: - Text Annotation Editor
 
 struct TextAnnotationEditor: View {
     @ObservedObject var viewModel: EditorViewModel
@@ -898,15 +1784,25 @@ struct TextAnnotationEditor: View {
     }
 }
 
-// MARK: Audio notes
+// MARK: - Audio Notes
 
 struct AudioNotesView: View {
     @ObservedObject var audio: AudioService
 
     var body: some View {
         VStack(spacing: 14) {
-            Text("录音笔记")
-                .font(.headline)
+            HStack {
+                Text("录音笔记")
+                    .font(.headline)
+                if audio.isRecording {
+                    Spacer()
+                    Text(String(format: "正在录音 %02d:%02d",
+                                Int(audio.recordingElapsed) / 60,
+                                Int(audio.recordingElapsed) % 60))
+                        .font(.caption.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(.red)
+                }
+            }
             Button {
                 audio.toggleRecording()
             } label: {
@@ -915,7 +1811,7 @@ struct AudioNotesView: View {
                     .font(.headline)
                     .padding(.horizontal, 18)
                     .padding(.vertical, 10)
-                    .background(audio.isRecording ? Color.red : Color.accentColor,
+                    .background(audio.isRecording ? Color.red : Color(red: 0, green: 0.45, blue: 0.48),
                                 in: Capsule())
                     .foregroundStyle(.white)
             }
@@ -924,7 +1820,10 @@ struct AudioNotesView: View {
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
             if let error = audio.errorMessage {
-                Text(error).font(.caption).foregroundStyle(.red)
+                Text(error)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .multilineTextAlignment(.center)
             }
             List {
                 ForEach(audio.recordings) { recording in
@@ -933,7 +1832,7 @@ struct AudioNotesView: View {
                             Text(recording.startedAt.formatted(
                                 date: .abbreviated, time: .shortened))
                                 .font(.subheadline)
-                            Text("时长 \(Int(recording.duration)) 秒")
+                            Text("时长 \(max(1, Int(round(recording.duration)))) 秒")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -945,11 +1844,14 @@ struct AudioNotesView: View {
                                   ? "stop.circle.fill" : "play.circle.fill")
                                 .font(.title2)
                         }
+                        .buttonStyle(.plain)
                         Button(role: .destructive) {
                             audio.delete(recording)
                         } label: {
                             Image(systemName: "trash")
                         }
+                        .buttonStyle(.plain)
+                        .padding(.leading, 8)
                     }
                 }
             }
@@ -959,82 +1861,7 @@ struct AudioNotesView: View {
     }
 }
 
-// MARK: Search (PDF text + handwriting OCR)
-
-extension EditorView {
-    var bookmarkList: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 10) {
-                if viewModel.ink.bookmarks.isEmpty {
-                    Text("还没有页签。在页面菜单里为当前页添加页签。")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                ForEach(viewModel.ink.bookmarks) { bookmark in
-                    HStack {
-                        Button { viewModel.goToPage(bookmark.page) } label: {
-                            HStack(spacing: 8) {
-                                Image(systemName: "bookmark.fill")
-                                    .foregroundStyle(Color(hex: bookmark.colorHex))
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(bookmark.title)
-                                        .foregroundStyle(.primary)
-                                    Text("第 \(bookmark.page + 1) 页")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                            }
-                        }
-                        .buttonStyle(.plain)
-                        Button(role: .destructive) {
-                            viewModel.deleteBookmark(bookmark)
-                        } label: {
-                            Image(systemName: "trash").font(.caption)
-                        }
-                    }
-                }
-            }
-            .padding(16)
-        }
-    }
-
-    var outlineList: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 10) {
-                if viewModel.ink.outline.isEmpty {
-                    Text("还没有大纲。在页面菜单里添加大纲条目。")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                ForEach(viewModel.ink.outline) { entry in
-                    HStack {
-                        Button { viewModel.goToPage(entry.page) } label: {
-                            HStack(spacing: 8) {
-                                Text(entry.title)
-                                    .foregroundStyle(.primary)
-                                    .padding(.leading, CGFloat(entry.level) * 16)
-                                Spacer()
-                                Text("\(entry.page + 1)")
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                        .buttonStyle(.plain)
-                        Button(role: .destructive) {
-                            viewModel.deleteOutlineItem(entry)
-                        } label: {
-                            Image(systemName: "trash").font(.caption)
-                        }
-                    }
-                }
-                Button { showingAddOutline = true } label: {
-                    Label("在本页添加大纲", systemImage: "plus")
-                        .font(.caption)
-                }
-            }
-            .padding(16)
-        }
-    }
-}
+// MARK: - Search (PDF text + TextBoxes + Handwriting OCR with region focus)
 
 struct SearchView: View {
     @ObservedObject var viewModel: EditorViewModel
@@ -1048,7 +1875,10 @@ struct SearchView: View {
         NavigationStack {
             VStack(spacing: 0) {
                 HStack(spacing: 8) {
-                    TextField("搜索 PDF 文本和手写内容", text: $query)
+                    TextField(viewModel.item.isWhiteboard
+                              ? "搜索白板上的手写与文本框内容，点按结果定位区域"
+                              : "搜索 PDF 文本、文本框和手写内容",
+                              text: $query)
                         .textFieldStyle(.roundedBorder)
                         .onSubmit { runSearch() }
                     Button("搜索") { runSearch() }
@@ -1056,22 +1886,35 @@ struct SearchView: View {
                         .disabled(query.trimmingCharacters(in: .whitespaces).isEmpty || searchingOCR)
                 }
                 .padding()
+
                 if searchingOCR {
                     HStack(spacing: 8) {
                         ProgressView()
-                        Text("正在识别手写内容…").font(.caption).foregroundStyle(.secondary)
+                        Text("正在识别手写内容并定位区域…")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
                     .padding(.bottom, 8)
                 }
+
                 List(hits) { hit in
                     Button {
                         viewModel.showSearchHit(hit)
                         dismiss()
                     } label: {
                         VStack(alignment: .leading, spacing: 3) {
-                            Text("第 \(hit.page + 1) 页 · \(hit.source)")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(Color.accentColor)
+                            HStack {
+                                Text(viewModel.item.isWhiteboard
+                                     ? "白板区域 · \(hit.source)"
+                                     : "第 \(hit.page + 1) 页 · \(hit.source)")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(Color(red: 0, green: 0.45, blue: 0.48))
+                                if let r = hit.rects.first, viewModel.item.isWhiteboard {
+                                    Text("(\(Int(r.midX)), \(Int(r.midY)))")
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
                             Text(hit.snippet)
                                 .font(.subheadline)
                                 .foregroundStyle(.primary)
@@ -1080,6 +1923,7 @@ struct SearchView: View {
                     }
                 }
                 .listStyle(.plain)
+
                 if searched && hits.isEmpty && !searchingOCR {
                     Text("没有找到相关内容")
                         .foregroundStyle(.secondary)
@@ -1087,11 +1931,16 @@ struct SearchView: View {
                 }
                 Spacer()
             }
-            .navigationTitle("搜索")
+            .navigationTitle("搜索与定位")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") { dismiss() }
+                }
+                if !viewModel.searchHighlights.isEmpty {
+                    ToolbarItem(placement: .primaryAction) {
+                        Button("清除高亮") { viewModel.clearSearchHighlights() }
+                    }
                 }
             }
         }
@@ -1100,7 +1949,7 @@ struct SearchView: View {
     private func runSearch() {
         let keyword = query.trimmingCharacters(in: .whitespaces)
         guard !keyword.isEmpty else { return }
-        hits = viewModel.searchPDFText(keyword)
+        hits = viewModel.searchTextAndPDF(keyword)
         searched = true
         searchingOCR = true
         let pageCount = viewModel.pageCount
@@ -1115,19 +1964,19 @@ struct SearchView: View {
             }
             var ocrHits: [EditorViewModel.SearchHit] = []
             for page in 0..<pageCount {
-                guard let image = await MainActor.run(body: {
-                    viewModel.pageImageForOCR(page)
+                guard let (image, worldRect) = await MainActor.run(body: {
+                    viewModel.renderRegionForOCR(page: page)
                 }), let cgImage = image.cgImage else { continue }
                 let observations = await Self.recognizeObservations(in: cgImage)
-                let pageSize = await MainActor.run { viewModel.pageSize(page) }
                 for observation in observations
                 where observation.text.localizedCaseInsensitiveContains(keyword) {
                     let box = observation.boundingBox
                     let rect = CGRect(
-                        x: box.minX * pageSize.width,
-                        y: (1 - box.maxY) * pageSize.height,
-                        width: box.width * pageSize.width,
-                        height: box.height * pageSize.height)
+                        x: worldRect.minX + box.minX * worldRect.width,
+                        y: worldRect.minY + (1 - box.maxY) * worldRect.height,
+                        width: box.width * worldRect.width,
+                        height: box.height * worldRect.height
+                    )
                     ocrHits.append(EditorViewModel.SearchHit(
                         page: page, snippet: observation.text,
                         source: "手写识别", rects: [rect]))
@@ -1172,17 +2021,13 @@ struct SearchView: View {
             request.minimumTextHeight = 0.01
             let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
             DispatchQueue.global(qos: .userInitiated).async {
-                do {
-                    try handler.perform([request])
-                } catch {
-                    finish([])
-                }
+                do { try handler.perform([request]) } catch { finish([]) }
             }
         }
     }
 }
 
-// MARK: - Layers panel (Freenotes-style)
+// MARK: - Layers Panel (Freenotes-style)
 
 struct LayersPanel: View {
     @ObservedObject var viewModel: EditorViewModel
@@ -1207,7 +2052,6 @@ struct LayersPanel: View {
             Divider()
             ScrollView {
                 VStack(spacing: 8) {
-                    // Top layer first, like Freenotes / Procreate.
                     ForEach(Array(viewModel.ink.layers.reversed())) { layer in
                         layerRow(layer)
                     }
@@ -1260,6 +2104,8 @@ struct LayersPanel: View {
                         .foregroundStyle(layer.visible ? Color.primary : Color.secondary)
                         .frame(width: 30, height: 30)
                 }
+                .buttonStyle(.plain)
+
                 VStack(alignment: .leading, spacing: 1) {
                     Text(layer.name)
                         .font(.body.weight(active ? .semibold : .regular))
@@ -1278,6 +2124,8 @@ struct LayersPanel: View {
                         .foregroundStyle(layer.locked ? Color.orange : Color.secondary)
                         .frame(width: 30, height: 30)
                 }
+                .buttonStyle(.plain)
+
                 Menu {
                     Button {
                         renamingLayer = layer
@@ -1322,11 +2170,11 @@ struct LayersPanel: View {
         .padding(12)
         .background {
             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(active ? Color.accentColor.opacity(0.12)
+                .fill(active ? Color(red: 0, green: 0.45, blue: 0.48).opacity(0.12)
                              : Color.secondary.opacity(0.08))
                 .overlay {
                     RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .strokeBorder(active ? Color.accentColor.opacity(0.5)
+                        .strokeBorder(active ? Color(red: 0, green: 0.45, blue: 0.48).opacity(0.55)
                                              : Color.clear, lineWidth: 1)
                 }
         }
@@ -1335,7 +2183,7 @@ struct LayersPanel: View {
     }
 }
 
-// MARK: - Color palette panel
+// MARK: - Color Palette Panel
 
 struct PalettePanel: View {
     @ObservedObject var viewModel: EditorViewModel
@@ -1423,7 +2271,7 @@ struct PalettePanel: View {
                 .frame(width: size, height: size)
                 .overlay(
                     Circle().stroke(
-                        selected ? Color.accentColor : Color.secondary.opacity(0.25),
+                        selected ? Color(red: 0, green: 0.45, blue: 0.48) : Color.secondary.opacity(0.25),
                         lineWidth: selected ? 3 : 1))
         }
         .accessibilityLabel("颜色 \(hex)")
@@ -1438,59 +2286,96 @@ struct PalettePanel: View {
     }
 }
 
-
 struct RecognizedTextItem: Identifiable {
     var id = UUID()
     var text: String
 }
 
-// MARK: Export options (pages / notes / tape / background)
+// MARK: - Export Options (Centered Page Thumbnails + Synced Range Text & Manual Checkboxes)
 
 struct ExportOptionsView: View {
     @ObservedObject var viewModel: EditorViewModel
-    var onExport: (URL) -> Void
+    var onExport: ([URL]) -> Void
     @Environment(\.dismiss) private var dismiss
-    @State private var pageMode = 0 // 0 all, 1 current, 2 range
-    @State private var rangeStart = 1
-    @State private var rangeEnd = 1
+
+    @State private var selectedPages: Set<Int> = []
+    @State private var rangeText: String = ""
+    @State private var isEditingRangeText: Bool = false
+    @FocusState private var rangeFieldFocused: Bool
+
     @State private var includeNotes = true
     @State private var includeTape = true
     @State private var includeBackground = true
     @State private var asPNG = false
 
+    private let tealAccent = Color(red: 0, green: 0.45, blue: 0.48)
+    private let thumbCardWidth: CGFloat = 132
+
     var body: some View {
         NavigationStack {
-            Form {
-                Section("页面") {
-                    Picker("导出页面", selection: $pageMode) {
-                        Text("全部页").tag(0)
-                        Text("当前页").tag(1)
-                        Text("页码范围").tag(2)
-                    }
-                    .pickerStyle(.segmented)
-                    if pageMode == 2 {
-                        Stepper("起始页：第 \(rangeStart) 页",
-                                value: $rangeStart,
-                                in: 1...max(1, viewModel.pageCount))
-                        Stepper("结束页：第 \(rangeEnd) 页",
-                                value: $rangeEnd,
-                                in: 1...max(1, viewModel.pageCount))
-                    }
+            VStack(spacing: 0) {
+                if !viewModel.item.isWhiteboard {
+                    pageThumbnailSelectorSection
+                    Divider()
                 }
-                Section("包含内容") {
-                    Toggle("笔记批注", isOn: $includeNotes)
-                    Toggle("胶带", isOn: $includeTape)
-                    Toggle("页面背景（原始 PDF / 纸张）", isOn: $includeBackground)
-                }
-                Section("格式") {
-                    Picker("格式", selection: $asPNG) {
-                        Text("PDF").tag(false)
-                        Text("PNG 图片（首个所选页）").tag(true)
+
+                Form {
+                    if !viewModel.item.isWhiteboard {
+                        Section {
+                            HStack(spacing: 10) {
+                                Text("页码范围")
+                                    .font(.subheadline.weight(.medium))
+                                TextField("如 1-3, 5, 8-10", text: $rangeText)
+                                    .textFieldStyle(.roundedBorder)
+                                    .keyboardType(.numbersAndPunctuation)
+                                    .focused($rangeFieldFocused)
+                                    .onChange(of: rangeText) { newValue in
+                                        guard rangeFieldFocused || isEditingRangeText else { return }
+                                        selectedPages = Self.parsePageRange(
+                                            newValue,
+                                            maxPage: viewModel.pageCount
+                                        )
+                                    }
+                            }
+
+                            HStack(spacing: 8) {
+                                quickSelectButton("当前页（第\(viewModel.currentPage + 1)页）") {
+                                    applySelection([viewModel.currentPage])
+                                }
+                                quickSelectButton("全部 \(viewModel.pageCount) 页") {
+                                    applySelection(Set(0..<viewModel.pageCount))
+                                }
+                                quickSelectButton("反选") {
+                                    let all = Set(0..<viewModel.pageCount)
+                                    applySelection(all.subtracting(selectedPages))
+                                }
+                                Spacer()
+                                Text("已选 \(selectedPages.count) 页")
+                                    .font(.caption.monospacedDigit().weight(.semibold))
+                                    .foregroundStyle(tealAccent)
+                            }
+                        } header: {
+                            Text("文字输入范围与手动勾选同步")
+                        }
                     }
-                    .pickerStyle(.segmented)
+
+                    Section("包含内容") {
+                        Toggle("笔记手写与批注", isOn: $includeNotes)
+                        Toggle("遮盖胶带", isOn: $includeTape)
+                        Toggle(viewModel.item.isWhiteboard ? "白板背景网格" : "页面背景（原始 PDF / 纸张）",
+                               isOn: $includeBackground)
+                    }
+
+                    Section("导出格式") {
+                        Picker("格式", selection: $asPNG) {
+                            Text("PDF 矢量文档").tag(false)
+                            Text(viewModel.item.isWhiteboard ? "PNG 高清图片" : "PNG 图片（导出所有勾选页）").tag(true)
+                        }
+                        .pickerStyle(.segmented)
+                    }
                 }
             }
-            .navigationTitle("导出")
+            .navigationTitle("导出笔记")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -1498,33 +2383,198 @@ struct ExportOptionsView: View {
                 }
                 ToolbarItem(placement: .primaryAction) {
                     Button("导出") {
-                        let pages: [Int]
-                        switch pageMode {
-                        case 1:
-                            pages = [viewModel.currentPage]
-                        case 2:
-                            let lo = min(rangeStart, rangeEnd) - 1
-                            let hi = max(rangeStart, rangeEnd) - 1
-                            pages = Array(lo...hi)
-                        default:
-                            pages = Array(0..<viewModel.pageCount)
-                        }
+                        let pages = viewModel.item.isWhiteboard
+                            ? [0]
+                            : selectedPages.sorted()
                         var options = DocumentStore.ExportOptions(pages: pages)
                         options.includeNotes = includeNotes
                         options.includeTape = includeTape
                         options.includeBackground = includeBackground
                         options.asPNG = asPNG
-                        if let url = viewModel.exportCustom(options) {
-                            onExport(url)
+                        let urls = viewModel.exportCustomURLs(options)
+                        if !urls.isEmpty {
+                            onExport(urls)
                         }
                     }
                     .font(.headline)
+                    .disabled(!viewModel.item.isWhiteboard && selectedPages.isEmpty)
                 }
             }
             .onAppear {
-                rangeStart = viewModel.currentPage + 1
-                rangeEnd = viewModel.pageCount
+                // Default: select the current page when Export was clicked.
+                applySelection([viewModel.currentPage])
             }
         }
+    }
+
+    /// Horizontal thumbnail selector where symmetric edge padding guarantees
+    /// the current page lands dead-center in the viewport on open (even for page 1 or last page).
+    private var pageThumbnailSelectorSection: some View {
+        GeometryReader { geo in
+            let sideInset = max(16, (geo.size.width - thumbCardWidth) / 2)
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHStack(spacing: 16) {
+                        ForEach(0..<viewModel.pageCount, id: \.self) { page in
+                            exportThumbnailCard(page: page)
+                                .id(page)
+                        }
+                    }
+                    .padding(.horizontal, sideInset)
+                    .padding(.vertical, 14)
+                }
+                .onAppear {
+                    let target = viewModel.currentPage
+                    proxy.scrollTo(target, anchor: .center)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                        withAnimation(.easeOut(duration: 0.22)) {
+                            proxy.scrollTo(target, anchor: .center)
+                        }
+                    }
+                }
+            }
+        }
+        .frame(height: 228)
+        .background(Color(.systemGroupedBackground))
+    }
+
+    private func exportThumbnailCard(page: Int) -> some View {
+        let isSelected = selectedPages.contains(page)
+        let isCurrent = page == viewModel.currentPage
+        return Button {
+            rangeFieldFocused = false
+            var updated = selectedPages
+            if isSelected {
+                updated.remove(page)
+            } else {
+                updated.insert(page)
+            }
+            applySelection(updated)
+        } label: {
+            VStack(spacing: 6) {
+                ZStack(alignment: .topTrailing) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(Color.white)
+                        if let img = viewModel.thumbnail(page: page) {
+                            Image(uiImage: img)
+                                .resizable()
+                                .scaledToFit()
+                                .padding(4)
+                        } else {
+                            Image(systemName: "doc")
+                                .font(.title2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .frame(width: thumbCardWidth, height: 168)
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(isSelected ? tealAccent : Color.secondary.opacity(0.25),
+                                          lineWidth: isSelected ? 2.6 : 1)
+                    )
+                    .shadow(color: .black.opacity(isSelected ? 0.14 : 0.06), radius: 6, y: 2)
+
+                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                        .font(.system(size: 22, weight: .semibold))
+                        .foregroundStyle(isSelected ? tealAccent : Color.secondary.opacity(0.6))
+                        .background(Circle().fill(Color.white).padding(2))
+                        .padding(7)
+                }
+
+                HStack(spacing: 4) {
+                    Text("第 \(page + 1) 页")
+                        .font(.caption.monospacedDigit().weight(isSelected ? .semibold : .regular))
+                    if isCurrent {
+                        Text("当前")
+                            .font(.system(size: 10, weight: .semibold))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(tealAccent.opacity(0.15), in: Capsule())
+                            .foregroundStyle(tealAccent)
+                    }
+                }
+                .foregroundStyle(isSelected ? tealAccent : .secondary)
+            }
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func quickSelectButton(_ title: String, action: @escaping () -> Void) -> some View {
+        Button {
+            rangeFieldFocused = false
+            action()
+        } label: {
+            Text(title)
+                .font(.caption.weight(.medium))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Color.secondary.opacity(0.12), in: Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func applySelection(_ pages: Set<Int>) {
+        isEditingRangeText = false
+        selectedPages = pages
+        rangeText = Self.formatPageRange(pages)
+    }
+
+    /// Formats 0-based page set `[0, 1, 2, 4]` into 1-based string `"1-3, 5"`.
+    static func formatPageRange(_ pages: Set<Int>) -> String {
+        let sorted = pages.sorted().map { $0 + 1 }
+        guard !sorted.isEmpty else { return "" }
+        var parts: [String] = []
+        var rangeStart = sorted[0]
+        var prev = sorted[0]
+
+        for p in sorted.dropFirst() {
+            if p == prev + 1 {
+                prev = p
+            } else {
+                parts.append(rangeStart == prev ? "\(rangeStart)" : "\(rangeStart)-\(prev)")
+                rangeStart = p
+                prev = p
+            }
+        }
+        parts.append(rangeStart == prev ? "\(rangeStart)" : "\(rangeStart)-\(prev)")
+        return parts.joined(separator: ", ")
+    }
+
+    /// Parses 1-based range string like `"1-3, 5, 8~10"` into 0-based `Set<Int>`.
+    static func parsePageRange(_ text: String, maxPage: Int) -> Set<Int> {
+        guard maxPage > 0 else { return [] }
+        let normalized = text
+            .replacingOccurrences(of: "，", with: ",")
+            .replacingOccurrences(of: "、", with: ",")
+            .replacingOccurrences(of: "；", with: ",")
+            .replacingOccurrences(of: ";", with: ",")
+            .replacingOccurrences(of: "~", with: "-")
+            .replacingOccurrences(of: "～", with: "-")
+            .replacingOccurrences(of: "—", with: "-")
+            .replacingOccurrences(of: "–", with: "-")
+            .replacingOccurrences(of: "..", with: "-")
+
+        var result: Set<Int> = []
+        for token in normalized.split(whereSeparator: { $0 == "," || $0.isWhitespace }) {
+            let part = token.trimmingCharacters(in: .whitespaces)
+            guard !part.isEmpty else { continue }
+            let bounds = part.split(separator: "-", omittingEmptySubsequences: true)
+            if bounds.count == 1, let single = Int(bounds[0]) {
+                if (1...maxPage).contains(single) {
+                    result.insert(single - 1)
+                }
+            } else if bounds.count >= 2,
+                      let a = Int(bounds[0]),
+                      let b = Int(bounds[1]) {
+                let lo = max(1, min(a, b))
+                let hi = min(maxPage, max(a, b))
+                if lo <= hi {
+                    for p in lo...hi { result.insert(p - 1) }
+                }
+            }
+        }
+        return result
     }
 }

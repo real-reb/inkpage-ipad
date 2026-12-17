@@ -1,85 +1,112 @@
 import SwiftUI
 
-/// Liquid Glass surface (iOS 26/27 design language).
-/// On iOS 26/27 with a new enough SDK this uses the real `glassEffect`
-/// (.clear variant for the extra transparency Lou asked for; on iOS 27 it
-/// also follows the system Liquid Glass slider automatically);
-/// on older systems it falls back to a hand-tuned glass material with
-/// specular edge highlight, so the look stays consistent everywhere.
+private struct GlassSurfaceOpacityKey: EnvironmentKey {
+    /// Default lower opacity (0.34) for extra-clear translucent navigation & toolbars.
+    static let defaultValue: Double = 0.34
+}
+
+extension EnvironmentValues {
+    var glassSurfaceOpacity: Double {
+        get { self[GlassSurfaceOpacityKey.self] }
+        set { self[GlassSurfaceOpacityKey.self] = newValue }
+    }
+}
+
+/// Extra-clear Liquid Glass surface.
+/// Applies adjustable low opacity strictly to the background glass material/effect
+/// while keeping foreground icons, text, and controls 100% crisp and legible.
 struct LiquidGlassModifier: ViewModifier {
+    @Environment(\.glassSurfaceOpacity) private var envOpacity
     var cornerRadius: CGFloat = 24
     var interactive: Bool = false
     var tint: Color? = nil
+    var opacityOverride: Double? = nil
 
-    func body(content: Content) -> some View {
-        #if swift(>=6.2)
-        if #available(iOS 26.0, *) {
-            return AnyView(
-                content.glassEffect(
-                    interactive ? .clear.interactive() : .clear,
-                    in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                )
-            )
-        }
-        #endif
-        return AnyView(fallback(content))
+    private var surfaceOpacity: Double {
+        min(max(opacityOverride ?? envOpacity, 0.12), 0.95)
     }
 
-    private func fallback(_ content: Content) -> some View {
+    func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        return content
+        content
             .background {
-                shape
-                    .fill(.ultraThinMaterial)
-                    .overlay {
-                        // Specular sheen sweeping from top-left.
-                        shape.fill(
-                            LinearGradient(
-                                colors: [
-                                    Color.white.opacity(0.16),
-                                    Color.white.opacity(0.03),
-                                    Color.clear,
-                                    Color.white.opacity(0.06)
-                                ],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                        )
-                    }
-                    .overlay {
-                        if let tint {
-                            shape.fill(tint.opacity(0.16))
-                        }
-                    }
-                    .overlay {
-                        // Bright rim light, strongest along the top edge.
-                        shape.strokeBorder(
-                            LinearGradient(
-                                colors: [
-                                    Color.white.opacity(0.55),
-                                    Color.white.opacity(0.15),
-                                    Color.white.opacity(0.30)
-                                ],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            ),
-                            lineWidth: 1
-                        )
-                    }
-                    .shadow(color: .black.opacity(0.12), radius: 14, y: 6)
-                    .shadow(color: .black.opacity(0.08), radius: 3, y: 1)
+                glassBackground(in: shape)
             }
+    }
+
+    @ViewBuilder
+    private func glassBackground(in shape: RoundedRectangle) -> some View {
+        #if swift(>=6.2)
+        if #available(iOS 26.0, *) {
+            shape
+                .fill(.clear)
+                .glassEffect(
+                    interactive ? .clear.interactive() : .clear,
+                    in: shape
+                )
+                .opacity(min(1.0, surfaceOpacity * 1.45))
+                .overlay {
+                    if let tint {
+                        shape.fill(tint.opacity(0.10 * surfaceOpacity))
+                    }
+                }
+        } else {
+            fallbackBackground(in: shape)
+        }
+        #else
+        fallbackBackground(in: shape)
+        #endif
+    }
+
+    private func fallbackBackground(in shape: RoundedRectangle) -> some View {
+        ZStack {
+            shape
+                .fill(.ultraThinMaterial)
+                .opacity(surfaceOpacity)
+            shape
+                .fill(Color.white.opacity(0.12 * surfaceOpacity))
+            shape.fill(
+                LinearGradient(
+                    colors: [
+                        Color.white.opacity(0.20 * surfaceOpacity),
+                        Color.white.opacity(0.03 * surfaceOpacity),
+                        Color.clear,
+                        Color.white.opacity(0.06 * surfaceOpacity)
+                    ],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+            )
+            if let tint {
+                shape.fill(tint.opacity(0.14 * surfaceOpacity))
+            }
+            shape.strokeBorder(
+                LinearGradient(
+                    colors: [
+                        Color.white.opacity(0.45 * min(1, surfaceOpacity + 0.25)),
+                        Color.white.opacity(0.12),
+                        Color.black.opacity(0.07)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                ),
+                lineWidth: 0.8
+            )
+        }
+        .shadow(color: .black.opacity(0.07), radius: 10, y: 4)
     }
 }
 
 extension View {
-    /// Floating Liquid Glass panel (toolbox, selection bar, page pill…).
+    /// Floating translucent Liquid Glass panel (toolbox, top bar capsules, zoom pill…).
     func liquidGlass(cornerRadius: CGFloat = 24,
                      interactive: Bool = false,
-                     tint: Color? = nil) -> some View {
+                     tint: Color? = nil,
+                     opacity: Double? = nil) -> some View {
         modifier(LiquidGlassModifier(cornerRadius: cornerRadius,
                                      interactive: interactive,
-                                     tint: tint))
+                                     tint: tint,
+                                     opacityOverride: opacity))
     }
 }
 

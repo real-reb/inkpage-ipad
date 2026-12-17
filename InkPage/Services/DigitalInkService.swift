@@ -3,7 +3,7 @@ import MLKitDigitalInkRecognition
 
 /// Google ML Kit Digital Ink recognition for Chinese handwriting.
 /// Feeds stroke trajectories (not images) to the zh-Hani model, which is
-/// downloaded on first use (~20 MB) and then works fully offline.
+/// seeded in the app bundle (or downloaded on first use) and works offline.
 final class DigitalInkService {
     static let shared = DigitalInkService()
 
@@ -15,8 +15,7 @@ final class DigitalInkService {
     private init() {}
 
     /// Copy a model seed bundled in the app (downloaded at build time in CI)
-    /// into the app container so recognition works offline immediately,
-    /// with no first-use download (and no VPN needed in China).
+    /// into the app container so recognition works offline immediately.
     static func installBundledModelSeedIfNeeded() {
         guard let seedRoot = Bundle.main.url(
             forResource: "MLKitModelSeed", withExtension: nil) else { return }
@@ -40,19 +39,27 @@ final class DigitalInkService {
         }
     }
 
-    /// Group strokes into text lines by vertical overlap, top to bottom.
+    /// Group strokes into spatial text lines by vertical overlap AND horizontal
+    /// proximity so distant clusters on an infinite whiteboard stay separate.
     static func lines(from strokes: [InkStroke]) -> [[InkStroke]] {
         let sorted = strokes.sorted {
-            InkGeometry.strokeBounds($0).minY < InkGeometry.strokeBounds($1).minY
+            let a = InkGeometry.strokeBounds($0)
+            let b = InkGeometry.strokeBounds($1)
+            if abs(a.minY - b.minY) > 12 { return a.minY < b.minY }
+            return a.minX < b.minX
         }
         var lines: [[InkStroke]] = []
         var lineBounds: [CGRect] = []
         for stroke in sorted {
             let bounds = InkGeometry.strokeBounds(stroke)
             if let index = lineBounds.firstIndex(where: { existing in
-                let overlap = min(existing.maxY, bounds.maxY)
+                let overlapY = min(existing.maxY, bounds.maxY)
                     - max(existing.minY, bounds.minY)
-                return overlap > min(existing.height, bounds.height) * 0.35
+                let minH = max(8, min(existing.height, bounds.height))
+                guard overlapY > minH * 0.32 else { return false }
+                let gapX = max(0, max(existing.minX - bounds.maxX, bounds.minX - existing.maxX))
+                let maxGap = max(180, max(existing.height, bounds.height) * 3.5)
+                return gapX <= maxGap
             }) {
                 lines[index].append(stroke)
                 lineBounds[index] = lineBounds[index].union(bounds)
@@ -107,7 +114,6 @@ final class DigitalInkService {
                 allowsCellularAccess: true,
                 allowsBackgroundDownloading: true)
             manager.download(model, conditions: conditions)
-            // Safety timeout so search never hangs forever.
             DispatchQueue.main.asyncAfter(deadline: .now() + 90) { [weak self] in
                 self?.finishDownload(
                     ModelManager.modelManager().isModelDownloaded(model))
@@ -134,22 +140,28 @@ final class DigitalInkService {
         return created
     }
 
-    /// Recognize one line of strokes. Returns candidate text or nil.
+    /// Recognize one line of strokes. Normalizes coordinates relative to `lineBounds`
+    /// so recognition works identically even at negative or huge infinite-whiteboard coordinates.
     func recognizeLine(_ strokes: [InkStroke]) async -> String? {
         guard await ensureModelDownloaded(),
               let recognizer = makeRecognizer() else { return nil }
-        let inkStrokes = strokes.map { stroke in
-            Stroke(points: stroke.points.map { point in
-                StrokePoint(x: Float(point.x), y: Float(point.y),
+        let bounds = Self.lineBounds(strokes)
+        let originX = bounds.isNull ? 0 : bounds.minX - 20
+        let originY = bounds.isNull ? 0 : bounds.minY - 20
+        let inkStrokes = strokes.compactMap { stroke -> Stroke? in
+            guard !stroke.points.isEmpty else { return nil }
+            return Stroke(points: stroke.points.map { point in
+                StrokePoint(x: Float(point.x - originX),
+                            y: Float(point.y - originY),
                             t: Int(point.time * 1000))
             })
         }
+        guard !inkStrokes.isEmpty else { return nil }
         let ink = Ink(strokes: inkStrokes)
-        let bounds = Self.lineBounds(strokes)
         let context = DigitalInkRecognitionContext(
             preContext: "",
-            writingArea: WritingArea(width: Float(bounds.width + 40),
-                                     height: Float(bounds.height + 40)))
+            writingArea: WritingArea(width: Float(max(40, bounds.width) + 40),
+                                     height: Float(max(40, bounds.height) + 40)))
         return await withCheckedContinuation { continuation in
             recognizer.recognize(ink: ink, context: context) { result, _ in
                 continuation.resume(returning: result?.candidates.first?.text)

@@ -1,7 +1,7 @@
 import UIKit
 
 /// Draws vector strokes (and notebook templates) into any CGContext whose
-/// coordinate system is PDF points with a top-left origin — used identically
+/// coordinate system is PDF/world points with a top-left origin — used identically
 /// for the on-screen canvas cache and for flattened PDF export.
 enum StrokeRenderer {
 
@@ -13,14 +13,16 @@ enum StrokeRenderer {
 
     /// Draw order: template, then per layer (bottom to top):
     /// highlighter (under ink) -> images -> ink -> text -> tape.
-    /// Hidden layers are skipped; layer opacity multiplies alpha.
-    /// Everything except inserted images is vector paths/text, so PDF
-    /// export stays resolution-independent.
+    /// Optional `cullRect` skips off-screen items on huge infinite whiteboards.
     static func drawPage(template: PageTemplate, content: PageContent,
                          layers: [InkLayer] = [],
-                         in rect: CGRect, context: CGContext, includeGrain: Bool = true) {
+                         in rect: CGRect,
+                         cullRect: CGRect? = nil,
+                         context: CGContext, includeGrain: Bool = true) {
         drawTemplate(template, in: rect, context: context)
         let effectiveLayers = layers.isEmpty ? [InkLayer(name: "图层 1")] : layers
+        let visibleRect = cullRect?.insetBy(dx: -80, dy: -80)
+
         for layer in effectiveLayers where layer.visible {
             context.saveGState()
             context.setAlpha(CGFloat(layer.opacity))
@@ -31,19 +33,29 @@ enum StrokeRenderer {
             }
             for stroke in content.strokes
             where stroke.tool == .highlighter && inLayer(stroke.layerID) {
+                if let visibleRect, !InkGeometry.strokeBounds(stroke).intersects(visibleRect) { continue }
                 draw(stroke, context: context, includeGrain: includeGrain)
             }
             for image in content.images where inLayer(image.layerID) {
+                let imgRect = CGRect(x: image.x, y: image.y, width: image.width, height: image.height)
+                if let visibleRect, !imgRect.intersects(visibleRect) { continue }
                 drawImage(image, context: context)
             }
             for stroke in content.strokes
             where stroke.tool != .highlighter && inLayer(stroke.layerID) {
+                if let visibleRect, !InkGeometry.strokeBounds(stroke).intersects(visibleRect) { continue }
                 draw(stroke, context: context, includeGrain: includeGrain)
             }
             for text in content.texts where inLayer(text.layerID) {
+                if let visibleRect, !actualTextRect(text).intersects(visibleRect) { continue }
                 drawText(text, context: context)
             }
             for tape in content.tapes where inLayer(tape.layerID) {
+                if let visibleRect {
+                    let tapeBounds = InkGeometry.bounds(of: tape.points.map(\.cgPoint))
+                        .insetBy(dx: -tape.width, dy: -tape.width)
+                    if !tapeBounds.intersects(visibleRect) { continue }
+                }
                 drawTape(tape, context: context)
             }
             context.restoreGState()
@@ -66,7 +78,6 @@ enum StrokeRenderer {
         let rect = CGRect(x: annotation.x, y: annotation.y,
                           width: annotation.width, height: annotation.height)
         context.saveGState()
-        // Context is top-left origin; flip back for the bitmap.
         context.translateBy(x: 0, y: rect.minY * 2 + rect.height)
         context.scaleBy(x: 1, y: -1)
         context.draw(cgImage, in: rect)
@@ -85,7 +96,19 @@ enum StrokeRenderer {
             with: CGSize(width: annotation.width, height: .greatestFiniteMagnitude),
             options: [.usesLineFragmentOrigin, .usesFontLeading],
             attributes: textAttributes(annotation), context: nil)
-        return max(annotation.fontSize * 1.3, rect.height)
+        return max(annotation.fontSize * 1.3, ceil(rect.height))
+    }
+
+    /// Tight actual rendered bounding rectangle of `TextAnnotation`, avoiding the overly wide
+    /// default container width so lasso selection and search highlight fit the real characters.
+    static func actualTextRect(_ annotation: TextAnnotation) -> CGRect {
+        let measured = (annotation.text as NSString).boundingRect(
+            with: CGSize(width: annotation.width, height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: textAttributes(annotation), context: nil)
+        let w = min(annotation.width, max(annotation.fontSize, ceil(measured.width) + 4))
+        let h = max(annotation.fontSize * 1.3, ceil(measured.height) + 2)
+        return CGRect(x: annotation.x, y: annotation.y, width: w, height: h)
     }
 
     static func drawText(_ annotation: TextAnnotation, context: CGContext) {
@@ -126,11 +149,31 @@ enum StrokeRenderer {
     }
 
     static func draw(_ stroke: InkStroke, context: CGContext, includeGrain: Bool = true) {
-        guard stroke.points.count >= 1 else { return }
+        guard !stroke.points.isEmpty else { return }
+
+        // 1) Crisp geometric rendering for shapes (no Catmull-Rom spline distortion!).
+        if stroke.tool == .shape {
+            drawShape(stroke, context: context)
+            return
+        }
+
+        // 2) Smooth, round-ended, round-joined highlighter (supports solid / dashed / dotted).
+        if stroke.tool == .highlighter {
+            drawStyledPath(stroke, alpha: 0.38, style: stroke.lineStyle ?? .uniform, context: context)
+            return
+        }
+
+        // 2b) Dashed, dotted, or uniform-width style chosen in Notability brush popover.
+        if let style = stroke.lineStyle, style != .variable {
+            let baseAlpha = stroke.tool == .ballpoint ? 0.96 : (stroke.tool == .pencil ? 0.72 : 1.0)
+            drawStyledPath(stroke, alpha: baseAlpha, style: style, context: context)
+            return
+        }
+
+        // 3) Variable-width ribbon strokes (fountain pen, ballpoint, pencil).
         let step = max(1.2, stroke.baseWidth * 0.35)
         let points = BrushMath.resample(stroke.points, step: step)
         guard points.count >= 2 else {
-            // Single tap: draw a dot.
             let point = stroke.points[0]
             let radius = max(stroke.baseWidth / 2, 0.6)
             context.setFillColor(UIColor(hex: stroke.colorHex)
@@ -144,8 +187,6 @@ enum StrokeRenderer {
         guard polygon.count >= 3 else { return }
 
         let baseColor = UIColor(hex: stroke.colorHex)
-        // Average alpha keeps the fill single-pass; pencil alpha variation is
-        // carried mostly by width + grain, which reads better than banding.
         let averageAlpha = points.reduce(0.0) { $0 + BrushMath.alpha(for: stroke, point: $1) }
             / Double(points.count)
         context.setFillColor(baseColor.withAlphaComponent(CGFloat(averageAlpha)).cgColor)
@@ -156,19 +197,121 @@ enum StrokeRenderer {
         context.closePath()
         context.fillPath()
 
-        // Round caps (highlighter keeps square caps like a real marker).
-        if stroke.tool != .highlighter {
-            for (point, width) in [(points.first!, widths.first!), (points.last!, widths.last!)] {
-                let radius = width / 2
-                context.fillEllipse(in: CGRect(x: point.x - radius, y: point.y - radius,
-                                               width: width, height: width))
-            }
+        for (point, width) in [(points.first!, widths.first!), (points.last!, widths.last!)] {
+            let radius = width / 2
+            context.fillEllipse(in: CGRect(x: point.x - radius, y: point.y - radius,
+                                           width: width, height: width))
         }
 
         if stroke.tool == .pencil && includeGrain {
             drawPencilGrain(stroke: stroke, points: points, widths: widths,
                             color: baseColor, context: context)
         }
+    }
+
+    private static func drawStyledPath(_ stroke: InkStroke, alpha: CGFloat,
+                                       style: StrokeLineStyle, context: CGContext) {
+        let baseColor = UIColor(hex: stroke.colorHex).withAlphaComponent(alpha)
+        let step = max(1.4, stroke.baseWidth * 0.25)
+        let points = BrushMath.resample(stroke.points, step: step)
+        context.saveGState()
+        if points.count < 2 {
+            let p = stroke.points[0]
+            let r = max(stroke.baseWidth / 2, 0.8)
+            context.setFillColor(baseColor.cgColor)
+            context.fillEllipse(in: CGRect(x: p.x - r, y: p.y - r, width: r * 2, height: r * 2))
+            context.restoreGState()
+            return
+        }
+        context.setStrokeColor(baseColor.cgColor)
+        context.setLineWidth(CGFloat(stroke.baseWidth))
+        context.setLineCap(.round)
+        context.setLineJoin(.round)
+        switch style {
+        case .dashed:
+            let dash = CGFloat(max(4.5, stroke.baseWidth * 2.8))
+            let gap = CGFloat(max(3.5, stroke.baseWidth * 2.2))
+            context.setLineDash(phase: 0, lengths: [dash, gap])
+        case .dotted:
+            let gap = CGFloat(max(3.5, stroke.baseWidth * 2.2))
+            context.setLineDash(phase: 0, lengths: [0.01, gap])
+        case .uniform, .variable:
+            break
+        }
+        context.beginPath()
+        context.move(to: points[0].cgPoint)
+        for p in points.dropFirst() {
+            context.addLine(to: p.cgPoint)
+        }
+        context.strokePath()
+        context.setLineDash(phase: 0, lengths: [])
+        context.restoreGState()
+    }
+
+    private static func drawShape(_ stroke: InkStroke, context: CGContext) {
+        let pts = stroke.points.map(\.cgPoint)
+        guard !pts.isEmpty else { return }
+        let color = UIColor(hex: stroke.colorHex)
+        context.saveGState()
+        context.setStrokeColor(color.cgColor)
+        context.setFillColor(color.cgColor)
+        context.setLineWidth(CGFloat(stroke.baseWidth))
+        context.setLineCap(.round)
+        if let style = stroke.lineStyle {
+            switch style {
+            case .dashed:
+                context.setLineDash(phase: 0, lengths: [CGFloat(max(5, stroke.baseWidth * 3.0)),
+                                                        CGFloat(max(3.5, stroke.baseWidth * 2.2))])
+            case .dotted:
+                context.setLineDash(phase: 0, lengths: [0.01, CGFloat(max(3.5, stroke.baseWidth * 2.2))])
+            case .uniform, .variable:
+                break
+            }
+        }
+
+        if pts.count == 1 {
+            let r = max(stroke.baseWidth / 2, 0.8)
+            context.fillEllipse(in: CGRect(x: pts[0].x - r, y: pts[0].y - r, width: r * 2, height: r * 2))
+            context.restoreGState()
+            return
+        }
+
+        // Arrow pattern: [start, tip, leftWing, tip, rightWing]
+        if pts.count == 5,
+           hypot(pts[1].x - pts[3].x, pts[1].y - pts[3].y) < 0.01 {
+            context.setLineJoin(.round)
+            context.beginPath()
+            context.move(to: pts[0])
+            context.addLine(to: pts[1])
+            context.move(to: pts[2])
+            context.addLine(to: pts[1])
+            context.addLine(to: pts[4])
+            context.strokePath()
+            context.restoreGState()
+            return
+        }
+
+        let isClosed = pts.count >= 4
+            && hypot(pts.first!.x - pts.last!.x, pts.first!.y - pts.last!.y) < 0.5
+        let rounded = stroke.shapeRoundedCorners ?? false
+        if isClosed && !rounded && (stroke.shapeKind == .rectangle || stroke.shapeKind == .triangle || pts.count <= 6) {
+            context.setLineJoin(.miter)
+            context.setMiterLimit(8)
+        } else {
+            context.setLineJoin(.round)
+        }
+
+        context.beginPath()
+        context.move(to: pts[0])
+        let endIndex = isClosed ? (pts.count - 1) : pts.count
+        for i in 1..<endIndex {
+            context.addLine(to: pts[i])
+        }
+        if isClosed {
+            context.closePath()
+        }
+        context.strokePath()
+        context.restoreGState()
     }
 
     /// Graphite grain: deterministic speckles scattered across the ribbon.
@@ -195,35 +338,44 @@ enum StrokeRenderer {
         }
     }
 
-    // MARK: Notebook templates
+    // MARK: Notebook & Whiteboard templates (world-coordinate aligned)
 
     static func drawTemplate(_ template: PageTemplate, in rect: CGRect, context: CGContext) {
-        guard template != .none else { return }
+        guard template != .none, rect.width > 0, rect.height > 0 else { return }
         let spacing: CGFloat = 28
         let lineColor = UIColor(red: 0.62, green: 0.74, blue: 0.92, alpha: 0.55)
         let marginColor = UIColor(red: 0.95, green: 0.55, blue: 0.55, alpha: 0.5)
+        let isPagedOrigin = abs(rect.minX) < 0.01 && abs(rect.minY) < 0.01
         context.saveGState()
         context.setStrokeColor(lineColor.cgColor)
         context.setLineWidth(0.6)
 
         switch template {
         case .lined, .grid:
-            var y = rect.minY + spacing * 2
-            while y < rect.maxY - spacing / 2 {
+            let startY = isPagedOrigin
+                ? rect.minY + spacing * 2
+                : floor(rect.minY / spacing) * spacing
+            let endY = isPagedOrigin ? rect.maxY - spacing / 2 : rect.maxY
+            var y = startY
+            while y <= endY {
                 context.move(to: CGPoint(x: rect.minX, y: y))
                 context.addLine(to: CGPoint(x: rect.maxX, y: y))
                 y += spacing
             }
             context.strokePath()
             if template == .grid {
-                var x = rect.minX + spacing
-                while x < rect.maxX - spacing / 2 {
+                let startX = isPagedOrigin
+                    ? rect.minX + spacing
+                    : floor(rect.minX / spacing) * spacing
+                let endX = isPagedOrigin ? rect.maxX - spacing / 2 : rect.maxX
+                var x = startX
+                while x <= endX {
                     context.move(to: CGPoint(x: x, y: rect.minY))
                     context.addLine(to: CGPoint(x: x, y: rect.maxY))
                     x += spacing
                 }
                 context.strokePath()
-            } else {
+            } else if isPagedOrigin {
                 context.setStrokeColor(marginColor.cgColor)
                 let marginX = rect.minX + 64
                 context.move(to: CGPoint(x: marginX, y: rect.minY))
@@ -232,12 +384,22 @@ enum StrokeRenderer {
             }
         case .dotted:
             context.setFillColor(lineColor.cgColor)
-            var y = rect.minY + spacing
-            while y < rect.maxY - spacing / 2 {
-                var x = rect.minX + spacing
-                while x < rect.maxX - spacing / 2 {
+            let startY = isPagedOrigin
+                ? rect.minY + spacing
+                : floor(rect.minY / spacing) * spacing
+            let endY = isPagedOrigin ? rect.maxY - spacing / 2 : rect.maxY
+            let startX = isPagedOrigin
+                ? rect.minX + spacing
+                : floor(rect.minX / spacing) * spacing
+            let endX = isPagedOrigin ? rect.maxX - spacing / 2 : rect.maxX
+            var y = startY
+            var dotCount = 0
+            while y <= endY && dotCount < 25000 {
+                var x = startX
+                while x <= endX && dotCount < 25000 {
                     context.fillEllipse(in: CGRect(x: x - 1, y: y - 1, width: 2, height: 2))
                     x += spacing
+                    dotCount += 1
                 }
                 y += spacing
             }
@@ -250,10 +412,34 @@ enum StrokeRenderer {
 
 /// Eraser logic shared by canvas and view model.
 enum EraserEngine {
-    /// Returns updated strokes after erasing at `center` (PDF points).
+    /// Erases along a swept segment from `previous` (if any) to `center` so fast
+    /// Apple Pencil movements never skip over strokes between touch samples.
+    static func erasePath(strokes: [InkStroke], from previous: CGPoint?, to center: CGPoint,
+                          radius: Double, mode: EraserMode,
+                          highlighterOnly: Bool) -> [InkStroke] {
+        guard let previous else {
+            return erase(strokes: strokes, center: center, radius: radius,
+                         mode: mode, highlighterOnly: highlighterOnly)
+        }
+        let dist = hypot(center.x - previous.x, center.y - previous.y)
+        let step = max(1.5, radius * 0.45)
+        let count = max(1, min(64, Int(ceil(dist / step))))
+        var current = strokes
+        for i in 1...count {
+            let t = CGFloat(i) / CGFloat(count)
+            let sample = CGPoint(x: previous.x + (center.x - previous.x) * t,
+                                 y: previous.y + (center.y - previous.y) * t)
+            current = erase(strokes: current, center: sample, radius: radius,
+                            mode: mode, highlighterOnly: highlighterOnly)
+        }
+        return current
+    }
+
+    /// Returns updated strokes after erasing at `center` (PDF/world points).
     static func erase(strokes: [InkStroke], center: CGPoint, radius: Double,
                       mode: EraserMode, highlighterOnly: Bool) -> [InkStroke] {
         var result: [InkStroke] = []
+        result.reserveCapacity(strokes.count)
         for stroke in strokes {
             if highlighterOnly && stroke.tool != .highlighter {
                 result.append(stroke)
@@ -265,30 +451,96 @@ enum EraserEngine {
                     result.append(stroke)
                 }
             case .partial:
-                result.append(contentsOf: split(stroke, center: center, radius: radius))
+                result.append(contentsOf: clipStroke(stroke, center: center, radius: radius))
             }
         }
         return result
     }
 
-    /// Removes points inside the eraser circle, splitting the stroke into
-    /// the surviving runs (each run becomes its own stroke).
-    private static func split(_ stroke: InkStroke, center: CGPoint, radius: Double) -> [InkStroke] {
-        let reach = radius + stroke.baseWidth / 2
+    /// Exact analytical segment-vs-circle clipping: splits any segment crossed by the
+    /// eraser circle cleanly at the circle boundary, handles long shape edges and fast
+    /// strokes accurately, and preserves untouched 1-point dots outside the eraser.
+    private static func clipStroke(_ stroke: InkStroke, center: CGPoint, radius: Double) -> [InkStroke] {
+        let reach = radius + BrushMath.effectiveHalfWidth(for: stroke)
+
+        // Quick bounding-box reject for performance.
+        let bounds = InkGeometry.strokeBounds(stroke).insetBy(dx: -radius - 2, dy: -radius - 2)
+        guard bounds.contains(center) else { return [stroke] }
+
+        // Single-point dot stroke.
+        if stroke.points.count == 1 {
+            let p = stroke.points[0]
+            return hypot(p.x - Double(center.x), p.y - Double(center.y)) <= reach ? [] : [stroke]
+        }
+
+        // Normalize 5-point double-back arrow into 2 independent polylines before clipping
+        // if hit, so clipping one wing doesn't leave a phantom jump.
+        if stroke.tool == .shape, stroke.points.count == 5,
+           hypot(stroke.points[1].x - stroke.points[3].x,
+                 stroke.points[1].y - stroke.points[3].y) < 0.01 {
+            if !BrushMath.strokeHit(stroke, center: center, radius: radius) {
+                return [stroke]
+            }
+            var shaft = stroke; shaft.id = UUID(); shaft.shapeKind = .line
+            shaft.points = [stroke.points[0], stroke.points[1]]
+            var head = stroke; head.id = UUID(); head.shapeKind = .line
+            head.points = [stroke.points[2], stroke.points[3], stroke.points[4]]
+            return clipStroke(shaft, center: center, radius: radius)
+                + clipStroke(head, center: center, radius: radius)
+        }
+
         var runs: [[InkPoint]] = []
         var current: [InkPoint] = []
-        for point in stroke.points {
-            if hypot(point.x - center.x, point.y - center.y) <= reach {
-                if current.count >= 2 { runs.append(current) }
-                current = []
-            } else {
-                current.append(point)
+        var modified = false
+
+        func flushCurrent() {
+            if current.count >= 2 {
+                // Discard tiny sub-pixel dust slivers (< 0.8 pt total length) so no specks remain!
+                var len = 0.0
+                for k in 1..<current.count {
+                    len += hypot(current[k].x - current[k - 1].x, current[k].y - current[k - 1].y)
+                }
+                if len >= 0.8 {
+                    runs.append(current)
+                }
+            }
+            current = []
+        }
+
+        let pts = stroke.points
+        for i in 0..<(pts.count - 1) {
+            let a = pts[i]
+            let b = pts[i + 1]
+
+            guard let (tEnter, tExit) = BrushMath.circleIntersectionInterval(
+                a: a, b: b, center: center, radius: reach
+            ) else {
+                // Entire segment a -> b is outside the eraser circle.
+                if current.isEmpty { current.append(a) }
+                current.append(b)
+                continue
+            }
+
+            modified = true
+            // Surviving prefix [0, tEnter]
+            if tEnter > 1e-4 {
+                if current.isEmpty { current.append(a) }
+                current.append(BrushMath.interpolatePoint(a, b, t: tEnter))
+            }
+            flushCurrent()
+
+            // Surviving suffix [tExit, 1]
+            if tExit < 1 - 1e-4 {
+                current.append(BrushMath.interpolatePoint(a, b, t: tExit))
+                current.append(b)
             }
         }
-        if current.count >= 2 { runs.append(current) }
-        if runs.count == 1 && runs[0].count == stroke.points.count {
-            return [stroke] // untouched
+        flushCurrent()
+
+        if !modified {
+            return [stroke]
         }
+
         return runs.map { run in
             var copy = stroke
             copy.id = UUID()

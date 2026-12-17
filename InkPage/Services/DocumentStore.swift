@@ -4,7 +4,7 @@ import UIKit
 
 /// Local-first library: each document is a folder containing the original
 /// `document.pdf` plus a vector-ink sidecar `ink.json`. Nothing leaves the
-/// device; export produces a flattened PDF for sharing.
+/// device; export produces a flattened PDF or PNGs for sharing.
 final class DocumentStore: ObservableObject {
     @Published var items: [LibraryItem] = []
     @Published var folders: [String] = []
@@ -35,7 +35,6 @@ final class DocumentStore: ObservableObject {
             folders = ["课堂笔记", "教材及资料", "试卷与练习"]
             saveFolders()
         }
-        // Folders referenced by items always exist.
         for item in items where !folders.contains(item.folder) {
             folders.append(item.folder)
         }
@@ -48,10 +47,33 @@ final class DocumentStore: ObservableObject {
     }
 
     func addFolder(_ name: String) {
-        let trimmed = name.trimmingCharacters(in: .whitespaces)
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         guard !trimmed.isEmpty, !folders.contains(trimmed) else { return }
         folders.append(trimmed)
         saveFolders()
+    }
+
+    func renameFolder(from oldName: String, to newName: String) {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !trimmed.isEmpty, trimmed != oldName else { return }
+        folders = folders.map { folder in
+            if folder == oldName { return trimmed }
+            if folder.hasPrefix(oldName + "/") {
+                return trimmed + String(folder.dropFirst(oldName.count))
+            }
+            return folder
+        }
+        for idx in items.indices {
+            if items[idx].folder == oldName {
+                items[idx].folder = trimmed
+            } else if items[idx].folder.hasPrefix(oldName + "/") {
+                items[idx].folder = trimmed + String(items[idx].folder.dropFirst(oldName.count))
+            }
+        }
+        saveFolders()
+        saveIndex()
     }
 
     func deleteFolder(_ name: String) {
@@ -130,6 +152,7 @@ final class DocumentStore: ObservableObject {
             title: url.deletingPathExtension().lastPathComponent,
             pageCount: document.pageCount,
             isNotebook: false,
+            isWhiteboard: false,
             folder: folder
         )
         do {
@@ -151,6 +174,7 @@ final class DocumentStore: ObservableObject {
 
     @discardableResult
     func importScannedImages(_ images: [UIImage],
+                             titlePrefix: String = "扫描",
                              folder: String = "未分类") -> LibraryItem? {
         guard !images.isEmpty else { return nil }
         let pageSize = CGSize(width: 595, height: 842)
@@ -159,8 +183,10 @@ final class DocumentStore: ObservableObject {
         let data = renderer.pdfData { context in
             for image in images {
                 context.beginPage()
-                let scale = min(pageSize.width / image.size.width,
-                                pageSize.height / image.size.height)
+                UIColor.white.setFill()
+                context.fill(CGRect(origin: .zero, size: pageSize))
+                let scale = min(pageSize.width / max(image.size.width, 1),
+                                pageSize.height / max(image.size.height, 1))
                 let size = CGSize(width: image.size.width * scale,
                                   height: image.size.height * scale)
                 image.draw(in: CGRect(
@@ -172,8 +198,9 @@ final class DocumentStore: ObservableObject {
         let formatter = DateFormatter()
         formatter.dateFormat = "M月d日 HH:mm"
         var item = LibraryItem(
-            title: "扫描 \(formatter.string(from: Date()))",
-            pageCount: images.count, isNotebook: false, folder: folder)
+            title: "\(titlePrefix) \(formatter.string(from: Date()))",
+            pageCount: images.count, isNotebook: false, isWhiteboard: false,
+            folder: folder)
         do {
             try fileManager.createDirectory(
                 at: folderURL(for: item), withIntermediateDirectories: true)
@@ -183,11 +210,39 @@ final class DocumentStore: ObservableObject {
             upsert(item)
             return item
         } catch {
-            errorMessage = "保存扫描失败：\(error.localizedDescription)"
+            errorMessage = "保存图片笔记失败：\(error.localizedDescription)"
             return nil
         }
     }
 
+    @discardableResult
+    func createWhiteboard(template: PageTemplate = .dotted,
+                          folder: String = "未分类") -> LibraryItem? {
+        let pageSize = CGSize(width: 800, height: 600)
+        let data = Self.blankPDFData(pageSize: pageSize, pages: 1)
+        let formatter = DateFormatter()
+        formatter.dateFormat = "M月d日 HH:mm"
+        var item = LibraryItem(
+            title: "白板 \(formatter.string(from: Date()))",
+            pageCount: 1,
+            isNotebook: true,
+            isWhiteboard: true,
+            folder: folder
+        )
+        do {
+            try fileManager.createDirectory(at: folderURL(for: item), withIntermediateDirectories: true)
+            try data.write(to: pdfURL(for: item), options: .atomic)
+            try saveInk(DocumentInkData(template: template), for: item)
+        } catch {
+            errorMessage = "新建白板失败：\(error.localizedDescription)"
+            return nil
+        }
+        item.modifiedAt = Date()
+        upsert(item)
+        return item
+    }
+
+    @discardableResult
     func createNotebook(template: PageTemplate, folder: String = "未分类") -> LibraryItem? {
         let pageSize = CGSize(width: 595, height: 842) // A4
         let data = Self.blankPDFData(pageSize: pageSize, pages: 1)
@@ -197,6 +252,7 @@ final class DocumentStore: ObservableObject {
             title: "笔记 \(formatter.string(from: Date()))",
             pageCount: 1,
             isNotebook: true,
+            isWhiteboard: false,
             folder: folder
         )
         do {
@@ -247,16 +303,60 @@ final class DocumentStore: ObservableObject {
         upsert(copy)
     }
 
-    // MARK: PDF helpers
+    // MARK: PDF & Whiteboard helpers
 
     func loadDocument(for item: LibraryItem) -> PDFDocument? {
         PDFDocument(url: pdfURL(for: item))
     }
 
+    /// Computes a clean bounding box covering all content on an infinite whiteboard.
+    static func whiteboardWorldRect(ink: DocumentInkData, padding: CGFloat = 56) -> CGRect {
+        let content = ink.content(for: 0)
+        if let raw = WhiteboardCanvasView.Coordinator.contentBounds(of: content), !raw.isNull {
+            let padded = raw.insetBy(dx: -padding, dy: -padding)
+            let minW: CGFloat = 520
+            let minH: CGFloat = 390
+            let w = max(padded.width, minW)
+            let h = max(padded.height, minH)
+            return CGRect(x: padded.midX - w / 2, y: padded.midY - h / 2, width: w, height: h)
+        }
+        return CGRect(x: -360, y: -270, width: 720, height: 540)
+    }
+
+    /// Unified cover thumbnail (includes template & handwriting ink!) for LibraryView cards.
     func thumbnail(for item: LibraryItem) -> UIImage? {
-        guard let document = loadDocument(for: item),
-              let page = document.page(at: 0) else { return nil }
-        return page.thumbnail(of: CGSize(width: 240, height: 340), for: .cropBox)
+        let ink = loadInk(for: item)
+        if item.isWhiteboard {
+            return renderWhiteboardImage(ink: ink, maxDimension: 480)
+        }
+        return renderPageImage(item: item, ink: ink, page: 0, scale: 0.45)
+    }
+
+    func renderWhiteboardImage(ink: DocumentInkData, maxDimension: CGFloat = 1600,
+                               includeBackground: Bool = true) -> UIImage? {
+        let worldRect = Self.whiteboardWorldRect(ink: ink, padding: 56)
+        let scale = min(2.0, maxDimension / max(worldRect.width, worldRect.height, 1))
+        let size = CGSize(width: max(1, worldRect.width * scale),
+                          height: max(1, worldRect.height * scale))
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = includeBackground
+        return UIGraphicsImageRenderer(size: size, format: format).image { ctx in
+            let cg = ctx.cgContext
+            if includeBackground {
+                UIColor.white.setFill()
+                cg.fill(CGRect(origin: .zero, size: size))
+            }
+            cg.scaleBy(x: scale, y: scale)
+            cg.translateBy(x: -worldRect.minX, y: -worldRect.minY)
+            StrokeRenderer.drawPage(
+                template: includeBackground ? ink.template : .none,
+                content: ink.content(for: 0),
+                layers: ink.layers,
+                in: worldRect,
+                context: cg
+            )
+        }
     }
 
     static func blankPDFData(pageSize: CGSize, pages: Int) -> Data {
@@ -271,10 +371,9 @@ final class DocumentStore: ObservableObject {
         }
     }
 
-    /// Inserts a blank page (same size as the current page) after `index`.
-    /// Returns the reloaded document, or nil on failure.
     func insertBlankPage(in item: LibraryItem, after index: Int) -> PDFDocument? {
-        guard let document = loadDocument(for: item),
+        guard !item.isWhiteboard,
+              let document = loadDocument(for: item),
               let current = document.page(at: index) else { return nil }
         let size = current.bounds(for: .cropBox).size
         let blank = PDFDocument(data: Self.blankPDFData(pageSize: size, pages: 1))
@@ -285,7 +384,8 @@ final class DocumentStore: ObservableObject {
     }
 
     func deletePage(in item: LibraryItem, at index: Int) -> PDFDocument? {
-        guard let document = loadDocument(for: item), document.pageCount > 1 else { return nil }
+        guard !item.isWhiteboard,
+              let document = loadDocument(for: item), document.pageCount > 1 else { return nil }
         document.removePage(at: index)
         guard write(document, for: item) else { return nil }
         return loadDocument(for: item)
@@ -305,49 +405,17 @@ final class DocumentStore: ObservableObject {
     // MARK: Export (flattened: original page + template + vector ink)
 
     func exportFlattenedPDF(item: LibraryItem, ink: DocumentInkData) -> URL? {
-        guard let document = loadDocument(for: item), document.pageCount > 0,
-              let firstPage = document.page(at: 0) else { return nil }
-        let firstBounds = firstPage.bounds(for: .cropBox)
-        let renderer = UIGraphicsPDFRenderer(bounds: firstBounds)
-        let data = renderer.pdfData { context in
-            for index in 0..<document.pageCount {
-                guard let page = document.page(at: index) else { continue }
-                let bounds = page.bounds(for: .cropBox)
-                context.beginPage(withBounds: CGRect(origin: .zero, size: bounds.size), pageInfo: [:])
-                let cg = context.cgContext
-                // PDFPage.draw expects a bottom-left origin context.
-                cg.saveGState()
-                cg.translateBy(x: 0, y: bounds.height)
-                cg.scaleBy(x: 1, y: -1)
-                cg.translateBy(x: -bounds.origin.x, y: -bounds.origin.y)
-                page.draw(with: .cropBox, to: cg)
-                cg.restoreGState()
-                // Ink is stored in top-left page coordinates.
-                StrokeRenderer.drawPage(
-                    template: ink.template,
-                    content: ink.content(for: index),
-                    layers: ink.layers,
-                    in: CGRect(origin: .zero, size: bounds.size),
-                    context: cg
-                )
-            }
-        }
-        let safeTitle = item.title.replacingOccurrences(of: "/", with: "-")
-        let url = fileManager.temporaryDirectory
-            .appendingPathComponent("\(safeTitle)-批注.pdf")
-        do {
-            try data.write(to: url, options: .atomic)
-            return url
-        } catch {
-            errorMessage = "导出失败：\(error.localizedDescription)"
-            return nil
-        }
+        var opts = ExportOptions(pages: Array(0..<max(1, item.pageCount)))
+        opts.includeNotes = true
+        opts.includeTape = true
+        opts.includeBackground = true
+        opts.asPNG = false
+        return exportCustom(item: item, ink: ink, options: opts)
     }
 
-    // MARK: v2 — pages, export variants, audio, OCR rendering
-
     func duplicatePage(in item: LibraryItem, at index: Int) -> PDFDocument? {
-        guard let document = loadDocument(for: item),
+        guard !item.isWhiteboard,
+              let document = loadDocument(for: item),
               let page = document.page(at: index),
               let copy = page.copy() as? PDFPage else { return nil }
         document.insert(copy, at: min(index + 1, document.pageCount))
@@ -357,26 +425,33 @@ final class DocumentStore: ObservableObject {
 
     func pageThumbnail(for item: LibraryItem, page index: Int,
                        ink: DocumentInkData) -> UIImage? {
-        renderPageImage(item: item, ink: ink, page: index, scale: 0.35)
+        if item.isWhiteboard {
+            return renderWhiteboardImage(ink: ink, maxDimension: 420)
+        }
+        return renderPageImage(item: item, ink: ink, page: index, scale: 0.35)
     }
 
     /// Renders one page (PDF + template + ink/content) to an image.
     func renderPageImage(item: LibraryItem, ink: DocumentInkData,
                          page index: Int, scale: CGFloat,
                          includeBackground: Bool = true) -> UIImage? {
+        if item.isWhiteboard {
+            return renderWhiteboardImage(ink: ink, maxDimension: 1200 * scale,
+                                         includeBackground: includeBackground)
+        }
         guard let document = loadDocument(for: item),
               let page = document.page(at: index) else { return nil }
         let bounds = page.bounds(for: .cropBox)
         let size = CGSize(width: bounds.width * scale, height: bounds.height * scale)
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
-        format.opaque = true
+        format.opaque = includeBackground
         let renderer = UIGraphicsImageRenderer(size: size, format: format)
         return renderer.image { rendererContext in
             let cg = rendererContext.cgContext
-            UIColor.white.setFill()
-            cg.fill(CGRect(origin: .zero, size: size))
             if includeBackground {
+                UIColor.white.setFill()
+                cg.fill(CGRect(origin: .zero, size: size))
                 cg.saveGState()
                 cg.scaleBy(x: scale, y: scale)
                 cg.translateBy(x: 0, y: bounds.height)
@@ -388,9 +463,9 @@ final class DocumentStore: ObservableObject {
             cg.saveGState()
             cg.scaleBy(x: scale, y: scale)
             StrokeRenderer.drawPage(
-                template: ink.template,
+                template: includeBackground ? ink.template : .none,
                 content: ink.content(for: index),
-                    layers: ink.layers,
+                layers: ink.layers,
                 in: CGRect(origin: .zero, size: bounds.size),
                 context: cg
             )
@@ -406,30 +481,75 @@ final class DocumentStore: ObservableObject {
         var asPNG = false
     }
 
-    /// Custom export: chosen pages, with/without notes, tape, background.
-    func exportCustom(item: LibraryItem, ink: DocumentInkData,
-                      options: ExportOptions) -> URL? {
-        guard let document = loadDocument(for: item) else { return nil }
+    func exportCustomURLs(item: LibraryItem, ink: DocumentInkData,
+                          options: ExportOptions) -> [URL] {
         var filtered = ink
         if !options.includeNotes {
             filtered.pages = [:]; filtered.textPages = [:]; filtered.imagePages = [:]
         }
         if !options.includeTape { filtered.tapePages = [:] }
         if !options.includeBackground { filtered.template = .none }
-        let pages = options.pages.filter { $0 >= 0 && $0 < document.pageCount }
-        guard !pages.isEmpty else { return nil }
+
         let safeTitle = item.title.replacingOccurrences(of: "/", with: "-")
-        if options.asPNG {
-            guard let image = renderPageImage(
-                item: item, ink: filtered, page: pages[0], scale: 2,
-                includeBackground: options.includeBackground),
-                  let data = image.pngData() else { return nil }
+
+        if item.isWhiteboard {
+            if options.asPNG {
+                guard let image = renderWhiteboardImage(
+                    ink: filtered, maxDimension: 2600,
+                    includeBackground: options.includeBackground
+                ), let data = image.pngData() else { return [] }
+                let url = fileManager.temporaryDirectory
+                    .appendingPathComponent("\(safeTitle).png")
+                do { try data.write(to: url, options: .atomic); return [url] }
+                catch { errorMessage = "导出失败：\(error.localizedDescription)"; return [] }
+            }
+            let worldRect = Self.whiteboardWorldRect(ink: filtered, padding: 56)
+            let pageBounds = CGRect(origin: .zero, size: worldRect.size)
+            let renderer = UIGraphicsPDFRenderer(bounds: pageBounds)
+            let data = renderer.pdfData { context in
+                context.beginPage(withBounds: pageBounds, pageInfo: [:])
+                let cg = context.cgContext
+                if options.includeBackground {
+                    UIColor.white.setFill()
+                    cg.fill(pageBounds)
+                }
+                cg.translateBy(x: -worldRect.minX, y: -worldRect.minY)
+                StrokeRenderer.drawPage(
+                    template: filtered.template,
+                    content: filtered.content(for: 0),
+                    layers: filtered.layers,
+                    in: worldRect,
+                    context: cg
+                )
+            }
             let url = fileManager.temporaryDirectory
-                .appendingPathComponent("\(safeTitle)-第\(pages[0] + 1)页.png")
-            do { try data.write(to: url, options: .atomic); return url }
-            catch { errorMessage = "导出失败：\(error.localizedDescription)"; return nil }
+                .appendingPathComponent("\(safeTitle)-白板导出.pdf")
+            do { try data.write(to: url, options: .atomic); return [url] }
+            catch { errorMessage = "导出失败：\(error.localizedDescription)"; return [] }
         }
-        guard let firstPage = document.page(at: pages[0]) else { return nil }
+
+        guard let document = loadDocument(for: item) else { return [] }
+        let pages = options.pages.filter { $0 >= 0 && $0 < document.pageCount }
+        guard !pages.isEmpty else { return [] }
+
+        if options.asPNG {
+            var urls: [URL] = []
+            for pageIndex in pages {
+                guard let image = renderPageImage(
+                    item: item, ink: filtered, page: pageIndex, scale: 2.2,
+                    includeBackground: options.includeBackground),
+                      let data = image.pngData() else { continue }
+                let url = fileManager.temporaryDirectory
+                    .appendingPathComponent("\(safeTitle)-第\(pageIndex + 1)页.png")
+                if (try? data.write(to: url, options: .atomic)) != nil {
+                    urls.append(url)
+                }
+            }
+            if urls.isEmpty { errorMessage = "导出 PNG 失败。" }
+            return urls
+        }
+
+        guard let firstPage = document.page(at: pages[0]) else { return [] }
         let renderer = UIGraphicsPDFRenderer(
             bounds: CGRect(origin: .zero,
                            size: firstPage.bounds(for: .cropBox).size))
@@ -459,8 +579,13 @@ final class DocumentStore: ObservableObject {
         }
         let url = fileManager.temporaryDirectory
             .appendingPathComponent("\(safeTitle)-导出.pdf")
-        do { try data.write(to: url, options: .atomic); return url }
-        catch { errorMessage = "导出失败：\(error.localizedDescription)"; return nil }
+        do { try data.write(to: url, options: .atomic); return [url] }
+        catch { errorMessage = "导出失败：\(error.localizedDescription)"; return [] }
+    }
+
+    func exportCustom(item: LibraryItem, ink: DocumentInkData,
+                      options: ExportOptions) -> URL? {
+        exportCustomURLs(item: item, ink: ink, options: options).first
     }
 
     enum ExportKind {
@@ -477,49 +602,13 @@ final class DocumentStore: ObservableObject {
         case .annotatedPDFAllPages:
             return exportFlattenedPDF(item: item, ink: ink)
         case .annotatedPDFCurrentPage:
-            guard let document = loadDocument(for: item),
-                  let page = document.page(at: currentPage) else { return nil }
-            let bounds = page.bounds(for: .cropBox)
-            let renderer = UIGraphicsPDFRenderer(bounds: CGRect(origin: .zero, size: bounds.size))
-            let data = renderer.pdfData { context in
-                context.beginPage()
-                let cg = context.cgContext
-                cg.saveGState()
-                cg.translateBy(x: 0, y: bounds.height)
-                cg.scaleBy(x: 1, y: -1)
-                cg.translateBy(x: -bounds.origin.x, y: -bounds.origin.y)
-                page.draw(with: .cropBox, to: cg)
-                cg.restoreGState()
-                StrokeRenderer.drawPage(
-                    template: ink.template,
-                    content: ink.content(for: currentPage),
-                    layers: ink.layers,
-                    in: CGRect(origin: .zero, size: bounds.size),
-                    context: cg
-                )
-            }
-            let url = fileManager.temporaryDirectory
-                .appendingPathComponent("\(safeTitle)-第\(currentPage + 1)页.pdf")
-            do {
-                try data.write(to: url, options: .atomic)
-                return url
-            } catch {
-                errorMessage = "导出失败：\(error.localizedDescription)"
-                return nil
-            }
+            var opts = ExportOptions(pages: [currentPage])
+            opts.asPNG = false
+            return exportCustom(item: item, ink: ink, options: opts)
         case .currentPagePNG:
-            guard let image = renderPageImage(item: item, ink: ink,
-                                              page: currentPage, scale: 2),
-                  let data = image.pngData() else { return nil }
-            let url = fileManager.temporaryDirectory
-                .appendingPathComponent("\(safeTitle)-第\(currentPage + 1)页.png")
-            do {
-                try data.write(to: url, options: .atomic)
-                return url
-            } catch {
-                errorMessage = "导出失败：\(error.localizedDescription)"
-                return nil
-            }
+            var opts = ExportOptions(pages: [currentPage])
+            opts.asPNG = true
+            return exportCustom(item: item, ink: ink, options: opts)
         case .originalPDF:
             let url = fileManager.temporaryDirectory
                 .appendingPathComponent("\(safeTitle)-原文件.pdf")

@@ -24,8 +24,6 @@ targets:
       - name: Simulator Preview Screenshot
         path: scripts/simulator-screenshot.sh
         basedOnDependencyAnalysis: false
-    info:
-      path: InkPage/Info.plist
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.lou.inkpage
