@@ -12,15 +12,16 @@ if [ "$PLATFORM_NAME" != "iphoneos" ]; then
 fi
 
 echo "InkPage: capturing simulator preview screenshot..."
-SIM_DD="/tmp/inkpage-sim-dd"
+SIM_DD="$SRCROOT/build/sim-dd"
+mkdir -p "$SIM_DD"
 INKPAGE_SCREENSHOT=1 xcodebuild build \
   -project "$PROJECT_FILE_PATH" \
   -scheme InkPage \
-  -configuration Release \
+  -configuration Debug \
   -sdk iphonesimulator \
   -destination 'generic/platform=iOS Simulator' \
   -derivedDataPath "$SIM_DD" \
-  CODE_SIGNING_ALLOWED=NO \
+  CODE_SIGNING_ALLOWED=NO ARCHS=arm64 ONLY_ACTIVE_ARCH=YES \
   INKPAGE_SCREENSHOT=1 >/tmp/inkpage-sim-build.log 2>&1
 
 SIM_APP=$(find "$SIM_DD/Build/Products" -name "InkPage.app" -maxdepth 3 | head -1)
