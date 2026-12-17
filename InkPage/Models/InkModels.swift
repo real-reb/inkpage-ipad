@@ -254,6 +254,24 @@ struct DocumentInkData: Codable, Equatable {
         textPages = try container.decodeIfPresent([String: [TextAnnotation]].self, forKey: .textPages) ?? [:]
         imagePages = try container.decodeIfPresent([String: [ImageAnnotation]].self, forKey: .imagePages) ?? [:]
         tapePages = try container.decodeIfPresent([String: [TapeAnnotation]].self, forKey: .tapePages) ?? [:]
+        layers = try container.decodeIfPresent([InkLayer].self, forKey: .layers)
+            ?? [InkLayer(name: "图层 1")]
+        if layers.isEmpty { layers = [InkLayer(name: "图层 1")] }
+        activeLayerID = try container.decodeIfPresent(UUID.self, forKey: .activeLayerID)
+    }
+
+    var activeLayer: InkLayer {
+        layers.first { $0.id == activeLayerID } ?? layers.last ?? InkLayer(name: "图层 1")
+    }
+
+    func layer(for id: UUID?) -> InkLayer? {
+        guard let id else { return layers.first }
+        return layers.first { $0.id == id } ?? layers.first
+    }
+
+    func isEditable(layerID: UUID?) -> Bool {
+        guard let layer = layer(for: layerID) else { return true }
+        return layer.visible && !layer.locked
     }
 
     func strokes(for page: Int) -> [InkStroke] { pages[String(page)] ?? [] }
