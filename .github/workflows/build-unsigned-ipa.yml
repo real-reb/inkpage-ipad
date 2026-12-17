@@ -49,6 +49,15 @@ jobs:
         run: |
           APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/InkPage.app"
           test -d "$APP_PATH"
+          if [ ! -d "$APP_PATH/Frameworks/LAME.framework" ]; then
+            LAME_FW=$(find build/DerivedData -path "*ios-arm64/LAME.framework" -not -path "*simulator*" | head -1)
+            if [ -n "$LAME_FW" ]; then
+              mkdir -p "$APP_PATH/Frameworks"
+              cp -R "$LAME_FW" "$APP_PATH/Frameworks/"
+              echo "Embedded LAME.framework from $LAME_FW"
+            fi
+          fi
+          test -d "$APP_PATH/Frameworks/LAME.framework"
           mkdir -p build/Payload
           cp -R "$APP_PATH" build/Payload/
           cd build

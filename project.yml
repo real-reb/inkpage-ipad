@@ -3,6 +3,9 @@ packages:
   GoogleMLKit:
     url: https://github.com/d-date/google-mlkit-swiftpm
     exactVersion: 9.0.3
+  LAME:
+    url: https://github.com/BB9z/LAME-xcframework
+    exactVersion: 3.100.3
 options:
   bundleIdPrefix: com.lou
   deploymentTarget:
@@ -17,6 +20,8 @@ targets:
     dependencies:
       - package: GoogleMLKit
         product: MLKitDigitalInkRecognition
+      - package: LAME
+        product: LAME
     postCompileScripts:
       - name: Fetch ML Kit Resource Bundle
         path: scripts/fetch-mlkit-bundle.sh
@@ -37,6 +42,7 @@ targets:
         INFOPLIST_FILE: InkPage/Info.plist
         ENABLE_PREVIEWS: "YES"
         CODE_SIGN_STYLE: Automatic
+        LD_RUNPATH_SEARCH_PATHS: ["$(inherited)", "@executable_path/Frameworks"]
         OTHER_LDFLAGS: ["$(inherited)", "-ObjC", "-all_load"]
 schemes:
   InkPage:

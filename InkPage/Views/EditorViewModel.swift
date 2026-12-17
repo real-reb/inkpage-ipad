@@ -31,6 +31,7 @@ final class EditorViewModel: ObservableObject {
     @Published var canUndo = false
     @Published var canRedo = false
     @Published var selection: LassoSelection?
+    @Published var isSelectionToolbarVisible: Bool = false
     @Published var selectionClearToken: Int = 0
     @Published var selectionScaleEvent: SelectionScaleEvent?
     @Published var editingText: TextAnnotation?
@@ -173,6 +174,7 @@ final class EditorViewModel: ObservableObject {
         content.tapes.removeAll { ink.isEditable(layerID: $0.layerID) }
         ink.setContent(content, for: currentPage)
         selection = nil
+        isSelectionToolbarVisible = false
         selectionClearToken += 1
         inkVersion += 1
         persistInk()
@@ -190,6 +192,7 @@ final class EditorViewModel: ObservableObject {
         redoStack.append(ink)
         ink = previous
         selection = nil
+        isSelectionToolbarVisible = false
         selectionClearToken += 1
         inkVersion += 1
         updateUndoFlags()
@@ -201,6 +204,7 @@ final class EditorViewModel: ObservableObject {
         undoStack.append(ink)
         ink = next
         selection = nil
+        isSelectionToolbarVisible = false
         selectionClearToken += 1
         inkVersion += 1
         updateUndoFlags()
@@ -273,13 +277,30 @@ final class EditorViewModel: ObservableObject {
     // MARK: Lasso selection actions
 
     func selectionChanged(_ newSelection: LassoSelection?) {
+        let wasEmpty = (selection == nil)
         if selection != newSelection {
             selection = newSelection
+        }
+        if newSelection == nil {
+            isSelectionToolbarVisible = false
+        } else if wasEmpty {
+            // Fresh lasso selection: wait for user tap inside selection to evoke modification toolbar.
+            isSelectionToolbarVisible = false
+        }
+    }
+
+    func revealSelectionToolbar() {
+        guard selection != nil else { return }
+        if !isSelectionToolbarVisible {
+            withAnimation(.easeOut(duration: 0.18)) {
+                isSelectionToolbarVisible = true
+            }
         }
     }
 
     func clearSelection() {
         selection = nil
+        isSelectionToolbarVisible = false
         selectionClearToken += 1
     }
 
@@ -752,6 +773,10 @@ final class EditorViewModel: ObservableObject {
 
     var audioFolder: URL { store.audioFolderURL(for: item) }
 
+    var audioRecordingCount: Int {
+        store.audioRecordingFiles(for: item).count
+    }
+
     // MARK: Handwriting recognition (Chinese)
 
     func recognizeSelectionText() async -> String {
@@ -931,6 +956,18 @@ final class EditorViewModel: ObservableObject {
     func exportCustomURLs(_ options: DocumentStore.ExportOptions) -> [URL] {
         let urls = store.exportCustomURLs(item: item, ink: ink, options: options)
         if urls.isEmpty { errorMessage = store.errorMessage ?? "导出失败。" }
+        return urls
+    }
+
+    func exportInBackground(itemSnapshot: LibraryItem,
+                            inkSnapshot: DocumentInkData,
+                            options: DocumentStore.ExportOptions) -> [URL] {
+        let urls = store.exportCustomURLs(item: itemSnapshot, ink: inkSnapshot, options: options)
+        if urls.isEmpty {
+            DispatchQueue.main.async { [weak self] in
+                self?.errorMessage = self?.store.errorMessage ?? "导出失败。"
+            }
+        }
         return urls
     }
 

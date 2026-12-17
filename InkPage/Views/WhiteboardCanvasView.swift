@@ -85,6 +85,7 @@ struct WhiteboardCanvasView: UIViewRepresentable {
         private var panStartOffset: CGPoint = .zero
         private var pinchStartZoom: CGFloat = 1.0
         private var palmGuardWorkItem: DispatchWorkItem?
+        private var isDraggingLassoSelection = false
         var lastSelectionClearToken = 0
         var lastSelectionScaleToken = 0
         var lastZoomResetToken = 0
@@ -141,9 +142,10 @@ struct WhiteboardCanvasView: UIViewRepresentable {
             canvas.addGestureRecognizer(pinch)
             self.pinchGesture = pinch
 
-            let tap = UITapGestureRecognizer(target: self, action: #selector(handleActivateTap))
+            let tap = UITapGestureRecognizer(target: self, action: #selector(handleActivateTap(_:)))
             tap.cancelsTouchesInView = false
             tap.delaysTouchesBegan = false
+            tap.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
             tap.delegate = self
             canvas.addGestureRecognizer(tap)
 
@@ -178,6 +180,13 @@ struct WhiteboardCanvasView: UIViewRepresentable {
             }
             canvas.onSelectionChanged = { [weak self] selection in
                 self?.viewModel?.selectionChanged(selection)
+            }
+            canvas.onSelectionTappedInside = { [weak self] in
+                self?.viewModel?.revealSelectionToolbar()
+            }
+            canvas.onSelectionDragActiveChanged = { [weak self] dragging in
+                self?.isDraggingLassoSelection = dragging
+                self?.updateGestureStates()
             }
             canvas.onSelectionMoved = { [weak self] page, selection, dx, dy in
                 self?.viewModel?.moveSelection(page: page, selection: selection, dx: dx, dy: dy)
@@ -217,11 +226,12 @@ struct WhiteboardCanvasView: UIViewRepresentable {
 
             if let pan = panGesture {
                 pan.allowedTouchTypes = isHand ? allTouches : directOnly
-                if isHand {
+                if isDraggingLassoSelection {
+                    pan.isEnabled = false
+                } else if isHand {
                     pan.minimumNumberOfTouches = 1
                     pan.isEnabled = true
                 } else if settings.fingerDrawing {
-                    // When finger drawing is on, 2 fingers pan; 1 finger draws.
                     pan.minimumNumberOfTouches = 2
                     pan.isEnabled = !palmBlocking
                 } else {
@@ -235,8 +245,16 @@ struct WhiteboardCanvasView: UIViewRepresentable {
             }
         }
 
-        @objc private func handleActivateTap() {
+        @objc private func handleActivateTap(_ gesture: UITapGestureRecognizer) {
             onActivate?()
+            guard let viewModel, let canvas, let sel = viewModel.selection, !sel.isEmpty else { return }
+            let loc = gesture.location(in: canvas)
+            let pagePt = canvas.pagePoint(from: loc)
+            if canvas.hitTestsActiveSelection(pagePt) {
+                viewModel.revealSelectionToolbar()
+            } else {
+                viewModel.clearSelection()
+            }
         }
 
         @objc private func handlePan(_ gesture: UIPanGestureRecognizer) {

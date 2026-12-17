@@ -130,6 +130,7 @@ private struct EditorWorkspaceView: View {
     @State private var showingPhotoPicker = false
     @State private var showingLayers = false
     @State private var showingPalette = false
+    @State private var showingLassoColorPopover = false
     @State private var showColorRow = true
     @State private var showingSplitPicker = false
     @State private var recognizedText: String?
@@ -177,7 +178,7 @@ private struct EditorWorkspaceView: View {
                     if activeViewModel.isShowingZoomBadge {
                         zoomBadge
                     }
-                    if activeViewModel.selection != nil {
+                    if activeViewModel.selection != nil && activeViewModel.isSelectionToolbarVisible {
                         selectionBar
                     }
                     Spacer()
@@ -201,7 +202,7 @@ private struct EditorWorkspaceView: View {
         }
         .environment(\.glassSurfaceOpacity, settings.glassOpacity)
         .animation(.easeOut(duration: 0.24), value: showingThumbnails)
-        .animation(.easeOut(duration: 0.20), value: activeViewModel.selection != nil)
+        .animation(.easeOut(duration: 0.20), value: activeViewModel.isSelectionToolbarVisible)
         .animation(.easeOut(duration: 0.18), value: activeViewModel.isShowingZoomBadge)
         .navigationBarHidden(true)
         .sheet(item: $exportPayload) { payload in
@@ -618,21 +619,23 @@ private struct EditorWorkspaceView: View {
                 }
                 .accessibilityLabel("搜索手写与文本")
 
-                Button {
-                    withAnimation(.easeOut(duration: 0.20)) {
-                        showColorRow.toggle()
+                if tool.hasSecondaryOptionsRow {
+                    Button {
+                        withAnimation(.easeOut(duration: 0.20)) {
+                            showColorRow.toggle()
+                        }
+                    } label: {
+                        Image(systemName: showColorRow ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 28, height: 34)
                     }
-                } label: {
-                    Image(systemName: showColorRow ? "chevron.up" : "chevron.down")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 28, height: 34)
+                    .accessibilityLabel(showColorRow ? "收起选项栏" : "展开选项栏")
                 }
-                .accessibilityLabel(showColorRow ? "收起笔刷栏" : "展开笔刷栏")
             }
 
-            // Row 2: Notability-style Color Dots | 3 Thickness Dots | Wavy Style+Stabilization Button | Favorites
-            if showColorRow && tool.usesColorAndWidth {
+            // Row 2 (Only for tools that genuinely support color!)
+            if showColorRow && tool.usesColor {
                 HStack(spacing: 10) {
                     colorPalette
                     Divider().frame(height: 22)
@@ -644,13 +647,15 @@ private struct EditorWorkspaceView: View {
                         ))
                         .toggleStyle(.button)
                         .font(.caption.weight(.semibold))
+                    } else if tool == .tape {
+                        notabilityThicknessDots
                     } else {
                         notabilityThicknessDots
                         Divider().frame(height: 22)
                         notabilityWaveStyleButton
+                        Divider().frame(height: 22)
+                        favoritesBar
                     }
-                    Divider().frame(height: 22)
-                    favoritesBar
                 }
             }
 
@@ -749,14 +754,14 @@ private struct EditorWorkspaceView: View {
                     } else {
                         showingBrushPopover = true
                     }
-                } else {
+                } else if kind.hasSecondaryOptionsRow {
                     withAnimation(.easeOut(duration: 0.20)) {
                         showColorRow.toggle()
                     }
                 }
             } else {
                 activeViewModel.settings.selectedTool = kind
-                if kind.usesColorAndWidth || kind == .eraser {
+                if kind.hasSecondaryOptionsRow {
                     showColorRow = true
                 }
             }
@@ -1044,17 +1049,34 @@ private struct EditorWorkspaceView: View {
             } label: {
                 Label("转文字", systemImage: "text.viewfinder")
             }
-            Menu {
-                ForEach(["#1C1C1E", "#0A5CFF", "#FF3B30", "#34C759",
-                         "#FF9500", "#AF52DE"], id: \.self) { hex in
-                    Button {
-                        activeViewModel.recolorSelection(hex: hex)
-                    } label: {
-                        Label(hex, systemImage: "circle.fill")
-                    }
-                }
+            Button {
+                showingLassoColorPopover.toggle()
             } label: {
                 Label("改色", systemImage: "paintpalette")
+            }
+            .popover(isPresented: $showingLassoColorPopover, arrowEdge: .top) {
+                HStack(spacing: 11) {
+                    ForEach(["#1C1C1E", "#0A5CFF", "#FF3B30", "#34C759",
+                             "#FF9500", "#AF52DE", "#00C7BE", "#7D4A21", "#FF375F"],
+                            id: \.self) { hex in
+                        Button {
+                            activeViewModel.recolorSelection(hex: hex)
+                            showingLassoColorPopover = false
+                        } label: {
+                            Circle()
+                                .fill(Color(hex: hex))
+                                .frame(width: 28, height: 28)
+                                .overlay(
+                                    Circle()
+                                        .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
+                                )
+                                .shadow(color: .black.opacity(0.10), radius: 2, y: 1)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
             }
             HStack(spacing: 8) {
                 Button { activeViewModel.scaleSelection(factor: 0.85) } label: {
@@ -2307,9 +2329,13 @@ struct ExportOptionsView: View {
     @State private var includeTape = true
     @State private var includeBackground = true
     @State private var asPNG = false
+    @State private var includeAudio = false
+    @State private var audioAsMP3 = true
+    @State private var isExporting = false
 
     private let tealAccent = Color(red: 0, green: 0.45, blue: 0.48)
     private let thumbCardWidth: CGFloat = 132
+    private var audioCount: Int { viewModel.audioRecordingCount }
 
     var body: some View {
         NavigationStack {
@@ -2366,10 +2392,29 @@ struct ExportOptionsView: View {
                                isOn: $includeBackground)
                     }
 
-                    Section("导出格式") {
+                    if audioCount > 0 {
+                        Section {
+                            Toggle("包含录音音频（共 \(audioCount) 段）", isOn: $includeAudio)
+                            if includeAudio {
+                                Picker("音频格式", selection: $audioAsMP3) {
+                                    Text("MP3（默认）").tag(true)
+                                    Text("M4A 原声").tag(false)
+                                }
+                                .pickerStyle(.segmented)
+                            }
+                        } header: {
+                            Text("录音导出")
+                        } footer: {
+                            Text(includeAudio
+                                 ? "已开启包含音频：将打包导出为 ZIP 压缩包（内含笔记文档与 \(audioAsMP3 ? "MP3" : "M4A") 录音文件）。"
+                                 : "未包含音频：将直接导出为 \(asPNG ? "PNG 图片" : "PDF 文档")。")
+                        }
+                    }
+
+                    Section("文档格式") {
                         Picker("格式", selection: $asPNG) {
                             Text("PDF 矢量文档").tag(false)
-                            Text(viewModel.item.isWhiteboard ? "PNG 高清图片" : "PNG 图片（导出所有勾选页）").tag(true)
+                            Text(viewModel.item.isWhiteboard ? "PNG 高清图片" : "PNG 图片（所有勾选页）").tag(true)
                         }
                         .pickerStyle(.segmented)
                     }
@@ -2382,27 +2427,55 @@ struct ExportOptionsView: View {
                     Button("取消") { dismiss() }
                 }
                 ToolbarItem(placement: .primaryAction) {
-                    Button("导出") {
-                        let pages = viewModel.item.isWhiteboard
-                            ? [0]
-                            : selectedPages.sorted()
-                        var options = DocumentStore.ExportOptions(pages: pages)
-                        options.includeNotes = includeNotes
-                        options.includeTape = includeTape
-                        options.includeBackground = includeBackground
-                        options.asPNG = asPNG
-                        let urls = viewModel.exportCustomURLs(options)
-                        if !urls.isEmpty {
-                            onExport(urls)
+                    Button {
+                        runExport()
+                    } label: {
+                        if isExporting {
+                            HStack(spacing: 6) {
+                                ProgressView()
+                                Text("导出中…")
+                            }
+                        } else {
+                            Text(includeAudio && audioCount > 0 ? "导出压缩包" : "导出")
                         }
                     }
                     .font(.headline)
-                    .disabled(!viewModel.item.isWhiteboard && selectedPages.isEmpty)
+                    .disabled(isExporting || (!viewModel.item.isWhiteboard && selectedPages.isEmpty))
                 }
             }
             .onAppear {
                 // Default: select the current page when Export was clicked.
                 applySelection([viewModel.currentPage])
+                // For notes with recordings, default audio format is MP3; user can toggle includeAudio freely.
+                audioAsMP3 = true
+            }
+        }
+    }
+
+    private func runExport() {
+        let pages = viewModel.item.isWhiteboard ? [0] : selectedPages.sorted()
+        var options = DocumentStore.ExportOptions(pages: pages)
+        options.includeNotes = includeNotes
+        options.includeTape = includeTape
+        options.includeBackground = includeBackground
+        options.asPNG = asPNG
+        options.includeAudio = includeAudio && audioCount > 0
+        options.audioAsMP3 = audioAsMP3
+
+        let itemSnapshot = viewModel.item
+        let inkSnapshot = viewModel.ink
+        isExporting = true
+        DispatchQueue.global(qos: .userInitiated).async {
+            let urls = viewModel.exportInBackground(
+                itemSnapshot: itemSnapshot,
+                inkSnapshot: inkSnapshot,
+                options: options
+            )
+            DispatchQueue.main.async {
+                isExporting = false
+                if !urls.isEmpty {
+                    onExport(urls)
+                }
             }
         }
     }

@@ -479,10 +479,101 @@ final class DocumentStore: ObservableObject {
         var includeTape = true
         var includeBackground = true
         var asPNG = false
+        var includeAudio = false
+        var audioAsMP3 = true
+    }
+
+    /// Chronologically ordered `.m4a` recording files belonging to `item`.
+    func audioRecordingFiles(for item: LibraryItem) -> [URL] {
+        let dir = audioFolderURL(for: item)
+        let files = (try? fileManager.contentsOfDirectory(
+            at: dir, includingPropertiesForKeys: nil)) ?? []
+        return files
+            .filter { $0.pathExtension.lowercased() == "m4a" }
+            .sorted { a, b in
+                let ta = TimeInterval(a.deletingPathExtension().lastPathComponent) ?? 0
+                let tb = TimeInterval(b.deletingPathExtension().lastPathComponent) ?? 0
+                return ta < tb
+            }
     }
 
     func exportCustomURLs(item: LibraryItem, ink: DocumentInkData,
                           options: ExportOptions) -> [URL] {
+        let baseURLs = exportDocumentOnlyURLs(item: item, ink: ink, options: options)
+        guard !baseURLs.isEmpty else { return [] }
+
+        let audioURLs = audioRecordingFiles(for: item)
+        // If user did NOT choose to include audio (or note has no audio), return PDF/PNG directly!
+        guard options.includeAudio, !audioURLs.isEmpty else {
+            return baseURLs
+        }
+
+        let safeTitle = item.title.replacingOccurrences(of: "/", with: "-")
+        var entries: [AudioArchiveExporter.ZipEntry] = []
+
+        for docURL in baseURLs {
+            if let data = try? Data(contentsOf: docURL) {
+                entries.append(AudioArchiveExporter.ZipEntry(
+                    fileName: docURL.lastPathComponent,
+                    data: data
+                ))
+            }
+        }
+
+        let dateFormatter = DateFormatter()
+        dateFormatter.dateFormat = "yyyy-MM-dd_HH-mm-ss"
+
+        for (idx, m4aURL) in audioURLs.enumerated() {
+            let stamp = TimeInterval(m4aURL.deletingPathExtension().lastPathComponent)
+            let date = stamp.map { Date(timeIntervalSince1970: $0) } ?? Date()
+            let readableStamp = dateFormatter.string(from: date)
+
+            if options.audioAsMP3 {
+                let tempMP3 = fileManager.temporaryDirectory
+                    .appendingPathComponent("transcode-\(UUID().uuidString).mp3")
+                defer { try? fileManager.removeItem(at: tempMP3) }
+                do {
+                    try AudioArchiveExporter.transcodeToMP3(sourceURL: m4aURL, destinationURL: tempMP3)
+                    let mp3Data = try Data(contentsOf: tempMP3)
+                    entries.append(AudioArchiveExporter.ZipEntry(
+                        fileName: "录音\(idx + 1)_\(readableStamp).mp3",
+                        data: mp3Data,
+                        modifiedDate: date
+                    ))
+                } catch {
+                    errorMessageOnMain("音频转码 MP3 失败：\(error.localizedDescription)")
+                    return []
+                }
+            } else if let m4aData = try? Data(contentsOf: m4aURL) {
+                entries.append(AudioArchiveExporter.ZipEntry(
+                    fileName: "录音\(idx + 1)_\(readableStamp).m4a",
+                    data: m4aData,
+                    modifiedDate: date
+                ))
+            }
+        }
+
+        let zipURL = fileManager.temporaryDirectory
+            .appendingPathComponent("\(safeTitle)-笔记与录音.zip")
+        do {
+            try AudioArchiveExporter.writeZip(entries: entries, to: zipURL)
+            return [zipURL]
+        } catch {
+            errorMessageOnMain("打包压缩包失败：\(error.localizedDescription)")
+            return []
+        }
+    }
+
+    private func errorMessageOnMain(_ msg: String) {
+        if Thread.isMainThread {
+            errorMessage = msg
+        } else {
+            DispatchQueue.main.async { [weak self] in self?.errorMessage = msg }
+        }
+    }
+
+    private func exportDocumentOnlyURLs(item: LibraryItem, ink: DocumentInkData,
+                                        options: ExportOptions) -> [URL] {
         var filtered = ink
         if !options.includeNotes {
             filtered.pages = [:]; filtered.textPages = [:]; filtered.imagePages = [:]

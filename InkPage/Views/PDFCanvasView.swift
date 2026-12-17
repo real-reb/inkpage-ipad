@@ -33,10 +33,11 @@ struct PDFCanvasView: UIViewRepresentable {
 
         let tapActivate = UITapGestureRecognizer(
             target: context.coordinator,
-            action: #selector(Coordinator.handleContainerTap)
+            action: #selector(Coordinator.handleContainerTap(_:))
         )
         tapActivate.cancelsTouchesInView = false
         tapActivate.delaysTouchesBegan = false
+        tapActivate.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
         tapActivate.delegate = context.coordinator
         pdfView.addGestureRecognizer(tapActivate)
         context.coordinator.activationTapRecognizer = tapActivate
@@ -101,6 +102,7 @@ struct PDFCanvasView: UIViewRepresentable {
         private var palmGuardWorkItem: DispatchWorkItem?
         private var baselineScaleFactor: CGFloat = 0
         private var isProgrammaticZoom = false
+        private var isDraggingLassoSelection = false
         var lastZoomResetToken = 0
 
         init(viewModel: EditorViewModel, onActivate: (() -> Void)?) {
@@ -115,8 +117,21 @@ struct PDFCanvasView: UIViewRepresentable {
             palmGuardWorkItem?.cancel()
         }
 
-        @objc func handleContainerTap() {
+        @objc func handleContainerTap(_ gesture: UITapGestureRecognizer) {
             onActivate?()
+            // Finger tap while a lasso selection is active: tap inside evokes toolbar, tap outside cancels!
+            guard let viewModel, let sel = viewModel.selection, !sel.isEmpty else { return }
+            if let canvas = canvases[sel.pageIndex] {
+                let locInCanvas = gesture.location(in: canvas)
+                let pagePt = canvas.pagePoint(from: locInCanvas)
+                if canvas.bounds.contains(locInCanvas) && canvas.hitTestsActiveSelection(pagePt) {
+                    viewModel.revealSelectionToolbar()
+                } else {
+                    viewModel.clearSelection()
+                }
+            } else {
+                viewModel.clearSelection()
+            }
         }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
@@ -251,6 +266,15 @@ struct PDFCanvasView: UIViewRepresentable {
             canvas.onSelectionChanged = { [weak viewModel] selection in
                 viewModel?.selectionChanged(selection)
             }
+            canvas.onSelectionTappedInside = { [weak viewModel] in
+                viewModel?.revealSelectionToolbar()
+            }
+            canvas.onSelectionDragActiveChanged = { [weak self] dragging in
+                self?.isDraggingLassoSelection = dragging
+                if let pdfView = self?.pdfView {
+                    self?.configureGestures(pdfView)
+                }
+            }
             canvas.onSelectionMoved = { [weak viewModel] page, selection, dx, dy in
                 viewModel?.moveSelection(page: page, selection: selection, dx: dx, dy: dy)
             }
@@ -339,8 +363,8 @@ struct PDFCanvasView: UIViewRepresentable {
 
             if let scrollView = Self.findScrollView(in: pdfView) {
                 scrollView.delaysContentTouches = false
-                scrollView.canCancelContentTouches = !drawingMode
-                if (drawingMode && settings.fingerDrawing) || palmBlocking {
+                scrollView.canCancelContentTouches = !drawingMode && !isDraggingLassoSelection
+                if (drawingMode && settings.fingerDrawing) || palmBlocking || isDraggingLassoSelection {
                     scrollView.panGestureRecognizer.isEnabled = false
                 } else {
                     scrollView.panGestureRecognizer.isEnabled = true

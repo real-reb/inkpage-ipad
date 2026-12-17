@@ -83,6 +83,8 @@ final class InkCanvasView: UIView {
     var onEraseBegan: ((Int) -> Void)?
     var onEraseEnded: ((Int, [InkStroke]) -> Void)?
     var onSelectionChanged: ((LassoSelection?) -> Void)?
+    var onSelectionTappedInside: (() -> Void)?
+    var onSelectionDragActiveChanged: ((Bool) -> Void)?
     var onSelectionMoved: ((Int, LassoSelection, Double, Double) -> Void)?
     var onTextTap: ((Int, CGPoint) -> Void)?
     var onTapeFinished: ((Int, TapeAnnotation) -> Void)?
@@ -112,7 +114,10 @@ final class InkCanvasView: UIView {
     private(set) var selection: LassoSelection?
     private var lassoPolygon: [CGPoint] = []
     private var isDrawingLasso = false
+    private var isPendingOutsideLasso = false
     private var isMovingSelection = false
+    private var lassoTouchStartView: CGPoint = .zero
+    private var lassoMaxViewTravel: CGFloat = 0
     private var moveStart: CGPoint = .zero
     private var moveOffset: CGPoint = .zero
     private var shapeStart: CGPoint?
@@ -181,6 +186,13 @@ final class InkCanvasView: UIView {
         cacheExcludingSelection = false
         invalidateCache()
         onSelectionChanged?(nil)
+    }
+
+    /// True if `pagePt` lies inside the active lasso loop or its padded selection bounds.
+    func hitTestsActiveSelection(_ pagePt: CGPoint) -> Bool {
+        guard let sel = selection, !sel.isEmpty else { return false }
+        return sel.bounds.insetBy(dx: -14, dy: -14).contains(pagePt)
+            || InkGeometry.pointInPolygon(pagePt, polygon: lassoPolygon)
     }
 
     func applyScaleToLasso(factor: Double, center: CGPoint) {
@@ -501,7 +513,13 @@ final class InkCanvasView: UIView {
         case .pencil:
             return true
         case .direct:
-            return settings.fingerDrawing
+            if settings.fingerDrawing { return true }
+            // Allow finger tap/drag inside an active lasso selection to evoke toolbar or move elements!
+            if settings.selectedTool == .lasso, selection != nil {
+                let pt = pagePoint(from: touch.location(in: self))
+                if hitTestsActiveSelection(pt) { return true }
+            }
+            return false
         default:
             return false
         }
@@ -568,21 +586,25 @@ final class InkCanvasView: UIView {
             onEraseBegan?(pageIndex)
             applyEraser(at: point, settings: settings)
         case .lasso:
-            let insideSelection = selection.map { sel in
-                !sel.isEmpty && (
-                    sel.bounds.insetBy(dx: -16, dy: -16).contains(point)
-                    || InkGeometry.pointInPolygon(point, polygon: lassoPolygon)
-                )
-            } ?? false
-            if insideSelection {
+            let viewLoc = touch.location(in: self)
+            lassoTouchStartView = viewLoc
+            lassoMaxViewTravel = 0
+            if hitTestsActiveSelection(point) {
                 isMovingSelection = true
+                isPendingOutsideLasso = false
+                isDrawingLasso = false
                 moveStart = point
                 moveOffset = .zero
                 cacheExcludingSelection = true
+                onSelectionDragActiveChanged?(true)
                 invalidateCache()
+            } else if selection != nil {
+                // Defer clearing until we know whether this outside touch is a tap-to-cancel or a new lasso drag.
+                isPendingOutsideLasso = true
+                isDrawingLasso = false
+                isMovingSelection = false
             } else {
-                selection = nil
-                onSelectionChanged?(nil)
+                isPendingOutsideLasso = false
                 isDrawingLasso = true
                 lassoPolygon = [point]
             }
@@ -624,8 +646,22 @@ final class InkCanvasView: UIView {
                 applyEraser(at: pagePoint(from: touch.location(in: self)), settings: settings)
             }
         case .lasso:
+            let viewLoc = active.location(in: self)
+            let viewDist = hypot(viewLoc.x - lassoTouchStartView.x,
+                                 viewLoc.y - lassoTouchStartView.y)
+            lassoMaxViewTravel = max(lassoMaxViewTravel, viewDist)
+
             if isMovingSelection {
                 moveOffset = CGPoint(x: point.x - moveStart.x, y: point.y - moveStart.y)
+            } else if isPendingOutsideLasso {
+                if lassoMaxViewTravel >= 8 {
+                    // User dragged outside: replace old selection with a new lasso stroke.
+                    isPendingOutsideLasso = false
+                    selection = nil
+                    onSelectionChanged?(nil)
+                    isDrawingLasso = true
+                    lassoPolygon = [pagePoint(from: lassoTouchStartView), point]
+                }
             } else if isDrawingLasso {
                 if let last = lassoPolygon.last,
                    hypot(point.x - last.x, point.y - last.y) > 2 {
@@ -661,18 +697,34 @@ final class InkCanvasView: UIView {
             }
             onEraseEnded?(pageIndex, strokes)
         case .lasso:
+            let viewLoc = active.location(in: self)
+            lassoMaxViewTravel = max(
+                lassoMaxViewTravel,
+                hypot(viewLoc.x - lassoTouchStartView.x, viewLoc.y - lassoTouchStartView.y)
+            )
             if isMovingSelection, var currentSelection = selection {
-                let dx = Double(moveOffset.x)
-                let dy = Double(moveOffset.y)
+                onSelectionDragActiveChanged?(false)
                 cacheExcludingSelection = false
-                if abs(dx) > 0.5 || abs(dy) > 0.5 {
-                    lassoPolygon = lassoPolygon.map { CGPoint(x: $0.x + dx, y: $0.y + dy) }
-                    currentSelection.bounds = currentSelection.bounds.offsetBy(dx: dx, dy: dy)
-                    selection = currentSelection
-                    onSelectionMoved?(pageIndex, currentSelection, dx, dy)
-                } else {
+                if lassoMaxViewTravel < 7 {
+                    // Single tap INSIDE selection -> evoke the modification toolbar!
+                    moveOffset = .zero
                     invalidateCache()
+                    onSelectionTappedInside?()
+                } else {
+                    let dx = Double(moveOffset.x)
+                    let dy = Double(moveOffset.y)
+                    if abs(dx) > 0.5 || abs(dy) > 0.5 {
+                        lassoPolygon = lassoPolygon.map { CGPoint(x: $0.x + dx, y: $0.y + dy) }
+                        currentSelection.bounds = currentSelection.bounds.offsetBy(dx: dx, dy: dy)
+                        selection = currentSelection
+                        onSelectionMoved?(pageIndex, currentSelection, dx, dy)
+                    } else {
+                        invalidateCache()
+                    }
                 }
+            } else if isPendingOutsideLasso {
+                // Single tap OUTSIDE selection -> cancel lasso selection!
+                clearSelection()
             } else if isDrawingLasso {
                 finishLasso()
             }
@@ -743,6 +795,9 @@ final class InkCanvasView: UIView {
         if isErasing {
             onEraseEnded?(pageIndex, strokes)
         }
+        if isMovingSelection {
+            onSelectionDragActiveChanged?(false)
+        }
         cacheExcludingSelection = false
         invalidateCache()
         finishTouchSession()
@@ -763,7 +818,9 @@ final class InkCanvasView: UIView {
         previousEraserPoint = nil
         isErasing = false
         isDrawingLasso = false
+        isPendingOutsideLasso = false
         isMovingSelection = false
+        lassoMaxViewTravel = 0
         moveOffset = .zero
         shapeStart = nil
         shapeCurrent = nil

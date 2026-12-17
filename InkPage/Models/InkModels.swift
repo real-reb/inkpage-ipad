@@ -55,9 +55,24 @@ enum ToolKind: String, Codable, CaseIterable, Identifiable {
         }
     }
 
-    /// Tools that use the color palette + width slider in the toolbox.
+    /// Tools that genuinely support color selection (excludes eraser, lasso, hand).
+    var usesColor: Bool {
+        switch self {
+        case .fountainPen, .ballpoint, .pencil, .highlighter, .shape, .tape, .text:
+            return true
+        case .eraser, .lasso, .hand:
+            return false
+        }
+    }
+
+    /// Tools that have a secondary options sub-bar below the main tool icons.
+    var hasSecondaryOptionsRow: Bool {
+        usesColor || self == .eraser
+    }
+
+    /// Tools that use the color palette + width control in the toolbox.
     var usesColorAndWidth: Bool {
-        isDrawingTool || self == .shape || self == .tape || self == .text
+        usesColor
     }
 
     var widthRange: ClosedRange<Double> {
