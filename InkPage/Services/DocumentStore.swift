@@ -150,6 +150,44 @@ final class DocumentStore: ObservableObject {
     }
 
     @discardableResult
+    func importScannedImages(_ images: [UIImage],
+                             folder: String = "未分类") -> LibraryItem? {
+        guard !images.isEmpty else { return nil }
+        let pageSize = CGSize(width: 595, height: 842)
+        let renderer = UIGraphicsPDFRenderer(
+            bounds: CGRect(origin: .zero, size: pageSize))
+        let data = renderer.pdfData { context in
+            for image in images {
+                context.beginPage()
+                let scale = min(pageSize.width / image.size.width,
+                                pageSize.height / image.size.height)
+                let size = CGSize(width: image.size.width * scale,
+                                  height: image.size.height * scale)
+                image.draw(in: CGRect(
+                    x: (pageSize.width - size.width) / 2,
+                    y: (pageSize.height - size.height) / 2,
+                    width: size.width, height: size.height))
+            }
+        }
+        let formatter = DateFormatter()
+        formatter.dateFormat = "M月d日 HH:mm"
+        var item = LibraryItem(
+            title: "扫描 \(formatter.string(from: Date()))",
+            pageCount: images.count, isNotebook: false, folder: folder)
+        do {
+            try fileManager.createDirectory(
+                at: folderURL(for: item), withIntermediateDirectories: true)
+            try data.write(to: pdfURL(for: item), options: .atomic)
+            try saveInk(DocumentInkData(), for: item)
+            items.insert(item, at: 0)
+            persistLibrary()
+            return item
+        } catch {
+            errorMessage = "保存扫描失败：\(error.localizedDescription)"
+            return nil
+        }
+    }
+
     func createNotebook(template: PageTemplate, folder: String = "未分类") -> LibraryItem? {
         let pageSize = CGSize(width: 595, height: 842) // A4
         let data = Self.blankPDFData(pageSize: pageSize, pages: 1)
@@ -324,7 +362,8 @@ final class DocumentStore: ObservableObject {
 
     /// Renders one page (PDF + template + ink/content) to an image.
     func renderPageImage(item: LibraryItem, ink: DocumentInkData,
-                         page index: Int, scale: CGFloat) -> UIImage? {
+                         page index: Int, scale: CGFloat,
+                         includeBackground: Bool = true) -> UIImage? {
         guard let document = loadDocument(for: item),
               let page = document.page(at: index) else { return nil }
         let bounds = page.bounds(for: .cropBox)
@@ -337,13 +376,15 @@ final class DocumentStore: ObservableObject {
             let cg = rendererContext.cgContext
             UIColor.white.setFill()
             cg.fill(CGRect(origin: .zero, size: size))
-            cg.saveGState()
-            cg.scaleBy(x: scale, y: scale)
-            cg.translateBy(x: 0, y: bounds.height)
-            cg.scaleBy(x: 1, y: -1)
-            cg.translateBy(x: -bounds.origin.x, y: -bounds.origin.y)
-            page.draw(with: .cropBox, to: cg)
-            cg.restoreGState()
+            if includeBackground {
+                cg.saveGState()
+                cg.scaleBy(x: scale, y: scale)
+                cg.translateBy(x: 0, y: bounds.height)
+                cg.scaleBy(x: 1, y: -1)
+                cg.translateBy(x: -bounds.origin.x, y: -bounds.origin.y)
+                page.draw(with: .cropBox, to: cg)
+                cg.restoreGState()
+            }
             cg.saveGState()
             cg.scaleBy(x: scale, y: scale)
             StrokeRenderer.drawPage(
@@ -355,6 +396,71 @@ final class DocumentStore: ObservableObject {
             )
             cg.restoreGState()
         }
+    }
+
+    struct ExportOptions {
+        var pages: [Int]
+        var includeNotes = true
+        var includeTape = true
+        var includeBackground = true
+        var asPNG = false
+    }
+
+    /// Custom export: chosen pages, with/without notes, tape, background.
+    func exportCustom(item: LibraryItem, ink: DocumentInkData,
+                      options: ExportOptions) -> URL? {
+        guard let document = loadDocument(for: item) else { return nil }
+        var filtered = ink
+        if !options.includeNotes {
+            filtered.pages = [:]; filtered.textPages = [:]; filtered.imagePages = [:]
+        }
+        if !options.includeTape { filtered.tapePages = [:] }
+        if !options.includeBackground { filtered.template = .none }
+        let pages = options.pages.filter { $0 >= 0 && $0 < document.pageCount }
+        guard !pages.isEmpty else { return nil }
+        let safeTitle = item.title.replacingOccurrences(of: "/", with: "-")
+        if options.asPNG {
+            guard let image = renderPageImage(
+                item: item, ink: filtered, page: pages[0], scale: 2,
+                includeBackground: options.includeBackground),
+                  let data = image.pngData() else { return nil }
+            let url = fileManager.temporaryDirectory
+                .appendingPathComponent("\(safeTitle)-第\(pages[0] + 1)页.png")
+            do { try data.write(to: url, options: .atomic); return url }
+            catch { errorMessage = "导出失败：\(error.localizedDescription)"; return nil }
+        }
+        guard let firstPage = document.page(at: pages[0]) else { return nil }
+        let renderer = UIGraphicsPDFRenderer(
+            bounds: CGRect(origin: .zero,
+                           size: firstPage.bounds(for: .cropBox).size))
+        let data = renderer.pdfData { context in
+            for index in pages {
+                guard let page = document.page(at: index) else { continue }
+                let bounds = page.bounds(for: .cropBox)
+                context.beginPage(
+                    withBounds: CGRect(origin: .zero, size: bounds.size),
+                    pageInfo: [:])
+                let cg = context.cgContext
+                if options.includeBackground {
+                    cg.saveGState()
+                    cg.translateBy(x: 0, y: bounds.height)
+                    cg.scaleBy(x: 1, y: -1)
+                    cg.translateBy(x: -bounds.origin.x, y: -bounds.origin.y)
+                    page.draw(with: .cropBox, to: cg)
+                    cg.restoreGState()
+                }
+                StrokeRenderer.drawPage(
+                    template: filtered.template,
+                    content: filtered.content(for: index),
+                    layers: filtered.layers,
+                    in: CGRect(origin: .zero, size: bounds.size),
+                    context: cg)
+            }
+        }
+        let url = fileManager.temporaryDirectory
+            .appendingPathComponent("\(safeTitle)-导出.pdf")
+        do { try data.write(to: url, options: .atomic); return url }
+        catch { errorMessage = "导出失败：\(error.localizedDescription)"; return nil }
     }
 
     enum ExportKind {

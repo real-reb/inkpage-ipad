@@ -225,6 +225,20 @@ struct PageContent: Equatable {
     var isEmpty: Bool { strokes.isEmpty && texts.isEmpty && images.isEmpty && tapes.isEmpty }
 }
 
+struct PageBookmark: Codable, Equatable, Identifiable {
+    var id = UUID()
+    var page: Int
+    var title: String
+    var colorHex: String = "#FF9500"
+}
+
+struct OutlineItem: Codable, Equatable, Identifiable {
+    var id = UUID()
+    var page: Int
+    var title: String
+    var level: Int = 0
+}
+
 struct DocumentInkData: Codable, Equatable {
     var version: Int = 2
     var template: PageTemplate = .none
@@ -235,6 +249,8 @@ struct DocumentInkData: Codable, Equatable {
     var tapePages: [String: [TapeAnnotation]] = [:]
     var layers: [InkLayer] = [InkLayer(name: "图层 1")]
     var activeLayerID: UUID?
+    var bookmarks: [PageBookmark] = []
+    var outline: [OutlineItem] = []
 
     init() {}
 
@@ -243,7 +259,7 @@ struct DocumentInkData: Codable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case version, template, pages, textPages, imagePages, tapePages, layers, activeLayerID
+        case version, template, pages, textPages, imagePages, tapePages, layers, activeLayerID, bookmarks, outline
     }
 
     init(from decoder: Decoder) throws {
@@ -258,6 +274,8 @@ struct DocumentInkData: Codable, Equatable {
             ?? [InkLayer(name: "图层 1")]
         if layers.isEmpty { layers = [InkLayer(name: "图层 1")] }
         activeLayerID = try container.decodeIfPresent(UUID.self, forKey: .activeLayerID)
+        bookmarks = try container.decodeIfPresent([PageBookmark].self, forKey: .bookmarks) ?? []
+        outline = try container.decodeIfPresent([OutlineItem].self, forKey: .outline) ?? []
     }
 
     var activeLayer: InkLayer {
@@ -322,6 +340,8 @@ struct DocumentInkData: Codable, Equatable {
         textPages = Self.shifted(textPages, insertAt: index)
         imagePages = Self.shifted(imagePages, insertAt: index)
         tapePages = Self.shifted(tapePages, insertAt: index)
+        bookmarks = bookmarks.map { var b = $0; if b.page >= index { b.page += 1 }; return b }
+        outline = outline.map { var o = $0; if o.page >= index { o.page += 1 }; return o }
     }
 
     mutating func removePage(at index: Int) {
@@ -329,6 +349,10 @@ struct DocumentInkData: Codable, Equatable {
         textPages = Self.shifted(textPages, removeAt: index)
         imagePages = Self.shifted(imagePages, removeAt: index)
         tapePages = Self.shifted(tapePages, removeAt: index)
+        bookmarks = bookmarks.filter { $0.page != index }
+            .map { var b = $0; if b.page > index { b.page -= 1 }; return b }
+        outline = outline.filter { $0.page != index }
+            .map { var o = $0; if o.page > index { o.page -= 1 }; return o }
     }
 
     /// Copies page content (new IDs) into `destination`, shifting later pages.

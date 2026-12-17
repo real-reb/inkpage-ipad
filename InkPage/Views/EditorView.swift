@@ -22,6 +22,9 @@ struct EditorView: View {
     @State private var splitItem: LibraryItem?
     @State private var showingSplitPicker = false
     @State private var recognizedText: String?
+    @State private var sidebarTab = 0
+    @State var showingAddOutline = false
+    @State private var newOutlineTitle = ""
     @StateObject private var audio: AudioService
     let store: DocumentStore
     let isSecondary: Bool
@@ -132,7 +135,6 @@ struct EditorView: View {
                     .ignoresSafeArea(edges: .bottom)
                 VStack(spacing: 8) {
                     toolbar
-                    toolPalette
                     if viewModel.selection != nil {
                         selectionBar
                     }
@@ -176,13 +178,12 @@ struct EditorView: View {
             Button("删除本页", role: .destructive) { viewModel.deleteCurrentPage() }
             Button("取消", role: .cancel) {}
         }
-        .confirmationDialog("导出", isPresented: $showingExportOptions,
-                            titleVisibility: .visible) {
-            Button("批注 PDF（全部页）") { export(.annotatedPDFAllPages) }
-            Button("批注 PDF（当前页）") { export(.annotatedPDFCurrentPage) }
-            Button("当前页 PNG 图片") { export(.currentPagePNG) }
-            Button("原文件 PDF（无批注）") { export(.originalPDF) }
-            Button("取消", role: .cancel) {}
+        .sheet(isPresented: $showingExportOptions) {
+            ExportOptionsView(viewModel: viewModel) { url in
+                showingExportOptions = false
+                exportItem = ExportItem(url: url)
+            }
+            .presentationDetents([.medium, .large])
         }
         .sheet(isPresented: $viewModel.showTextEditor) {
             TextAnnotationEditor(viewModel: viewModel)
@@ -218,123 +219,151 @@ struct EditorView: View {
 
     // MARK: Toolbar
 
+    /// Split top bar: left capsule (back/title/undo), toolbox centered,
+    /// right capsule (layers/settings/page menu/dual/export/sidebar).
     private var toolbar: some View {
-        HStack(spacing: 10) {
-            Button { dismiss() } label: {
-                Image(systemName: "chevron.left")
-                    .font(.headline)
-                    .frame(width: 36, height: 36)
-            }
-            .accessibilityLabel("返回")
-
-            Text(viewModel.item.title)
-                .font(.subheadline.weight(.semibold))
-                .lineLimit(1)
-                .frame(maxWidth: 140, alignment: .leading)
-
-            HStack(spacing: 4) {
-                Button { viewModel.undo() } label: {
-                    Image(systemName: "arrow.uturn.backward").frame(width: 34, height: 34)
-                }
-                .disabled(!viewModel.canUndo)
-                Button { viewModel.redo() } label: {
-                    Image(systemName: "arrow.uturn.forward").frame(width: 34, height: 34)
-                }
-                .disabled(!viewModel.canRedo)
-            }
-
-            Spacer(minLength: 0)
-
-            Button { showingLayers = true } label: {
-                Image(systemName: "square.3.layers.3d").frame(width: 36, height: 36)
-            }
-            .accessibilityLabel("图层")
-            .popover(isPresented: $showingLayers) {
-                LayersPanel(viewModel: viewModel)
-                    .frame(width: 340, height: 480)
-            }
-            Button { showingThumbnails.toggle() } label: {
-                Image(systemName: "sidebar.right").frame(width: 36, height: 36)
-            }
-            .accessibilityLabel("页面缩略图")
-            Button { showingAudio = true } label: {
-                Image(systemName: audio.isRecording ? "record.circle.fill" : "mic")
-                    .foregroundStyle(audio.isRecording ? Color.red : Color.primary)
-                    .frame(width: 36, height: 36)
-            }
-            .accessibilityLabel("录音")
-            .popover(isPresented: $showingAudio) {
-                AudioNotesView(audio: audio)
-                    .frame(width: 360, height: 420)
-            }
-
-            Button { showingSettings = true } label: {
-                Image(systemName: "slider.horizontal.3").frame(width: 36, height: 36)
-            }
-            .accessibilityLabel("笔刷设置")
-            .popover(isPresented: $showingSettings) {
-                BrushSettingsView(viewModel: viewModel)
-                    .frame(width: 340, height: 560)
-            }
-
-            Menu {
-                Button { viewModel.addBlankPageAfterCurrent() } label: {
-                    Label("在后面添加空白页", systemImage: "doc.badge.plus")
-                }
-                Button { viewModel.duplicateCurrentPage() } label: {
-                    Label("复制当前页（含批注）", systemImage: "doc.on.doc")
-                }
-                Button(role: .destructive) { confirmingDeletePage = true } label: {
-                    Label("删除当前页", systemImage: "trash")
-                }
-                Divider()
-                Menu {
-                    ForEach(PageTemplate.allCases) { template in
-                        Button {
-                            viewModel.setTemplate(template)
-                        } label: {
-                            if viewModel.ink.template == template {
-                                Label(template.title, systemImage: "checkmark")
-                            } else {
-                                Text(template.title)
-                            }
-                        }
+        ZStack {
+            HStack(spacing: 10) {
+                HStack(spacing: 6) {
+                    Button { dismiss() } label: {
+                        Image(systemName: "chevron.left")
+                            .font(.headline)
+                            .frame(width: 34, height: 36)
                     }
-                } label: {
-                    Label("纸张模板", systemImage: "square.grid.3x3")
+                    .accessibilityLabel("返回")
+                    Text(viewModel.item.title)
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                        .frame(maxWidth: 110, alignment: .leading)
+                    Button { viewModel.undo() } label: {
+                        Image(systemName: "arrow.uturn.backward")
+                            .frame(width: 32, height: 36)
+                    }
+                    .disabled(!viewModel.canUndo)
+                    Button { viewModel.redo() } label: {
+                        Image(systemName: "arrow.uturn.forward")
+                            .frame(width: 32, height: 36)
+                    }
+                    .disabled(!viewModel.canRedo)
                 }
-                Button(role: .destructive) { confirmingClearPage = true } label: {
-                    Label("清空本页批注", systemImage: "xmark.circle")
-                }
-            } label: {
-                Image(systemName: "ellipsis.circle").frame(width: 36, height: 36)
-            }
-            .accessibilityLabel("页面操作")
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .liquidGlass(cornerRadius: 999, interactive: true)
 
-            if !isSecondary {
-                Button { showingSplitPicker = true } label: {
-                    Image(systemName: "rectangle.split.2x1").frame(width: 36, height: 36)
+                Spacer(minLength: 0)
+
+                HStack(spacing: 2) {
+                    Button { showingLayers = true } label: {
+                        Image(systemName: "square.3.layers.3d")
+                            .frame(width: 36, height: 36)
+                    }
+                    .accessibilityLabel("图层")
+                    .popover(isPresented: $showingLayers) {
+                        LayersPanel(viewModel: viewModel)
+                            .frame(width: 340, height: 480)
+                    }
+                    Button { showingSettings = true } label: {
+                        Image(systemName: "slider.horizontal.3")
+                            .frame(width: 36, height: 36)
+                    }
+                    .accessibilityLabel("笔刷设置")
+                    .popover(isPresented: $showingSettings) {
+                        BrushSettingsView(viewModel: viewModel)
+                            .frame(width: 340, height: 560)
+                    }
+                    Menu {
+                        Button { viewModel.addBlankPageAfterCurrent() } label: {
+                            Label("添加页面（在后面）", systemImage: "doc.badge.plus")
+                        }
+                        Button { viewModel.duplicateCurrentPage() } label: {
+                            Label("复制当前页（含批注）", systemImage: "doc.on.doc")
+                        }
+                        Button { viewModel.toggleBookmarkCurrentPage() } label: {
+                            Label(viewModel.ink.bookmarks.contains {
+                                      $0.page == viewModel.currentPage
+                                  } ? "移除本页页签" : "为本页添加页签",
+                                  systemImage: "bookmark")
+                        }
+                        Button { showingAddOutline = true } label: {
+                            Label("添加大纲条目", systemImage: "list.bullet.indent")
+                        }
+                        Button(role: .destructive) {
+                            confirmingDeletePage = true
+                        } label: {
+                            Label("删除当前页", systemImage: "trash")
+                        }
+                        Divider()
+                        Menu {
+                            ForEach(PageTemplate.allCases) { template in
+                                Button {
+                                    viewModel.setTemplate(template)
+                                } label: {
+                                    if viewModel.ink.template == template {
+                                        Label(template.title, systemImage: "checkmark")
+                                    } else {
+                                        Text(template.title)
+                                    }
+                                }
+                            }
+                        } label: {
+                            Label("纸张模板", systemImage: "square.grid.3x3")
+                        }
+                        Button(role: .destructive) {
+                            confirmingClearPage = true
+                        } label: {
+                            Label("清空本页批注", systemImage: "xmark.circle")
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                            .frame(width: 36, height: 36)
+                    }
+                    .accessibilityLabel("页面操作")
+                    if !isSecondary {
+                        Button { showingSplitPicker = true } label: {
+                            Image(systemName: "rectangle.split.2x1")
+                                .frame(width: 36, height: 36)
+                        }
+                        .accessibilityLabel("双开笔记")
+                    }
+                    Button { showingExportOptions = true } label: {
+                        Label("导出", systemImage: "square.and.arrow.up")
+                            .font(.subheadline.weight(.semibold))
+                            .padding(.horizontal, 12)
+                            .frame(height: 36)
+                            .background(Color(red: 0, green: 0.45, blue: 0.48),
+                                        in: Capsule())
+                            .foregroundStyle(.white)
+                    }
+                    Button {
+                        withAnimation(.easeOut(duration: 0.25)) {
+                            showingThumbnails.toggle()
+                        }
+                    } label: {
+                        Image(systemName: "sidebar.right")
+                            .frame(width: 36, height: 36)
+                    }
+                    .accessibilityLabel("页面侧栏")
                 }
-                .accessibilityLabel("双开笔记")
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .liquidGlass(cornerRadius: 999, interactive: true)
             }
-            Button {
-                showingExportOptions = true
-            } label: {
-                Label("导出", systemImage: "square.and.arrow.up")
-                    .font(.subheadline.weight(.semibold))
-                    .padding(.horizontal, 14)
-                    .frame(height: 36)
-                    .background(Color(red: 0, green: 0.45, blue: 0.48),
-                                in: Capsule())
-                    .foregroundStyle(.white)
-            }
+            toolPalette
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 6)
-        .liquidGlass(cornerRadius: 999, interactive: true)
-        .animation(.easeOut(duration: 0.22), value: tool)
+        .alert("添加大纲条目", isPresented: $showingAddOutline) {
+            TextField("标题", text: $newOutlineTitle)
+            Button("添加") {
+                let title = newOutlineTitle.trimmingCharacters(in: .whitespaces)
+                if !title.isEmpty {
+                    viewModel.addOutlineItem(title: title, level: 0)
+                }
+                newOutlineTitle = ""
+            }
+            Button("取消", role: .cancel) { newOutlineTitle = "" }
+        } message: {
+            Text("将添加到第 \(viewModel.currentPage + 1) 页")
+        }
     }
-
 
     /// Floating toolbox (Notability-style): tools on top, color/width below.
     private var toolPalette: some View {
@@ -344,6 +373,17 @@ struct EditorView: View {
                     toolButton(kind)
                 }
                 Divider().frame(height: 24)
+                Button { showingAudio = true } label: {
+                    Image(systemName: audio.isRecording ? "record.circle.fill" : "mic")
+                        .font(.system(size: 19))
+                        .foregroundStyle(audio.isRecording ? Color.red : Color.primary)
+                        .frame(width: 40, height: 38)
+                }
+                .accessibilityLabel("录音")
+                .popover(isPresented: $showingAudio) {
+                    AudioNotesView(audio: audio)
+                        .frame(width: 360, height: 420)
+                }
                 Button { showingPhotoPicker = true } label: {
                     Image(systemName: "plus.circle")
                         .font(.system(size: 20))
@@ -434,20 +474,17 @@ struct EditorView: View {
             }
         } label: {
             Image(systemName: kind.systemImage)
-                .font(.system(size: 20))
+                .font(.system(size: 21, weight: .semibold))
                 .frame(width: 44, height: 40)
             .background {
                 if selected {
                     RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .fill(LinearGradient(
-                            colors: [Color.accentColor,
-                                     Color.accentColor.opacity(0.78)],
-                            startPoint: .top, endPoint: .bottom))
+                        .fill(Color(red: 0, green: 0.32, blue: 0.36))
                         .overlay {
                             RoundedRectangle(cornerRadius: 14, style: .continuous)
                                 .strokeBorder(Color.white.opacity(0.55), lineWidth: 1)
                         }
-                        .shadow(color: Color.accentColor.opacity(0.45), radius: 8, y: 3)
+                        .shadow(color: Color.black.opacity(0.25), radius: 6, y: 2)
                 }
             }
             .foregroundStyle(selected ? Color.white : Color.primary)
@@ -632,6 +669,20 @@ struct EditorView: View {
             .buttonStyle(.plain)
             .padding(.horizontal, 16)
             .padding(.top, 14)
+            Picker("", selection: $sidebarTab) {
+                Text("页面").tag(0)
+                Text("页签").tag(1)
+                Text("大纲").tag(2)
+            }
+            .pickerStyle(.segmented)
+            .padding(.horizontal, 16)
+            .padding(.top, 10)
+            if sidebarTab == 1 {
+                bookmarkList
+            } else if sidebarTab == 2 {
+                outlineList
+            }
+            if sidebarTab == 0 {
             HStack {
                 Text("所有页面")
                     .font(.headline)
@@ -675,7 +726,15 @@ struct EditorView: View {
                                     .fill(Color.secondary.opacity(0.15))
                                     .frame(width: 150, height: 200)
                             }
-                            Text("\(page + 1)")
+                            HStack(spacing: 4) {
+                                if viewModel.ink.bookmarks.contains(
+                                    where: { $0.page == page }) {
+                                    Image(systemName: "bookmark.fill")
+                                        .font(.caption2)
+                                        .foregroundStyle(.orange)
+                                }
+                                Text("\(page + 1)")
+                            }
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(page == viewModel.currentPage
                                                  ? Color.accentColor : Color.secondary)
@@ -691,6 +750,7 @@ struct EditorView: View {
             }
             .padding(.vertical, 14)
             .frame(width: 190)
+            }
             }
         }
         .frame(width: 220)
@@ -911,6 +971,81 @@ struct AudioNotesView: View {
 }
 
 // MARK: Search (PDF text + handwriting OCR)
+
+extension EditorView {
+    var bookmarkList: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 10) {
+                if viewModel.ink.bookmarks.isEmpty {
+                    Text("还没有页签。在页面菜单里为当前页添加页签。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                ForEach(viewModel.ink.bookmarks) { bookmark in
+                    HStack {
+                        Button { viewModel.goToPage(bookmark.page) } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "bookmark.fill")
+                                    .foregroundStyle(Color(hex: bookmark.colorHex))
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(bookmark.title)
+                                        .foregroundStyle(.primary)
+                                    Text("第 \(bookmark.page + 1) 页")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        Button(role: .destructive) {
+                            viewModel.deleteBookmark(bookmark)
+                        } label: {
+                            Image(systemName: "trash").font(.caption)
+                        }
+                    }
+                }
+            }
+            .padding(16)
+        }
+    }
+
+    var outlineList: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 10) {
+                if viewModel.ink.outline.isEmpty {
+                    Text("还没有大纲。在页面菜单里添加大纲条目。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                ForEach(viewModel.ink.outline) { entry in
+                    HStack {
+                        Button { viewModel.goToPage(entry.page) } label: {
+                            HStack(spacing: 8) {
+                                Text(entry.title)
+                                    .foregroundStyle(.primary)
+                                    .padding(.leading, CGFloat(entry.level) * 16)
+                                Spacer()
+                                Text("\(entry.page + 1)")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        Button(role: .destructive) {
+                            viewModel.deleteOutlineItem(entry)
+                        } label: {
+                            Image(systemName: "trash").font(.caption)
+                        }
+                    }
+                }
+                Button { showingAddOutline = true } label: {
+                    Label("在本页添加大纲", systemImage: "plus")
+                        .font(.caption)
+                }
+            }
+            .padding(16)
+        }
+    }
+}
 
 struct SearchView: View {
     @ObservedObject var viewModel: EditorViewModel
@@ -1318,4 +1453,89 @@ struct PalettePanel: View {
 struct RecognizedTextItem: Identifiable {
     var id = UUID()
     var text: String
+}
+
+// MARK: Export options (pages / notes / tape / background)
+
+struct ExportOptionsView: View {
+    @ObservedObject var viewModel: EditorViewModel
+    var onExport: (URL) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var pageMode = 0 // 0 all, 1 current, 2 range
+    @State private var rangeStart = 1
+    @State private var rangeEnd = 1
+    @State private var includeNotes = true
+    @State private var includeTape = true
+    @State private var includeBackground = true
+    @State private var asPNG = false
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("页面") {
+                    Picker("导出页面", selection: $pageMode) {
+                        Text("全部页").tag(0)
+                        Text("当前页").tag(1)
+                        Text("页码范围").tag(2)
+                    }
+                    .pickerStyle(.segmented)
+                    if pageMode == 2 {
+                        Stepper("起始页：第 \(rangeStart) 页",
+                                value: $rangeStart,
+                                in: 1...max(1, viewModel.pageCount))
+                        Stepper("结束页：第 \(rangeEnd) 页",
+                                value: $rangeEnd,
+                                in: 1...max(1, viewModel.pageCount))
+                    }
+                }
+                Section("包含内容") {
+                    Toggle("笔记批注", isOn: $includeNotes)
+                    Toggle("胶带", isOn: $includeTape)
+                    Toggle("页面背景（原始 PDF / 纸张）", isOn: $includeBackground)
+                }
+                Section("格式") {
+                    Picker("格式", selection: $asPNG) {
+                        Text("PDF").tag(false)
+                        Text("PNG 图片（首个所选页）").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                }
+            }
+            .navigationTitle("导出")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    Button("导出") {
+                        let pages: [Int]
+                        switch pageMode {
+                        case 1:
+                            pages = [viewModel.currentPage]
+                        case 2:
+                            let lo = min(rangeStart, rangeEnd) - 1
+                            let hi = max(rangeStart, rangeEnd) - 1
+                            pages = Array(lo...hi)
+                        default:
+                            pages = Array(0..<viewModel.pageCount)
+                        }
+                        var options = DocumentStore.ExportOptions(pages: pages)
+                        options.includeNotes = includeNotes
+                        options.includeTape = includeTape
+                        options.includeBackground = includeBackground
+                        options.asPNG = asPNG
+                        if let url = viewModel.exportCustom(options) {
+                            onExport(url)
+                        }
+                    }
+                    .font(.headline)
+                }
+            }
+            .onAppear {
+                rangeStart = viewModel.currentPage + 1
+                rangeEnd = viewModel.pageCount
+            }
+        }
+    }
 }

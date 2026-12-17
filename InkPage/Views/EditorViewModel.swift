@@ -758,6 +758,48 @@ final class EditorViewModel: ObservableObject {
         export(kind: .annotatedPDFAllPages)
     }
 
+    func exportCustom(_ options: DocumentStore.ExportOptions) -> URL? {
+        let url = store.exportCustom(item: item, ink: ink, options: options)
+        if url == nil { errorMessage = store.errorMessage ?? "导出失败。" }
+        return url
+    }
+
+    // MARK: Bookmarks & outline
+
+    func toggleBookmarkCurrentPage() {
+        if let index = ink.bookmarks.firstIndex(where: { $0.page == currentPage }) {
+            ink.bookmarks.remove(at: index)
+        } else {
+            ink.bookmarks.append(PageBookmark(
+                page: currentPage, title: "第 \(currentPage + 1) 页"))
+            ink.bookmarks.sort { $0.page < $1.page }
+        }
+        persistInk()
+    }
+
+    func renameBookmark(_ bookmark: PageBookmark, title: String) {
+        guard let index = ink.bookmarks.firstIndex(where: { $0.id == bookmark.id })
+        else { return }
+        ink.bookmarks[index].title = title
+        persistInk()
+    }
+
+    func deleteBookmark(_ bookmark: PageBookmark) {
+        ink.bookmarks.removeAll { $0.id == bookmark.id }
+        persistInk()
+    }
+
+    func addOutlineItem(title: String, level: Int) {
+        ink.outline.append(OutlineItem(page: currentPage, title: title, level: level))
+        ink.outline.sort { $0.page < $1.page }
+        persistInk()
+    }
+
+    func deleteOutlineItem(_ item: OutlineItem) {
+        ink.outline.removeAll { $0.id == item.id }
+        persistInk()
+    }
+
     func export(kind: DocumentStore.ExportKind) -> URL? {
         let url = store.export(item: item, ink: ink, kind: kind, currentPage: currentPage)
         if url == nil {

@@ -1,5 +1,6 @@
 import SwiftUI
 import UniformTypeIdentifiers
+import VisionKit
 
 /// Notability-style library: subject sidebar on the left, note cards on the
 /// right, glass "新建" menu in the top-right corner.
@@ -15,6 +16,7 @@ struct LibraryView: View {
     @State private var showingNewFolder = false
     @State private var newFolderName = ""
     @State private var deleteFolderTarget: String?
+    @State private var showingScanner = false
 
     private let columns = [GridItem(.adaptive(minimum: 230, maximum: 300), spacing: 22)]
     private let folderColors: [Color] = [.teal, .blue, .purple, .orange,
@@ -48,11 +50,11 @@ struct LibraryView: View {
         NavigationStack {
             HStack(spacing: 0) {
                 sidebar
-                    .frame(width: 300)
+                    .frame(width: 340)
                 Divider()
                 mainContent
             }
-            .background(Color(.systemGroupedBackground))
+            .background(Color(red: 0.96, green: 0.97, blue: 0.98))
             .navigationBarHidden(true)
             .fileImporter(isPresented: $showingImporter,
                           allowedContentTypes: [.pdf],
@@ -66,6 +68,14 @@ struct LibraryView: View {
                 case .failure(let error):
                     store.errorMessage = "导入失败：\(error.localizedDescription)"
                 }
+            }
+            .sheet(isPresented: $showingScanner) {
+                DocumentScannerView { images in
+                    showingScanner = false
+                    _ = store.importScannedImages(
+                        images, folder: selectedFolder ?? "未分类")
+                }
+                .ignoresSafeArea()
             }
             .alert("重命名", isPresented: Binding(
                 get: { renameTarget != nil },
@@ -157,8 +167,13 @@ struct LibraryView: View {
                     .textFieldStyle(.plain)
             }
             .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .liquidGlass(cornerRadius: 14)
+            .padding(.vertical, 11)
+            .background(Color.white.opacity(0.9),
+                        in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(Color.secondary.opacity(0.18), lineWidth: 1)
+            }
             .padding(.horizontal, 14)
             .padding(.bottom, 12)
 
@@ -193,7 +208,7 @@ struct LibraryView: View {
         }
         .background {
             ZStack {
-                Color(red: 0.90, green: 0.94, blue: 0.95)
+                Color(red: 0.88, green: 0.93, blue: 0.94)
                 Circle()
                     .fill(Color.teal.opacity(0.20))
                     .frame(width: 340, height: 340)
@@ -280,6 +295,12 @@ struct LibraryView: View {
                 Text(selectedFolder?.components(separatedBy: "/").last ?? "全部笔记")
                     .font(.system(size: 34, weight: .bold))
                 Spacer()
+                Image(systemName: "bell")
+                    .frame(width: 42, height: 42)
+                    .liquidGlass(cornerRadius: 999, interactive: true)
+                Image(systemName: "ellipsis")
+                    .frame(width: 42, height: 42)
+                    .liquidGlass(cornerRadius: 999, interactive: true)
                 newMenu
             }
             .padding(.horizontal, 28)
@@ -347,6 +368,9 @@ struct LibraryView: View {
             Button { showingImporter = true } label: {
                 Label("导入", systemImage: "square.and.arrow.down")
             }
+            Button { showingImporter = true } label: {
+                Label("批量导入", systemImage: "square.and.arrow.down.on.square")
+            }
             Menu {
                 ForEach(PageTemplate.allCases) { template in
                     Button {
@@ -359,6 +383,9 @@ struct LibraryView: View {
                 }
             } label: {
                 Label("模板", systemImage: "doc.richtext")
+            }
+            Button { showingScanner = true } label: {
+                Label("文件扫描", systemImage: "doc.viewfinder")
             }
             Button { showingNewFolder = true } label: {
                 Label("新建主题", systemImage: "folder.badge.plus")
@@ -445,5 +472,45 @@ private struct DocumentCard: View {
         }
         .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         .shadow(color: .black.opacity(0.10), radius: 12, y: 4)
+    }
+}
+
+
+struct DocumentScannerView: UIViewControllerRepresentable {
+    var onFinish: ([UIImage]) -> Void
+
+    func makeUIViewController(context: Context)
+        -> VNDocumentCameraViewController {
+        let controller = VNDocumentCameraViewController()
+        controller.delegate = context.coordinator
+        return controller
+    }
+
+    func updateUIViewController(
+        _ controller: VNDocumentCameraViewController, context: Context) {}
+
+    func makeCoordinator() -> Coordinator { Coordinator(onFinish: onFinish) }
+
+    final class Coordinator: NSObject,
+        VNDocumentCameraViewControllerDelegate {
+        let onFinish: ([UIImage]) -> Void
+        init(onFinish: @escaping ([UIImage]) -> Void) {
+            self.onFinish = onFinish
+        }
+        func documentCameraViewController(
+            _ controller: VNDocumentCameraViewController,
+            didFinishWith scan: VNDocumentCameraScan) {
+            let images = (0..<scan.pageCount).map { scan.imageOfPage(at: $0) }
+            onFinish(images)
+        }
+        func documentCameraViewControllerDidCancel(
+            _ controller: VNDocumentCameraViewController) {
+            onFinish([])
+        }
+        func documentCameraViewController(
+            _ controller: VNDocumentCameraViewController,
+            didFailWithError error: Error) {
+            onFinish([])
+        }
     }
 }
