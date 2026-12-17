@@ -222,6 +222,8 @@ struct EditorView: View {
     /// Split top bar: left capsule (back/title/undo), toolbox centered,
     /// right capsule (layers/settings/page menu/dual/export/sidebar).
     private var toolbar: some View {
+        GeometryReader { geo in
+        let compact = geo.size.width < 1150
         ZStack {
             HStack(spacing: 10) {
                 HStack(spacing: 6) {
@@ -231,10 +233,12 @@ struct EditorView: View {
                             .frame(width: 34, height: 36)
                     }
                     .accessibilityLabel("返回")
-                    Text(viewModel.item.title)
-                        .font(.subheadline.weight(.semibold))
-                        .lineLimit(1)
-                        .frame(maxWidth: 72, alignment: .leading)
+                    if !compact {
+                        Text(viewModel.item.title)
+                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(1)
+                            .frame(maxWidth: 72, alignment: .leading)
+                    }
                     Button { viewModel.undo() } label: {
                         Image(systemName: "arrow.uturn.backward")
                             .frame(width: 32, height: 36)
@@ -326,7 +330,8 @@ struct EditorView: View {
                         .accessibilityLabel("双开笔记")
                     }
                     Button { showingExportOptions = true } label: {
-                        Label("导出", systemImage: "square.and.arrow.up")
+                        Label(compact ? "" : "导出",
+                              systemImage: "square.and.arrow.up")
                             .font(.subheadline.weight(.semibold))
                             .padding(.horizontal, 12)
                             .frame(height: 36)
@@ -363,6 +368,8 @@ struct EditorView: View {
         } message: {
             Text("将添加到第 \(viewModel.currentPage + 1) 页")
         }
+        }
+        .frame(height: 54)
     }
 
     /// Floating toolbox (Notability-style): tools on top, color/width below.
@@ -479,15 +486,15 @@ struct EditorView: View {
             .background {
                 if selected {
                     RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .fill(Color(red: 0, green: 0.32, blue: 0.36))
+                        .fill(Color.white)
                         .overlay {
                             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .strokeBorder(Color.white.opacity(0.55), lineWidth: 1)
+                                .strokeBorder(Color(red: 0, green: 0.45, blue: 0.48), lineWidth: 2)
                         }
                         .shadow(color: Color.black.opacity(0.25), radius: 6, y: 2)
                 }
             }
-            .foregroundStyle(selected ? Color.white : Color.primary)
+            .foregroundStyle(selected ? Color(red: 0, green: 0.32, blue: 0.36) : Color.primary)
         }
         .accessibilityLabel(kind.title)
     }
