@@ -7,8 +7,8 @@ import MLKitDigitalInkRecognition
 final class DigitalInkService {
     static let shared = DigitalInkService()
 
-    private var recognizer: DigitalInkRecognizer?
-    private var model: DigitalInkRecognitionModel?
+    private var recognizer: MLKDigitalInkRecognizer?
+    private var model: MLKDigitalInkRecognitionModel?
     private var downloadContinuation: CheckedContinuation<Bool, Never>?
     private var observers: [NSObjectProtocol] = []
 
@@ -45,12 +45,12 @@ final class DigitalInkService {
             .reduce(CGRect.null) { $0.union($1) }
     }
 
-    private func makeModel() -> DigitalInkRecognitionModel? {
+    private func makeModel() -> MLKDigitalInkRecognitionModel? {
         if let model { return model }
         for tag in ["zh-Hani-CN", "zh-Hani", "zh-CN"] {
-            if let identifier = DigitalInkRecognitionModelIdentifier(
+            if let identifier = MLKMLKDigitalInkRecognitionModelIdentifier(
                 forLanguageTag: tag) {
-                let created = DigitalInkRecognitionModel(
+                let created = MLKDigitalInkRecognitionModel(
                     modelIdentifier: identifier)
                 model = created
                 return created
@@ -61,30 +61,30 @@ final class DigitalInkService {
 
     func ensureModelDownloaded() async -> Bool {
         guard let model = makeModel() else { return false }
-        let manager = ModelManager.modelManager()
+        let manager = MLKModelManager.modelManager()
         if manager.isModelDownloaded(model) { return true }
         return await withCheckedContinuation { continuation in
             downloadContinuation = continuation
             let center = NotificationCenter.default
             let success = center.addObserver(
-                forName: .mlKitModelDownloadDidSucceed,
+                forName: Notification.Name("MLKModelDownloadDidSucceedNotification"),
                 object: nil, queue: .main) { [weak self] _ in
                 self?.finishDownload(true)
             }
             let failure = center.addObserver(
-                forName: .mlKitModelDownloadDidFail,
+                forName: Notification.Name("MLKModelDownloadDidFailNotification"),
                 object: nil, queue: .main) { [weak self] _ in
                 self?.finishDownload(false)
             }
             observers = [success, failure]
-            let conditions = ModelDownloadConditions(
+            let conditions = MLKModelDownloadConditions(
                 allowsCellularAccess: true,
                 allowsBackgroundDownloading: true)
             manager.download(model, conditions: conditions)
             // Safety timeout so search never hangs forever.
             DispatchQueue.main.asyncAfter(deadline: .now() + 90) { [weak self] in
                 self?.finishDownload(
-                    ModelManager.modelManager().isModelDownloaded(model))
+                    MLKModelManager.modelManager().isModelDownloaded(model))
             }
         }
     }
@@ -99,11 +99,11 @@ final class DigitalInkService {
         continuation.resume(returning: success)
     }
 
-    private func makeRecognizer() -> DigitalInkRecognizer? {
+    private func makeRecognizer() -> MLKDigitalInkRecognizer? {
         if let recognizer { return recognizer }
         guard let model = makeModel() else { return nil }
-        let options = DigitalInkRecognizerOptions(model: model)
-        let created = DigitalInkRecognizer.digitalInkRecognizer(options: options)
+        let options = MLKMLKDigitalInkRecognizerOptions(model: model)
+        let created = MLKDigitalInkRecognizer.digitalInkRecognizer(options: options)
         recognizer = created
         return created
     }
@@ -113,16 +113,16 @@ final class DigitalInkService {
         guard await ensureModelDownloaded(),
               let recognizer = makeRecognizer() else { return nil }
         let inkStrokes = strokes.map { stroke in
-            Stroke(points: stroke.points.map { point in
-                StrokePoint(x: Float(point.x), y: Float(point.y),
+            MLKStroke(points: stroke.points.map { point in
+                MLKStrokePoint(x: Float(point.x), y: Float(point.y),
                             t: Int(point.time * 1000))
             })
         }
-        let ink = Ink(strokes: inkStrokes)
+        let ink = MLKInk(strokes: inkStrokes)
         let bounds = Self.lineBounds(strokes)
-        let context = DigitalInkRecognitionContext(
+        let context = MLKDigitalInkRecognitionContext(
             preContext: "",
-            writingArea: WritingArea(width: Float(bounds.width + 40),
+            writingArea: MLKWritingArea(width: Float(bounds.width + 40),
                                      height: Float(bounds.height + 40)))
         return await withCheckedContinuation { continuation in
             recognizer.recognize(ink: ink, context: context) { result, _ in
