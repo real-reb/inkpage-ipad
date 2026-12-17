@@ -1,5 +1,4 @@
 import Foundation
-import MLKitCommon
 import MLKitDigitalInkRecognition
 
 /// Google ML Kit Digital Ink recognition for Chinese handwriting.
@@ -49,7 +48,7 @@ final class DigitalInkService {
     private func makeModel() -> DigitalInkRecognitionModel? {
         if let model { return model }
         for tag in ["zh-Hani-CN", "zh-Hani", "zh-CN"] {
-            if let identifier = MLKDigitalInkRecognitionModelIdentifier(
+            if let identifier = DigitalInkRecognitionModelIdentifier(
                 forLanguageTag: tag) {
                 let created = DigitalInkRecognitionModel(
                     modelIdentifier: identifier)
