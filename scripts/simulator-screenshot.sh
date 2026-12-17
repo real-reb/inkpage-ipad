@@ -55,6 +55,30 @@ sleep 6
 SHOT="$TARGET_BUILD_DIR/$WRAPPER_NAME/demo-screenshot.png"
 xcrun simctl io "$DEVICE_ID" screenshot "$SHOT"
 xcrun simctl terminate "$DEVICE_ID" com.lou.inkpage 2>/dev/null
+
+# Download the Chinese handwriting model inside the simulator (CI has
+# network), then harvest it into the app bundle as a seed so end users
+# never need to download it (no VPN needed).
+echo "InkPage: downloading handwriting model in simulator..."
+xcrun simctl launch "$DEVICE_ID" com.lou.inkpage -InkPageDownloadModel >/dev/null 2>&1
+sleep 45
+CONTAINER=$(xcrun simctl get_app_container "$DEVICE_ID" com.lou.inkpage data 2>/dev/null)
+echo "InkPage: sim container $CONTAINER"
+if [ -n "$CONTAINER" ]; then
+  find "$CONTAINER" -type f -size +200k 2>/dev/null | head -40 | while read -r f; do
+    echo "InkPage: model-candidate ${f#$CONTAINER/} $(stat -f%z "$f")"
+  done
+  SEED="$TARGET_BUILD_DIR/$WRAPPER_NAME/MLKitModelSeed"
+  mkdir -p "$SEED"
+  # Copy ML Kit model storage (paths containing mlkit/model/handwriting).
+  find "$CONTAINER" -type f \( -iname "*mlkit*" -o -iname "*handwriting*" -o -iname "*zh_cn*" -o -iname "*.fst" -o -iname "*recospec*" \) 2>/dev/null | while read -r f; do
+    rel="${f#$CONTAINER/}"
+    mkdir -p "$SEED/$(dirname "$rel")"
+    cp "$f" "$SEED/$rel"
+    echo "InkPage: seeded $rel"
+  done
+fi
+xcrun simctl terminate "$DEVICE_ID" com.lou.inkpage 2>/dev/null
 if [ -f "$SHOT" ]; then
   echo "InkPage: screenshot embedded at $SHOT"
 else

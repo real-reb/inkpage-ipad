@@ -14,6 +14,32 @@ final class DigitalInkService {
 
     private init() {}
 
+    /// Copy a model seed bundled in the app (downloaded at build time in CI)
+    /// into the app container so recognition works offline immediately,
+    /// with no first-use download (and no VPN needed in China).
+    static func installBundledModelSeedIfNeeded() {
+        guard let seedRoot = Bundle.main.url(
+            forResource: "MLKitModelSeed", withExtension: nil) else { return }
+        let fm = FileManager.default
+        let home = URL(fileURLWithPath: NSHomeDirectory())
+        guard let enumerator = fm.enumerator(
+            at: seedRoot, includingPropertiesForKeys: [.isDirectoryKey])
+        else { return }
+        for case let file as URL in enumerator {
+            let isDir = (try? file.resourceValues(
+                forKeys: [.isDirectoryKey]).isDirectory) ?? false
+            if isDir { continue }
+            let relative = file.path.replacingOccurrences(
+                of: seedRoot.path + "/", with: "")
+            let destination = home.appendingPathComponent(relative)
+            if fm.fileExists(atPath: destination.path) { continue }
+            try? fm.createDirectory(
+                at: destination.deletingLastPathComponent(),
+                withIntermediateDirectories: true)
+            try? fm.copyItem(at: file, to: destination)
+        }
+    }
+
     /// Group strokes into text lines by vertical overlap, top to bottom.
     static func lines(from strokes: [InkStroke]) -> [[InkStroke]] {
         let sorted = strokes.sorted {

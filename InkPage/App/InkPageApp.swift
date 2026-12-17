@@ -14,6 +14,12 @@ struct InkPageApp: App {
                 }
             }
                 .environmentObject(store)
+                .task {
+                    DigitalInkService.installBundledModelSeedIfNeeded()
+                    if CommandLine.arguments.contains("-InkPageDownloadModel") {
+                        _ = await DigitalInkService.shared.ensureModelDownloaded()
+                    }
+                }
                 .onOpenURL { url in
                     // PDF shared from Files / other apps ("用 Markable 打开").
                     if url.pathExtension.lowercased() == "pdf" {
