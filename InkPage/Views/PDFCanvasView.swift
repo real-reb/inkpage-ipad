@@ -185,8 +185,8 @@ struct PDFCanvasView: UIViewRepresentable {
         @available(iOS 17.5, *)
         func pencilInteraction(_ interaction: UIPencilInteraction,
                                didReceiveSqueeze squeeze: UIPencilInteraction.Squeeze) {
-            let began = squeeze.pose.phase == .began
-            let ended = squeeze.pose.phase == .ended || squeeze.pose.phase == .cancelled
+            let began = squeeze.phase == .began
+            let ended = squeeze.phase == .ended || squeeze.phase == .cancelled
             guard began || ended else { return }
             Task { @MainActor in viewModel?.pencilSqueeze(began: began) }
         }
