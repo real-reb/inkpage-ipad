@@ -1,5 +1,7 @@
+import PhotosUI
 import SwiftUI
 import UIKit
+import Vision
 
 struct EditorView: View {
     @StateObject private var viewModel: EditorViewModel
@@ -8,9 +10,17 @@ struct EditorView: View {
     @State private var exportItem: ExportItem?
     @State private var confirmingClearPage = false
     @State private var confirmingDeletePage = false
+    @State private var showingThumbnails = false
+    @State private var showingAudio = false
+    @State private var showingSearch = false
+    @State private var showingExportOptions = false
+    @State private var photoItem: PhotosPickerItem?
+    @State private var showingPhotoPicker = false
+    @StateObject private var audio: AudioService
 
     init(item: LibraryItem, store: DocumentStore) {
         _viewModel = StateObject(wrappedValue: EditorViewModel(item: item, store: store))
+        _audio = StateObject(wrappedValue: AudioService(folder: store.audioFolderURL(for: item)))
     }
 
     private var settings: ToolSettings { viewModel.settings }
@@ -20,18 +30,32 @@ struct EditorView: View {
         VStack(spacing: 0) {
             toolbar
             Divider()
-            ZStack(alignment: .bottom) {
-                PDFCanvasView(viewModel: viewModel)
-                    .ignoresSafeArea(edges: .bottom)
-                toolPalette
-                    .padding(.bottom, 14)
-                HStack {
-                    Spacer()
-                    pageIndicator
+            HStack(spacing: 0) {
+                if showingThumbnails {
+                    thumbnailSidebar
+                        .transition(.move(edge: .leading))
+                    Divider()
                 }
-                .padding(.trailing, 16)
-                .padding(.bottom, 14)
+                ZStack(alignment: .bottom) {
+                    PDFCanvasView(viewModel: viewModel)
+                        .ignoresSafeArea(edges: .bottom)
+                    VStack(spacing: 10) {
+                        if viewModel.selection != nil {
+                            selectionBar
+                        }
+                        toolPalette
+                    }
+                    .padding(.bottom, 14)
+                    HStack {
+                        Spacer()
+                        pageIndicator
+                    }
+                    .padding(.trailing, 16)
+                    .padding(.bottom, 14)
+                }
             }
+            .animation(.easeOut(duration: 0.25), value: showingThumbnails)
+            .animation(.easeOut(duration: 0.22), value: viewModel.selection != nil)
         }
         .navigationBarHidden(true)
         .sheet(item: $exportItem) { item in
@@ -54,6 +78,44 @@ struct EditorView: View {
                             titleVisibility: .visible) {
             Button("删除本页", role: .destructive) { viewModel.deleteCurrentPage() }
             Button("取消", role: .cancel) {}
+        }
+        .confirmationDialog("导出", isPresented: $showingExportOptions,
+                            titleVisibility: .visible) {
+            Button("批注 PDF（全部页）") { export(.annotatedPDFAllPages) }
+            Button("批注 PDF（当前页）") { export(.annotatedPDFCurrentPage) }
+            Button("当前页 PNG 图片") { export(.currentPagePNG) }
+            Button("原文件 PDF（无批注）") { export(.originalPDF) }
+            Button("取消", role: .cancel) {}
+        }
+        .sheet(isPresented: $viewModel.showTextEditor) {
+            TextAnnotationEditor(viewModel: viewModel)
+                .presentationDetents([.medium])
+        }
+        .sheet(isPresented: $showingSearch) {
+            SearchView(viewModel: viewModel)
+        }
+        .photosPicker(isPresented: $showingPhotoPicker, selection: $photoItem,
+                      matching: .images)
+        .onChange(of: photoItem) { newItem in
+            guard let newItem else { return }
+            Task {
+                if let data = try? await newItem.loadTransferable(type: Data.self),
+                   let image = UIImage(data: data) {
+                    await MainActor.run { viewModel.insertImage(image) }
+                }
+            }
+        }
+        .onChange(of: audio.playbackTime) { _ in
+            viewModel.audioHighlightUntil = audio.highlightDate()
+        }
+        .onChange(of: audio.playingURL) { _ in
+            viewModel.audioHighlightUntil = audio.highlightDate()
+        }
+    }
+
+    private func export(_ kind: DocumentStore.ExportKind) {
+        if let url = viewModel.export(kind: kind) {
+            exportItem = ExportItem(url: url)
         }
     }
 
@@ -95,6 +157,29 @@ struct EditorView: View {
 
             favoritesBar
 
+            Button { showingThumbnails.toggle() } label: {
+                Image(systemName: "sidebar.left").frame(width: 36, height: 36)
+            }
+            .accessibilityLabel("页面缩略图")
+            Button { showingSearch = true } label: {
+                Image(systemName: "magnifyingglass").frame(width: 36, height: 36)
+            }
+            .accessibilityLabel("搜索")
+            Button { showingPhotoPicker = true } label: {
+                Image(systemName: "photo.badge.plus").frame(width: 36, height: 36)
+            }
+            .accessibilityLabel("插入图片")
+            Button { showingAudio = true } label: {
+                Image(systemName: audio.isRecording ? "record.circle.fill" : "mic")
+                    .foregroundStyle(audio.isRecording ? Color.red : Color.primary)
+                    .frame(width: 36, height: 36)
+            }
+            .accessibilityLabel("录音")
+            .popover(isPresented: $showingAudio) {
+                AudioNotesView(audio: audio)
+                    .frame(width: 360, height: 420)
+            }
+
             Button { showingSettings = true } label: {
                 Image(systemName: "slider.horizontal.3").frame(width: 36, height: 36)
             }
@@ -107,6 +192,9 @@ struct EditorView: View {
             Menu {
                 Button { viewModel.addBlankPageAfterCurrent() } label: {
                     Label("在后面添加空白页", systemImage: "doc.badge.plus")
+                }
+                Button { viewModel.duplicateCurrentPage() } label: {
+                    Label("复制当前页（含批注）", systemImage: "doc.on.doc")
                 }
                 Button(role: .destructive) { confirmingDeletePage = true } label: {
                     Label("删除当前页", systemImage: "trash")
@@ -136,9 +224,7 @@ struct EditorView: View {
             .accessibilityLabel("页面操作")
 
             Button {
-                if let url = viewModel.exportPDF() {
-                    exportItem = ExportItem(url: url)
-                }
+                showingExportOptions = true
             } label: {
                 Label("导出", systemImage: "square.and.arrow.up")
                     .font(.subheadline.weight(.semibold))
@@ -163,12 +249,47 @@ struct EditorView: View {
                     toolButton(kind)
                 }
             }
-            if tool.isDrawingTool {
+            if tool.usesColorAndWidth {
                 HStack(spacing: 12) {
                     colorPalette
                     Divider().frame(height: 24)
                     widthControl
+                    if tool == .text {
+                        Toggle("粗体", isOn: Binding(
+                            get: { settings.textBold },
+                            set: { viewModel.settings.textBold = $0 }
+                        ))
+                        .toggleStyle(.button)
+                        .font(.caption)
+                    }
                 }
+            }
+            if tool == .shape {
+                Picker("形状", selection: Binding(
+                    get: { settings.shapeKind },
+                    set: { viewModel.settings.shapeKind = $0 }
+                )) {
+                    ForEach(ShapeKind.allCases) { kind in
+                        Label(kind.title, systemImage: kind.systemImage).tag(kind)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 380)
+            }
+            if tool == .lasso {
+                Text("圈选内容后可拖动移动，或用上方操作栏删除 / 复制 / 改色 / 缩放")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            if tool == .tape {
+                Text("涂抹遮盖内容，点按胶带可揭示 / 隐藏（背单词、刷题用）")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            if tool == .text {
+                Text("点按页面添加文本，点按已有文本可编辑")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
             if tool == .eraser {
                 HStack(spacing: 12) {
@@ -306,6 +427,95 @@ struct EditorView: View {
     }
 }
 
+    // MARK: Selection action bar (lasso)
+
+    private var selectionBar: some View {
+        HStack(spacing: 14) {
+            Text("已选 \(viewModel.selection?.count ?? 0) 项")
+                .font(.caption.weight(.semibold))
+            Button(role: .destructive) { viewModel.deleteSelection() } label: {
+                Label("删除", systemImage: "trash")
+            }
+            Button { viewModel.duplicateSelection() } label: {
+                Label("复制", systemImage: "plus.square.on.square")
+            }
+            Menu {
+                ForEach(["#1C1C1E", "#0A5CFF", "#FF3B30", "#34C759",
+                         "#FF9500", "#AF52DE"], id: \.self) { hex in
+                    Button {
+                        viewModel.recolorSelection(hex: hex)
+                    } label: {
+                        Label(hex, systemImage: "circle.fill")
+                    }
+                }
+            } label: {
+                Label("改色", systemImage: "paintpalette")
+            }
+            HStack(spacing: 6) {
+                Button { viewModel.scaleSelection(factor: 0.85) } label: {
+                    Image(systemName: "minus.magnifyingglass")
+                }
+                Button { viewModel.scaleSelection(factor: 1.18) } label: {
+                    Image(systemName: "plus.magnifyingglass")
+                }
+            }
+            Button { viewModel.clearSelection() } label: {
+                Label("完成", systemImage: "checkmark")
+            }
+        }
+        .font(.caption)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 9)
+        .background(.regularMaterial, in: Capsule())
+        .shadow(color: .black.opacity(0.14), radius: 10, y: 3)
+    }
+
+    // MARK: Thumbnail sidebar
+
+    private var thumbnailSidebar: some View {
+        ScrollView {
+            LazyVStack(spacing: 14) {
+                ForEach(0..<viewModel.pageCount, id: \.self) { page in
+                    Button { viewModel.goToPage(page) } label: {
+                        VStack(spacing: 4) {
+                            if let image = viewModel.thumbnail(page: page) {
+                                Image(uiImage: image)
+                                    .resizable()
+                                    .scaledToFit()
+                                    .frame(width: 118)
+                                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 6)
+                                            .stroke(page == viewModel.currentPage
+                                                    ? Color.accentColor
+                                                    : Color.secondary.opacity(0.3),
+                                                    lineWidth: page == viewModel.currentPage ? 2.5 : 1)
+                                    )
+                            } else {
+                                RoundedRectangle(cornerRadius: 6)
+                                    .fill(Color.secondary.opacity(0.15))
+                                    .frame(width: 118, height: 160)
+                            }
+                            Text("\(page + 1)")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(page == viewModel.currentPage
+                                                 ? Color.accentColor : Color.secondary)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
+                Button { viewModel.addBlankPageAfterCurrent() } label: {
+                    Label("添加页", systemImage: "plus")
+                        .font(.caption)
+                }
+                .padding(.bottom, 16)
+            }
+            .padding(.vertical, 14)
+            .frame(width: 150)
+        }
+        .background(Color(.secondarySystemBackground))
+    }
+
 // MARK: Brush settings popover
 
 struct BrushSettingsView: View {
@@ -336,6 +546,10 @@ struct BrushSettingsView: View {
                 Toggle("速度变细", isOn: Binding(
                     get: { viewModel.settings.velocityThinning },
                     set: { viewModel.settings.velocityThinning = $0 }
+                ))
+                Toggle("画完停顿自动变形状", isOn: Binding(
+                    get: { viewModel.settings.shapeSnapEnabled },
+                    set: { viewModel.settings.shapeSnapEnabled = $0 }
                 ))
             }
             Section("橡皮擦") {
@@ -401,4 +615,224 @@ struct ActivityView: UIViewControllerRepresentable {
 struct ExportItem: Identifiable {
     let url: URL
     var id: String { url.path }
+}
+
+// MARK: Text annotation editor
+
+struct TextAnnotationEditor: View {
+    @ObservedObject var viewModel: EditorViewModel
+    @State private var draft = ""
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 12) {
+                TextEditor(text: $draft)
+                    .font(.body)
+                    .frame(minHeight: 140)
+                    .overlay(RoundedRectangle(cornerRadius: 10)
+                        .stroke(Color.secondary.opacity(0.3)))
+                HStack {
+                    if viewModel.editingText != nil {
+                        Button("删除文本", role: .destructive) {
+                            viewModel.deleteEditingText()
+                        }
+                    }
+                    Spacer()
+                    Button("取消") { viewModel.showTextEditor = false }
+                    Button("保存") { viewModel.saveText(draft) }
+                        .buttonStyle(.borderedProminent)
+                }
+            }
+            .padding()
+            .navigationTitle(viewModel.editingText == nil ? "添加文本" : "编辑文本")
+            .navigationBarTitleDisplayMode(.inline)
+            .onAppear { draft = viewModel.editingText?.text ?? "" }
+        }
+    }
+}
+
+// MARK: Audio notes
+
+struct AudioNotesView: View {
+    @ObservedObject var audio: AudioService
+
+    var body: some View {
+        VStack(spacing: 14) {
+            Text("录音笔记")
+                .font(.headline)
+            Button {
+                audio.toggleRecording()
+            } label: {
+                Label(audio.isRecording ? "停止录音" : "开始录音",
+                      systemImage: audio.isRecording ? "stop.circle.fill" : "record.circle")
+                    .font(.headline)
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 10)
+                    .background(audio.isRecording ? Color.red : Color.accentColor,
+                                in: Capsule())
+                    .foregroundStyle(.white)
+            }
+            Text("录音时正常书写；回放时，录到那个时刻写下的笔画会发光高亮。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+            if let error = audio.errorMessage {
+                Text(error).font(.caption).foregroundStyle(.red)
+            }
+            List {
+                ForEach(audio.recordings) { recording in
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(recording.startedAt.formatted(
+                                date: .abbreviated, time: .shortened))
+                                .font(.subheadline)
+                            Text("时长 \(Int(recording.duration)) 秒")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button {
+                            audio.togglePlayback(recording)
+                        } label: {
+                            Image(systemName: audio.playingURL == recording.url
+                                  ? "stop.circle.fill" : "play.circle.fill")
+                                .font(.title2)
+                        }
+                        Button(role: .destructive) {
+                            audio.delete(recording)
+                        } label: {
+                            Image(systemName: "trash")
+                        }
+                    }
+                }
+            }
+            .listStyle(.plain)
+        }
+        .padding()
+    }
+}
+
+// MARK: Search (PDF text + handwriting OCR)
+
+struct SearchView: View {
+    @ObservedObject var viewModel: EditorViewModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var query = ""
+    @State private var hits: [EditorViewModel.SearchHit] = []
+    @State private var searchingOCR = false
+    @State private var searched = false
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    TextField("搜索 PDF 文本和手写内容", text: $query)
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit { runSearch() }
+                    Button("搜索") { runSearch() }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(query.trimmingCharacters(in: .whitespaces).isEmpty || searchingOCR)
+                }
+                .padding()
+                if searchingOCR {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                        Text("正在识别手写内容…").font(.caption).foregroundStyle(.secondary)
+                    }
+                    .padding(.bottom, 8)
+                }
+                List(hits) { hit in
+                    Button {
+                        viewModel.goToPage(hit.page)
+                        dismiss()
+                    } label: {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("第 \(hit.page + 1) 页 · \(hit.source)")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Color.accentColor)
+                            Text(hit.snippet)
+                                .font(.subheadline)
+                                .foregroundStyle(.primary)
+                                .lineLimit(2)
+                        }
+                    }
+                }
+                .listStyle(.plain)
+                if searched && hits.isEmpty && !searchingOCR {
+                    Text("没有找到相关内容")
+                        .foregroundStyle(.secondary)
+                        .padding()
+                }
+                Spacer()
+            }
+            .navigationTitle("搜索")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
+                }
+            }
+        }
+    }
+
+    private func runSearch() {
+        let keyword = query.trimmingCharacters(in: .whitespaces)
+        guard !keyword.isEmpty else { return }
+        hits = viewModel.searchPDFText(keyword)
+        searched = true
+        searchingOCR = true
+        let pageCount = viewModel.pageCount
+        Task {
+            var ocrHits: [EditorViewModel.SearchHit] = []
+            for page in 0..<pageCount {
+                guard let image = await MainActor.run(body: {
+                    viewModel.pageImageForOCR(page)
+                }), let cgImage = image.cgImage else { continue }
+                let text = await Self.recognizeText(in: cgImage)
+                if text.localizedCaseInsensitiveContains(keyword) {
+                    let snippet = text
+                        .components(separatedBy: .newlines)
+                        .first { $0.localizedCaseInsensitiveContains(keyword) } ?? keyword
+                    ocrHits.append(EditorViewModel.SearchHit(
+                        page: page, snippet: snippet, source: "手写识别"))
+                }
+            }
+            await MainActor.run {
+                hits += ocrHits
+                searchingOCR = false
+            }
+        }
+    }
+
+    private static func recognizeText(in cgImage: CGImage) async -> String {
+        await withCheckedContinuation { continuation in
+            var resumed = false
+            let lock = NSLock()
+            func finish(_ text: String) {
+                lock.lock()
+                let shouldResume = !resumed
+                resumed = true
+                lock.unlock()
+                if shouldResume { continuation.resume(returning: text) }
+            }
+            let request = VNRecognizeTextRequest { request, _ in
+                let observations = request.results as? [VNRecognizedTextObservation] ?? []
+                let text = observations
+                    .compactMap { $0.topCandidates(1).first?.string }
+                    .joined(separator: "\n")
+                finish(text)
+            }
+            request.recognitionLevel = .accurate
+            request.recognitionLanguages = ["zh-Hans", "en-US"]
+            request.usesLanguageCorrection = true
+            let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    try handler.perform([request])
+                } catch {
+                    finish("")
+                }
+            }
+        }
+    }
 }

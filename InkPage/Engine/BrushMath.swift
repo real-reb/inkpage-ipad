@@ -56,7 +56,7 @@ enum BrushMath {
             let nib = stroke.nibAngleDegrees * Double.pi / 180
             let nibFactor = 0.85 + 0.15 * abs(sin(direction - nib))
             return stroke.baseWidth * nibFactor
-        case .eraser, .hand:
+        case .eraser, .hand, .lasso, .text, .shape, .tape:
             return stroke.baseWidth
         }
     }
@@ -137,7 +137,7 @@ enum BrushMath {
             let dt = max(next.time - prev.time, 0.001)
             let velocity = hypot(next.x - prev.x, next.y - prev.y) / dt
             var w = width(for: stroke, point: point, direction: direction, velocity: velocity)
-            if stroke.tool != .highlighter, taperLength > 0.5 {
+            if stroke.tool != .highlighter, stroke.tool != .shape, taperLength > 0.5 {
                 let fromStart = smoothstep(0, taperLength, lengths[index])
                 let fromEnd = smoothstep(0, taperLength, total - lengths[index])
                 w *= lerp(minTaper, 1, min(fromStart, fromEnd))
@@ -261,5 +261,127 @@ struct SplitMix64 {
     }
     mutating func nextDouble() -> Double {
         Double(next() >> 11) / Double(1 << 53)
+    }
+}
+
+// MARK: - Geometry helpers (lasso / shapes)
+
+enum InkGeometry {
+    static func pointInPolygon(_ point: CGPoint, polygon: [CGPoint]) -> Bool {
+        guard polygon.count > 2 else { return false }
+        var inside = false
+        var j = polygon.count - 1
+        for i in 0..<polygon.count {
+            let a = polygon[i]
+            let b = polygon[j]
+            if (a.y > point.y) != (b.y > point.y) {
+                let x = a.x + (point.y - a.y) / (b.y - a.y) * (b.x - a.x)
+                if point.x < x { inside.toggle() }
+            }
+            j = i
+        }
+        return inside
+    }
+
+    static func bounds(of points: [CGPoint]) -> CGRect {
+        guard let first = points.first else { return .zero }
+        var rect = CGRect(origin: first, size: .zero)
+        for point in points.dropFirst() {
+            rect = rect.union(CGRect(origin: point, size: .zero))
+        }
+        return rect
+    }
+
+    static func strokeBounds(_ stroke: InkStroke) -> CGRect {
+        bounds(of: stroke.points.map(\.cgPoint))
+    }
+
+    /// Perimeter points for a shape dragged from `start` to `end`.
+    static func shapePoints(kind: ShapeKind, from start: CGPoint, to end: CGPoint) -> [CGPoint] {
+        let rect = CGRect(x: min(start.x, end.x), y: min(start.y, end.y),
+                          width: abs(end.x - start.x), height: abs(end.y - start.y))
+        switch kind {
+        case .line:
+            return [start, end]
+        case .arrow:
+            let angle = atan2(end.y - start.y, end.x - start.x)
+            let head = max(14, min(34, hypot(end.x - start.x, end.y - start.y) * 0.22))
+            let left = CGPoint(x: end.x - head * cos(angle - 0.45),
+                               y: end.y - head * sin(angle - 0.45))
+            let right = CGPoint(x: end.x - head * cos(angle + 0.45),
+                                y: end.y - head * sin(angle + 0.45))
+            return [start, end, left, end, right]
+        case .rectangle:
+            return [CGPoint(x: rect.minX, y: rect.minY),
+                    CGPoint(x: rect.maxX, y: rect.minY),
+                    CGPoint(x: rect.maxX, y: rect.maxY),
+                    CGPoint(x: rect.minX, y: rect.maxY),
+                    CGPoint(x: rect.minX, y: rect.minY)]
+        case .ellipse:
+            let center = CGPoint(x: rect.midX, y: rect.midY)
+            return (0...48).map { step in
+                let angle = Double(step) / 48 * 2 * .pi
+                return CGPoint(x: center.x + rect.width / 2 * cos(angle),
+                               y: center.y + rect.height / 2 * sin(angle))
+            }
+        case .triangle:
+            return [CGPoint(x: rect.midX, y: rect.minY),
+                    CGPoint(x: rect.maxX, y: rect.maxY),
+                    CGPoint(x: rect.minX, y: rect.maxY),
+                    CGPoint(x: rect.midX, y: rect.minY)]
+        }
+    }
+
+    /// Draw-and-hold recognition: straight line, ellipse or rectangle.
+    /// Returns replacement points, or nil to keep the freehand stroke.
+    static func recognizedShapePoints(from points: [CGPoint]) -> [CGPoint]? {
+        guard points.count > 4, let first = points.first, let last = points.last else { return nil }
+        let rect = bounds(of: points)
+        guard rect.width > 18 || rect.height > 18 else { return nil }
+
+        // Straightness: max distance from the chord vs chord length.
+        let chord = hypot(last.x - first.x, last.y - first.y)
+        if chord > 30 {
+            var maxDistance: Double = 0
+            for point in points {
+                let distance = abs((last.y - first.y) * point.x
+                                   - (last.x - first.x) * point.y
+                                   + last.x * first.y - last.y * first.x) / chord
+                maxDistance = max(maxDistance, distance)
+            }
+            if maxDistance < max(4, chord * 0.035) {
+                return [first, last]
+            }
+        }
+
+        // Closed loop -> ellipse or rectangle by corner sharpness.
+        let closing = hypot(last.x - first.x, last.y - first.y)
+        let diagonal = hypot(rect.width, rect.height)
+        guard closing < diagonal * 0.35, rect.width > 24, rect.height > 24 else { return nil }
+        var sharpCorners = 0
+        let step = max(1, points.count / 24)
+        var index = step
+        while index + step < points.count {
+            let a = points[index - step]
+            let b = points[index]
+            let c = points[index + step]
+            let v1 = CGVector(dx: b.x - a.x, dy: b.y - a.y)
+            let v2 = CGVector(dx: c.x - b.x, dy: c.y - b.y)
+            let m1 = hypot(v1.dx, v1.dy)
+            let m2 = hypot(v2.dx, v2.dy)
+            if m1 > 2, m2 > 2 {
+                let cosine = (v1.dx * v2.dx + v1.dy * v2.dy) / (m1 * m2)
+                if cosine < 0.35 { sharpCorners += 1 }
+            }
+            index += step
+        }
+        if sharpCorners >= 3 {
+            return shapePoints(kind: .rectangle,
+                               from: CGPoint(x: rect.minX, y: rect.minY),
+                               to: CGPoint(x: rect.maxX, y: rect.maxY))
+        }
+        return shapePoints(kind: .ellipse,
+                           from: CGPoint(x: rect.minX, y: rect.minY),
+                           to: CGPoint(x: rect.maxX, y: rect.maxY))
     }
 }

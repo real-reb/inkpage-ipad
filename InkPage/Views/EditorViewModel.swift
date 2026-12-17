@@ -18,6 +18,17 @@ final class EditorViewModel: ObservableObject {
     @Published var errorMessage: String?
     @Published var canUndo = false
     @Published var canRedo = false
+    /// Current lasso selection (any page), for the selection action bar.
+    @Published var selection: LassoSelection?
+    /// Bump to force canvases to drop their selection.
+    @Published var selectionClearToken: Int = 0
+    /// Text annotation being edited (nil + pendingTextPoint = new text).
+    @Published var editingText: TextAnnotation?
+    @Published var editingTextPage: Int = 0
+    @Published var pendingTextPoint: CGPoint?
+    @Published var showTextEditor = false
+    /// Audio-sync highlight cutoff date while a recording plays.
+    @Published var audioHighlightUntil: Date?
 
     private let store: DocumentStore
     private var undoStack: [DocumentInkData] = []
@@ -93,7 +104,9 @@ final class EditorViewModel: ObservableObject {
 
     func clearCurrentPage() {
         snapshotForUndo()
-        ink.setStrokes([], for: currentPage)
+        ink.setContent(PageContent(), for: currentPage)
+        selection = nil
+        selectionClearToken += 1
         inkVersion += 1
         persistInk()
     }
@@ -169,6 +182,331 @@ final class EditorViewModel: ObservableObject {
         goToPage(min(currentPage, pageCount - 1))
     }
 
+    func duplicateCurrentPage() {
+        guard let newDocument = store.duplicatePage(in: item, at: currentPage) else {
+            errorMessage = store.errorMessage ?? "复制页面失败。"
+            return
+        }
+        ink.duplicatePage(from: currentPage, to: currentPage + 1)
+        document = newDocument
+        pageCount = newDocument.pageCount
+        undoStack.removeAll(); redoStack.removeAll(); updateUndoFlags()
+        inkVersion += 1
+        persistInk()
+        goToPage(currentPage + 1)
+    }
+
+    // MARK: Lasso selection actions
+
+    func selectionChanged(_ newSelection: LassoSelection?) {
+        if selection != newSelection {
+            selection = newSelection
+        }
+    }
+
+    func clearSelection() {
+        selection = nil
+        selectionClearToken += 1
+    }
+
+    private func mutateContent(page: Int, _ mutate: (inout PageContent) -> Void) {
+        snapshotForUndo()
+        var content = ink.content(for: page)
+        mutate(&content)
+        ink.setContent(content, for: page)
+        inkVersion += 1
+        persistInk()
+    }
+
+    func moveSelection(page: Int, selection moved: LassoSelection, dx: Double, dy: Double) {
+        mutateContent(page: page) { content in
+            content.strokes = content.strokes.map { stroke in
+                guard moved.strokeIDs.contains(stroke.id) else { return stroke }
+                var copy = stroke
+                copy.points = stroke.points.map {
+                    var point = $0; point.x += dx; point.y += dy; return point
+                }
+                return copy
+            }
+            content.texts = content.texts.map { text in
+                guard moved.textIDs.contains(text.id) else { return text }
+                var copy = text; copy.x += dx; copy.y += dy; return copy
+            }
+            content.images = content.images.map { image in
+                guard moved.imageIDs.contains(image.id) else { return image }
+                var copy = image; copy.x += dx; copy.y += dy; return copy
+            }
+            content.tapes = content.tapes.map { tape in
+                guard moved.tapeIDs.contains(tape.id) else { return tape }
+                var copy = tape
+                copy.points = tape.points.map {
+                    var point = $0; point.x += dx; point.y += dy; return point
+                }
+                return copy
+            }
+        }
+        var updated = moved
+        updated.bounds = moved.bounds.offsetBy(dx: dx, dy: dy)
+        selection = updated
+    }
+
+    func deleteSelection() {
+        guard let selection else { return }
+        mutateContent(page: selection.pageIndex) { content in
+            content.strokes.removeAll { selection.strokeIDs.contains($0.id) }
+            content.texts.removeAll { selection.textIDs.contains($0.id) }
+            content.images.removeAll { selection.imageIDs.contains($0.id) }
+            content.tapes.removeAll { selection.tapeIDs.contains($0.id) }
+        }
+        clearSelection()
+    }
+
+    func duplicateSelection() {
+        guard let selection else { return }
+        let offset = 18.0
+        mutateContent(page: selection.pageIndex) { content in
+            let strokes = content.strokes.filter { selection.strokeIDs.contains($0.id) }
+            content.strokes += strokes.map { stroke in
+                var copy = stroke
+                copy.id = UUID()
+                copy.points = stroke.points.map {
+                    var point = $0; point.x += offset; point.y += offset; return point
+                }
+                return copy
+            }
+            let texts = content.texts.filter { selection.textIDs.contains($0.id) }
+            content.texts += texts.map { text in
+                var copy = text; copy.id = UUID()
+                copy.x += offset; copy.y += offset; return copy
+            }
+            let images = content.images.filter { selection.imageIDs.contains($0.id) }
+            content.images += images.map { image in
+                var copy = image; copy.id = UUID()
+                copy.x += offset; copy.y += offset; return copy
+            }
+            let tapes = content.tapes.filter { selection.tapeIDs.contains($0.id) }
+            content.tapes += tapes.map { tape in
+                var copy = tape; copy.id = UUID()
+                copy.points = tape.points.map {
+                    var point = $0; point.x += offset; point.y += offset; return point
+                }
+                return copy
+            }
+        }
+        clearSelection()
+    }
+
+    func recolorSelection(hex: String) {
+        guard let selection else { return }
+        mutateContent(page: selection.pageIndex) { content in
+            content.strokes = content.strokes.map { stroke in
+                guard selection.strokeIDs.contains(stroke.id),
+                      stroke.tool != .highlighter else { return stroke }
+                var copy = stroke; copy.colorHex = hex; return copy
+            }
+            content.texts = content.texts.map { text in
+                guard selection.textIDs.contains(text.id) else { return text }
+                var copy = text; copy.colorHex = hex; return copy
+            }
+        }
+    }
+
+    /// Scales selection around its bounds center. factor 1 = unchanged.
+    func scaleSelection(factor: Double) {
+        guard let selection, factor > 0, abs(factor - 1) > 0.01 else { return }
+        let centerX = selection.bounds.midX
+        let centerY = selection.bounds.midY
+        func scaled(_ value: Double, center: Double) -> Double {
+            center + (value - center) * factor
+        }
+        mutateContent(page: selection.pageIndex) { content in
+            content.strokes = content.strokes.map { stroke in
+                guard selection.strokeIDs.contains(stroke.id) else { return stroke }
+                var copy = stroke
+                copy.baseWidth = stroke.baseWidth * factor
+                copy.points = stroke.points.map {
+                    var point = $0
+                    point.x = scaled(point.x, center: centerX)
+                    point.y = scaled(point.y, center: centerY)
+                    return point
+                }
+                return copy
+            }
+            content.texts = content.texts.map { text in
+                guard selection.textIDs.contains(text.id) else { return text }
+                var copy = text
+                copy.x = scaled(text.x, center: centerX)
+                copy.y = scaled(text.y, center: centerY)
+                copy.width = text.width * factor
+                copy.fontSize = text.fontSize * factor
+                return copy
+            }
+            content.images = content.images.map { image in
+                guard selection.imageIDs.contains(image.id) else { return image }
+                var copy = image
+                copy.x = scaled(image.x, center: centerX)
+                copy.y = scaled(image.y, center: centerY)
+                copy.width = image.width * factor
+                copy.height = image.height * factor
+                return copy
+            }
+            content.tapes = content.tapes.map { tape in
+                guard selection.tapeIDs.contains(tape.id) else { return tape }
+                var copy = tape
+                copy.width = tape.width * factor
+                copy.points = tape.points.map {
+                    var point = $0
+                    point.x = scaled(point.x, center: centerX)
+                    point.y = scaled(point.y, center: centerY)
+                    return point
+                }
+                return copy
+            }
+        }
+        clearSelection()
+    }
+
+    // MARK: Text annotations
+
+    func textTap(page: Int, point: CGPoint) {
+        let texts = ink.texts(for: page)
+        if let hit = texts.last(where: { text in
+            CGRect(x: text.x, y: text.y, width: text.width,
+                   height: StrokeRenderer.textHeight(text)).contains(point)
+        }) {
+            editingText = hit
+            pendingTextPoint = nil
+        } else {
+            editingText = nil
+            pendingTextPoint = point
+        }
+        editingTextPage = page
+        showTextEditor = true
+    }
+
+    func saveText(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let editing = editingText {
+            mutateContent(page: editingTextPage) { content in
+                if trimmed.isEmpty {
+                    content.texts.removeAll { $0.id == editing.id }
+                } else if let index = content.texts.firstIndex(where: { $0.id == editing.id }) {
+                    content.texts[index].text = trimmed
+                    content.texts[index].fontSize = settings.width(for: .text)
+                    content.texts[index].colorHex = settings.colorHex(for: .text)
+                    content.texts[index].bold = settings.textBold
+                }
+            }
+        } else if let point = pendingTextPoint, !trimmed.isEmpty {
+            let annotation = TextAnnotation(
+                text: trimmed,
+                x: point.x, y: point.y,
+                width: 280,
+                fontSize: settings.width(for: .text),
+                colorHex: settings.colorHex(for: .text),
+                bold: settings.textBold)
+            mutateContent(page: editingTextPage) { content in
+                content.texts.append(annotation)
+            }
+        }
+        editingText = nil
+        pendingTextPoint = nil
+        showTextEditor = false
+    }
+
+    func deleteEditingText() {
+        if let editing = editingText {
+            mutateContent(page: editingTextPage) { content in
+                content.texts.removeAll { $0.id == editing.id }
+            }
+        }
+        editingText = nil
+        pendingTextPoint = nil
+        showTextEditor = false
+    }
+
+    // MARK: Tape
+
+    func addTape(page: Int, tape: TapeAnnotation) {
+        mutateContent(page: page) { content in
+            content.tapes.append(tape)
+        }
+    }
+
+    func toggleTape(page: Int, tapeID: UUID) {
+        mutateContent(page: page) { content in
+            if let index = content.tapes.firstIndex(where: { $0.id == tapeID }) {
+                content.tapes[index].revealed.toggle()
+            }
+        }
+    }
+
+    // MARK: Image insert
+
+    func insertImage(_ image: UIImage) {
+        guard let document, let page = document.page(at: currentPage) else { return }
+        let pageSize = page.bounds(for: .cropBox).size
+        let maxDimension: CGFloat = 1600
+        let scale = min(1, maxDimension / max(image.size.width, image.size.height))
+        let resized: UIImage
+        if scale < 1 {
+            let size = CGSize(width: image.size.width * scale,
+                              height: image.size.height * scale)
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 1
+            resized = UIGraphicsImageRenderer(size: size, format: format).image { _ in
+                image.draw(in: CGRect(origin: .zero, size: size))
+            }
+        } else {
+            resized = image
+        }
+        guard let data = resized.jpegData(compressionQuality: 0.82) else {
+            errorMessage = "图片处理失败。"
+            return
+        }
+        let width = min(pageSize.width * 0.45, 320)
+        let aspect = image.size.height / max(image.size.width, 1)
+        let annotation = ImageAnnotation(
+            imageBase64: data.base64EncodedString(),
+            x: (pageSize.width - width) / 2,
+            y: pageSize.height * 0.22,
+            width: width,
+            height: width * aspect)
+        mutateContent(page: currentPage) { content in
+            content.images.append(annotation)
+        }
+    }
+
+    // MARK: Search (PDF text + handwriting OCR)
+
+    struct SearchHit: Identifiable {
+        var id = UUID()
+        var page: Int
+        var snippet: String
+        var source: String
+    }
+
+    func searchPDFText(_ query: String) -> [SearchHit] {
+        guard let document, !query.isEmpty else { return [] }
+        return document.findString(query, withOptions: [.caseInsensitive]).compactMap { selection in
+            guard let page = selection.pages.first else { return nil }
+            let index = document.index(for: page)
+            return SearchHit(page: index,
+                             snippet: selection.string ?? query,
+                             source: "PDF 文本")
+        }
+    }
+
+    func pageImageForOCR(_ page: Int) -> UIImage? {
+        store.renderPageImage(item: item, ink: ink, page: page, scale: 2)
+    }
+
+    func thumbnail(page: Int) -> UIImage? {
+        store.pageThumbnail(for: item, page: page, ink: ink)
+    }
+
+    var audioFolder: URL { store.audioFolderURL(for: item) }
+
     // MARK: Favorites
 
     func applyFavorite(slot: Int) {
@@ -222,7 +560,11 @@ final class EditorViewModel: ObservableObject {
     // MARK: Export
 
     func exportPDF() -> URL? {
-        let url = store.exportFlattenedPDF(item: item, ink: ink)
+        export(kind: .annotatedPDFAllPages)
+    }
+
+    func export(kind: DocumentStore.ExportKind) -> URL? {
+        let url = store.export(item: item, ink: ink, kind: kind, currentPage: currentPage)
         if url == nil {
             errorMessage = store.errorMessage ?? "导出失败。"
         }

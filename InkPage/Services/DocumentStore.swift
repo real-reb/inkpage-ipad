@@ -229,7 +229,7 @@ final class DocumentStore: ObservableObject {
                 // Ink is stored in top-left page coordinates.
                 StrokeRenderer.drawPage(
                     template: ink.template,
-                    strokes: ink.strokes(for: index),
+                    content: ink.content(for: index),
                     in: CGRect(origin: .zero, size: bounds.size),
                     context: cg
                 )
@@ -245,5 +245,133 @@ final class DocumentStore: ObservableObject {
             errorMessage = "导出失败：\(error.localizedDescription)"
             return nil
         }
+    }
+
+    // MARK: v2 — pages, export variants, audio, OCR rendering
+
+    func duplicatePage(in item: LibraryItem, at index: Int) -> PDFDocument? {
+        guard let document = loadDocument(for: item),
+              let page = document.page(at: index),
+              let copy = page.copy() as? PDFPage else { return nil }
+        document.insert(copy, at: min(index + 1, document.pageCount))
+        guard write(document, for: item) else { return nil }
+        return loadDocument(for: item)
+    }
+
+    func pageThumbnail(for item: LibraryItem, page index: Int,
+                       ink: DocumentInkData) -> UIImage? {
+        renderPageImage(item: item, ink: ink, page: index, scale: 0.35)
+    }
+
+    /// Renders one page (PDF + template + ink/content) to an image.
+    func renderPageImage(item: LibraryItem, ink: DocumentInkData,
+                         page index: Int, scale: CGFloat) -> UIImage? {
+        guard let document = loadDocument(for: item),
+              let page = document.page(at: index) else { return nil }
+        let bounds = page.bounds(for: .cropBox)
+        let size = CGSize(width: bounds.width * scale, height: bounds.height * scale)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: size, format: format)
+        return renderer.image { rendererContext in
+            let cg = rendererContext.cgContext
+            UIColor.white.setFill()
+            cg.fill(CGRect(origin: .zero, size: size))
+            cg.saveGState()
+            cg.scaleBy(x: scale, y: scale)
+            cg.translateBy(x: 0, y: bounds.height)
+            cg.scaleBy(x: 1, y: -1)
+            cg.translateBy(x: -bounds.origin.x, y: -bounds.origin.y)
+            page.draw(with: .cropBox, to: cg)
+            cg.restoreGState()
+            cg.saveGState()
+            cg.scaleBy(x: scale, y: scale)
+            StrokeRenderer.drawPage(
+                template: ink.template,
+                content: ink.content(for: index),
+                in: CGRect(origin: .zero, size: bounds.size),
+                context: cg
+            )
+            cg.restoreGState()
+        }
+    }
+
+    enum ExportKind {
+        case annotatedPDFAllPages
+        case annotatedPDFCurrentPage
+        case currentPagePNG
+        case originalPDF
+    }
+
+    func export(item: LibraryItem, ink: DocumentInkData,
+                kind: ExportKind, currentPage: Int) -> URL? {
+        let safeTitle = item.title.replacingOccurrences(of: "/", with: "-")
+        switch kind {
+        case .annotatedPDFAllPages:
+            return exportFlattenedPDF(item: item, ink: ink)
+        case .annotatedPDFCurrentPage:
+            guard let document = loadDocument(for: item),
+                  let page = document.page(at: currentPage) else { return nil }
+            let bounds = page.bounds(for: .cropBox)
+            let renderer = UIGraphicsPDFRenderer(bounds: CGRect(origin: .zero, size: bounds.size))
+            let data = renderer.pdfData { context in
+                context.beginPage()
+                let cg = context.cgContext
+                cg.saveGState()
+                cg.translateBy(x: 0, y: bounds.height)
+                cg.scaleBy(x: 1, y: -1)
+                cg.translateBy(x: -bounds.origin.x, y: -bounds.origin.y)
+                page.draw(with: .cropBox, to: cg)
+                cg.restoreGState()
+                StrokeRenderer.drawPage(
+                    template: ink.template,
+                    content: ink.content(for: currentPage),
+                    in: CGRect(origin: .zero, size: bounds.size),
+                    context: cg
+                )
+            }
+            let url = fileManager.temporaryDirectory
+                .appendingPathComponent("\(safeTitle)-第\(currentPage + 1)页.pdf")
+            do {
+                try data.write(to: url, options: .atomic)
+                return url
+            } catch {
+                errorMessage = "导出失败：\(error.localizedDescription)"
+                return nil
+            }
+        case .currentPagePNG:
+            guard let image = renderPageImage(item: item, ink: ink,
+                                              page: currentPage, scale: 2),
+                  let data = image.pngData() else { return nil }
+            let url = fileManager.temporaryDirectory
+                .appendingPathComponent("\(safeTitle)-第\(currentPage + 1)页.png")
+            do {
+                try data.write(to: url, options: .atomic)
+                return url
+            } catch {
+                errorMessage = "导出失败：\(error.localizedDescription)"
+                return nil
+            }
+        case .originalPDF:
+            let url = fileManager.temporaryDirectory
+                .appendingPathComponent("\(safeTitle)-原文件.pdf")
+            do {
+                if fileManager.fileExists(atPath: url.path) {
+                    try fileManager.removeItem(at: url)
+                }
+                try fileManager.copyItem(at: pdfURL(for: item), to: url)
+                return url
+            } catch {
+                errorMessage = "导出失败：\(error.localizedDescription)"
+                return nil
+            }
+        }
+    }
+
+    func audioFolderURL(for item: LibraryItem) -> URL {
+        let url = folderURL(for: item).appendingPathComponent("audio", isDirectory: true)
+        try? fileManager.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
     }
 }

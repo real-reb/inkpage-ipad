@@ -7,14 +7,105 @@ enum StrokeRenderer {
 
     static func drawPage(template: PageTemplate, strokes: [InkStroke],
                          in rect: CGRect, context: CGContext, includeGrain: Bool = true) {
+        drawPage(template: template, content: PageContent(strokes: strokes),
+                 in: rect, context: context, includeGrain: includeGrain)
+    }
+
+    /// Layer order (Notability-like): template -> highlighter (under ink)
+    /// -> images -> ink -> text -> tape (over everything, hides answers).
+    static func drawPage(template: PageTemplate, content: PageContent,
+                         in rect: CGRect, context: CGContext, includeGrain: Bool = true) {
         drawTemplate(template, in: rect, context: context)
-        // Highlighter always underneath other ink (Notability behaviour).
-        for stroke in strokes where stroke.tool == .highlighter {
+        for stroke in content.strokes where stroke.tool == .highlighter {
             draw(stroke, context: context, includeGrain: includeGrain)
         }
-        for stroke in strokes where stroke.tool != .highlighter {
+        for image in content.images {
+            drawImage(image, context: context)
+        }
+        for stroke in content.strokes where stroke.tool != .highlighter {
             draw(stroke, context: context, includeGrain: includeGrain)
         }
+        for text in content.texts {
+            drawText(text, context: context)
+        }
+        for tape in content.tapes {
+            drawTape(tape, context: context)
+        }
+    }
+
+    private static let imageCache = NSCache<NSString, UIImage>()
+
+    static func uiImage(for annotation: ImageAnnotation) -> UIImage? {
+        let key = annotation.id.uuidString as NSString
+        if let cached = imageCache.object(forKey: key) { return cached }
+        guard let data = Data(base64Encoded: annotation.imageBase64),
+              let image = UIImage(data: data) else { return nil }
+        imageCache.setObject(image, forKey: key)
+        return image
+    }
+
+    static func drawImage(_ annotation: ImageAnnotation, context: CGContext) {
+        guard let image = uiImage(for: annotation), let cgImage = image.cgImage else { return }
+        let rect = CGRect(x: annotation.x, y: annotation.y,
+                          width: annotation.width, height: annotation.height)
+        context.saveGState()
+        // Context is top-left origin; flip back for the bitmap.
+        context.translateBy(x: 0, y: rect.minY * 2 + rect.height)
+        context.scaleBy(x: 1, y: -1)
+        context.draw(cgImage, in: rect)
+        context.restoreGState()
+    }
+
+    static func textAttributes(_ annotation: TextAnnotation) -> [NSAttributedString.Key: Any] {
+        let font = annotation.bold
+            ? UIFont.boldSystemFont(ofSize: annotation.fontSize)
+            : UIFont.systemFont(ofSize: annotation.fontSize)
+        return [.font: font, .foregroundColor: UIColor(hex: annotation.colorHex)]
+    }
+
+    static func textHeight(_ annotation: TextAnnotation) -> Double {
+        let rect = (annotation.text as NSString).boundingRect(
+            with: CGSize(width: annotation.width, height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: textAttributes(annotation), context: nil)
+        return max(annotation.fontSize * 1.3, rect.height)
+    }
+
+    static func drawText(_ annotation: TextAnnotation, context: CGContext) {
+        UIGraphicsPushContext(context)
+        let rect = CGRect(x: annotation.x, y: annotation.y,
+                          width: annotation.width, height: textHeight(annotation) + 4)
+        (annotation.text as NSString).draw(with: rect,
+                                           options: [.usesLineFragmentOrigin, .usesFontLeading],
+                                           attributes: textAttributes(annotation),
+                                           context: nil)
+        UIGraphicsPopContext()
+    }
+
+    static func drawTape(_ tape: TapeAnnotation, context: CGContext) {
+        let points = tape.points.map(\.cgPoint)
+        guard points.count > 1 else { return }
+        context.saveGState()
+        context.setLineCap(.round)
+        context.setLineJoin(.round)
+        context.setLineWidth(tape.width)
+        let color = UIColor(hex: tape.colorHex)
+        context.setStrokeColor(color.withAlphaComponent(tape.revealed ? 0.18 : 0.92).cgColor)
+        context.beginPath()
+        context.move(to: points[0])
+        for point in points.dropFirst() { context.addLine(to: point) }
+        context.strokePath()
+        if !tape.revealed {
+            context.setStrokeColor(UIColor.white.withAlphaComponent(0.35).cgColor)
+            context.setLineWidth(2)
+            context.setLineDash(phase: 0, lengths: [7, 9])
+            context.beginPath()
+            context.move(to: points[0])
+            for point in points.dropFirst() { context.addLine(to: point) }
+            context.strokePath()
+            context.setLineDash(phase: 0, lengths: [])
+        }
+        context.restoreGState()
     }
 
     static func draw(_ stroke: InkStroke, context: CGContext, includeGrain: Bool = true) {

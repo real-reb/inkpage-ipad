@@ -7,6 +7,7 @@ struct LibraryView: View {
     @State private var renameTarget: LibraryItem?
     @State private var renameText = ""
     @State private var deleteTarget: LibraryItem?
+    @State private var searchText = ""
 
     private let columns = [GridItem(.adaptive(minimum: 170, maximum: 220), spacing: 20)]
 
@@ -18,7 +19,7 @@ struct LibraryView: View {
                 } else {
                     ScrollView {
                         LazyVGrid(columns: columns, spacing: 24) {
-                            ForEach(store.items) { item in
+                            ForEach(store.items.filter { searchText.isEmpty || $0.title.localizedCaseInsensitiveContains(searchText) }) { item in
                                 NavigationLink {
                                     EditorView(item: item, store: store)
                                 } label: {
@@ -45,6 +46,7 @@ struct LibraryView: View {
                 }
             }
             .navigationTitle("墨页")
+            .searchable(text: $searchText, prompt: "搜索笔记")
             .toolbar {
                 ToolbarItemGroup(placement: .primaryAction) {
                     Button {

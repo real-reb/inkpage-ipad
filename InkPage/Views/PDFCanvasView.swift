@@ -86,10 +86,11 @@ struct PDFCanvasView: UIViewRepresentable {
             canvas.pageIndex = index
             canvas.pageSize = page.bounds(for: .cropBox).size
             canvas.template = viewModel.ink.template
-            let strokes = viewModel.ink.strokes(for: index)
-            if canvas.strokes != strokes {
-                canvas.strokes = strokes
+            let content = viewModel.ink.content(for: index)
+            if canvas.content != content {
+                canvas.content = content
             }
+            canvas.highlightUntil = viewModel.audioHighlightUntil
             canvas.settingsProvider = { [weak viewModel] in
                 viewModel?.settings ?? ToolSettings()
             }
@@ -102,7 +103,24 @@ struct PDFCanvasView: UIViewRepresentable {
             canvas.onEraseEnded = { [weak viewModel] page, strokes in
                 Task { @MainActor in viewModel?.eraseEnded(page: page, strokes: strokes) }
             }
-            canvas.isUserInteractionEnabled = viewModel.settings.selectedTool != .hand
+            canvas.onSelectionChanged = { [weak viewModel] selection in
+                Task { @MainActor in viewModel?.selectionChanged(selection) }
+            }
+            canvas.onSelectionMoved = { [weak viewModel] page, selection, dx, dy in
+                Task { @MainActor in
+                    viewModel?.moveSelection(page: page, selection: selection, dx: dx, dy: dy)
+                }
+            }
+            canvas.onTextTap = { [weak viewModel] page, point in
+                Task { @MainActor in viewModel?.textTap(page: page, point: point) }
+            }
+            canvas.onTapeFinished = { [weak viewModel] page, tape in
+                Task { @MainActor in viewModel?.addTape(page: page, tape: tape) }
+            }
+            canvas.onTapeToggle = { [weak viewModel] page, tapeID in
+                Task { @MainActor in viewModel?.toggleTape(page: page, tapeID: tapeID) }
+            }
+            canvas.isUserInteractionEnabled = true
             return canvas
         }
 
@@ -113,15 +131,23 @@ struct PDFCanvasView: UIViewRepresentable {
             }
         }
 
+        private var lastSelectionClearToken = 0
+
         func refreshCanvases() {
             guard let viewModel else { return }
+            let clearSelection = viewModel.selectionClearToken != lastSelectionClearToken
+            lastSelectionClearToken = viewModel.selectionClearToken
             for (index, canvas) in canvases {
                 canvas.template = viewModel.ink.template
-                let strokes = viewModel.ink.strokes(for: index)
-                if canvas.strokes != strokes {
-                    canvas.strokes = strokes
+                let content = viewModel.ink.content(for: index)
+                if canvas.content != content {
+                    canvas.content = content
                 }
-                canvas.isUserInteractionEnabled = viewModel.settings.selectedTool != .hand
+                canvas.highlightUntil = viewModel.audioHighlightUntil
+                if clearSelection || viewModel.settings.selectedTool != .lasso {
+                    canvas.clearSelection()
+                }
+                canvas.isUserInteractionEnabled = true
                 canvas.setNeedsDisplay()
             }
         }
