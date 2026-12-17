@@ -17,6 +17,8 @@ targets:
     dependencies:
       - package: GoogleMLKit
         product: MLKitDigitalInkRecognition
+      - package: GoogleMLKit
+        product: MLKitCommon
     postCompileScripts:
       - name: Fetch ML Kit Resource Bundle
         path: scripts/fetch-mlkit-bundle.sh

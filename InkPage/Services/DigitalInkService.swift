@@ -1,4 +1,5 @@
 import Foundation
+import MLKitCommon
 import MLKitDigitalInkRecognition
 
 /// Google ML Kit Digital Ink recognition for Chinese handwriting.
