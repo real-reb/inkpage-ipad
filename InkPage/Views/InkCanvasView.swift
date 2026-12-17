@@ -22,6 +22,9 @@ final class InkCanvasView: UIView {
     var template: PageTemplate = .none {
         didSet { if template != oldValue { invalidateCache() } }
     }
+    var searchHighlightRects: [CGRect] = [] {
+        didSet { setNeedsDisplay() }
+    }
     var layers: [InkLayer] = [] {
         didSet { cachedImage = nil; setNeedsDisplay() }
     }
@@ -143,6 +146,16 @@ final class InkCanvasView: UIView {
 
         if let highlightUntil {
             drawAudioHighlight(until: highlightUntil, context: context)
+        }
+
+        for rect in searchHighlightRects {
+            let path = UIBezierPath(
+                roundedRect: rect.insetBy(dx: -3, dy: -2), cornerRadius: 4)
+            UIColor.systemYellow.withAlphaComponent(0.45).setFill()
+            path.fill()
+            UIColor.systemOrange.withAlphaComponent(0.8).setStroke()
+            path.lineWidth = 1.2
+            path.stroke()
         }
 
         if !livePoints.isEmpty, settings.selectedTool.isDrawingTool {

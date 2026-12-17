@@ -34,10 +34,10 @@ struct LiquidGlassModifier: ViewModifier {
                         shape.fill(
                             LinearGradient(
                                 colors: [
-                                    Color.white.opacity(0.38),
-                                    Color.white.opacity(0.08),
+                                    Color.white.opacity(0.16),
+                                    Color.white.opacity(0.03),
                                     Color.clear,
-                                    Color.white.opacity(0.14)
+                                    Color.white.opacity(0.06)
                                 ],
                                 startPoint: .topLeading,
                                 endPoint: .bottomTrailing
@@ -54,9 +54,9 @@ struct LiquidGlassModifier: ViewModifier {
                         shape.strokeBorder(
                             LinearGradient(
                                 colors: [
-                                    Color.white.opacity(0.85),
-                                    Color.white.opacity(0.25),
-                                    Color.white.opacity(0.45)
+                                    Color.white.opacity(0.55),
+                                    Color.white.opacity(0.15),
+                                    Color.white.opacity(0.30)
                                 ],
                                 startPoint: .top,
                                 endPoint: .bottom
@@ -64,7 +64,7 @@ struct LiquidGlassModifier: ViewModifier {
                             lineWidth: 1
                         )
                     }
-                    .shadow(color: .black.opacity(0.18), radius: 18, y: 8)
+                    .shadow(color: .black.opacity(0.12), radius: 14, y: 6)
                     .shadow(color: .black.opacity(0.08), radius: 3, y: 1)
             }
     }

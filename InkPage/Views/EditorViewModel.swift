@@ -1,5 +1,6 @@
 import Foundation
 import PDFKit
+import Vision
 import SwiftUI
 
 final class EditorViewModel: ObservableObject {
@@ -564,6 +565,22 @@ final class EditorViewModel: ObservableObject {
         var page: Int
         var snippet: String
         var source: String
+        /// Highlight rects in top-left page coordinates.
+        var rects: [CGRect] = []
+    }
+
+    /// Search result highlights shown on pages (page index -> rects).
+    @Published var searchHighlights: [Int: [CGRect]] = [:]
+
+    func showSearchHit(_ hit: SearchHit) {
+        searchHighlights = [hit.page: hit.rects]
+        inkVersion += 1
+        goToPage(hit.page)
+    }
+
+    func clearSearchHighlights() {
+        searchHighlights = [:]
+        inkVersion += 1
     }
 
     func searchPDFText(_ query: String) -> [SearchHit] {
@@ -571,10 +588,23 @@ final class EditorViewModel: ObservableObject {
         return document.findString(query, withOptions: [.caseInsensitive]).compactMap { selection in
             guard let page = selection.pages.first else { return nil }
             let index = document.index(for: page)
+            let pageBounds = page.bounds(for: .cropBox)
+            let rect = selection.bounds(for: page)
+            // PDF coordinates are bottom-left; ink uses top-left.
+            let highlight = CGRect(
+                x: rect.minX - pageBounds.minX,
+                y: pageBounds.height - (rect.maxY - pageBounds.minY),
+                width: rect.width, height: rect.height)
             return SearchHit(page: index,
                              snippet: selection.string ?? query,
-                             source: "PDF 文本")
+                             source: "PDF 文本",
+                             rects: [highlight])
         }
+    }
+
+    func pageSize(_ page: Int) -> CGSize {
+        document?.page(at: page)?.bounds(for: .cropBox).size
+            ?? CGSize(width: 595, height: 842)
     }
 
     func pageImageForOCR(_ page: Int) -> UIImage? {
@@ -586,6 +616,66 @@ final class EditorViewModel: ObservableObject {
     }
 
     var audioFolder: URL { store.audioFolderURL(for: item) }
+
+    // MARK: Handwriting recognition (Chinese)
+
+    /// OCR the lasso-selected strokes with Apple Vision (zh-Hans + en).
+    /// Stroke-order engines (e.g. ML Kit Digital Ink zh-Hani) would be the
+    /// next step for higher Chinese handwriting accuracy.
+    func recognizeSelectionText() async -> String {
+        guard let selection else { return "" }
+        let content = ink.content(for: selection.pageIndex)
+        let strokes = content.strokes.filter { selection.strokeIDs.contains($0.id) }
+        guard !strokes.isEmpty else { return "" }
+        let bounds = selection.bounds.insetBy(dx: -24, dy: -24)
+        let scale: CGFloat = 3
+        let size = CGSize(width: bounds.width * scale, height: bounds.height * scale)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let image = UIGraphicsImageRenderer(size: size, format: format).image { ctx in
+            let cg = ctx.cgContext
+            UIColor.white.setFill()
+            cg.fill(CGRect(origin: .zero, size: size))
+            cg.scaleBy(x: scale, y: scale)
+            cg.translateBy(x: -bounds.minX, y: -bounds.minY)
+            for stroke in strokes {
+                StrokeRenderer.draw(stroke, context: cg, includeGrain: false)
+            }
+        }
+        guard let cgImage = image.cgImage else { return "" }
+        return await Self.recognizeHandwriting(in: cgImage)
+    }
+
+    static func recognizeHandwriting(in cgImage: CGImage) async -> String {
+        await withCheckedContinuation { continuation in
+            var resumed = false
+            let lock = NSLock()
+            func finish(_ text: String) {
+                lock.lock()
+                let shouldResume = !resumed
+                resumed = true
+                lock.unlock()
+                if shouldResume { continuation.resume(returning: text) }
+            }
+            let request = VNRecognizeTextRequest { request, _ in
+                let observations = request.results as? [VNRecognizedTextObservation] ?? []
+                let sorted = observations.sorted {
+                    $0.boundingBox.maxY > $1.boundingBox.maxY
+                }
+                finish(sorted.compactMap { $0.topCandidates(1).first?.string }
+                    .joined(separator: "\n"))
+            }
+            request.recognitionLevel = .accurate
+            request.recognitionLanguages = ["zh-Hans", "en-US"]
+            request.usesLanguageCorrection = false
+            request.minimumTextHeight = 0.01
+            let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+            DispatchQueue.global(qos: .userInitiated).async {
+                do { try handler.perform([request]) } catch { finish("") }
+            }
+        }
+    }
 
     // MARK: Favorites
 

@@ -96,6 +96,7 @@ struct PDFCanvasView: UIViewRepresentable {
                 canvas.content = content
             }
             canvas.highlightUntil = viewModel.audioHighlightUntil
+            canvas.searchHighlightRects = viewModel.searchHighlights[index] ?? []
             canvas.settingsProvider = { [weak viewModel] in
                 viewModel?.settings ?? ToolSettings()
             }
@@ -150,6 +151,8 @@ struct PDFCanvasView: UIViewRepresentable {
                     canvas.content = content
                 }
                 canvas.highlightUntil = viewModel.audioHighlightUntil
+                canvas.searchHighlightRects = viewModel.searchHighlights[index] ?? []
+            canvas.searchHighlightRects = viewModel.searchHighlights[index] ?? []
                 if clearSelection || viewModel.settings.selectedTool != .lasso {
                     canvas.clearSelection()
                 }

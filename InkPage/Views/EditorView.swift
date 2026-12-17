@@ -18,9 +18,17 @@ struct EditorView: View {
     @State private var showingPhotoPicker = false
     @State private var showingLayers = false
     @State private var showingPalette = false
+    @State private var showColorRow = false
+    @State private var splitItem: LibraryItem?
+    @State private var showingSplitPicker = false
+    @State private var recognizedText: String?
     @StateObject private var audio: AudioService
+    let store: DocumentStore
+    let isSecondary: Bool
 
-    init(item: LibraryItem, store: DocumentStore) {
+    init(item: LibraryItem, store: DocumentStore, isSecondary: Bool = false) {
+        self.store = store
+        self.isSecondary = isSecondary
         _viewModel = StateObject(wrappedValue: EditorViewModel(item: item, store: store))
         _audio = StateObject(wrappedValue: AudioService(folder: store.audioFolderURL(for: item)))
     }
@@ -29,11 +37,100 @@ struct EditorView: View {
     private var tool: ToolKind { settings.selectedTool }
 
     var body: some View {
+        Group {
+            if let splitItem, !isSecondary {
+                HStack(spacing: 0) {
+                    editorContent
+                    Divider()
+                    ZStack(alignment: .topTrailing) {
+                        EditorView(item: splitItem, store: store, isSecondary: true)
+                        Button {
+                            self.splitItem = nil
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.subheadline.weight(.semibold))
+                                .frame(width: 32, height: 32)
+                                .liquidGlass(cornerRadius: 999, interactive: true)
+                        }
+                        .buttonStyle(.plain)
+                        .padding(10)
+                        .accessibilityLabel("关闭双开")
+                    }
+                }
+            } else {
+                editorContent
+            }
+        }
+        .sheet(isPresented: $showingSplitPicker) {
+            splitPicker
+        }
+        .sheet(item: Binding(
+            get: { recognizedText.map { RecognizedTextItem(text: $0) } },
+            set: { recognizedText = $0?.text }
+        )) { item in
+            recognizedTextSheet(item.text)
+        }
+    }
+
+    private var splitPicker: some View {
+        NavigationStack {
+            List(store.items) { item in
+                Button {
+                    splitItem = item
+                    showingSplitPicker = false
+                } label: {
+                    HStack {
+                        Image(systemName: item.isNotebook ? "note.text" : "doc.richtext")
+                        VStack(alignment: .leading) {
+                            Text(item.title).foregroundStyle(.primary)
+                            Text(item.folder)
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+            .navigationTitle("双开笔记")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { showingSplitPicker = false }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    private func recognizedTextSheet(_ text: String) -> some View {
+        NavigationStack {
+            ScrollView {
+                Text(text.isEmpty ? "没有识别到文字，试着写得更工整一些，或圈选范围小一点。" : text)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding()
+                    .textSelection(.enabled)
+            }
+            .navigationTitle("手写识别")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { recognizedText = nil }
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    Button("复制") {
+                        UIPasteboard.general.string = text
+                    }
+                    .disabled(text.isEmpty)
+                }
+            }
+        }
+        .presentationDetents([.medium])
+    }
+
+    private var editorContent: some View {
         HStack(spacing: 0) {
             ZStack {
                 PDFCanvasView(viewModel: viewModel)
                     .ignoresSafeArea(edges: .bottom)
-                VStack(spacing: 10) {
+                VStack(spacing: 8) {
                     toolbar
                     toolPalette
                     if viewModel.selection != nil {
@@ -45,9 +142,9 @@ struct EditorView: View {
                         pageIndicator
                     }
                 }
-                .padding(.horizontal, 16)
-                .padding(.top, 10)
-                .padding(.bottom, 18)
+                .padding(.horizontal, 12)
+                .padding(.top, 6)
+                .padding(.bottom, 14)
             }
             if showingThumbnails {
                 Divider()
@@ -130,17 +227,10 @@ struct EditorView: View {
             }
             .accessibilityLabel("返回")
 
-            VStack(alignment: .leading, spacing: 1) {
-                Text(viewModel.item.title)
-                    .font(.headline)
-                    .lineLimit(1)
-                Text("第 \(viewModel.currentPage + 1) / \(viewModel.pageCount) 页")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            .frame(maxWidth: 180, alignment: .leading)
-
-            Divider().frame(height: 28)
+            Text(viewModel.item.title)
+                .font(.subheadline.weight(.semibold))
+                .lineLimit(1)
+                .frame(maxWidth: 140, alignment: .leading)
 
             HStack(spacing: 4) {
                 Button { viewModel.undo() } label: {
@@ -167,14 +257,6 @@ struct EditorView: View {
                 Image(systemName: "sidebar.right").frame(width: 36, height: 36)
             }
             .accessibilityLabel("页面缩略图")
-            Button { showingSearch = true } label: {
-                Image(systemName: "magnifyingglass").frame(width: 36, height: 36)
-            }
-            .accessibilityLabel("搜索")
-            Button { showingPhotoPicker = true } label: {
-                Image(systemName: "photo.badge.plus").frame(width: 36, height: 36)
-            }
-            .accessibilityLabel("插入图片")
             Button { showingAudio = true } label: {
                 Image(systemName: audio.isRecording ? "record.circle.fill" : "mic")
                     .foregroundStyle(audio.isRecording ? Color.red : Color.primary)
@@ -229,6 +311,12 @@ struct EditorView: View {
             }
             .accessibilityLabel("页面操作")
 
+            if !isSecondary {
+                Button { showingSplitPicker = true } label: {
+                    Image(systemName: "rectangle.split.2x1").frame(width: 36, height: 36)
+                }
+                .accessibilityLabel("双开笔记")
+            }
             Button {
                 showingExportOptions = true
             } label: {
@@ -255,8 +343,34 @@ struct EditorView: View {
                 ForEach(ToolKind.allCases) { kind in
                     toolButton(kind)
                 }
+                Divider().frame(height: 24)
+                Button { showingPhotoPicker = true } label: {
+                    Image(systemName: "plus.circle")
+                        .font(.system(size: 20))
+                        .frame(width: 40, height: 38)
+                }
+                .accessibilityLabel("插入图片")
+                Button {
+                    withAnimation(.easeOut(duration: 0.22)) {
+                        showColorRow.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 3) {
+                        Circle()
+                            .fill(Color(hex: settings.colorHex(for: tool)))
+                            .frame(width: 18, height: 18)
+                            .overlay(Circle().stroke(
+                                Color.secondary.opacity(0.35), lineWidth: 1))
+                        Image(systemName: showColorRow
+                              ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(width: 44, height: 38)
+                }
+                .accessibilityLabel(showColorRow ? "收起颜色栏" : "展开颜色栏")
             }
-            if tool.usesColorAndWidth {
+            if showColorRow && tool.usesColorAndWidth {
                 HStack(spacing: 12) {
                     colorPalette
                     Divider().frame(height: 24)
@@ -273,7 +387,7 @@ struct EditorView: View {
                     }
                 }
             }
-            if tool == .shape {
+            if showColorRow && tool == .shape {
                 Picker("形状", selection: Binding(
                     get: { settings.shapeKind },
                     set: { viewModel.settings.shapeKind = $0 }
@@ -285,7 +399,7 @@ struct EditorView: View {
                 .pickerStyle(.segmented)
                 .frame(width: 380)
             }
-            if tool == .eraser {
+            if showColorRow && tool == .eraser {
                 HStack(spacing: 12) {
                     Picker("橡皮擦模式", selection: Binding(
                         get: { settings.eraserMode },
@@ -301,16 +415,23 @@ struct EditorView: View {
                 }
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .liquidGlass(cornerRadius: 26, interactive: true)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .liquidGlass(cornerRadius: 24, interactive: true)
         .animation(.easeOut(duration: 0.22), value: tool)
+        .animation(.easeOut(duration: 0.22), value: showColorRow)
     }
 
     private func toolButton(_ kind: ToolKind) -> some View {
         let selected = tool == kind
         return Button {
-            viewModel.settings.selectedTool = kind
+            if selected {
+                withAnimation(.easeOut(duration: 0.22)) {
+                    showColorRow.toggle()
+                }
+            } else {
+                viewModel.settings.selectedTool = kind
+            }
         } label: {
             Image(systemName: kind.systemImage)
                 .font(.system(size: 20))
@@ -319,8 +440,8 @@ struct EditorView: View {
                 if selected {
                     RoundedRectangle(cornerRadius: 14, style: .continuous)
                         .fill(LinearGradient(
-                            colors: [Color.accentColor.opacity(0.85),
-                                     Color.accentColor.opacity(0.55)],
+                            colors: [Color.accentColor,
+                                     Color.accentColor.opacity(0.78)],
                             startPoint: .top, endPoint: .bottom))
                         .overlay {
                             RoundedRectangle(cornerRadius: 14, style: .continuous)
@@ -454,6 +575,13 @@ struct EditorView: View {
             }
             Button { viewModel.duplicateSelection() } label: {
                 Label("复制", systemImage: "plus.square.on.square")
+            }
+            Button {
+                Task {
+                    recognizedText = await viewModel.recognizeSelectionText()
+                }
+            } label: {
+                Label("转文字", systemImage: "text.viewfinder")
             }
             Menu {
                 ForEach(["#1C1C1E", "#0A5CFF", "#FF3B30", "#34C759",
@@ -813,7 +941,7 @@ struct SearchView: View {
                 }
                 List(hits) { hit in
                     Button {
-                        viewModel.goToPage(hit.page)
+                        viewModel.showSearchHit(hit)
                         dismiss()
                     } label: {
                         VStack(alignment: .leading, spacing: 3) {
@@ -858,13 +986,19 @@ struct SearchView: View {
                 guard let image = await MainActor.run(body: {
                     viewModel.pageImageForOCR(page)
                 }), let cgImage = image.cgImage else { continue }
-                let text = await Self.recognizeText(in: cgImage)
-                if text.localizedCaseInsensitiveContains(keyword) {
-                    let snippet = text
-                        .components(separatedBy: .newlines)
-                        .first { $0.localizedCaseInsensitiveContains(keyword) } ?? keyword
+                let observations = await Self.recognizeObservations(in: cgImage)
+                let pageSize = await MainActor.run { viewModel.pageSize(page) }
+                for observation in observations
+                where observation.text.localizedCaseInsensitiveContains(keyword) {
+                    let box = observation.boundingBox
+                    let rect = CGRect(
+                        x: box.minX * pageSize.width,
+                        y: (1 - box.maxY) * pageSize.height,
+                        width: box.width * pageSize.width,
+                        height: box.height * pageSize.height)
                     ocrHits.append(EditorViewModel.SearchHit(
-                        page: page, snippet: snippet, source: "手写识别"))
+                        page: page, snippet: observation.text,
+                        source: "手写识别", rects: [rect]))
                 }
             }
             await MainActor.run {
@@ -874,11 +1008,16 @@ struct SearchView: View {
         }
     }
 
-    private static func recognizeText(in cgImage: CGImage) async -> String {
+    private struct OCRObservation {
+        var text: String
+        var boundingBox: CGRect
+    }
+
+    private static func recognizeObservations(in cgImage: CGImage) async -> [OCRObservation] {
         await withCheckedContinuation { continuation in
             var resumed = false
             let lock = NSLock()
-            func finish(_ text: String) {
+            func finish(_ text: [OCRObservation]) {
                 lock.lock()
                 let shouldResume = !resumed
                 resumed = true
@@ -887,20 +1026,24 @@ struct SearchView: View {
             }
             let request = VNRecognizeTextRequest { request, _ in
                 let observations = request.results as? [VNRecognizedTextObservation] ?? []
-                let text = observations
-                    .compactMap { $0.topCandidates(1).first?.string }
-                    .joined(separator: "\n")
-                finish(text)
+                finish(observations.compactMap { observation in
+                    guard let candidate = observation.topCandidates(1).first else {
+                        return nil
+                    }
+                    return OCRObservation(text: candidate.string,
+                                          boundingBox: observation.boundingBox)
+                })
             }
             request.recognitionLevel = .accurate
             request.recognitionLanguages = ["zh-Hans", "en-US"]
-            request.usesLanguageCorrection = true
+            request.usesLanguageCorrection = false
+            request.minimumTextHeight = 0.01
             let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
             DispatchQueue.global(qos: .userInitiated).async {
                 do {
                     try handler.perform([request])
                 } catch {
-                    finish("")
+                    finish([])
                 }
             }
         }
@@ -1161,4 +1304,10 @@ struct PalettePanel: View {
         recent.insert(hex.uppercased(), at: 0)
         viewModel.settings.recentColors = Array(recent.prefix(12))
     }
+}
+
+
+struct RecognizedTextItem: Identifiable {
+    var id = UUID()
+    var text: String
 }
