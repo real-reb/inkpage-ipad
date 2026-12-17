@@ -14,7 +14,7 @@ fi
 echo "InkPage: capturing simulator preview screenshot..."
 SIM_DD="$SRCROOT/build/sim-dd"
 mkdir -p "$SIM_DD"
-INKPAGE_SCREENSHOT=1 xcodebuild build \
+env -i PATH="$PATH" HOME="$HOME" DEVELOPER_DIR="$DEVELOPER_DIR" INKPAGE_SCREENSHOT=1 xcodebuild build \
   -project "$PROJECT_FILE_PATH" \
   -scheme InkPage \
   -configuration Debug \
