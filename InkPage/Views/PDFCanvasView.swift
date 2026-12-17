@@ -90,6 +90,7 @@ struct PDFCanvasView: UIViewRepresentable {
             canvas.pageIndex = index
             canvas.pageSize = page.bounds(for: .cropBox).size
             canvas.template = viewModel.ink.template
+            canvas.layers = viewModel.ink.layers
             let content = viewModel.ink.content(for: index)
             if canvas.content != content {
                 canvas.content = content
@@ -143,6 +144,7 @@ struct PDFCanvasView: UIViewRepresentable {
             lastSelectionClearToken = viewModel.selectionClearToken
             for (index, canvas) in canvases {
                 canvas.template = viewModel.ink.template
+                canvas.layers = viewModel.ink.layers
                 let content = viewModel.ink.content(for: index)
                 if canvas.content != content {
                     canvas.content = content

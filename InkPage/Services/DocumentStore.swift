@@ -288,6 +288,7 @@ final class DocumentStore: ObservableObject {
                 StrokeRenderer.drawPage(
                     template: ink.template,
                     content: ink.content(for: index),
+                    layers: ink.layers,
                     in: CGRect(origin: .zero, size: bounds.size),
                     context: cg
                 )
@@ -348,6 +349,7 @@ final class DocumentStore: ObservableObject {
             StrokeRenderer.drawPage(
                 template: ink.template,
                 content: ink.content(for: index),
+                    layers: ink.layers,
                 in: CGRect(origin: .zero, size: bounds.size),
                 context: cg
             )
@@ -385,6 +387,7 @@ final class DocumentStore: ObservableObject {
                 StrokeRenderer.drawPage(
                     template: ink.template,
                     content: ink.content(for: currentPage),
+                    layers: ink.layers,
                     in: CGRect(origin: .zero, size: bounds.size),
                     context: cg
                 )

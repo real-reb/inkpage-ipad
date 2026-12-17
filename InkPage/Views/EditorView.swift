@@ -16,6 +16,8 @@ struct EditorView: View {
     @State private var showingExportOptions = false
     @State private var photoItem: PhotosPickerItem?
     @State private var showingPhotoPicker = false
+    @State private var showingLayers = false
+    @State private var showingPalette = false
     @StateObject private var audio: AudioService
 
     init(item: LibraryItem, store: DocumentStore) {
@@ -153,6 +155,14 @@ struct EditorView: View {
 
             Spacer(minLength: 0)
 
+            Button { showingLayers = true } label: {
+                Image(systemName: "square.3.layers.3d").frame(width: 36, height: 36)
+            }
+            .accessibilityLabel("图层")
+            .popover(isPresented: $showingLayers) {
+                LayersPanel(viewModel: viewModel)
+                    .frame(width: 340, height: 480)
+            }
             Button { showingThumbnails.toggle() } label: {
                 Image(systemName: "sidebar.right").frame(width: 36, height: 36)
             }
@@ -343,12 +353,23 @@ struct EditorView: View {
                 }
                 .accessibilityLabel("颜色 \(hex)")
             }
-            ColorPicker("", selection: Binding(
-                get: { Color(hex: settings.colorHex(for: tool)) },
-                set: { viewModel.settings.setColorHex($0.hexString, for: tool) }
-            ))
-            .labelsHidden()
-            .frame(width: 30)
+            Button { showingPalette = true } label: {
+                ZStack {
+                    Circle()
+                        .fill(AngularGradient(
+                            colors: [.red, .orange, .yellow, .green, .blue, .purple, .red],
+                            center: .center))
+                        .frame(width: 24, height: 24)
+                    Image(systemName: "plus")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.white)
+                }
+            }
+            .accessibilityLabel("调色盘")
+            .popover(isPresented: $showingPalette) {
+                PalettePanel(viewModel: viewModel)
+                    .frame(width: 360, height: 460)
+            }
         }
     }
 
@@ -577,6 +598,21 @@ struct BrushSettingsView: View {
                         set: { viewModel.settings.nibAngleDegrees = $0 }
                     ), in: -90...90, step: 5)
                 }
+                Picker("压感曲线", selection: Binding(
+                    get: { viewModel.settings.pressureSensitivity },
+                    set: { viewModel.settings.pressureSensitivity = $0 }
+                )) {
+                    Text("柔和").tag(0.25)
+                    Text("标准").tag(0.55)
+                    Text("强劲").tag(0.85)
+                }
+                .pickerStyle(.segmented)
+                sliderRow(title: "最细线宽比例", value: binding(\.minWidthFactor),
+                          hint: "轻压时钢笔的最细程度")
+                Toggle("铅笔倾斜阴影", isOn: Binding(
+                    get: { viewModel.settings.tiltShading },
+                    set: { viewModel.settings.tiltShading = $0 }
+                ))
                 Toggle("速度变细", isOn: Binding(
                     get: { viewModel.settings.velocityThinning },
                     set: { viewModel.settings.velocityThinning = $0 }
@@ -868,5 +904,261 @@ struct SearchView: View {
                 }
             }
         }
+    }
+}
+
+// MARK: - Layers panel (Freenotes-style)
+
+struct LayersPanel: View {
+    @ObservedObject var viewModel: EditorViewModel
+    @State private var renamingLayer: InkLayer?
+    @State private var renameText = ""
+    @State private var deletingLayer: InkLayer?
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("图层")
+                    .font(.headline)
+                Spacer()
+                Button {
+                    viewModel.addLayer()
+                } label: {
+                    Label("新建图层", systemImage: "plus")
+                        .font(.subheadline.weight(.semibold))
+                }
+            }
+            .padding(16)
+            Divider()
+            ScrollView {
+                VStack(spacing: 8) {
+                    // Top layer first, like Freenotes / Procreate.
+                    ForEach(Array(viewModel.ink.layers.reversed())) { layer in
+                        layerRow(layer)
+                    }
+                }
+                .padding(12)
+            }
+            Divider()
+            Text("新内容画在选中图层上。隐藏图层不导出，锁定图层不会被橡皮擦和套索动到。")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .padding(12)
+        }
+        .alert("重命名图层", isPresented: Binding(
+            get: { renamingLayer != nil },
+            set: { if !$0 { renamingLayer = nil } }
+        )) {
+            TextField("图层名称", text: $renameText)
+            Button("取消", role: .cancel) { renamingLayer = nil }
+            Button("保存") {
+                if var layer = renamingLayer,
+                   !renameText.trimmingCharacters(in: .whitespaces).isEmpty {
+                    layer.name = renameText
+                    viewModel.updateLayer(layer)
+                }
+                renamingLayer = nil
+            }
+        }
+        .confirmationDialog("删除图层及其全部内容？", isPresented: Binding(
+            get: { deletingLayer != nil },
+            set: { if !$0 { deletingLayer = nil } }
+        ), titleVisibility: .visible) {
+            Button("删除图层", role: .destructive) {
+                if let deletingLayer { viewModel.deleteLayer(deletingLayer) }
+                deletingLayer = nil
+            }
+            Button("取消", role: .cancel) { deletingLayer = nil }
+        }
+    }
+
+    private func layerRow(_ layer: InkLayer) -> some View {
+        let active = viewModel.ink.activeLayer.id == layer.id
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                Button {
+                    var copy = layer
+                    copy.visible.toggle()
+                    viewModel.updateLayer(copy)
+                } label: {
+                    Image(systemName: layer.visible ? "eye" : "eye.slash")
+                        .foregroundStyle(layer.visible ? Color.primary : Color.secondary)
+                        .frame(width: 30, height: 30)
+                }
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(layer.name)
+                        .font(.body.weight(active ? .semibold : .regular))
+                        .lineLimit(1)
+                    Text("\(viewModel.layerContentCount(layer)) 个元素")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button {
+                    var copy = layer
+                    copy.locked.toggle()
+                    viewModel.updateLayer(copy)
+                } label: {
+                    Image(systemName: layer.locked ? "lock.fill" : "lock.open")
+                        .foregroundStyle(layer.locked ? Color.orange : Color.secondary)
+                        .frame(width: 30, height: 30)
+                }
+                Menu {
+                    Button {
+                        renamingLayer = layer
+                        renameText = layer.name
+                    } label: { Label("重命名", systemImage: "pencil") }
+                    Button { viewModel.moveLayer(layer, up: true) } label: {
+                        Label("上移一层", systemImage: "arrow.up")
+                    }
+                    Button { viewModel.moveLayer(layer, up: false) } label: {
+                        Label("下移一层", systemImage: "arrow.down")
+                    }
+                    if viewModel.ink.layers.count > 1 {
+                        Button(role: .destructive) {
+                            deletingLayer = layer
+                        } label: { Label("删除图层", systemImage: "trash") }
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .frame(width: 30, height: 30)
+                }
+            }
+            if active {
+                HStack(spacing: 8) {
+                    Text("不透明度")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Slider(value: Binding(
+                        get: { layer.opacity },
+                        set: { value in
+                            var copy = layer
+                            copy.opacity = value
+                            viewModel.updateLayer(copy)
+                        }
+                    ), in: 0.1...1)
+                    Text("\(Int(layer.opacity * 100))%")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .frame(width: 40, alignment: .trailing)
+                }
+            }
+        }
+        .padding(12)
+        .background {
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(active ? Color.accentColor.opacity(0.12)
+                             : Color.secondary.opacity(0.08))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(active ? Color.accentColor.opacity(0.5)
+                                             : Color.clear, lineWidth: 1)
+                }
+        }
+        .contentShape(Rectangle())
+        .onTapGesture { viewModel.selectLayer(layer) }
+    }
+}
+
+// MARK: - Color palette panel
+
+struct PalettePanel: View {
+    @ObservedObject var viewModel: EditorViewModel
+    @State private var hexText = ""
+
+    private let palette: [String] = [
+        "#1C1C1E", "#48484A", "#8E8E93", "#C7C7CC", "#F2F2F7", "#FFFFFF",
+        "#FF3B30", "#FF6482", "#FF9500", "#FFCC00", "#FFD60A", "#A2845E",
+        "#34C759", "#30D158", "#00C7BE", "#64D2FF", "#0A84FF", "#0A5CFF",
+        "#5E5CE6", "#BF5AF2", "#FF375F", "#AC8E68", "#7D4A21", "#0F5132"
+    ]
+    private let columns = Array(repeating: GridItem(.flexible(), spacing: 10), count: 6)
+
+    private var tool: ToolKind { viewModel.settings.selectedTool }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("调色盘")
+                    .font(.headline)
+                Spacer()
+                Circle()
+                    .fill(Color(hex: viewModel.settings.colorHex(for: tool)))
+                    .frame(width: 26, height: 26)
+                    .overlay(Circle().stroke(Color.secondary.opacity(0.3)))
+                Text(viewModel.settings.colorHex(for: tool).uppercased())
+                    .font(.subheadline.monospaced())
+                    .foregroundStyle(.secondary)
+            }
+
+            LazyVGrid(columns: columns, spacing: 10) {
+                ForEach(palette, id: \.self) { hex in
+                    colorDot(hex, size: 38)
+                }
+            }
+
+            if !viewModel.settings.recentColors.isEmpty {
+                Text("最近使用")
+                    .font(.subheadline.weight(.semibold))
+                HStack(spacing: 10) {
+                    ForEach(viewModel.settings.recentColors.prefix(8), id: \.self) { hex in
+                        colorDot(hex, size: 30)
+                    }
+                    Spacer()
+                }
+            }
+
+            Divider()
+
+            HStack(spacing: 12) {
+                ColorPicker("自定义颜色", selection: Binding(
+                    get: { Color(hex: viewModel.settings.colorHex(for: tool)) },
+                    set: { pick($0.hexString) }
+                ))
+                .font(.subheadline)
+            }
+            HStack(spacing: 10) {
+                Text("#")
+                    .foregroundStyle(.secondary)
+                TextField("RRGGBB", text: $hexText)
+                    .textFieldStyle(.roundedBorder)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.characters)
+                Button("应用") {
+                    let cleaned = hexText
+                        .trimmingCharacters(in: .whitespaces)
+                        .replacingOccurrences(of: "#", with: "")
+                    if cleaned.count == 6,
+                       cleaned.allSatisfy({ $0.isHexDigit }) {
+                        pick("#" + cleaned.uppercased())
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(18)
+    }
+
+    private func colorDot(_ hex: String, size: CGFloat) -> some View {
+        let selected = viewModel.settings.colorHex(for: tool).uppercased() == hex
+        return Button { pick(hex) } label: {
+            Circle()
+                .fill(Color(hex: hex))
+                .frame(width: size, height: size)
+                .overlay(
+                    Circle().stroke(
+                        selected ? Color.accentColor : Color.secondary.opacity(0.25),
+                        lineWidth: selected ? 3 : 1))
+        }
+        .accessibilityLabel("颜色 \(hex)")
+    }
+
+    private func pick(_ hex: String) {
+        viewModel.settings.setColorHex(hex, for: tool)
+        var recent = viewModel.settings.recentColors
+        recent.removeAll { $0.uppercased() == hex.uppercased() }
+        recent.insert(hex.uppercased(), at: 0)
+        viewModel.settings.recentColors = Array(recent.prefix(12))
     }
 }

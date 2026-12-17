@@ -22,6 +22,9 @@ final class InkCanvasView: UIView {
     var template: PageTemplate = .none {
         didSet { if template != oldValue { invalidateCache() } }
     }
+    var layers: [InkLayer] = [] {
+        didSet { cachedImage = nil; setNeedsDisplay() }
+    }
     var content: PageContent = PageContent() {
         didSet { invalidateCache() }
     }
@@ -267,10 +270,17 @@ final class InkCanvasView: UIView {
             StrokeRenderer.drawPage(
                 template: template,
                 content: visible,
+                layers: layers,
                 in: CGRect(origin: .zero, size: pageSize),
                 context: context
             )
         }
+    }
+
+    func isEditable(_ layerID: UUID?) -> Bool {
+        let layer = layers.first { $0.id == layerID } ?? layers.first
+        guard let layer else { return true }
+        return layer.visible && !layer.locked
     }
 
     // MARK: Touch handling
@@ -483,7 +493,7 @@ final class InkCanvasView: UIView {
         }
         var result = LassoSelection(pageIndex: pageIndex)
         var boxes: [CGRect] = []
-        for stroke in content.strokes {
+        for stroke in content.strokes where isEditable(stroke.layerID) {
             let hit = stroke.points.contains {
                 InkGeometry.pointInPolygon($0.cgPoint, polygon: lassoPolygon)
             }
@@ -492,7 +502,7 @@ final class InkCanvasView: UIView {
                 boxes.append(InkGeometry.strokeBounds(stroke))
             }
         }
-        for text in content.texts {
+        for text in content.texts where isEditable(text.layerID) {
             let rect = CGRect(x: text.x, y: text.y, width: text.width,
                               height: StrokeRenderer.textHeight(text))
             if InkGeometry.pointInPolygon(CGPoint(x: rect.midX, y: rect.midY),
@@ -501,7 +511,7 @@ final class InkCanvasView: UIView {
                 boxes.append(rect)
             }
         }
-        for image in content.images {
+        for image in content.images where isEditable(image.layerID) {
             let rect = CGRect(x: image.x, y: image.y,
                               width: image.width, height: image.height)
             if InkGeometry.pointInPolygon(CGPoint(x: rect.midX, y: rect.midY),
@@ -510,7 +520,7 @@ final class InkCanvasView: UIView {
                 boxes.append(rect)
             }
         }
-        for tape in content.tapes {
+        for tape in content.tapes where isEditable(tape.layerID) {
             let hit = tape.points.contains {
                 InkGeometry.pointInPolygon($0.cgPoint, polygon: lassoPolygon)
             }
@@ -630,13 +640,14 @@ final class InkCanvasView: UIView {
     private func applyEraser(at center: CGPoint, settings: ToolSettings) {
         eraserCenter = center
         let radius = settings.width(for: .eraser) / 2
+        let protected = strokes.filter { !isEditable($0.layerID) }
         strokes = EraserEngine.erase(
-            strokes: strokes,
+            strokes: strokes.filter { isEditable($0.layerID) },
             center: center,
             radius: radius,
             mode: settings.eraserMode,
             highlighterOnly: settings.eraserHighlighterOnly
-        )
+        ) + protected
         setNeedsDisplay()
     }
 }

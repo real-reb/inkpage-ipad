@@ -46,11 +46,13 @@ enum BrushMath {
             if stroke.velocityThinning {
                 velocityFactor = clamp(1.15 - velocity / 2500, 0.55, 1.10)
             }
-            return stroke.baseWidth * (0.25 + 1.35 * p) * nibFactor * velocityFactor
+            let minFactor = stroke.minWidthFactor ?? 0.25
+            return stroke.baseWidth * (minFactor + (1.6 - minFactor) * p) * nibFactor * velocityFactor
         case .ballpoint:
             return stroke.baseWidth * (0.92 + 0.08 * p)
         case .pencil:
-            let tilt = clamp(1 - point.altitude / (Double.pi / 2), 0, 1)
+            let tilt = (stroke.tiltShading ?? true)
+                ? clamp(1 - point.altitude / (Double.pi / 2), 0, 1) : 0
             return stroke.baseWidth * (0.55 + 0.75 * p) * (1 + 0.8 * tilt)
         case .highlighter:
             let nib = stroke.nibAngleDegrees * Double.pi / 180

@@ -11,25 +11,42 @@ enum StrokeRenderer {
                  in: rect, context: context, includeGrain: includeGrain)
     }
 
-    /// Layer order (Notability-like): template -> highlighter (under ink)
-    /// -> images -> ink -> text -> tape (over everything, hides answers).
+    /// Draw order: template, then per layer (bottom to top):
+    /// highlighter (under ink) -> images -> ink -> text -> tape.
+    /// Hidden layers are skipped; layer opacity multiplies alpha.
+    /// Everything except inserted images is vector paths/text, so PDF
+    /// export stays resolution-independent.
     static func drawPage(template: PageTemplate, content: PageContent,
+                         layers: [InkLayer] = [],
                          in rect: CGRect, context: CGContext, includeGrain: Bool = true) {
         drawTemplate(template, in: rect, context: context)
-        for stroke in content.strokes where stroke.tool == .highlighter {
-            draw(stroke, context: context, includeGrain: includeGrain)
-        }
-        for image in content.images {
-            drawImage(image, context: context)
-        }
-        for stroke in content.strokes where stroke.tool != .highlighter {
-            draw(stroke, context: context, includeGrain: includeGrain)
-        }
-        for text in content.texts {
-            drawText(text, context: context)
-        }
-        for tape in content.tapes {
-            drawTape(tape, context: context)
+        let effectiveLayers = layers.isEmpty ? [InkLayer(name: "图层 1")] : layers
+        for layer in effectiveLayers where layer.visible {
+            context.saveGState()
+            context.setAlpha(CGFloat(layer.opacity))
+            let inLayer: (UUID?) -> Bool = { id in
+                (id ?? effectiveLayers.first?.id) == layer.id
+                    || (id != nil && !effectiveLayers.contains { $0.id == id }
+                        && layer.id == effectiveLayers.first?.id)
+            }
+            for stroke in content.strokes
+            where stroke.tool == .highlighter && inLayer(stroke.layerID) {
+                draw(stroke, context: context, includeGrain: includeGrain)
+            }
+            for image in content.images where inLayer(image.layerID) {
+                drawImage(image, context: context)
+            }
+            for stroke in content.strokes
+            where stroke.tool != .highlighter && inLayer(stroke.layerID) {
+                draw(stroke, context: context, includeGrain: includeGrain)
+            }
+            for text in content.texts where inLayer(text.layerID) {
+                drawText(text, context: context)
+            }
+            for tape in content.tapes where inLayer(tape.layerID) {
+                drawTape(tape, context: context)
+            }
+            context.restoreGState()
         }
     }
 

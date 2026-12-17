@@ -86,6 +86,10 @@ final class EditorViewModel: ObservableObject {
 
     func addStroke(page: Int, stroke: InkStroke) {
         snapshotForUndo()
+        var stroke = stroke
+        stroke.layerID = ink.activeLayer.id
+        stroke.tiltShading = settings.tiltShading
+        stroke.minWidthFactor = settings.minWidthFactor
         var strokes = ink.strokes(for: page)
         strokes.append(stroke)
         ink.setStrokes(strokes, for: page)
@@ -105,7 +109,12 @@ final class EditorViewModel: ObservableObject {
 
     func clearCurrentPage() {
         snapshotForUndo()
-        ink.setContent(PageContent(), for: currentPage)
+        var content = ink.content(for: currentPage)
+        content.strokes.removeAll { ink.isEditable(layerID: $0.layerID) }
+        content.texts.removeAll { ink.isEditable(layerID: $0.layerID) }
+        content.images.removeAll { ink.isEditable(layerID: $0.layerID) }
+        content.tapes.removeAll { ink.isEditable(layerID: $0.layerID) }
+        ink.setContent(content, for: currentPage)
         selection = nil
         selectionClearToken += 1
         inkVersion += 1
@@ -405,7 +414,8 @@ final class EditorViewModel: ObservableObject {
                 width: 280,
                 fontSize: settings.width(for: .text),
                 colorHex: settings.colorHex(for: .text),
-                bold: settings.textBold)
+                bold: settings.textBold,
+                layerID: ink.activeLayer.id)
             mutateContent(page: editingTextPage) { content in
                 content.texts.append(annotation)
             }
@@ -429,6 +439,8 @@ final class EditorViewModel: ObservableObject {
     // MARK: Tape
 
     func addTape(page: Int, tape: TapeAnnotation) {
+        var tape = tape
+        tape.layerID = ink.activeLayer.id
         mutateContent(page: page) { content in
             content.tapes.append(tape)
         }
@@ -472,10 +484,77 @@ final class EditorViewModel: ObservableObject {
             x: (pageSize.width - width) / 2,
             y: pageSize.height * 0.22,
             width: width,
-            height: width * aspect)
+            height: width * aspect,
+            layerID: ink.activeLayer.id)
         mutateContent(page: currentPage) { content in
             content.images.append(annotation)
         }
+    }
+
+    // MARK: Layers
+
+    func selectLayer(_ layer: InkLayer) {
+        ink.activeLayerID = layer.id
+        inkVersion += 1
+        persistInk()
+    }
+
+    func addLayer() {
+        snapshotForUndo()
+        let layer = InkLayer(name: "图层 \(ink.layers.count + 1)")
+        ink.layers.append(layer)
+        ink.activeLayerID = layer.id
+        inkVersion += 1
+        persistInk()
+    }
+
+    func updateLayer(_ layer: InkLayer) {
+        guard let index = ink.layers.firstIndex(where: { $0.id == layer.id }) else { return }
+        ink.layers[index] = layer
+        inkVersion += 1
+        persistInk()
+    }
+
+    func moveLayer(_ layer: InkLayer, up: Bool) {
+        guard let index = ink.layers.firstIndex(where: { $0.id == layer.id }) else { return }
+        let target = up ? index + 1 : index - 1
+        guard ink.layers.indices.contains(target) else { return }
+        snapshotForUndo()
+        ink.layers.swapAt(index, target)
+        inkVersion += 1
+        persistInk()
+    }
+
+    /// Deletes a layer and its content on every page.
+    func deleteLayer(_ layer: InkLayer) {
+        guard ink.layers.count > 1 else { return }
+        snapshotForUndo()
+        ink.layers.removeAll { $0.id == layer.id }
+        for page in 0..<pageCount {
+            var content = ink.content(for: page)
+            content.strokes.removeAll { ($0.layerID ?? ink.layers.first?.id) == layer.id }
+            content.texts.removeAll { ($0.layerID ?? ink.layers.first?.id) == layer.id }
+            content.images.removeAll { ($0.layerID ?? ink.layers.first?.id) == layer.id }
+            content.tapes.removeAll { ($0.layerID ?? ink.layers.first?.id) == layer.id }
+            ink.setContent(content, for: page)
+        }
+        if ink.activeLayerID == layer.id {
+            ink.activeLayerID = ink.layers.last?.id
+        }
+        inkVersion += 1
+        persistInk()
+    }
+
+    func layerContentCount(_ layer: InkLayer) -> Int {
+        var count = 0
+        for page in 0..<pageCount {
+            let content = ink.content(for: page)
+            count += content.strokes.filter { ($0.layerID ?? ink.layers.first?.id) == layer.id }.count
+            count += content.texts.filter { ($0.layerID ?? ink.layers.first?.id) == layer.id }.count
+            count += content.images.filter { ($0.layerID ?? ink.layers.first?.id) == layer.id }.count
+            count += content.tapes.filter { ($0.layerID ?? ink.layers.first?.id) == layer.id }.count
+        }
+        return count
     }
 
     // MARK: Search (PDF text + handwriting OCR)

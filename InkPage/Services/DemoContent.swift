@@ -13,7 +13,23 @@ extension DocumentStore {
         }
         rename(item, to: "墨页演示")
         var ink = DocumentInkData(template: .lined)
-        ink.setContent(Self.demoContent(), for: 0)
+        let baseLayer = InkLayer(name: "图层 1")
+        let annotationLayer = InkLayer(name: "标注层")
+        ink.layers = [baseLayer, annotationLayer]
+        ink.activeLayerID = annotationLayer.id
+        var content = Self.demoContent()
+        for index in content.strokes.indices {
+            content.strokes[index].layerID =
+                content.strokes[index].tool == .shape
+                ? annotationLayer.id : baseLayer.id
+        }
+        for index in content.texts.indices {
+            content.texts[index].layerID = annotationLayer.id
+        }
+        for index in content.tapes.indices {
+            content.tapes[index].layerID = annotationLayer.id
+        }
+        ink.setContent(content, for: 0)
         try? saveInk(ink, for: item)
         var renamed = item
         renamed.title = "墨页演示"

@@ -169,6 +169,9 @@ struct InkStroke: Codable, Identifiable, Equatable {
     var velocityThinning: Bool
     var points: [InkPoint]
     var createdAt: Date = Date()
+    var layerID: UUID?
+    var tiltShading: Bool?
+    var minWidthFactor: Double?
 }
 
 struct TextAnnotation: Codable, Identifiable, Equatable {
@@ -180,6 +183,7 @@ struct TextAnnotation: Codable, Identifiable, Equatable {
     var fontSize: Double = 18
     var colorHex: String = "#1C1C1E"
     var bold: Bool = false
+    var layerID: UUID?
 }
 
 struct ImageAnnotation: Codable, Identifiable, Equatable {
@@ -190,6 +194,7 @@ struct ImageAnnotation: Codable, Identifiable, Equatable {
     var y: Double
     var width: Double
     var height: Double
+    var layerID: UUID?
 }
 
 struct TapeAnnotation: Codable, Identifiable, Equatable {
@@ -198,6 +203,17 @@ struct TapeAnnotation: Codable, Identifiable, Equatable {
     var width: Double = 28
     var colorHex: String = "#FFCC99"
     var revealed: Bool = false
+    var layerID: UUID?
+}
+
+/// One drawing layer (Freenotes-style). Content references a layer by ID;
+/// nil means the bottom layer. Layers render bottom-to-top in array order.
+struct InkLayer: Codable, Identifiable, Equatable {
+    var id: UUID = UUID()
+    var name: String
+    var visible: Bool = true
+    var locked: Bool = false
+    var opacity: Double = 1
 }
 
 /// Everything drawn on one page.
@@ -217,6 +233,8 @@ struct DocumentInkData: Codable, Equatable {
     var textPages: [String: [TextAnnotation]] = [:]
     var imagePages: [String: [ImageAnnotation]] = [:]
     var tapePages: [String: [TapeAnnotation]] = [:]
+    var layers: [InkLayer] = [InkLayer(name: "图层 1")]
+    var activeLayerID: UUID?
 
     init() {}
 
@@ -225,7 +243,7 @@ struct DocumentInkData: Codable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case version, template, pages, textPages, imagePages, tapePages
+        case version, template, pages, textPages, imagePages, tapePages, layers, activeLayerID
     }
 
     init(from decoder: Decoder) throws {
@@ -332,6 +350,40 @@ struct ToolSettings: Codable, Equatable {
     var shapeSnapEnabled: Bool = true      // draw-and-hold shape recognition
     var textBold: Bool = false
     var favorites: [FavoritePreset?] = [nil, nil, nil]
+    var tiltShading: Bool = true        // pencil tilt shading
+    var minWidthFactor: Double = 0.25   // lightest-pressure width ratio
+    var recentColors: [String] = []
+
+    init() {}
+
+    private enum CodingKeys: String, CodingKey {
+        case selectedTool, colors, widths, stabilization, pressureSensitivity
+        case nibAngleDegrees, tipSharpness, velocityThinning, eraserMode
+        case eraserHighlighterOnly, fingerDrawing, shapeKind, shapeSnapEnabled
+        case textBold, favorites, tiltShading, minWidthFactor, recentColors
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        selectedTool = try c.decodeIfPresent(ToolKind.self, forKey: .selectedTool) ?? .fountainPen
+        colors = try c.decodeIfPresent([String: String].self, forKey: .colors) ?? [:]
+        widths = try c.decodeIfPresent([String: Double].self, forKey: .widths) ?? [:]
+        stabilization = try c.decodeIfPresent(Double.self, forKey: .stabilization) ?? 0.35
+        pressureSensitivity = try c.decodeIfPresent(Double.self, forKey: .pressureSensitivity) ?? 0.55
+        nibAngleDegrees = try c.decodeIfPresent(Double.self, forKey: .nibAngleDegrees) ?? 45
+        tipSharpness = try c.decodeIfPresent(Double.self, forKey: .tipSharpness) ?? 0.6
+        velocityThinning = try c.decodeIfPresent(Bool.self, forKey: .velocityThinning) ?? true
+        eraserMode = try c.decodeIfPresent(EraserMode.self, forKey: .eraserMode) ?? .partial
+        eraserHighlighterOnly = try c.decodeIfPresent(Bool.self, forKey: .eraserHighlighterOnly) ?? false
+        fingerDrawing = try c.decodeIfPresent(Bool.self, forKey: .fingerDrawing) ?? false
+        shapeKind = try c.decodeIfPresent(ShapeKind.self, forKey: .shapeKind) ?? .rectangle
+        shapeSnapEnabled = try c.decodeIfPresent(Bool.self, forKey: .shapeSnapEnabled) ?? true
+        textBold = try c.decodeIfPresent(Bool.self, forKey: .textBold) ?? false
+        favorites = try c.decodeIfPresent([FavoritePreset?].self, forKey: .favorites) ?? [nil, nil, nil]
+        tiltShading = try c.decodeIfPresent(Bool.self, forKey: .tiltShading) ?? true
+        minWidthFactor = try c.decodeIfPresent(Double.self, forKey: .minWidthFactor) ?? 0.25
+        recentColors = try c.decodeIfPresent([String].self, forKey: .recentColors) ?? []
+    }
 
     func colorHex(for tool: ToolKind) -> String {
         colors[tool.rawValue] ?? tool.defaultColorHex
