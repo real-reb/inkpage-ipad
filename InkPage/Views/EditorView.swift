@@ -311,6 +311,15 @@ struct EditorView: View {
                         }
                         .accessibilityLabel("双开笔记")
                     }
+                    Button {
+                        withAnimation(.easeOut(duration: 0.25)) {
+                            showingThumbnails.toggle()
+                        }
+                    } label: {
+                        Image(systemName: "sidebar.right")
+                            .frame(width: 36, height: 36)
+                    }
+                    .accessibilityLabel("页面侧栏")
                     Button { showingExportOptions = true } label: {
                         Label(compact ? "" : "导出",
                               systemImage: "square.and.arrow.up")
@@ -321,15 +330,6 @@ struct EditorView: View {
                                         in: Capsule())
                             .foregroundStyle(.white)
                     }
-                    Button {
-                        withAnimation(.easeOut(duration: 0.25)) {
-                            showingThumbnails.toggle()
-                        }
-                    } label: {
-                        Image(systemName: "sidebar.right")
-                            .frame(width: 36, height: 36)
-                    }
-                    .accessibilityLabel("页面侧栏")
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 5)
