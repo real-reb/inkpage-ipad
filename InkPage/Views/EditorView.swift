@@ -425,7 +425,6 @@ struct EditorView: View {
         .background(.regularMaterial, in: Capsule())
         .shadow(color: .black.opacity(0.12), radius: 8, y: 2)
     }
-}
 
     // MARK: Selection action bar (lasso)
 
@@ -515,6 +514,8 @@ struct EditorView: View {
         }
         .background(Color(.secondarySystemBackground))
     }
+
+}
 
 // MARK: Brush settings popover
 
