@@ -240,7 +240,7 @@ struct PDFCanvasView: UIViewRepresentable {
             }
             canvas.setZoomRenderScale(max(1.0, view.scaleFactor))
             canvas.highlightUntil = viewModel.audioHighlightUntil
-            canvas.textPreview = viewModel.textPreview(page: index)
+            canvas.syncTextEditor(viewModel)
             canvas.searchHighlightRects = viewModel.searchHighlights[index] ?? []
             canvas.settingsProvider = { [weak viewModel] in
                 viewModel?.settings ?? ToolSettings()
@@ -279,9 +279,6 @@ struct PDFCanvasView: UIViewRepresentable {
             canvas.onSelectionMoved = { [weak viewModel] page, selection, dx, dy in
                 viewModel?.moveSelection(page: page, selection: selection, dx: dx, dy: dy)
             }
-            canvas.onTextTap = { [weak viewModel] page, point in
-                viewModel?.textTap(page: page, point: point)
-            }
             canvas.onTapeFinished = { [weak viewModel] page, tape in
                 viewModel?.addTape(page: page, tape: tape)
             }
@@ -289,7 +286,7 @@ struct PDFCanvasView: UIViewRepresentable {
                 viewModel?.toggleTape(page: page, tapeID: tapeID)
             }
             canvas.isUserInteractionEnabled = true
-            configureGestures(view)
+            configureGestures(view, force: true)
             return canvas
         }
 
@@ -332,10 +329,9 @@ struct PDFCanvasView: UIViewRepresentable {
                 }
 
                 canvas.highlightUntil = viewModel.audioHighlightUntil
-                canvas.textPreview = viewModel.textPreview(page: index)
+                canvas.syncTextEditor(viewModel)
                 canvas.searchHighlightRects = viewModel.searchHighlights[index] ?? []
                 canvas.isUserInteractionEnabled = true
-                canvas.setNeedsDisplay()
             }
         }
 
@@ -356,17 +352,25 @@ struct PDFCanvasView: UIViewRepresentable {
         /// Restricts ALL PDFView internal zoom/tap/scroll/selection recognizers strictly away from
         /// Apple Pencil touches so rapid handwriting NEVER triggers double-tap zoom, and pauses
         /// finger pan/pinch while Apple Pencil is actively writing when palm rejection is enabled.
-        func configureGestures(_ pdfView: PDFView) {
+        private var gestureState: [Bool] = []
+        private weak var configuredScroll: UIScrollView?
+        func configureGestures(_ pdfView: PDFView, force: Bool = false) {
             guard let viewModel else { return }
             let settings = viewModel.settings
             let directOnly = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
             let drawingMode = settings.selectedTool != .hand
             let palmBlocking = drawingMode && settings.palmRejection && InkCanvasView.isPencilRecentlyActive
 
-            if let scrollView = Self.findScrollView(in: pdfView) {
+            let scroll = Self.findScrollView(in: pdfView)
+            let state = [drawingMode, settings.fingerDrawing, settings.palmRejection, palmBlocking, isDraggingLassoSelection]
+            guard force || scroll !== configuredScroll || state != gestureState else { return }
+            let gestureModeChanged = gestureState.first != drawingMode || configuredScroll !== scroll || gestureState.dropFirst(2).first != settings.palmRejection
+            configuredScroll = scroll
+            gestureState = state
+            if let scrollView = scroll {
                 scrollView.decelerationRate = .fast
                 scrollView.delaysContentTouches = false
-                scrollView.canCancelContentTouches = !drawingMode && !isDraggingLassoSelection
+                scrollView.canCancelContentTouches = !(drawingMode && settings.fingerDrawing) && !isDraggingLassoSelection
                 if (drawingMode && settings.fingerDrawing) || palmBlocking || isDraggingLassoSelection {
                     scrollView.panGestureRecognizer.isEnabled = false
                 } else {
@@ -379,6 +383,7 @@ struct PDFCanvasView: UIViewRepresentable {
                 }
             }
 
+            if !force && !settings.fingerDrawing && !isDraggingLassoSelection && !gestureModeChanged { return }
             Self.restrictGesturesRecursively(
                 in: pdfView,
                 directOnly: directOnly,
@@ -400,7 +405,7 @@ struct PDFCanvasView: UIViewRepresentable {
             if let recognizers = view.gestureRecognizers {
                 for recognizer in recognizers where recognizer !== keepRecognizer {
                     // Never allow Apple Pencil touches to trigger PDFView tap-zoom, pinch, pan, or text-selection loupe!
-                    if drawingMode {
+                    if drawingMode && recognizer.allowedTouchTypes != directOnly {
                         recognizer.allowedTouchTypes = directOnly
                     }
                     if let tap = recognizer as? UITapGestureRecognizer, tap.numberOfTapsRequired >= 2 {

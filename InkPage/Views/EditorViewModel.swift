@@ -25,14 +25,11 @@ final class EditorViewModel: ObservableObject {
     private var recognizedPages: [Int: [SearchHit]] = [:]
     var visionPages: [Int: [SearchHit]] = [:]
 
-    func textPreview(page: Int) -> CGRect? {
-        guard showTextEditor, editingTextPage == page else { return nil }
-        if let text = editingText { return StrokeRenderer.actualTextRect(text) }
-        guard let p = pendingTextPoint else { return nil }
-        return CGRect(origin: p, size: CGSize(width: 320, height: settings.width(for: .text) * 1.3))
-    }
     @Published var settings: ToolSettings {
         didSet {
+            if oldValue.selectedTool != settings.selectedTool {
+                trace.add("tool", settings.selectedTool.rawValue, currentPage)
+            }
             if !isSyncingSettings {
                 settings.saveToDefaults()
                 onSettingsChanged?(settings)
@@ -70,6 +67,17 @@ final class EditorViewModel: ObservableObject {
     var onSettingsChanged: ((ToolSettings) -> Void)?
     private var isSyncingSettings = false
 
+    let trace = NoteTrace()
+    private func traceMutation(_ name: String = #function) -> () -> Void {
+        let revision = inkVersion
+        let page = currentPage
+        let operation = trace.add(name, "begin", page)
+        return { [self] in
+            let result = inkVersion == revision ? "unchanged" : "updated"
+            trace.add(name, "#\(operation) \(result) revision=\(inkVersion)", page)
+        }
+    }
+    var diagnosticPDF: URL? { item.isWhiteboard ? nil : store.pdfURL(for: item) }
     private let store: DocumentStore
     private var undoStack: [DocumentInkData] = []
     private var redoStack: [DocumentInkData] = []
@@ -102,6 +110,7 @@ final class EditorViewModel: ObservableObject {
     func reportZoomChanged(percentage: Int, interactive: Bool) {
         let clamped = max(10, min(999, percentage))
         if zoomPercentage != clamped {
+            trace.add("zoom", String(clamped), currentPage)
             zoomPercentage = clamped
         }
         guard interactive else { return }
@@ -170,7 +179,9 @@ final class EditorViewModel: ObservableObject {
         do {
             try store.saveInk(ink, for: item)
             store.touch(item, pageCount: pageCount)
+            trace.add("persist", "ok", currentPage)
         } catch {
+            trace.add("persist", error.localizedDescription, currentPage)
             errorMessage = "保存批注失败：\(error.localizedDescription)"
         }
     }
@@ -184,6 +195,7 @@ final class EditorViewModel: ObservableObject {
         var strokes = ink.strokes(for: page)
         strokes.append(stroke)
         ink.setStrokes(strokes, for: page)
+        trace.add("stroke", "committed", page, stroke: stroke)
         inkVersion += 1
         scheduleSave()
     }
@@ -193,12 +205,16 @@ final class EditorViewModel: ObservableObject {
     }
 
     func eraseEnded(page: Int, content: PageContent) {
+        let finishTrace = traceMutation()
+        defer { finishTrace() }
         ink.setContent(content, for: page)
         inkVersion += 1
         persistInk()
     }
 
     func clearCurrentPage() {
+        let finishTrace = traceMutation()
+        defer { finishTrace() }
         snapshotForUndo()
         var content = ink.content(for: currentPage)
         content.strokes.removeAll { ink.isEditable(layerID: $0.layerID) }
@@ -214,6 +230,8 @@ final class EditorViewModel: ObservableObject {
     }
 
     func setTemplate(_ template: PageTemplate) {
+        let finishTrace = traceMutation()
+        defer { finishTrace() }
         snapshotForUndo()
         ink.template = template
         inkVersion += 1
@@ -221,6 +239,8 @@ final class EditorViewModel: ObservableObject {
     }
 
     func undo() {
+        let finishTrace = traceMutation()
+        defer { finishTrace() }
         guard let previous = undoStack.popLast() else { return }
         redoStack.append(ink)
         ink = previous
@@ -233,6 +253,8 @@ final class EditorViewModel: ObservableObject {
     }
 
     func redo() {
+        let finishTrace = traceMutation()
+        defer { finishTrace() }
         guard let next = redoStack.popLast() else { return }
         undoStack.append(ink)
         ink = next
@@ -248,17 +270,21 @@ final class EditorViewModel: ObservableObject {
 
     func pageChanged(to index: Int) {
         if index != currentPage {
+            trace.add("pageChanged", "visible", index)
             currentPage = index
         }
     }
 
     func goToPage(_ index: Int) {
         let clamped = min(max(index, 0), max(pageCount - 1, 0))
+        trace.add("goToPage", "requested", clamped)
         requestedPage = clamped
         currentPage = clamped
     }
 
     func addBlankPageAfterCurrent() {
+        let finishTrace = traceMutation()
+        defer { finishTrace() }
         guard !item.isWhiteboard else { return }
         guard let newDocument = store.insertBlankPage(in: item, after: currentPage) else {
             errorMessage = store.errorMessage ?? "添加页面失败。"
@@ -274,6 +300,8 @@ final class EditorViewModel: ObservableObject {
     }
 
     func deleteCurrentPage() {
+        let finishTrace = traceMutation()
+        defer { finishTrace() }
         guard !item.isWhiteboard else { return }
         guard pageCount > 1 else {
             errorMessage = "至少保留一页。"
@@ -293,6 +321,8 @@ final class EditorViewModel: ObservableObject {
     }
 
     func duplicateCurrentPage() {
+        let finishTrace = traceMutation()
+        defer { finishTrace() }
         guard !item.isWhiteboard else { return }
         guard let newDocument = store.duplicatePage(in: item, at: currentPage) else {
             errorMessage = store.errorMessage ?? "复制页面失败。"
@@ -347,6 +377,8 @@ final class EditorViewModel: ObservableObject {
     }
 
     func moveSelection(page: Int, selection moved: LassoSelection, dx: Double, dy: Double) {
+        let finishTrace = traceMutation()
+        defer { finishTrace() }
         mutateContent(page: page) { content in
             content.strokes = content.strokes.map { stroke in
                 guard moved.strokeIDs.contains(stroke.id) else { return stroke }
@@ -377,6 +409,8 @@ final class EditorViewModel: ObservableObject {
     }
 
     func deleteSelection() {
+        let finishTrace = traceMutation()
+        defer { finishTrace() }
         guard let selection else { return }
         mutateContent(page: selection.pageIndex) { content in
             content.strokes.removeAll { selection.strokeIDs.contains($0.id) }
@@ -388,6 +422,8 @@ final class EditorViewModel: ObservableObject {
     }
 
     func duplicateSelection() {
+        let finishTrace = traceMutation()
+        defer { finishTrace() }
         guard let selection else { return }
         let offset = 18.0
         mutateContent(page: selection.pageIndex) { content in
@@ -423,6 +459,8 @@ final class EditorViewModel: ObservableObject {
     }
 
     func recolorSelection(hex: String) {
+        let finishTrace = traceMutation()
+        defer { finishTrace() }
         guard let selection else { return }
         mutateContent(page: selection.pageIndex) { content in
             content.strokes = content.strokes.map { stroke in
@@ -439,6 +477,8 @@ final class EditorViewModel: ObservableObject {
 
     /// Scales selection around its bounds center while keeping the lasso selection active.
     func scaleSelection(factor: Double) {
+        let finishTrace = traceMutation()
+        defer { finishTrace() }
         guard var currentSelection = selection, factor > 0, abs(factor - 1) > 0.01 else { return }
         let centerX = currentSelection.bounds.midX
         let centerY = currentSelection.bounds.midY
@@ -509,6 +549,7 @@ final class EditorViewModel: ObservableObject {
         if let hit = texts.last(where: { text in
             StrokeRenderer.actualTextRect(text).insetBy(dx: -8, dy: -6).contains(point)
         }) {
+            guard ink.isEditable(layerID: hit.layerID) else { return }
             editingText = hit
             pendingTextPoint = nil
         } else {
@@ -520,6 +561,8 @@ final class EditorViewModel: ObservableObject {
     }
 
     func saveText(_ text: String) {
+        let finishTrace = traceMutation()
+        defer { finishTrace() }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if let editing = editingText {
             mutateContent(page: editingTextPage) { content in
@@ -564,6 +607,8 @@ final class EditorViewModel: ObservableObject {
     // MARK: Tape
 
     func addTape(page: Int, tape: TapeAnnotation) {
+        let finishTrace = traceMutation()
+        defer { finishTrace() }
         var tape = tape
         if tape.layerID == nil { tape.layerID = ink.activeLayer.id }
         mutateContent(page: page) { content in
@@ -572,6 +617,8 @@ final class EditorViewModel: ObservableObject {
     }
 
     func toggleTape(page: Int, tapeID: UUID) {
+        let finishTrace = traceMutation()
+        defer { finishTrace() }
         mutateContent(page: page) { content in
             if let index = content.tapes.firstIndex(where: { $0.id == tapeID }) {
                 content.tapes[index].revealed.toggle()
@@ -582,6 +629,8 @@ final class EditorViewModel: ObservableObject {
     // MARK: Image insert
 
     func insertImage(_ image: UIImage) {
+        let finishTrace = traceMutation()
+        defer { finishTrace() }
         let maxDimension: CGFloat = 1600
         let scale = min(1, maxDimension / max(image.size.width, image.size.height, 1))
         let resized: UIImage
@@ -633,12 +682,16 @@ final class EditorViewModel: ObservableObject {
     // MARK: Layers
 
     func selectLayer(_ layer: InkLayer) {
+        let finishTrace = traceMutation()
+        defer { finishTrace() }
         ink.activeLayerID = layer.id
         inkVersion += 1
         persistInk()
     }
 
     func addLayer() {
+        let finishTrace = traceMutation()
+        defer { finishTrace() }
         snapshotForUndo()
         let layer = InkLayer(name: "图层 \(ink.layers.count + 1)")
         ink.layers.append(layer)
@@ -648,6 +701,8 @@ final class EditorViewModel: ObservableObject {
     }
 
     func updateLayer(_ layer: InkLayer) {
+        let finishTrace = traceMutation()
+        defer { finishTrace() }
         guard let index = ink.layers.firstIndex(where: { $0.id == layer.id }) else { return }
         ink.layers[index] = layer
         inkVersion += 1
@@ -655,6 +710,8 @@ final class EditorViewModel: ObservableObject {
     }
 
     func moveLayer(_ layer: InkLayer, up: Bool) {
+        let finishTrace = traceMutation()
+        defer { finishTrace() }
         guard let index = ink.layers.firstIndex(where: { $0.id == layer.id }) else { return }
         let target = up ? index + 1 : index - 1
         guard ink.layers.indices.contains(target) else { return }
@@ -665,6 +722,8 @@ final class EditorViewModel: ObservableObject {
     }
 
     func deleteLayer(_ layer: InkLayer) {
+        let finishTrace = traceMutation()
+        defer { finishTrace() }
         guard ink.layers.count > 1 else { return }
         snapshotForUndo()
         ink.layers.removeAll { $0.id == layer.id }
@@ -1037,6 +1096,8 @@ final class EditorViewModel: ObservableObject {
     // MARK: Bookmarks & outline
 
     func toggleBookmarkCurrentPage() {
+        let finishTrace = traceMutation()
+        defer { finishTrace() }
         if let index = ink.bookmarks.firstIndex(where: { $0.page == currentPage }) {
             ink.bookmarks.remove(at: index)
         } else {

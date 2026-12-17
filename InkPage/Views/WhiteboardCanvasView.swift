@@ -55,7 +55,7 @@ struct WhiteboardCanvasView: UIViewRepresentable {
         }
 
         canvas.highlightUntil = viewModel.audioHighlightUntil
-        canvas.textPreview = viewModel.textPreview(page: 0)
+        canvas.syncTextEditor(viewModel)
         canvas.searchHighlightRects = viewModel.searchHighlights[0] ?? []
 
         if viewModel.zoomResetToken != context.coordinator.lastZoomResetToken {
@@ -72,7 +72,6 @@ struct WhiteboardCanvasView: UIViewRepresentable {
             }
         }
 
-        canvas.setNeedsDisplay()
     }
 
     final class Coordinator: NSObject, UIGestureRecognizerDelegate, UIPencilInteractionDelegate {
@@ -214,9 +213,6 @@ struct WhiteboardCanvasView: UIViewRepresentable {
             canvas.onSelectionMoved = { [weak self] page, selection, dx, dy in
                 self?.viewModel?.moveSelection(page: page, selection: selection, dx: dx, dy: dy)
             }
-            canvas.onTextTap = { [weak self] page, point in
-                self?.viewModel?.textTap(page: page, point: point)
-            }
             canvas.onTapeFinished = { [weak self] page, tape in
                 self?.viewModel?.addTape(page: page, tape: tape)
             }
@@ -236,6 +232,7 @@ struct WhiteboardCanvasView: UIViewRepresentable {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.56, execute: item)
         }
 
+        private var lastGestureState: [Bool] = []
         func updateGestureStates() {
             guard let viewModel else { return }
             let settings = viewModel.settings
@@ -247,6 +244,9 @@ struct WhiteboardCanvasView: UIViewRepresentable {
             let isHand = settings.selectedTool == .hand
             let palmBlocking = !isHand && settings.palmRejection && InkCanvasView.isPencilRecentlyActive
 
+            let state = [isHand, settings.fingerDrawing, palmBlocking, isDraggingLassoSelection]
+            guard state != lastGestureState else { return }
+            lastGestureState = state
             if let pan = panGesture {
                 pan.allowedTouchTypes = isHand ? allTouches : directOnly
                 if isDraggingLassoSelection {

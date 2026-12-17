@@ -359,11 +359,11 @@ enum InkGeometry {
     }
 
     /// True if `rect` is enclosed by or substantially overlaps `polygon` (closed automatically).
-    static func polygonSelectsRect(_ polygon: [CGPoint], rect: CGRect) -> Bool {
+    static func polygonSelectsRect(_ polygon: [CGPoint], rect: CGRect) -> CGPoint? {
         let closed = closedPolygon(polygon)
-        guard closed.count >= 3 else { return false }
+        guard closed.count >= 3 else { return nil }
         let polyBounds = bounds(of: closed)
-        guard polyBounds.intersects(rect) else { return false }
+        guard polyBounds.intersects(rect) else { return nil }
 
         // Test center, 4 corners, and 4 edge midpoints of rect.
         let candidates = [
@@ -377,12 +377,12 @@ enum InkGeometry {
             CGPoint(x: rect.minX, y: rect.midY),
             CGPoint(x: rect.maxX, y: rect.midY)
         ]
-        if candidates.contains(where: { pointInPolygon($0, polygon: closed) }) {
-            return true
+        if let hit = candidates.first(where: { pointInPolygon($0, polygon: closed) }) {
+            return hit
         }
         // Or if polygon vertices lie inside rect or edges intersect rect edges.
-        if closed.contains(where: { rect.contains($0) }) {
-            return true
+        if let hit = closed.first(where: { rect.contains($0) }) {
+            return hit
         }
         let rectCorners = [
             CGPoint(x: rect.minX, y: rect.minY),
@@ -394,26 +394,29 @@ enum InkGeometry {
             let p1 = closed[i]
             let p2 = closed[i + 1]
             for r in 0..<4 {
-                if segmentsIntersect(p1, p2, rectCorners[r], rectCorners[(r + 1) % 4]) {
-                    return true
+                let a = rectCorners[r], b = rectCorners[(r + 1) % 4]
+                if segmentsIntersect(p1, p2, a, b) {
+                    let dx = p2.x - p1.x, dy = p2.y - p1.y
+                    let t = a.x == b.x ? (a.x - p1.x) / dx : (a.y - p1.y) / dy
+                    if t.isFinite { return CGPoint(x: p1.x + t * dx, y: p1.y + t * dy) }
                 }
             }
         }
-        return false
+        return nil
     }
 
-    /// True if any point or interpolated segment point of `points` falls inside `polygon`.
-    static func polygonSelectsPolyline(_ polygon: [CGPoint], points: [CGPoint]) -> Bool {
+    /// First hit among samples and interpolated points of `points` falls inside `polygon`.
+    static func polygonSelectsPolyline(_ polygon: [CGPoint], points: [CGPoint]) -> CGPoint? {
         let closed = closedPolygon(polygon)
-        guard closed.count >= 3, !points.isEmpty else { return false }
+        guard closed.count >= 3, !points.isEmpty else { return nil }
         let polyBounds = bounds(of: closed)
         guard polyBounds.intersects(bounds(of: points).insetBy(dx: -2, dy: -2)) else {
-            return false
+            return nil
         }
-        if points.contains(where: { pointInPolygon($0, polygon: closed) }) {
-            return true
+        if let hit = points.first(where: { pointInPolygon($0, polygon: closed) }) {
+            return hit
         }
-        guard points.count >= 2 else { return false }
+        guard points.count >= 2 else { return nil }
         for i in 0..<(points.count - 1) {
             let a = points[i]
             let b = points[i + 1]
@@ -423,11 +426,11 @@ enum InkGeometry {
                 let t = CGFloat(s) / CGFloat(steps)
                 let p = CGPoint(x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t)
                 if pointInPolygon(p, polygon: closed) {
-                    return true
+                    return p
                 }
             }
         }
-        return false
+        return nil
     }
 
     static func bounds(of points: [CGPoint]) -> CGRect {

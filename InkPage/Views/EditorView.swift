@@ -127,6 +127,7 @@ private struct EditorWorkspaceView: View {
     @State private var showingGlobalSettings = false
     @State private var showingBrushPopover = false
     @State private var showingWidthFinePopover = false
+    @State private var preparingDiagnostics = false
     @State private var exportPayload: ExportActivityPayload?
     @State private var confirmingClearPage = false
     @State private var confirmingDeletePage = false
@@ -213,7 +214,7 @@ private struct EditorWorkspaceView: View {
         .animation(.easeOut(duration: 0.18), value: activeViewModel.isShowingZoomBadge)
         .navigationBarHidden(true)
         .sheet(item: $exportPayload) { payload in
-            ActivityView(items: payload.urls)
+            ActivityView(items: payload.urls, cleanup: payload.temporary ? payload.urls.first : nil)
         }
         .sheet(isPresented: $showingSplitPicker) {
             splitPicker
@@ -229,13 +230,6 @@ private struct EditorWorkspaceView: View {
                 }
             }
             .presentationDetents([.large])
-        }
-        .sheet(isPresented: Binding(
-            get: { activeViewModel.showTextEditor },
-            set: { activeViewModel.showTextEditor = $0 }
-        )) {
-            TextAnnotationEditor(viewModel: activeViewModel)
-                .presentationDetents([.medium])
         }
         .sheet(isPresented: $showingSearch) {
             SearchView(viewModel: activeViewModel)
@@ -509,6 +503,22 @@ private struct EditorWorkspaceView: View {
                 Button { showingSearch = true } label: {
                     Label("搜索文本与手写内容", systemImage: "magnifyingglass")
                 }
+                Button {
+                    let model = activeViewModel
+                    UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                    preparingDiagnostics = true
+                    Task { @MainActor in
+                    do {
+                        let url = try await model.diagnosticArchive()
+                        exportPayload = ExportActivityPayload(urls: [url], temporary: true)
+                    } catch {
+                        model.errorMessage = "无法生成诊断日志：\(error.localizedDescription)"
+                    }
+                    preparingDiagnostics = false
+                    }
+                } label: {
+                    Label(preparingDiagnostics ? "正在打包…" : "导出诊断日志", systemImage: "waveform.path.ecg")
+                }.disabled(preparingDiagnostics)
                 Button(role: .destructive) {
                     confirmingClearPage = true
                 } label: {
@@ -547,7 +557,7 @@ private struct EditorWorkspaceView: View {
             .accessibilityLabel("侧栏")
 
             // 6) Export
-            Button { showingExportOptions = true } label: {
+            Button { UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil); showingExportOptions = true } label: {
                 HStack(spacing: 4) {
                     Image(systemName: "square.and.arrow.up")
                     if !compactExport {
@@ -1748,8 +1758,15 @@ struct EditorSettingsSheet: View {
 
 struct ActivityView: UIViewControllerRepresentable {
     let items: [Any]
+    var cleanup: URL? = nil
     func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: items, applicationActivities: nil)
+        let controller = UIActivityViewController(activityItems: items, applicationActivities: nil)
+        if let cleanup {
+            controller.completionWithItemsHandler = { _, _, _, _ in
+                try? FileManager.default.removeItem(at: cleanup)
+            }
+        }
+        return controller
     }
     func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }
@@ -1757,40 +1774,7 @@ struct ActivityView: UIViewControllerRepresentable {
 struct ExportActivityPayload: Identifiable {
     let id = UUID()
     let urls: [URL]
-}
-
-// MARK: - Text Annotation Editor
-
-struct TextAnnotationEditor: View {
-    @ObservedObject var viewModel: EditorViewModel
-    @State private var draft = ""
-
-    var body: some View {
-        NavigationStack {
-            VStack(spacing: 12) {
-                TextEditor(text: $draft)
-                    .font(.body)
-                    .frame(minHeight: 140)
-                    .overlay(RoundedRectangle(cornerRadius: 10)
-                        .stroke(Color.secondary.opacity(0.3)))
-                HStack {
-                    if viewModel.editingText != nil {
-                        Button("删除文本", role: .destructive) {
-                            viewModel.deleteEditingText()
-                        }
-                    }
-                    Spacer()
-                    Button("取消") { viewModel.showTextEditor = false }
-                    Button("保存") { viewModel.saveText(draft) }
-                        .buttonStyle(.borderedProminent)
-                }
-            }
-            .padding()
-            .navigationTitle(viewModel.editingText == nil ? "添加文本" : "编辑文本")
-            .navigationBarTitleDisplayMode(.inline)
-            .onAppear { draft = viewModel.editingText?.text ?? "" }
-        }
-    }
+    var temporary = false
 }
 
 // MARK: - Audio Notes
@@ -1889,10 +1873,8 @@ struct SearchView: View {
                               : "搜索 PDF 文本、文本框和手写内容",
                               text: $query)
                         .textFieldStyle(.roundedBorder)
-                        .onSubmit { runSearch() }
-                    Button("搜索") { runSearch() }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(query.trimmingCharacters(in: .whitespaces).isEmpty || searchingOCR)
+                        .onChange(of: query) { _ in runSearch() }
+                        .submitLabel(.search)
                 }
                 .padding()
 
@@ -1958,14 +1940,31 @@ struct SearchView: View {
     @State private var searchTask: Task<Void, Never>?
     private func runSearch() {
         let keyword = query.trimmingCharacters(in: .whitespaces)
-        guard !keyword.isEmpty else { return }
         searchTask?.cancel()
+        hits = []
+        searched = false
+        searchingOCR = false
+        guard !keyword.isEmpty else { return }
         let generation = viewModel.searchGeneration
+        let page = viewModel.currentPage
+        let request = viewModel.trace.add("search", keyword, page)
         hits = viewModel.searchText(keyword)
         searched = true
         searchingOCR = true
         searchTask = Task { @MainActor in
-            defer { if !Task.isCancelled { searchingOCR = false } }
+            defer {
+                let stopped = Task.isCancelled || generation != viewModel.searchGeneration
+                let outcome = stopped ? "cancelled" : "hits=\(hits.count)"
+                viewModel.trace.add("searchResult", "#\(request) \(outcome)", page,
+                                    bounds: stopped ? [] : hits.prefix(50).flatMap { $0.rects })
+                if !Task.isCancelled { searchingOCR = false }
+            }
+            try? await Task.sleep(nanoseconds: 240_000_000)
+            guard !Task.isCancelled else { return }
+            let started = CACurrentMediaTime()
+            defer {
+                InkDiagnostics.shared.record("search ms=\(Int((CACurrentMediaTime()-started)*1000)) cancelled=\(Task.isCancelled)")
+            }
             let pdf = await viewModel.pdfMatches(keyword)
             guard !Task.isCancelled, generation == viewModel.searchGeneration else { return }
             hits += pdf
@@ -2327,122 +2326,130 @@ struct ExportOptionsView: View {
     @State private var isExporting = false
 
     private let tealAccent = Color(red: 0, green: 0.45, blue: 0.48)
-    private let thumbCardWidth: CGFloat = 132
     private var audioCount: Int { viewModel.audioRecordingCount }
+    @State private var picking = false
+    @State private var original: Set<Int> = []
+    @State private var initialized = false
+    @State private var thumbnails = NSCache<NSNumber, UIImage>()
+    private var allPages: Set<Int> { Set(0..<viewModel.pageCount) }
+    private var allSelected: Bool { selectedPages.count == viewModel.pageCount }
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 0) {
-                if !viewModel.item.isWhiteboard {
-                    pageThumbnailSelectorSection
-                    Divider()
-                }
-
-                Form {
-                    if !viewModel.item.isWhiteboard {
-                        Section {
-                            HStack(spacing: 10) {
-                                Text("页码范围")
-                                    .font(.subheadline.weight(.medium))
-                                TextField("如 1-3, 5, 8-10", text: $rangeText)
-                                    .textFieldStyle(.roundedBorder)
-                                    .keyboardType(.numbersAndPunctuation)
-                                    .focused($rangeFieldFocused)
-                                    .onChange(of: rangeText) { newValue in
-                                        guard rangeFieldFocused || isEditingRangeText else { return }
-                                        selectedPages = Self.parsePageRange(
-                                            newValue,
-                                            maxPage: viewModel.pageCount
-                                        )
-                                    }
-                            }
-
-                            HStack(spacing: 8) {
-                                quickSelectButton("当前页（第\(viewModel.currentPage + 1)页）") {
-                                    applySelection([viewModel.currentPage])
-                                }
-                                quickSelectButton("全部 \(viewModel.pageCount) 页") {
-                                    applySelection(Set(0..<viewModel.pageCount))
-                                }
-                                quickSelectButton("反选") {
-                                    let all = Set(0..<viewModel.pageCount)
-                                    applySelection(all.subtracting(selectedPages))
-                                }
-                                Spacer()
-                                Text("已选 \(selectedPages.count) 页")
-                                    .font(.caption.monospacedDigit().weight(.semibold))
-                                    .foregroundStyle(tealAccent)
-                            }
-                        } header: {
-                            Text("文字输入范围与手动勾选同步")
-                        }
-                    }
-
-                    Section("包含内容") {
-                        Toggle("笔记手写与批注", isOn: $includeNotes)
-                        Toggle("遮盖胶带", isOn: $includeTape)
-                        Toggle(viewModel.item.isWhiteboard ? "白板背景网格" : "页面背景（原始 PDF / 纸张）",
-                               isOn: $includeBackground)
-                    }
-
-                    if audioCount > 0 {
-                        Section {
-                            Toggle("包含录音音频（共 \(audioCount) 段）", isOn: $includeAudio)
-                            if includeAudio {
-                                Picker("音频格式", selection: $audioAsMP3) {
-                                    Text("MP3（默认）").tag(true)
-                                    Text("M4A 原声").tag(false)
-                                }
-                                .pickerStyle(.segmented)
-                            }
-                        } header: {
-                            Text("录音导出")
-                        } footer: {
-                            Text(includeAudio
-                                 ? "已开启包含音频：将打包导出为 ZIP 压缩包（内含笔记文档与 \(audioAsMP3 ? "MP3" : "M4A") 录音文件）。"
-                                 : "未包含音频：将直接导出为 \(asPNG ? "PNG 图片" : "PDF 文档")。")
-                        }
-                    }
-
-                    Section("文档格式") {
-                        Picker("格式", selection: $asPNG) {
-                            Text("PDF 矢量文档").tag(false)
-                            Text(viewModel.item.isWhiteboard ? "PNG 高清图片" : "PNG 图片（所有勾选页）").tag(true)
-                        }
-                        .pickerStyle(.segmented)
-                    }
-                }
+            Group {
+                if picking { pagePicker } else { options }
             }
-            .navigationTitle("导出笔记")
+            .navigationTitle(picking ? "已选 \(selectedPages.count)/\(viewModel.pageCount)" : "导出为……")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
-                }
-                ToolbarItem(placement: .primaryAction) {
                     Button {
-                        runExport()
+                        if picking { applySelection(original); picking = false } else { dismiss() }
                     } label: {
-                        if isExporting {
-                            HStack(spacing: 6) {
-                                ProgressView()
-                                Text("导出中…")
-                            }
-                        } else {
-                            Text(includeAudio && audioCount > 0 ? "导出压缩包" : "导出")
+                        Image(systemName: "xmark").frame(width: 36, height: 36)
+                    }.accessibilityLabel("取消").disabled(isExporting)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button {
+                        if picking { applySelection(selectedPages); picking = false } else { runExport() }
+                    } label: {
+                        if isExporting { ProgressView() }
+                        else {
+                            Image(systemName: picking ? "checkmark" : "square.and.arrow.up")
+                                .font(.headline).foregroundStyle(.white)
+                                .frame(width: 40, height: 40).background(tealAccent, in: Circle())
                         }
                     }
-                    .font(.headline)
-                    .disabled(isExporting || (!viewModel.item.isWhiteboard && selectedPages.isEmpty))
+                    .accessibilityLabel(picking ? "确认选页" : "导出")
+                    .disabled(isExporting || selectedPages.isEmpty)
                 }
             }
-            .onAppear {
-                // Default: select the current page when Export was clicked.
-                applySelection([viewModel.currentPage])
-                // For notes with recordings, default audio format is MP3; user can toggle includeAudio freely.
-                audioAsMP3 = true
+        }
+        .tint(tealAccent)
+        .onAppear {
+            guard !initialized else { return }
+            initialized = true
+            thumbnails.countLimit = 36
+            applySelection(viewModel.item.isWhiteboard ? [0] : allPages)
+        }
+    }
+
+    private var options: some View {
+        Form {
+            Section("文件格式") {
+                Picker(selection: $asPNG) {
+                    Text("PDF").tag(false)
+                    Text("PNG").tag(true)
+                } label: { Label("格式", systemImage: "doc") }
+            }
+            Section("更多选项") {
+                Toggle(isOn: $includeBackground) { Label("包含背景文件", systemImage: "square.grid.3x3") }
+                Toggle(isOn: $includeNotes) { Label("包含手写与批注", systemImage: "pencil.tip") }
+                Toggle(isOn: $includeTape) { Label("包含胶带", systemImage: "rectangle.fill") }
+                Toggle(isOn: $includeAudio) { Label("包含录音", systemImage: "mic") }
+                    .disabled(audioCount == 0)
+                if includeAudio {
+                    Picker("录音格式", selection: $audioAsMP3) {
+                        Text("MP3").tag(true)
+                        Text("M4A").tag(false)
+                    }
+                    Text("文档与录音将打包为 ZIP").font(.footnote).foregroundStyle(.secondary)
+                }
+                if !viewModel.item.isWhiteboard && viewModel.pageCount > 1 {
+                    Button {
+                        original = selectedPages
+                        picking = true
+                    } label: {
+                        HStack {
+                            Label("页面范围", systemImage: "rectangle.stack")
+                            Spacer()
+                            Text(allSelected ? "全部" : rangeText).lineLimit(1)
+                            Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
+                        }.foregroundStyle(.primary)
+                    }
+                }
             }
         }
+        .environment(\.defaultMinListRowHeight, 52)
+        .disabled(isExporting)
+    }
+
+    private var pagePicker: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("页面").bold()
+                TextField("1-3, 5", text: Binding(get: { rangeText }, set: {
+                    rangeText = $0
+                    selectedPages = Self.parsePageRange($0, maxPage: viewModel.pageCount)
+                })).focused($rangeFieldFocused).keyboardType(.numbersAndPunctuation)
+                Button { applySelection([]) } label: {
+                    Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                }.accessibilityLabel("清空选择")
+            }.padding().background(Color(.systemBackground))
+            ScrollView {
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: 3), spacing: 18) {
+                    ForEach(0..<viewModel.pageCount, id: \.self) { page in
+                        exportThumbnailCard(page: page)
+                    }
+                }.padding()
+            }.scrollDismissesKeyboard(.interactively).background(Color(.systemGroupedBackground))
+            HStack {
+                Button(allSelected ? "取消全部选定" : "全部选定") {
+                    applySelection(allSelected ? [] : allPages)
+                }.bold()
+                Spacer()
+                Button("当前页") { applySelection([viewModel.currentPage]) }
+                Button("反选") { applySelection(allPages.subtracting(selectedPages)) }
+            }.padding().background(Color(.systemBackground))
+        }
+    }
+
+    private func preview(_ page: Int) -> UIImage? {
+        let key = NSNumber(value: page)
+        if let cached = thumbnails.object(forKey: key) { return cached }
+        guard let image = viewModel.thumbnail(page: page) else { return nil }
+        thumbnails.setObject(image, forKey: key)
+        return image
     }
 
     private func runExport() {
@@ -2457,6 +2464,7 @@ struct ExportOptionsView: View {
 
         let itemSnapshot = viewModel.item
         let inkSnapshot = viewModel.ink
+        viewModel.trace.add("export", "pages=\(pages)", viewModel.currentPage)
         isExporting = true
         DispatchQueue.global(qos: .userInitiated).async {
             let urls = viewModel.exportInBackground(
@@ -2465,43 +2473,14 @@ struct ExportOptionsView: View {
                 options: options
             )
             DispatchQueue.main.async {
+                viewModel.trace.add("export", urls.isEmpty ? "failed" : urls.map { $0.lastPathComponent }.joined(separator: ", "), viewModel.currentPage)
+                InkDiagnostics.shared.record(urls.isEmpty ? "export failed" : "export ok")
                 isExporting = false
                 if !urls.isEmpty {
                     onExport(urls)
                 }
             }
         }
-    }
-
-    /// Horizontal thumbnail selector where symmetric edge padding guarantees
-    /// the current page lands dead-center in the viewport on open (even for page 1 or last page).
-    private var pageThumbnailSelectorSection: some View {
-        GeometryReader { geo in
-            let sideInset = max(16, (geo.size.width - thumbCardWidth) / 2)
-            ScrollViewReader { proxy in
-                ScrollView(.horizontal, showsIndicators: false) {
-                    LazyHStack(spacing: 16) {
-                        ForEach(0..<viewModel.pageCount, id: \.self) { page in
-                            exportThumbnailCard(page: page)
-                                .id(page)
-                        }
-                    }
-                    .padding(.horizontal, sideInset)
-                    .padding(.vertical, 14)
-                }
-                .onAppear {
-                    let target = viewModel.currentPage
-                    proxy.scrollTo(target, anchor: .center)
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
-                        withAnimation(.easeOut(duration: 0.22)) {
-                            proxy.scrollTo(target, anchor: .center)
-                        }
-                    }
-                }
-            }
-        }
-        .frame(height: 228)
-        .background(Color(.systemGroupedBackground))
     }
 
     private func exportThumbnailCard(page: Int) -> some View {
@@ -2518,11 +2497,11 @@ struct ExportOptionsView: View {
             applySelection(updated)
         } label: {
             VStack(spacing: 6) {
-                ZStack(alignment: .topTrailing) {
+                ZStack(alignment: .topLeading) {
                     ZStack {
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
                             .fill(Color.white)
-                        if let img = viewModel.thumbnail(page: page) {
+                        if let img = preview(page) {
                             Image(uiImage: img)
                                 .resizable()
                                 .scaledToFit()
@@ -2533,10 +2512,10 @@ struct ExportOptionsView: View {
                                 .foregroundStyle(.secondary)
                         }
                     }
-                    .frame(width: thumbCardWidth, height: 168)
-                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .frame(maxWidth: .infinity).frame(height: 152)
+                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
                             .strokeBorder(isSelected ? tealAccent : Color.secondary.opacity(0.25),
                                           lineWidth: isSelected ? 2.6 : 1)
                     )
@@ -2563,20 +2542,6 @@ struct ExportOptionsView: View {
                 }
                 .foregroundStyle(isSelected ? tealAccent : .secondary)
             }
-        }
-        .buttonStyle(.plain)
-    }
-
-    private func quickSelectButton(_ title: String, action: @escaping () -> Void) -> some View {
-        Button {
-            rangeFieldFocused = false
-            action()
-        } label: {
-            Text(title)
-                .font(.caption.weight(.medium))
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(Color.secondary.opacity(0.12), in: Capsule())
         }
         .buttonStyle(.plain)
     }
