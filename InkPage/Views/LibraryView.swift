@@ -138,7 +138,7 @@ struct LibraryView: View {
                 Image(systemName: "gearshape")
                     .font(.title3)
                     .foregroundStyle(.secondary)
-                Text("墨页")
+                Text("Markability")
                     .font(.headline)
                 Spacer()
                 Button { showingNewFolder = true } label: {

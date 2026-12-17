@@ -15,7 +15,7 @@ struct InkPageApp: App {
             }
                 .environmentObject(store)
                 .onOpenURL { url in
-                    // PDF shared from Files / other apps ("用墨页打开").
+                    // PDF shared from Files / other apps ("用 Markability 打开").
                     if url.pathExtension.lowercased() == "pdf" {
                         _ = store.importPDF(from: url)
                     }
