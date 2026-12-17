@@ -240,6 +240,7 @@ struct PDFCanvasView: UIViewRepresentable {
             }
             canvas.setZoomRenderScale(max(1.0, view.scaleFactor))
             canvas.highlightUntil = viewModel.audioHighlightUntil
+            canvas.textPreview = viewModel.textPreview(page: index)
             canvas.searchHighlightRects = viewModel.searchHighlights[index] ?? []
             canvas.settingsProvider = { [weak viewModel] in
                 viewModel?.settings ?? ToolSettings()
@@ -261,7 +262,7 @@ struct PDFCanvasView: UIViewRepresentable {
                 viewModel?.eraseBegan(page: page)
             }
             canvas.onEraseEnded = { [weak viewModel] page, strokes in
-                viewModel?.eraseEnded(page: page, strokes: strokes)
+                viewModel?.eraseEnded(page: page, content: strokes)
             }
             canvas.onSelectionChanged = { [weak viewModel] selection in
                 viewModel?.selectionChanged(selection)
@@ -331,6 +332,7 @@ struct PDFCanvasView: UIViewRepresentable {
                 }
 
                 canvas.highlightUntil = viewModel.audioHighlightUntil
+                canvas.textPreview = viewModel.textPreview(page: index)
                 canvas.searchHighlightRects = viewModel.searchHighlights[index] ?? []
                 canvas.isUserInteractionEnabled = true
                 canvas.setNeedsDisplay()
@@ -362,6 +364,7 @@ struct PDFCanvasView: UIViewRepresentable {
             let palmBlocking = drawingMode && settings.palmRejection && InkCanvasView.isPencilRecentlyActive
 
             if let scrollView = Self.findScrollView(in: pdfView) {
+                scrollView.decelerationRate = .fast
                 scrollView.delaysContentTouches = false
                 scrollView.canCancelContentTouches = !drawingMode && !isDraggingLassoSelection
                 if (drawingMode && settings.fingerDrawing) || palmBlocking || isDraggingLassoSelection {

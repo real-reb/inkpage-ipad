@@ -55,6 +55,7 @@ struct WhiteboardCanvasView: UIViewRepresentable {
         }
 
         canvas.highlightUntil = viewModel.audioHighlightUntil
+        canvas.textPreview = viewModel.textPreview(page: 0)
         canvas.searchHighlightRects = viewModel.searchHighlights[0] ?? []
 
         if viewModel.zoomResetToken != context.coordinator.lastZoomResetToken {
@@ -82,7 +83,29 @@ struct WhiteboardCanvasView: UIViewRepresentable {
         private var panGesture: UIPanGestureRecognizer?
         private var pinchGesture: UIPinchGestureRecognizer?
         private var didInitializeCamera = false
-        private var panStartOffset: CGPoint = .zero
+        private var coast: Task<Void, Never>?
+
+        private func glide(_ velocity: CGPoint) {
+            coast?.cancel()
+            coast = Task { @MainActor [weak self] in
+                var last = CACurrentMediaTime()
+                var speed = velocity
+                while hypot(speed.x, speed.y) > 25 {
+                    try? await Task.sleep(nanoseconds: 8_333_333)
+                    guard !Task.isCancelled, let canvas = self?.canvas else { return }
+                    if canvas.hasActiveTouch { break }
+                    let now = CACurrentMediaTime()
+                    let dt = min(now - last, 0.04)
+                    last = now
+                    let decay = exp(-10 * dt)
+                    canvas.cameraOffset = CGPoint(x: canvas.cameraOffset.x + speed.x * (1 - decay) / 10,
+                                                  y: canvas.cameraOffset.y + speed.y * (1 - decay) / 10)
+                    speed = CGPoint(x: speed.x * decay, y: speed.y * decay)
+                }
+                self?.canvas?.isNavigatingWhiteboard = false
+                self?.viewModel?.whiteboardViewportRect = self?.canvas?.visibleWorldRect ?? .zero
+            }
+        }
         private var pinchStartZoom: CGFloat = 1.0
         private var palmGuardWorkItem: DispatchWorkItem?
         private var isDraggingLassoSelection = false
@@ -176,7 +199,7 @@ struct WhiteboardCanvasView: UIViewRepresentable {
                 self?.viewModel?.eraseBegan(page: page)
             }
             canvas.onEraseEnded = { [weak self] page, strokes in
-                self?.viewModel?.eraseEnded(page: page, strokes: strokes)
+                self?.viewModel?.eraseEnded(page: page, content: strokes)
             }
             canvas.onSelectionChanged = { [weak self] selection in
                 self?.viewModel?.selectionChanged(selection)
@@ -262,13 +285,17 @@ struct WhiteboardCanvasView: UIViewRepresentable {
             onActivate?()
             switch gesture.state {
             case .began:
-                panStartOffset = canvas.cameraOffset
+                coast?.cancel()
+                gesture.setTranslation(.zero, in: canvas)
                 canvas.isNavigatingWhiteboard = true
             case .changed:
                 let delta = gesture.translation(in: canvas)
-                canvas.cameraOffset = CGPoint(x: panStartOffset.x + delta.x,
-                                              y: panStartOffset.y + delta.y)
+                canvas.cameraOffset = CGPoint(x: canvas.cameraOffset.x + delta.x,
+                                              y: canvas.cameraOffset.y + delta.y)
+                gesture.setTranslation(.zero, in: canvas)
             case .ended, .cancelled, .failed:
+                if pinchGesture?.state == .changed || pinchGesture?.state == .began { return }
+                if gesture.state == .ended { glide(gesture.velocity(in: canvas)); return }
                 canvas.isNavigatingWhiteboard = false
                 viewModel?.whiteboardViewportRect = canvas.visibleWorldRect
             default:
@@ -281,6 +308,7 @@ struct WhiteboardCanvasView: UIViewRepresentable {
             onActivate?()
             switch gesture.state {
             case .began:
+                coast?.cancel()
                 pinchStartZoom = canvas.whiteboardZoom
                 canvas.isNavigatingWhiteboard = true
             case .changed:
@@ -295,7 +323,7 @@ struct WhiteboardCanvasView: UIViewRepresentable {
                 let pct = Int(round(newZoom * 100))
                 viewModel?.reportZoomChanged(percentage: pct, interactive: true)
             case .ended, .cancelled, .failed:
-                canvas.isNavigatingWhiteboard = false
+                canvas.isNavigatingWhiteboard = panGesture?.state == .changed
                 let pct = Int(round(canvas.whiteboardZoom * 100))
                 viewModel?.reportZoomChanged(percentage: pct, interactive: true)
                 viewModel?.whiteboardViewportRect = canvas.visibleWorldRect

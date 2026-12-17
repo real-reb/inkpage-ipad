@@ -12,7 +12,25 @@ struct SelectionScaleEvent: Equatable {
 final class EditorViewModel: ObservableObject {
     @Published var item: LibraryItem
     @Published var document: PDFDocument?
-    @Published var ink: DocumentInkData
+    @Published var ink: DocumentInkData {
+        didSet {
+            counts = nil
+            searchGeneration += 1
+            recognizedPages.removeAll(keepingCapacity: true)
+            visionPages.removeAll(keepingCapacity: true)
+        }
+    }
+    private var counts: [UUID: Int]?
+    private(set) var searchGeneration = 0
+    private var recognizedPages: [Int: [SearchHit]] = [:]
+    var visionPages: [Int: [SearchHit]] = [:]
+
+    func textPreview(page: Int) -> CGRect? {
+        guard showTextEditor, editingTextPage == page else { return nil }
+        if let text = editingText { return StrokeRenderer.actualTextRect(text) }
+        guard let p = pendingTextPoint else { return nil }
+        return CGRect(origin: p, size: CGSize(width: 320, height: settings.width(for: .text) * 1.3))
+    }
     @Published var settings: ToolSettings {
         didSet {
             if !isSyncingSettings {
@@ -133,7 +151,22 @@ final class EditorViewModel: ObservableObject {
         canRedo = !redoStack.isEmpty
     }
 
+    private var pendingSave: DispatchWorkItem?
+
+    func flushPendingSave() {
+        if pendingSave != nil { persistInk() }
+    }
+
+    private func scheduleSave() {
+        pendingSave?.cancel()
+        let work = DispatchWorkItem { [self] in persistInk() }
+        pendingSave = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.32, execute: work)
+    }
+
     private func persistInk() {
+        pendingSave?.cancel()
+        pendingSave = nil
         do {
             try store.saveInk(ink, for: item)
             store.touch(item, pageCount: pageCount)
@@ -152,15 +185,15 @@ final class EditorViewModel: ObservableObject {
         strokes.append(stroke)
         ink.setStrokes(strokes, for: page)
         inkVersion += 1
-        persistInk()
+        scheduleSave()
     }
 
     func eraseBegan(page: Int) {
         snapshotForUndo()
     }
 
-    func eraseEnded(page: Int, strokes: [InkStroke]) {
-        ink.setStrokes(strokes, for: page)
+    func eraseEnded(page: Int, content: PageContent) {
+        ink.setContent(content, for: page)
         inkVersion += 1
         persistInk()
     }
@@ -618,7 +651,7 @@ final class EditorViewModel: ObservableObject {
         guard let index = ink.layers.firstIndex(where: { $0.id == layer.id }) else { return }
         ink.layers[index] = layer
         inkVersion += 1
-        persistInk()
+        scheduleSave()
     }
 
     func moveLayer(_ layer: InkLayer, up: Bool) {
@@ -651,15 +684,19 @@ final class EditorViewModel: ObservableObject {
     }
 
     func layerContentCount(_ layer: InkLayer) -> Int {
-        var count = 0
-        for page in 0..<pageCount {
-            let content = ink.content(for: page)
-            count += content.strokes.filter { ($0.layerID ?? ink.layers.first?.id) == layer.id }.count
-            count += content.texts.filter { ($0.layerID ?? ink.layers.first?.id) == layer.id }.count
-            count += content.images.filter { ($0.layerID ?? ink.layers.first?.id) == layer.id }.count
-            count += content.tapes.filter { ($0.layerID ?? ink.layers.first?.id) == layer.id }.count
+        if counts == nil {
+            var result: [UUID: Int] = [:]
+            let first = ink.layers.first?.id
+            func add(_ id: UUID?) {
+                if let key = id ?? first { result[key, default: 0] += 1 }
+            }
+            for page in ink.pages.values { for element in page { add(element.layerID) } }
+            for page in ink.textPages.values { for element in page { add(element.layerID) } }
+            for page in ink.imagePages.values { for element in page { add(element.layerID) } }
+            for page in ink.tapePages.values { for element in page { add(element.layerID) } }
+            counts = result
         }
-        return count
+        return counts?[layer.id] ?? 0
     }
 
     // MARK: Search (PDF text + TextAnnotation boxes + Handwriting OCR & region locating)
@@ -687,12 +724,13 @@ final class EditorViewModel: ObservableObject {
         inkVersion += 1
     }
 
-    func searchTextAndPDF(_ query: String) -> [SearchHit] {
+    func searchText(_ query: String) -> [SearchHit] {
         guard !query.isEmpty else { return [] }
         var results: [SearchHit] = []
 
         // 1) TextAnnotation boxes across all pages / infinite whiteboard.
-        for page in 0..<pageCount {
+        for key in ink.textPages.keys.sorted(by: { (Int($0) ?? 0) < (Int($1) ?? 0) }) {
+            guard let page = Int(key) else { continue }
             for text in ink.texts(for: page)
             where text.text.localizedCaseInsensitiveContains(query) {
                 let rect = StrokeRenderer.actualTextRect(text)
@@ -705,8 +743,14 @@ final class EditorViewModel: ObservableObject {
             }
         }
 
-        // 2) Original PDF text layer (for imported PDFs).
-        if !item.isWhiteboard, let document {
+        return results
+    }
+
+    @MainActor func pdfMatches(_ query: String) async -> [SearchHit] {
+        guard !item.isWhiteboard, document != nil else { return [] }
+        let url = store.pdfURL(for: item)
+        return await Task.detached(priority: .userInitiated) { () -> [SearchHit] in
+            guard let document = PDFDocument(url: url) else { return [] }
             let pdfHits = document.findString(query, withOptions: [.caseInsensitive]).compactMap { selection -> SearchHit? in
                 guard let page = selection.pages.first else { return nil }
                 let index = document.index(for: page)
@@ -721,25 +765,32 @@ final class EditorViewModel: ObservableObject {
                                  source: "PDF 文本",
                                  rects: [highlight])
             }
-            results.append(contentsOf: pdfHits)
-        }
-        return results
+            return pdfHits
+        }.value
     }
 
     /// Search handwriting with ML Kit Digital Ink, line/cluster by line/cluster.
-    func searchHandwritingMLKit(_ keyword: String) async -> [SearchHit] {
+    @MainActor func searchHandwritingMLKit(_ keyword: String) async -> [SearchHit] {
+        let generation = searchGeneration
         var hits: [SearchHit] = []
         for page in 0..<pageCount {
-            let strokes = ink.strokes(for: page)
-                .filter { $0.tool != .highlighter && $0.tool != .shape }
-            for line in DigitalInkService.lines(from: strokes) {
-                guard let text = await DigitalInkService.shared.recognizeLine(line),
-                      text.localizedCaseInsensitiveContains(keyword) else {
-                    continue
+            guard !Task.isCancelled, generation == searchGeneration else { return [] }
+            if recognizedPages[page] == nil {
+                let strokes = ink.strokes(for: page).filter { $0.tool != .highlighter && $0.tool != .shape }
+                guard !strokes.isEmpty else { continue }
+                var rows: [SearchHit] = []
+                var complete = true
+                for line in DigitalInkService.lines(from: strokes) {
+                    let text = await DigitalInkService.shared.recognizeLine(line)
+                    guard !Task.isCancelled, generation == searchGeneration else { return [] }
+                    guard let text else { complete = false; continue }
+                    rows.append(SearchHit(page: page, snippet: text, source: "手写识别",
+                                          rects: [DigitalInkService.lineBounds(line)]))
                 }
-                hits.append(SearchHit(
-                    page: page, snippet: text, source: "手写识别",
-                    rects: [DigitalInkService.lineBounds(line)]))
+                if complete { recognizedPages[page] = rows }
+                hits += rows.filter { $0.snippet.localizedCaseInsensitiveContains(keyword) }
+            } else {
+                hits += (recognizedPages[page] ?? []).filter { $0.snippet.localizedCaseInsensitiveContains(keyword) }
             }
         }
         return hits

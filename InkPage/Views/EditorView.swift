@@ -74,6 +74,7 @@ struct EditorView: View {
                 activeSide = .secondary
             },
             onCloseSplit: {
+                secondarySession?.viewModel.flushPendingSave()
                 secondarySession?.audio.stopRecording()
                 secondarySession?.audio.stopPlayback()
                 secondarySession = nil
@@ -85,7 +86,13 @@ struct EditorView: View {
                 wireSettingsSync(secondary: sec)
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
+            primaryViewModel.flushPendingSave()
+            secondarySession?.viewModel.flushPendingSave()
+        }
         .onDisappear {
+            primaryViewModel.flushPendingSave()
+            secondarySession?.viewModel.flushPendingSave()
             primaryAudio.stopRecording()
             primaryAudio.stopPlayback()
             secondarySession?.audio.stopRecording()
@@ -587,7 +594,7 @@ private struct EditorWorkspaceView: View {
 
     private var toolPalette: some View {
         VStack(spacing: 7) {
-            // Row 1: Customizable ordered visible tools + Insert Image + Audio + Expand toggle
+            // Row 1: Customizable ordered visible tools + Insert Image + Audio
             HStack(spacing: 3) {
                 ForEach(settings.visibleOrderedTools) { kind in
                     toolButton(kind)
@@ -619,19 +626,6 @@ private struct EditorWorkspaceView: View {
                 }
                 .accessibilityLabel("搜索手写与文本")
 
-                if tool.hasSecondaryOptionsRow {
-                    Button {
-                        withAnimation(.easeOut(duration: 0.20)) {
-                            showColorRow.toggle()
-                        }
-                    } label: {
-                        Image(systemName: showColorRow ? "chevron.up" : "chevron.down")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 28, height: 34)
-                    }
-                    .accessibilityLabel(showColorRow ? "收起选项栏" : "展开选项栏")
-                }
             }
 
             // Row 2 (Only for tools that genuinely support color!)
@@ -647,7 +641,7 @@ private struct EditorWorkspaceView: View {
                         ))
                         .toggleStyle(.button)
                         .font(.caption.weight(.semibold))
-                    } else if tool == .tape {
+                    } else if tool == .tape || tool == .shape || tool == .highlighter {
                         notabilityThicknessDots
                     } else {
                         notabilityThicknessDots
@@ -685,6 +679,15 @@ private struct EditorWorkspaceView: View {
             }
 
             // Row 2 (Eraser tool): Partial/Whole mode | 3 Eraser thickness dots | Highlighter-only toggle
+            if showColorRow && tool == .lasso {
+                Picker("套索", selection: Binding(
+                    get: { settings.rectangularLasso },
+                    set: { activeViewModel.settings.rectangularLasso = $0 }
+                )) {
+                    Text("自由套索").tag(false)
+                    Text("矩形套索").tag(true)
+                }.pickerStyle(.segmented).frame(width: 220)
+            }
             if showColorRow && tool == .eraser {
                 HStack(spacing: 10) {
                     Picker("橡皮擦模式", selection: Binding(
@@ -748,13 +751,7 @@ private struct EditorWorkspaceView: View {
         let selected = tool == kind
         return Button {
             if selected {
-                if kind.isDrawingTool {
-                    if !showColorRow {
-                        withAnimation(.easeOut(duration: 0.20)) { showColorRow = true }
-                    } else {
-                        showingBrushPopover = true
-                    }
-                } else if kind.hasSecondaryOptionsRow {
+                if kind.hasSecondaryOptionsRow {
                     withAnimation(.easeOut(duration: 0.20)) {
                         showColorRow.toggle()
                     }
@@ -766,7 +763,7 @@ private struct EditorWorkspaceView: View {
                 }
             }
         } label: {
-            Image(systemName: kind.systemImage)
+            Group { if kind == .text { Text("Aa") } else { Image(systemName: kind.systemImage) } }
                 .font(.system(size: 19, weight: .semibold))
                 .frame(width: 35, height: 34)
                 .background {
@@ -1154,7 +1151,7 @@ private struct EditorWorkspaceView: View {
             }
         }
         .frame(width: 260)
-        .background(.ultraThinMaterial)
+        .liquidGlass()
     }
 
     private var sidebarPagesTab: some View {
@@ -1555,20 +1552,10 @@ struct NotabilityBrushPopover: View {
                             set: { viewModel.settings.tipSharpness = $0 }
                         ))
                         if tool == .fountainPen {
-                            VStack(alignment: .leading, spacing: 2) {
-                                HStack {
-                                    Text("笔尖角度").font(.caption)
-                                    Spacer()
-                                    Text("\(Int(viewModel.settings.nibAngleDegrees))°")
-                                        .font(.caption.monospacedDigit())
-                                        .foregroundStyle(.secondary)
-                                }
-                                Slider(value: Binding(
-                                    get: { viewModel.settings.nibAngleDegrees },
-                                    set: { viewModel.settings.nibAngleDegrees = $0 }
-                                ), in: -90...90, step: 5)
-                                .tint(tealAccent)
-                            }
+                            Toggle("跟随 Apple Pencil 角度", isOn: Binding(
+                                get: { viewModel.settings.followsPencil },
+                                set: { viewModel.settings.followsPencil = $0 }
+                            ))
                             Toggle("书写速度变细", isOn: Binding(
                                 get: { viewModel.settings.velocityThinning },
                                 set: { viewModel.settings.velocityThinning = $0 }
@@ -1953,6 +1940,7 @@ struct SearchView: View {
                 }
                 Spacer()
             }
+            .onDisappear { searchTask?.cancel() }
             .navigationTitle("搜索与定位")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -1967,31 +1955,38 @@ struct SearchView: View {
             }
         }
     }
-
+    @State private var searchTask: Task<Void, Never>?
     private func runSearch() {
         let keyword = query.trimmingCharacters(in: .whitespaces)
         guard !keyword.isEmpty else { return }
-        hits = viewModel.searchTextAndPDF(keyword)
+        searchTask?.cancel()
+        let generation = viewModel.searchGeneration
+        hits = viewModel.searchText(keyword)
         searched = true
         searchingOCR = true
-        let pageCount = viewModel.pageCount
-        Task {
+        searchTask = Task { @MainActor in
+            defer { if !Task.isCancelled { searchingOCR = false } }
+            let pdf = await viewModel.pdfMatches(keyword)
+            guard !Task.isCancelled, generation == viewModel.searchGeneration else { return }
+            hits += pdf
             let mlKitHits = await viewModel.searchHandwritingMLKit(keyword)
-            if !mlKitHits.isEmpty {
-                await MainActor.run {
-                    hits += mlKitHits
-                    searchingOCR = false
+            guard !Task.isCancelled, generation == viewModel.searchGeneration else { return }
+            hits += mlKitHits
+            if !mlKitHits.isEmpty { return }
+            for page in 0..<viewModel.pageCount {
+                guard !Task.isCancelled, generation == viewModel.searchGeneration else { return }
+                if let rows = viewModel.visionPages[page] {
+                    hits += rows.filter { $0.snippet.localizedCaseInsensitiveContains(keyword) }
+                    continue
                 }
-                return
-            }
-            var ocrHits: [EditorViewModel.SearchHit] = []
-            for page in 0..<pageCount {
+                if viewModel.ink.strokes(for: page).isEmpty && viewModel.ink.images(for: page).isEmpty { continue }
+                var ocrHits: [EditorViewModel.SearchHit] = []
                 guard let (image, worldRect) = await MainActor.run(body: {
                     viewModel.renderRegionForOCR(page: page)
                 }), let cgImage = image.cgImage else { continue }
                 let observations = await Self.recognizeObservations(in: cgImage)
-                for observation in observations
-                where observation.text.localizedCaseInsensitiveContains(keyword) {
+                guard !Task.isCancelled, generation == viewModel.searchGeneration else { return }
+                for observation in observations {
                     let box = observation.boundingBox
                     let rect = CGRect(
                         x: worldRect.minX + box.minX * worldRect.width,
@@ -2003,10 +1998,8 @@ struct SearchView: View {
                         page: page, snippet: observation.text,
                         source: "手写识别", rects: [rect]))
                 }
-            }
-            await MainActor.run {
-                hits += ocrHits
-                searchingOCR = false
+                viewModel.visionPages[page] = ocrHits
+                hits += ocrHits.filter { $0.snippet.localizedCaseInsensitiveContains(keyword) }
             }
         }
     }

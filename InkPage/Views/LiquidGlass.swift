@@ -28,33 +28,15 @@ struct LiquidGlassModifier: ViewModifier {
 
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        content
-            .background {
-                glassBackground(in: shape)
-            }
-    }
-
-    @ViewBuilder
-    private func glassBackground(in shape: RoundedRectangle) -> some View {
-        #if swift(>=6.2)
+        #if compiler(>=6.2)
         if #available(iOS 26.0, *) {
-            shape
-                .fill(.clear)
-                .glassEffect(
-                    interactive ? .clear.interactive() : .clear,
-                    in: shape
-                )
-                .opacity(min(1.0, surfaceOpacity * 1.45))
-                .overlay {
-                    if let tint {
-                        shape.fill(tint.opacity(0.10 * surfaceOpacity))
-                    }
-                }
+            let glass = Glass.regular.tint((tint ?? Color.white).opacity(surfaceOpacity * 0.18))
+            content.glassEffect(interactive ? glass.interactive() : glass, in: shape)
         } else {
-            fallbackBackground(in: shape)
+            content.background { fallbackBackground(in: shape) }
         }
         #else
-        fallbackBackground(in: shape)
+        content.background { fallbackBackground(in: shape) }
         #endif
     }
 

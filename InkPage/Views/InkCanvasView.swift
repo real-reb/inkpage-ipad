@@ -81,7 +81,7 @@ final class InkCanvasView: UIView {
     var onPencilActivity: (() -> Void)?
     var onStrokeFinished: ((Int, InkStroke) -> Void)?
     var onEraseBegan: ((Int) -> Void)?
-    var onEraseEnded: ((Int, [InkStroke]) -> Void)?
+    var onEraseEnded: ((Int, PageContent) -> Void)?
     var onSelectionChanged: ((LassoSelection?) -> Void)?
     var onSelectionTappedInside: (() -> Void)?
     var onSelectionDragActiveChanged: ((Bool) -> Void)?
@@ -100,7 +100,6 @@ final class InkCanvasView: UIView {
     /// Tool locked for the entire duration of `activeTouch` so releasing Pencil Pro squeeze mid-erase never aborts erasing.
     private var lockedTool: ToolKind?
     private var livePoints: [InkPoint] = []
-    private var previewPoints: [InkPoint] = []
     private var strokeStartTime: TimeInterval = 0
     private var lastMoveTime: TimeInterval = 0
     private var filterX = OneEuroFilter()
@@ -132,6 +131,28 @@ final class InkCanvasView: UIView {
         isOpaque = false
         contentMode = .redraw
         isMultipleTouchEnabled = true
+        let hover = UIHoverGestureRecognizer(target: self, action: #selector(trackHover(_:)))
+        hover.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.pencil.rawValue)]
+        addGestureRecognizer(hover)
+        cursor.fillColor = UIColor.systemTeal.withAlphaComponent(0.2).cgColor
+        cursor.strokeColor = UIColor.systemTeal.cgColor
+        layer.addSublayer(cursor)
+    }
+
+    private let cursor = CAShapeLayer()
+    var textPreview: CGRect? { didSet { if oldValue != textPreview { setNeedsDisplay() } } }
+
+    @objc private func trackHover(_ gesture: UIHoverGestureRecognizer) {
+        let settings = settingsProvider()
+        let tool = settings.selectedTool
+        guard activeTouch == nil, gesture.state == .began || gesture.state == .changed,
+              tool.isDrawingTool || tool == .eraser || tool == .tape else {
+            cursor.path = nil
+            return
+        }
+        let p = gesture.location(in: self)
+        let r = max(2, CGFloat(settings.width(for: tool)) * scaleX / 2)
+        cursor.path = UIBezierPath(ovalIn: CGRect(x: p.x-r, y: p.y-r, width: 2*r, height: 2*r)).cgPath
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -307,6 +328,13 @@ final class InkCanvasView: UIView {
         context.translateBy(x: offsetX, y: offsetY)
         context.scaleBy(x: scaleX, y: scaleY)
 
+        if let box = textPreview {
+            context.saveGState()
+            context.setStrokeColor(UIColor.systemTeal.cgColor)
+            context.setLineDash(phase: 0, lengths: [5, 3])
+            context.stroke(box, width: 1.5 / scaleX)
+            context.restoreGState()
+        }
         if let highlightUntil {
             drawAudioHighlight(until: highlightUntil, context: context)
         }
@@ -322,7 +350,7 @@ final class InkCanvasView: UIView {
         }
 
         if !livePoints.isEmpty, currentTool.isDrawingTool {
-            let stroke = makeStroke(points: livePoints + previewPoints,
+            let stroke = makeStroke(points: livePoints,
                                     tool: currentTool, settings: settings)
             StrokeRenderer.draw(stroke, context: context, includeGrain: false)
         }
@@ -566,6 +594,7 @@ final class InkCanvasView: UIView {
         }
 
         guard let touch = touches.first(where: { accepts($0, settings: settings) }) else { return }
+        cursor.path = nil
         activeTouch = touch
         let currentTool = settings.selectedTool
         lockedTool = currentTool
@@ -576,7 +605,6 @@ final class InkCanvasView: UIView {
         lastMoveTime = touch.timestamp
         filterX.reset(); filterY.reset(); filterPressure.reset()
         livePoints = []
-        previewPoints = []
         previousEraserPoint = nil
         let point = pagePoint(from: touch.location(in: self))
 
@@ -663,7 +691,9 @@ final class InkCanvasView: UIView {
                     lassoPolygon = [pagePoint(from: lassoTouchStartView), point]
                 }
             } else if isDrawingLasso {
-                if let last = lassoPolygon.last,
+                if settings.rectangularLasso {
+                    updateRectangle(to: point)
+                } else if let last = lassoPolygon.last,
                    hypot(point.x - last.x, point.y - last.y) > 2 {
                     lassoPolygon.append(point)
                 }
@@ -695,7 +725,7 @@ final class InkCanvasView: UIView {
             for touch in coalesced {
                 applyEraser(at: pagePoint(from: touch.location(in: self)), settings: settings)
             }
-            onEraseEnded?(pageIndex, strokes)
+            onEraseEnded?(pageIndex, content)
         case .lasso:
             let viewLoc = active.location(in: self)
             lassoMaxViewTravel = max(
@@ -726,6 +756,7 @@ final class InkCanvasView: UIView {
                 // Single tap OUTSIDE selection -> cancel lasso selection!
                 clearSelection()
             } else if isDrawingLasso {
+                if settings.rectangularLasso { updateRectangle(to: point) }
                 finishLasso()
             }
         case .text:
@@ -764,7 +795,7 @@ final class InkCanvasView: UIView {
         case .hand:
             break
         default:
-            append(touch: active, event: event, settings: settings, includePredicted: false)
+            append(touch: active, event: event, settings: settings)
             if !livePoints.isEmpty {
                 var stroke = makeStroke(points: livePoints, tool: currentTool, settings: settings)
                 let heldFor = active.timestamp - lastMoveTime
@@ -793,7 +824,7 @@ final class InkCanvasView: UIView {
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard let active = activeTouch, touches.contains(active) else { return }
         if isErasing {
-            onEraseEnded?(pageIndex, strokes)
+            onEraseEnded?(pageIndex, content)
         }
         if isMovingSelection {
             onSelectionDragActiveChanged?(false)
@@ -813,7 +844,6 @@ final class InkCanvasView: UIView {
         activeTouch = nil
         lockedTool = nil
         livePoints = []
-        previewPoints = []
         eraserCenter = nil
         previousEraserPoint = nil
         isErasing = false
@@ -828,6 +858,10 @@ final class InkCanvasView: UIView {
         setNeedsDisplay()
     }
 
+    private func updateRectangle(to p: CGPoint) {
+        guard let a = lassoPolygon.first else { return }
+        lassoPolygon = [a, CGPoint(x: p.x, y: a.y), p, CGPoint(x: a.x, y: p.y), a]
+    }
     // MARK: Lasso (auto-closing start & end, accurate text/stroke/shape hit-testing)
 
     private func finishLasso() {
@@ -894,29 +928,22 @@ final class InkCanvasView: UIView {
 
     // MARK: Stroke sampling
 
-    private func append(touch: UITouch, event: UIEvent?, settings: ToolSettings,
-                        includePredicted: Bool = true) {
+    private func append(touch: UITouch, event: UIEvent?, settings: ToolSettings) {
         let coalesced = event?.coalescedTouches(for: touch) ?? [touch]
         for sample in coalesced {
+            if let last = livePoints.last, sample.timestamp - strokeStartTime <= last.time { continue }
             if let point = inkPoint(from: sample, settings: settings, filtered: true) {
                 if let last = livePoints.last,
-                   hypot(point.x - last.x, point.y - last.y) < 0.35,
-                   abs(point.pressure - last.pressure) < 0.02 {
+                   hypot(point.x - last.x, point.y - last.y) < 0.15 {
                     continue
                 }
                 livePoints.append(point)
             }
         }
-        previewPoints = []
-        if includePredicted, let predicted = event?.predictedTouches(for: touch) {
-            previewPoints = predicted.compactMap {
-                inkPoint(from: $0, settings: settings, filtered: false)
-            }
-        }
     }
 
     private func inkPoint(from touch: UITouch, settings: ToolSettings, filtered: Bool) -> InkPoint? {
-        let location = pagePoint(from: touch.location(in: self))
+        let location = pagePoint(from: touch.preciseLocation(in: self))
         var pressure: Double
         if touch.type == .pencil, touch.maximumPossibleForce > 0 {
             pressure = BrushMath.clamp(Double(touch.force / touch.maximumPossibleForce), 0.03, 1)
@@ -949,7 +976,7 @@ final class InkCanvasView: UIView {
             colorHex: settings.colorHex(for: tool),
             baseWidth: settings.width(for: tool),
             pressureSensitivity: settings.pressureSensitivity,
-            nibAngleDegrees: settings.nibAngleDegrees,
+            nibAngleDegrees: nil, followsPencil: settings.followsPencil,
             tipSharpness: settings.tipSharpness,
             velocityThinning: settings.velocityThinning,
             points: points,
@@ -967,7 +994,7 @@ final class InkCanvasView: UIView {
             colorHex: settings.colorHex(for: .shape),
             baseWidth: settings.width(for: .shape),
             pressureSensitivity: settings.pressureSensitivity,
-            nibAngleDegrees: settings.nibAngleDegrees,
+            nibAngleDegrees: nil, followsPencil: settings.followsPencil,
             tipSharpness: 0,
             velocityThinning: false,
             points: points.map {
@@ -1007,7 +1034,23 @@ final class InkCanvasView: UIView {
             )
             updated.append(contentsOf: erased)
         }
-        strokes = updated
+        var next = content
+        next.strokes = updated
+        if !settings.eraserHighlighterOnly {
+            let start = prev ?? center
+            next.tapes.removeAll { tape in
+                guard isEditable(tape.layerID) else { return false }
+                let reach = radius + tape.width / 2
+                let pts = tape.points.map(\.cgPoint)
+                if pts.contains(where: { BrushMath.distance(from: $0, toSegment: start, center) <= reach }) { return true }
+                return zip(pts, pts.dropFirst()).contains { a, b in
+                    InkGeometry.segmentsIntersect(start, center, a, b)
+                    || BrushMath.distance(from: center, toSegment: a, b) <= reach
+                    || BrushMath.distance(from: start, toSegment: a, b) <= reach
+                }
+            }
+        }
+        content = next
         setNeedsDisplay()
     }
 }

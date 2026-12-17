@@ -23,7 +23,15 @@ enum StrokeRenderer {
         let effectiveLayers = layers.isEmpty ? [InkLayer(name: "图层 1")] : layers
         let visibleRect = cullRect?.insetBy(dx: -80, dy: -80)
 
+        let ids = Set(effectiveLayers.map(\.id))
+        let first = effectiveLayers[0].id
+        func owner(_ id: UUID?) -> UUID {
+            guard let id, ids.contains(id) else { return first }
+            return id
+        }
+        let grouped = Dictionary(grouping: content.strokes) { owner($0.layerID) }
         for layer in effectiveLayers where layer.visible {
+            let strokes = grouped[layer.id] ?? []
             context.saveGState()
             context.setAlpha(CGFloat(layer.opacity))
             let inLayer: (UUID?) -> Bool = { id in
@@ -31,8 +39,8 @@ enum StrokeRenderer {
                     || (id != nil && !effectiveLayers.contains { $0.id == id }
                         && layer.id == effectiveLayers.first?.id)
             }
-            for stroke in content.strokes
-            where stroke.tool == .highlighter && inLayer(stroke.layerID) {
+            for stroke in strokes
+            where stroke.tool == .highlighter {
                 if let visibleRect, !InkGeometry.strokeBounds(stroke).intersects(visibleRect) { continue }
                 draw(stroke, context: context, includeGrain: includeGrain)
             }
@@ -41,8 +49,8 @@ enum StrokeRenderer {
                 if let visibleRect, !imgRect.intersects(visibleRect) { continue }
                 drawImage(image, context: context)
             }
-            for stroke in content.strokes
-            where stroke.tool != .highlighter && inLayer(stroke.layerID) {
+            for stroke in strokes
+            where stroke.tool != .highlighter {
                 if let visibleRect, !InkGeometry.strokeBounds(stroke).intersects(visibleRect) { continue }
                 draw(stroke, context: context, includeGrain: includeGrain)
             }
@@ -175,7 +183,7 @@ enum StrokeRenderer {
         let points = BrushMath.resample(stroke.points, step: step)
         guard points.count >= 2 else {
             let point = stroke.points[0]
-            let radius = max(stroke.baseWidth / 2, 0.6)
+            let radius = max(BrushMath.width(for: stroke, point: point, direction: 0, velocity: 0) / 2, 0.2)
             context.setFillColor(UIColor(hex: stroke.colorHex)
                 .withAlphaComponent(CGFloat(BrushMath.alpha(for: stroke, point: point))).cgColor)
             context.fillEllipse(in: CGRect(x: point.x - radius, y: point.y - radius,

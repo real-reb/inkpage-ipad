@@ -36,8 +36,14 @@ enum BrushMath {
         let p = shapedPressure(point.pressure, sensitivity: stroke.pressureSensitivity)
         switch stroke.tool {
         case .fountainPen:
-            let nib = stroke.nibAngleDegrees * Double.pi / 180
-            let nibFactor = 0.30 + 0.70 * abs(sin(direction - nib))
+            let nibFactor: Double
+            if let angle = stroke.nibAngleDegrees {
+                nibFactor = 0.30 + 0.70 * abs(sin(direction - angle * .pi / 180))
+            } else if stroke.followsPencil == true {
+                nibFactor = 1 - 0.45 * cos(point.altitude) * (1 - abs(sin(direction - point.azimuth)))
+            } else {
+                nibFactor = 1
+            }
             var velocityFactor = 1.0
             if stroke.velocityThinning {
                 velocityFactor = clamp(1.15 - velocity / 2500, 0.55, 1.10)
@@ -137,6 +143,7 @@ enum BrushMath {
         let taperLength = min(12, total * 0.15)
         let minTaper = 1 - 0.85 * clamp(stroke.tipSharpness, 0, 1)
 
+        var previousWidth: Double?
         return points.enumerated().map { index, point in
             let prev = points[max(index - 1, 0)]
             let next = points[min(index + 1, points.count - 1)]
@@ -144,6 +151,11 @@ enum BrushMath {
             let dt = max(next.time - prev.time, 0.001)
             let velocity = hypot(next.x - prev.x, next.y - prev.y) / dt
             var w = width(for: stroke, point: point, direction: direction, velocity: velocity)
+            if let last = previousWidth {
+                let weight = 1 - exp(-(lengths[index] - lengths[index - 1]) / 2.4)
+                w = lerp(last, w, weight)
+            }
+            previousWidth = w
             if stroke.tool != .highlighter, stroke.tool != .shape, taperLength > 0.5 {
                 let fromStart = smoothstep(0, taperLength, lengths[index])
                 let fromEnd = smoothstep(0, taperLength, total - lengths[index])
@@ -283,8 +295,8 @@ struct OneEuroFilter {
 
     static func parameters(stabilization: Double) -> (minCutoff: Double, beta: Double) {
         let s = BrushMath.clamp(stabilization, 0, 1)
-        return (minCutoff: BrushMath.lerp(6.0, 0.7, s),
-                beta: BrushMath.lerp(0.030, 0.004, s))
+        return (minCutoff: BrushMath.lerp(65, 12, s),
+                beta: BrushMath.lerp(0.09, 0.02, s))
     }
 }
 

@@ -67,7 +67,7 @@ enum ToolKind: String, Codable, CaseIterable, Identifiable {
 
     /// Tools that have a secondary options sub-bar below the main tool icons.
     var hasSecondaryOptionsRow: Bool {
-        usesColor || self == .eraser
+        usesColor || self == .eraser || self == .lasso
     }
 
     /// Tools that use the color palette + width control in the toolbox.
@@ -199,7 +199,8 @@ struct InkStroke: Codable, Identifiable, Equatable {
     var colorHex: String
     var baseWidth: Double
     var pressureSensitivity: Double  // 0...1 snapshot at draw time
-    var nibAngleDegrees: Double
+    var nibAngleDegrees: Double?
+    var followsPencil: Bool? = nil
     var tipSharpness: Double         // 0...1
     var velocityThinning: Bool
     var points: [InkPoint]
@@ -423,9 +424,10 @@ struct ToolSettings: Codable, Equatable {
     var lineStyles: [String: StrokeLineStyle] = [:]
     var stabilization: Double = 0.35       // 0...1, One Euro smoothing strength
     var pressureSensitivity: Double = 0.55 // 0...1
-    var nibAngleDegrees: Double = 45
-    var tipSharpness: Double = 0.6
-    var velocityThinning: Bool = true
+    var followsPencil = false
+    var rectangularLasso = false
+    var tipSharpness: Double = 0.32
+    var velocityThinning: Bool = false
     var eraserMode: EraserMode = .partial
     var eraserHighlighterOnly: Bool = false
     var fingerDrawing: Bool = false        // default: finger scrolls, pencil draws
@@ -463,7 +465,7 @@ struct ToolSettings: Codable, Equatable {
     private enum CodingKeys: String, CodingKey {
         case selectedTool, colors, widths, widthPresets, activeWidthSlot, lineStyles
         case stabilization, pressureSensitivity
-        case nibAngleDegrees, tipSharpness, velocityThinning, eraserMode
+        case followsPencil, rectangularLasso, tipSharpness, velocityThinning, eraserMode
         case eraserHighlighterOnly, fingerDrawing, palmRejection
         case shapeKind, shapeRoundedCorners, shapeSnapEnabled
         case textBold, favorites, tiltShading, minWidthFactor, recentColors
@@ -480,7 +482,8 @@ struct ToolSettings: Codable, Equatable {
         lineStyles = try c.decodeIfPresent([String: StrokeLineStyle].self, forKey: .lineStyles) ?? [:]
         stabilization = try c.decodeIfPresent(Double.self, forKey: .stabilization) ?? 0.35
         pressureSensitivity = try c.decodeIfPresent(Double.self, forKey: .pressureSensitivity) ?? 0.55
-        nibAngleDegrees = try c.decodeIfPresent(Double.self, forKey: .nibAngleDegrees) ?? 45
+        followsPencil = try c.decodeIfPresent(Bool.self, forKey: .followsPencil) ?? false
+        rectangularLasso = try c.decodeIfPresent(Bool.self, forKey: .rectangularLasso) ?? false
         tipSharpness = try c.decodeIfPresent(Double.self, forKey: .tipSharpness) ?? 0.6
         velocityThinning = try c.decodeIfPresent(Bool.self, forKey: .velocityThinning) ?? true
         eraserMode = try c.decodeIfPresent(EraserMode.self, forKey: .eraserMode) ?? .partial
