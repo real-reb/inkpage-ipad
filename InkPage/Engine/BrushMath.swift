@@ -100,11 +100,10 @@ enum BrushMath {
             let p2 = points[i + 1]
             let p3 = points[min(i + 2, points.count - 1)]
             let distance = hypot(p2.x - p1.x, p2.y - p1.y)
-            let subdivisions = max(1, min(24, Int(ceil(distance / max(step, 0.5)))))
+            let subdivisions = result.count >= 6000 ? 1 : max(1, min(24, Int(ceil(distance / max(step, 0.5)))))
             for s in 1...subdivisions {
                 let t = Double(s) / Double(subdivisions)
                 result.append(catmullRom(p0, p1, p2, p3, t))
-                if result.count >= 6000 { return result }
             }
         }
         return result

@@ -352,7 +352,7 @@ final class InkCanvasView: UIView {
         if !livePoints.isEmpty, currentTool.isDrawingTool {
             let stroke = makeStroke(points: livePoints,
                                     tool: currentTool, settings: settings)
-            StrokeRenderer.draw(stroke, context: context, includeGrain: false)
+            StrokeRenderer.draw(stroke, context: context, includeGrain: false, cacheGeometry: false)
         }
 
         if let start = shapeStart, let current = shapeCurrent {
@@ -365,7 +365,7 @@ final class InkCanvasView: UIView {
                                          kind: settings.shapeKind,
                                          rounded: settings.shapeRoundedCorners,
                                          settings: settings)
-            StrokeRenderer.draw(stroke, context: context, includeGrain: false)
+            StrokeRenderer.draw(stroke, context: context, includeGrain: false, cacheGeometry: false)
         }
 
         if tapePoints.count > 1 {

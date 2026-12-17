@@ -4,6 +4,36 @@ import UIKit
 /// coordinate system is PDF/world points with a top-left origin — used identically
 /// for the on-screen canvas cache and for flattened PDF export.
 enum StrokeRenderer {
+    // Check the full value: editing geometry can preserve a stroke's ID.
+    private final class Ribbon {
+        let source: InkStroke
+        let path: CGPath
+        let color: CGColor
+        let caps: [CGRect]
+
+        init(_ source: InkStroke, path: CGPath, color: CGColor, caps: [CGRect]) {
+            self.source = source
+            self.path = path
+            self.color = color
+            self.caps = caps
+        }
+
+        func fill(in context: CGContext) {
+            context.setFillColor(color)
+            context.beginPath()
+            context.addPath(path)
+            context.fillPath()
+            for cap in caps { context.fillEllipse(in: cap) }
+        }
+    }
+
+    private static let ribbons: NSCache<NSUUID, Ribbon> = {
+        let cache = NSCache<NSUUID, Ribbon>()
+        cache.totalCostLimit = 32 * 1024 * 1024
+        cache.countLimit = 6000
+        return cache
+    }()
+
 
     static func drawPage(template: PageTemplate, strokes: [InkStroke],
                          in rect: CGRect, context: CGContext, includeGrain: Bool = true) {
@@ -156,7 +186,7 @@ enum StrokeRenderer {
         context.restoreGState()
     }
 
-    static func draw(_ stroke: InkStroke, context: CGContext, includeGrain: Bool = true) {
+    static func draw(_ stroke: InkStroke, context: CGContext, includeGrain: Bool = true, cacheGeometry: Bool = true) {
         guard !stroke.points.isEmpty else { return }
 
         // 1) Crisp geometric rendering for shapes (no Catmull-Rom spline distortion!).
@@ -178,6 +208,11 @@ enum StrokeRenderer {
             return
         }
 
+        if stroke.tool == .fountainPen, let cached = ribbons.object(forKey: stroke.id as NSUUID),
+           cached.source == stroke {
+            cached.fill(in: context)
+            return
+        }
         // 3) Variable-width ribbon strokes (fountain pen, ballpoint, pencil).
         let step = max(1.2, stroke.baseWidth * 0.35)
         let points = BrushMath.resample(stroke.points, step: step)
@@ -197,18 +232,18 @@ enum StrokeRenderer {
         let baseColor = UIColor(hex: stroke.colorHex)
         let averageAlpha = points.reduce(0.0) { $0 + BrushMath.alpha(for: stroke, point: $1) }
             / Double(points.count)
-        context.setFillColor(baseColor.withAlphaComponent(CGFloat(averageAlpha)).cgColor)
-
-        context.beginPath()
-        context.move(to: polygon[0])
-        for point in polygon.dropFirst() { context.addLine(to: point) }
-        context.closePath()
-        context.fillPath()
-
-        for (point, width) in [(points.first!, widths.first!), (points.last!, widths.last!)] {
-            let radius = width / 2
-            context.fillEllipse(in: CGRect(x: point.x - radius, y: point.y - radius,
-                                           width: width, height: width))
+        let path = CGMutablePath()
+        path.addLines(between: polygon)
+        path.closeSubpath()
+        let caps = [(points.first!, widths.first!), (points.last!, widths.last!)].map { point, width in
+            CGRect(x: point.x - width / 2, y: point.y - width / 2, width: width, height: width)
+        }
+        let color = baseColor.withAlphaComponent(CGFloat(averageAlpha)).cgColor
+        let ribbon = Ribbon(stroke, path: path, color: color, caps: caps)
+        ribbon.fill(in: context)
+        if stroke.tool == .fountainPen && cacheGeometry {
+            let cost = 512 + polygon.count * 32 + stroke.points.count * MemoryLayout<InkPoint>.stride
+            ribbons.setObject(ribbon, forKey: stroke.id as NSUUID, cost: cost)
         }
 
         if stroke.tool == .pencil && includeGrain {
