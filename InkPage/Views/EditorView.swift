@@ -234,7 +234,7 @@ struct EditorView: View {
                     Text(viewModel.item.title)
                         .font(.subheadline.weight(.semibold))
                         .lineLimit(1)
-                        .frame(maxWidth: 110, alignment: .leading)
+                        .frame(maxWidth: 72, alignment: .leading)
                     Button { viewModel.undo() } label: {
                         Image(systemName: "arrow.uturn.backward")
                             .frame(width: 32, height: 36)
@@ -377,7 +377,7 @@ struct EditorView: View {
                     Image(systemName: audio.isRecording ? "record.circle.fill" : "mic")
                         .font(.system(size: 19))
                         .foregroundStyle(audio.isRecording ? Color.red : Color.primary)
-                        .frame(width: 40, height: 38)
+                        .frame(width: 34, height: 36)
                 }
                 .accessibilityLabel("录音")
                 .popover(isPresented: $showingAudio) {
@@ -386,8 +386,8 @@ struct EditorView: View {
                 }
                 Button { showingPhotoPicker = true } label: {
                     Image(systemName: "plus.circle")
-                        .font(.system(size: 20))
-                        .frame(width: 40, height: 38)
+                        .font(.system(size: 19))
+                        .frame(width: 34, height: 36)
                 }
                 .accessibilityLabel("插入图片")
                 Button {
@@ -406,7 +406,7 @@ struct EditorView: View {
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(.secondary)
                     }
-                    .frame(width: 44, height: 38)
+                    .frame(width: 40, height: 36)
                 }
                 .accessibilityLabel(showColorRow ? "收起颜色栏" : "展开颜色栏")
             }
@@ -475,7 +475,7 @@ struct EditorView: View {
         } label: {
             Image(systemName: kind.systemImage)
                 .font(.system(size: 21, weight: .semibold))
-                .frame(width: 44, height: 40)
+                .frame(width: 38, height: 36)
             .background {
                 if selected {
                     RoundedRectangle(cornerRadius: 14, style: .continuous)

@@ -71,12 +71,12 @@ if [ -n "$CONTAINER" ]; then
   SEED="$TARGET_BUILD_DIR/$WRAPPER_NAME/MLKitModelSeed"
   mkdir -p "$SEED"
   # Copy ML Kit model storage (paths containing mlkit/model/handwriting).
-  find "$CONTAINER" -type f \( -iname "*mlkit*" -o -iname "*handwriting*" -o -iname "*zh_cn*" -o -iname "*.fst" -o -iname "*recospec*" \) 2>/dev/null | while read -r f; do
-    rel="${f#$CONTAINER/}"
-    mkdir -p "$SEED/$(dirname "$rel")"
-    cp "$f" "$SEED/$rel"
-    echo "InkPage: seeded $rel"
-  done
+  MODEL_DIR="$CONTAINER/Library/Application Support/com.google.mlkit.vision.digitalinkrecognition"
+  if [ -d "$MODEL_DIR" ]; then
+    mkdir -p "$SEED/Library/Application Support"
+    cp -R "$MODEL_DIR" "$SEED/Library/Application Support/"
+    echo "InkPage: seeded model dir $(du -sh "$SEED" | cut -f1)"
+  fi
 fi
 xcrun simctl terminate "$DEVICE_ID" com.lou.inkpage 2>/dev/null
 if [ -f "$SHOT" ]; then
