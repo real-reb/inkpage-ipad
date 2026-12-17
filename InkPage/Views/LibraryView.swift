@@ -13,7 +13,9 @@ struct LibraryView: View {
 
     var body: some View {
         NavigationStack {
-            Group {
+            ZStack {
+                GlassBackdrop()
+                Group {
                 if store.items.isEmpty {
                     emptyState
                 } else {
@@ -43,6 +45,7 @@ struct LibraryView: View {
                         }
                         .padding(24)
                     }
+                }
                 }
             }
             .navigationTitle("墨页")
@@ -151,14 +154,14 @@ private struct DocumentCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             ZStack {
-                RoundedRectangle(cornerRadius: 12)
-                    .fill(Color.white)
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(Color.white.opacity(0.92))
                     .shadow(color: .black.opacity(0.14), radius: 8, y: 3)
                 if let thumbnail {
                     Image(uiImage: thumbnail)
                         .resizable()
                         .scaledToFit()
-                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                         .padding(4)
                 } else {
                     Image(systemName: item.isNotebook ? "note.text" : "doc.richtext")

@@ -236,7 +236,7 @@ struct EditorView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .background(.bar)
+        .background(.ultraThinMaterial)
         .animation(.easeOut(duration: 0.22), value: tool)
     }
 
@@ -309,8 +309,7 @@ struct EditorView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20))
-        .shadow(color: .black.opacity(0.16), radius: 14, y: 4)
+        .liquidGlass(cornerRadius: 26, interactive: true)
         .animation(.easeOut(duration: 0.22), value: tool)
     }
 
@@ -326,9 +325,21 @@ struct EditorView: View {
                     .font(.system(size: 9))
             }
             .frame(width: 46, height: 42)
-            .background(selected ? Color.accentColor.opacity(0.16) : Color.clear,
-                        in: RoundedRectangle(cornerRadius: 10))
-            .foregroundStyle(selected ? Color.accentColor : Color.primary)
+            .background {
+                if selected {
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .fill(LinearGradient(
+                            colors: [Color.accentColor.opacity(0.85),
+                                     Color.accentColor.opacity(0.55)],
+                            startPoint: .top, endPoint: .bottom))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .strokeBorder(Color.white.opacity(0.55), lineWidth: 1)
+                        }
+                        .shadow(color: Color.accentColor.opacity(0.45), radius: 8, y: 3)
+                }
+            }
+            .foregroundStyle(selected ? Color.white : Color.primary)
         }
         .accessibilityLabel(kind.title)
     }
@@ -422,8 +433,7 @@ struct EditorView: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
-        .background(.regularMaterial, in: Capsule())
-        .shadow(color: .black.opacity(0.12), radius: 8, y: 2)
+        .liquidGlass(cornerRadius: 999, interactive: true)
     }
 
     // MARK: Selection action bar (lasso)
@@ -465,8 +475,7 @@ struct EditorView: View {
         .font(.caption)
         .padding(.horizontal, 16)
         .padding(.vertical, 9)
-        .background(.regularMaterial, in: Capsule())
-        .shadow(color: .black.opacity(0.14), radius: 10, y: 3)
+        .liquidGlass(cornerRadius: 999, interactive: true, tint: .blue)
     }
 
     // MARK: Thumbnail sidebar

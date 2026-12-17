@@ -6,7 +6,13 @@ struct InkPageApp: App {
 
     var body: some Scene {
         WindowGroup {
-            LibraryView()
+            Group {
+                if CommandLine.arguments.contains("-InkPageDemo") {
+                    EditorView(item: store.demoItem(), store: store)
+                } else {
+                    LibraryView()
+                }
+            }
                 .environmentObject(store)
                 .onOpenURL { url in
                     // PDF shared from Files / other apps ("用墨页打开").
