@@ -7,6 +7,7 @@ import UIKit
 /// device; export produces a flattened PDF for sharing.
 final class DocumentStore: ObservableObject {
     @Published var items: [LibraryItem] = []
+    @Published var folders: [String] = []
     @Published var errorMessage: String?
 
     private let fileManager = FileManager.default
@@ -19,6 +20,61 @@ final class DocumentStore: ObservableObject {
     init() {
         try? fileManager.createDirectory(at: libraryURL, withIntermediateDirectories: true)
         loadIndex()
+        loadFolders()
+    }
+
+    // MARK: Subject folders
+
+    private var foldersURL: URL { libraryURL.appendingPathComponent("folders.json") }
+
+    private func loadFolders() {
+        if let data = try? Data(contentsOf: foldersURL),
+           let decoded = try? JSONDecoder().decode([String].self, from: data) {
+            folders = decoded
+        } else {
+            folders = ["课堂笔记", "教材及资料", "试卷与练习"]
+            saveFolders()
+        }
+        // Folders referenced by items always exist.
+        for item in items where !folders.contains(item.folder) {
+            folders.append(item.folder)
+        }
+    }
+
+    private func saveFolders() {
+        if let data = try? JSONEncoder().encode(folders) {
+            try? data.write(to: foldersURL, options: .atomic)
+        }
+    }
+
+    func addFolder(_ name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty, !folders.contains(trimmed) else { return }
+        folders.append(trimmed)
+        saveFolders()
+    }
+
+    func deleteFolder(_ name: String) {
+        folders.removeAll { $0 == name || $0.hasPrefix(name + "/") }
+        for index in items.indices
+        where items[index].folder == name || items[index].folder.hasPrefix(name + "/") {
+            items[index].folder = "未分类"
+        }
+        if !folders.contains("未分类") { folders.append("未分类") }
+        saveFolders()
+        saveIndex()
+    }
+
+    func move(_ item: LibraryItem, to folder: String) {
+        var copy = item
+        copy.folder = folder
+        copy.modifiedAt = Date()
+        addFolder(folder)
+        upsert(copy)
+    }
+
+    func count(in folder: String) -> Int {
+        items.filter { $0.folder == folder || $0.folder.hasPrefix(folder + "/") }.count
     }
 
     // MARK: Paths
@@ -63,7 +119,7 @@ final class DocumentStore: ObservableObject {
     // MARK: Create / import / delete
 
     @discardableResult
-    func importPDF(from url: URL) -> LibraryItem? {
+    func importPDF(from url: URL, folder: String = "未分类") -> LibraryItem? {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         guard let document = PDFDocument(url: url), document.pageCount > 0 else {
@@ -73,7 +129,8 @@ final class DocumentStore: ObservableObject {
         var item = LibraryItem(
             title: url.deletingPathExtension().lastPathComponent,
             pageCount: document.pageCount,
-            isNotebook: false
+            isNotebook: false,
+            folder: folder
         )
         do {
             try fileManager.createDirectory(at: folderURL(for: item), withIntermediateDirectories: true)
@@ -93,7 +150,7 @@ final class DocumentStore: ObservableObject {
     }
 
     @discardableResult
-    func createNotebook(template: PageTemplate) -> LibraryItem? {
+    func createNotebook(template: PageTemplate, folder: String = "未分类") -> LibraryItem? {
         let pageSize = CGSize(width: 595, height: 842) // A4
         let data = Self.blankPDFData(pageSize: pageSize, pages: 1)
         let formatter = DateFormatter()
@@ -101,7 +158,8 @@ final class DocumentStore: ObservableObject {
         var item = LibraryItem(
             title: "笔记 \(formatter.string(from: Date()))",
             pageCount: 1,
-            isNotebook: true
+            isNotebook: true,
+            folder: folder
         )
         do {
             try fileManager.createDirectory(at: folderURL(for: item), withIntermediateDirectories: true)

@@ -27,36 +27,34 @@ struct EditorView: View {
     private var tool: ToolKind { settings.selectedTool }
 
     var body: some View {
-        VStack(spacing: 0) {
-            toolbar
-            Divider()
-            HStack(spacing: 0) {
-                if showingThumbnails {
-                    thumbnailSidebar
-                        .transition(.move(edge: .leading))
-                    Divider()
-                }
-                ZStack(alignment: .bottom) {
-                    PDFCanvasView(viewModel: viewModel)
-                        .ignoresSafeArea(edges: .bottom)
-                    VStack(spacing: 10) {
-                        if viewModel.selection != nil {
-                            selectionBar
-                        }
-                        toolPalette
+        HStack(spacing: 0) {
+            ZStack {
+                PDFCanvasView(viewModel: viewModel)
+                    .ignoresSafeArea(edges: .bottom)
+                VStack(spacing: 10) {
+                    toolbar
+                    toolPalette
+                    if viewModel.selection != nil {
+                        selectionBar
                     }
-                    .padding(.bottom, 14)
+                    Spacer()
                     HStack {
                         Spacer()
                         pageIndicator
                     }
-                    .padding(.trailing, 16)
-                    .padding(.bottom, 14)
                 }
+                .padding(.horizontal, 16)
+                .padding(.top, 10)
+                .padding(.bottom, 18)
             }
-            .animation(.easeOut(duration: 0.25), value: showingThumbnails)
-            .animation(.easeOut(duration: 0.22), value: viewModel.selection != nil)
+            if showingThumbnails {
+                Divider()
+                thumbnailSidebar
+                    .transition(.move(edge: .trailing))
+            }
         }
+        .animation(.easeOut(duration: 0.25), value: showingThumbnails)
+        .animation(.easeOut(duration: 0.22), value: viewModel.selection != nil)
         .navigationBarHidden(true)
         .sheet(item: $exportItem) { item in
             ActivityView(items: [item.url])
@@ -155,10 +153,8 @@ struct EditorView: View {
 
             Spacer(minLength: 0)
 
-            favoritesBar
-
             Button { showingThumbnails.toggle() } label: {
-                Image(systemName: "sidebar.left").frame(width: 36, height: 36)
+                Image(systemName: "sidebar.right").frame(width: 36, height: 36)
             }
             .accessibilityLabel("页面缩略图")
             Button { showingSearch = true } label: {
@@ -228,15 +224,16 @@ struct EditorView: View {
             } label: {
                 Label("导出", systemImage: "square.and.arrow.up")
                     .font(.subheadline.weight(.semibold))
-                    .padding(.horizontal, 12)
+                    .padding(.horizontal, 14)
                     .frame(height: 36)
-                    .background(Color.accentColor, in: Capsule())
+                    .background(Color(red: 0, green: 0.45, blue: 0.48),
+                                in: Capsule())
                     .foregroundStyle(.white)
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(.ultraThinMaterial)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 6)
+        .liquidGlass(cornerRadius: 999, interactive: true)
         .animation(.easeOut(duration: 0.22), value: tool)
     }
 
@@ -254,6 +251,8 @@ struct EditorView: View {
                     colorPalette
                     Divider().frame(height: 24)
                     widthControl
+                    Divider().frame(height: 24)
+                    favoritesBar
                     if tool == .text {
                         Toggle("粗体", isOn: Binding(
                             get: { settings.textBold },
@@ -275,21 +274,6 @@ struct EditorView: View {
                 }
                 .pickerStyle(.segmented)
                 .frame(width: 380)
-            }
-            if tool == .lasso {
-                Text("圈选内容后可拖动移动，或用上方操作栏删除 / 复制 / 改色 / 缩放")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            if tool == .tape {
-                Text("涂抹遮盖内容，点按胶带可揭示 / 隐藏（背单词、刷题用）")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            if tool == .text {
-                Text("点按页面添加文本，点按已有文本可编辑")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             }
             if tool == .eraser {
                 HStack(spacing: 12) {
@@ -318,13 +302,9 @@ struct EditorView: View {
         return Button {
             viewModel.settings.selectedTool = kind
         } label: {
-            VStack(spacing: 1) {
-                Image(systemName: kind.systemImage)
-                    .font(.system(size: 19))
-                Text(kind.title)
-                    .font(.system(size: 9))
-            }
-            .frame(width: 46, height: 42)
+            Image(systemName: kind.systemImage)
+                .font(.system(size: 20))
+                .frame(width: 44, height: 40)
             .background {
                 if selected {
                     RoundedRectangle(cornerRadius: 14, style: .continuous)
@@ -419,20 +399,26 @@ struct EditorView: View {
     }
 
     private var pageIndicator: some View {
-        HStack(spacing: 14) {
+        VStack(spacing: 6) {
             Button { viewModel.goToPage(viewModel.currentPage - 1) } label: {
                 Image(systemName: "chevron.up")
             }
             .disabled(viewModel.currentPage <= 0)
-            Text("\(viewModel.currentPage + 1) / \(viewModel.pageCount)")
+            Text("\(viewModel.currentPage + 1)")
+                .font(.subheadline.monospacedDigit().weight(.semibold))
+            Rectangle()
+                .fill(Color.secondary.opacity(0.4))
+                .frame(width: 16, height: 1)
+            Text("\(viewModel.pageCount)")
                 .font(.subheadline.monospacedDigit())
+                .foregroundStyle(.secondary)
             Button { viewModel.goToPage(viewModel.currentPage + 1) } label: {
                 Image(systemName: "chevron.down")
             }
             .disabled(viewModel.currentPage >= viewModel.pageCount - 1)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 8)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 12)
         .liquidGlass(cornerRadius: 999, interactive: true)
     }
 
@@ -481,7 +467,43 @@ struct EditorView: View {
     // MARK: Thumbnail sidebar
 
     private var thumbnailSidebar: some View {
-        ScrollView {
+        VStack(spacing: 0) {
+            Button { showingSearch = true } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                        .foregroundStyle(.secondary)
+                    Text("搜索")
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .liquidGlass(cornerRadius: 999, interactive: true)
+            }
+            .buttonStyle(.plain)
+            .padding(.horizontal, 16)
+            .padding(.top, 14)
+            HStack {
+                Text("所有页面")
+                    .font(.headline)
+                Image(systemName: "chevron.down")
+                    .font(.caption.weight(.semibold))
+                Spacer()
+                Button {
+                    withAnimation(.easeOut(duration: 0.25)) {
+                        showingThumbnails = false
+                    }
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(width: 30, height: 30)
+                        .liquidGlass(cornerRadius: 999, interactive: true)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 12)
+            ScrollView {
             LazyVStack(spacing: 14) {
                 ForEach(0..<viewModel.pageCount, id: \.self) { page in
                     Button { viewModel.goToPage(page) } label: {
@@ -490,19 +512,19 @@ struct EditorView: View {
                                 Image(uiImage: image)
                                     .resizable()
                                     .scaledToFit()
-                                    .frame(width: 118)
+                                    .frame(width: 150)
                                     .clipShape(RoundedRectangle(cornerRadius: 6))
                                     .overlay(
                                         RoundedRectangle(cornerRadius: 6)
                                             .stroke(page == viewModel.currentPage
-                                                    ? Color.accentColor
+                                                    ? Color(red: 0, green: 0.45, blue: 0.48)
                                                     : Color.secondary.opacity(0.3),
                                                     lineWidth: page == viewModel.currentPage ? 2.5 : 1)
                                     )
                             } else {
                                 RoundedRectangle(cornerRadius: 6)
                                     .fill(Color.secondary.opacity(0.15))
-                                    .frame(width: 118, height: 160)
+                                    .frame(width: 150, height: 200)
                             }
                             Text("\(page + 1)")
                                 .font(.caption.monospacedDigit())
@@ -519,9 +541,11 @@ struct EditorView: View {
                 .padding(.bottom, 16)
             }
             .padding(.vertical, 14)
-            .frame(width: 150)
+            .frame(width: 190)
+            }
         }
-        .background(Color(.secondarySystemBackground))
+        .frame(width: 220)
+        .background(Color(.systemGroupedBackground))
     }
 
 }

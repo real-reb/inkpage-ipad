@@ -359,6 +359,35 @@ struct LibraryItem: Codable, Identifiable, Equatable {
     var modifiedAt: Date = Date()
     var pageCount: Int = 1
     var isNotebook: Bool = false
+    /// Subject folder path, e.g. "电机学/电机学II".
+    var folder: String = "未分类"
+
+    init(id: UUID = UUID(), title: String, createdAt: Date = Date(),
+         modifiedAt: Date = Date(), pageCount: Int = 1,
+         isNotebook: Bool = false, folder: String = "未分类") {
+        self.id = id
+        self.title = title
+        self.createdAt = createdAt
+        self.modifiedAt = modifiedAt
+        self.pageCount = pageCount
+        self.isNotebook = isNotebook
+        self.folder = folder
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, title, createdAt, modifiedAt, pageCount, isNotebook, folder
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        title = try container.decodeIfPresent(String.self, forKey: .title) ?? "未命名"
+        createdAt = try container.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        modifiedAt = try container.decodeIfPresent(Date.self, forKey: .modifiedAt) ?? Date()
+        pageCount = try container.decodeIfPresent(Int.self, forKey: .pageCount) ?? 1
+        isNotebook = try container.decodeIfPresent(Bool.self, forKey: .isNotebook) ?? false
+        folder = try container.decodeIfPresent(String.self, forKey: .folder) ?? "未分类"
+    }
 }
 
 // MARK: - Color helpers
