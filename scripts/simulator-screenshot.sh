@@ -36,7 +36,13 @@ if [ -z "$DEVICE_ID" ]; then
   DEVICE_ID=$(xcrun simctl list devices available | grep -E "iPhone" | head -1 | sed -E 's/.*\(([0-9A-F-]{36})\).*/\1/')
 fi
 if [ -z "$DEVICE_ID" ]; then
-  echo "InkPage: no simulator device available; skipping screenshot."
+  echo "InkPage: no simulator device; downloading iOS platform runtime..."
+  xcodebuild -downloadPlatform iOS >/tmp/inkpage-sim-platform.log 2>&1
+  DEVICE_ID=$(xcrun simctl list devices available | grep -E "iPad|iPhone" | head -1 | sed -E 's/.*\(([0-9A-F-]{36})\).*/\1/')
+fi
+if [ -z "$DEVICE_ID" ]; then
+  echo "InkPage: still no simulator device; skipping screenshot."
+  xcrun simctl list devices available | head -20
   exit 0
 fi
 
