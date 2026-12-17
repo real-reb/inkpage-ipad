@@ -1,0 +1,5 @@
+build/
+*.xcodeproj
+.DS_Store
+xcuserdata/
+InkPage/Assets.xcassets/AppIcon.appiconset/icon-1024.png
