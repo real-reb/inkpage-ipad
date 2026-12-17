@@ -38,7 +38,7 @@ if [ -z "$DEVICE_ID" ]; then
 fi
 if [ -z "$DEVICE_ID" ]; then
   echo "InkPage: no simulator device; downloading iOS platform runtime..."
-  xcodebuild -downloadPlatform iOS >/tmp/inkpage-sim-platform.log 2>&1
+  ( xcodebuild -downloadPlatform iOS >/tmp/inkpage-sim-platform.log 2>&1 & DPID=$!; sleep 240; kill $DPID 2>/dev/null )
   DEVICE_ID=$(xcrun simctl list devices available | grep -E "iPad|iPhone" | head -1 | sed -E 's/.*\(([0-9A-F-]{36})\).*/\1/')
 fi
 if [ -z "$DEVICE_ID" ]; then
@@ -48,7 +48,7 @@ if [ -z "$DEVICE_ID" ]; then
 fi
 
 xcrun simctl boot "$DEVICE_ID" 2>/dev/null
-xcrun simctl bootstatus "$DEVICE_ID" -b >/dev/null 2>&1
+( xcrun simctl bootstatus "$DEVICE_ID" -b >/dev/null 2>&1 & BPID=$!; sleep 90; kill $BPID 2>/dev/null )
 xcrun simctl install "$DEVICE_ID" "$SIM_APP"
 xcrun simctl launch "$DEVICE_ID" com.lou.inkpage -InkPageDemo
 sleep 6
@@ -61,7 +61,7 @@ xcrun simctl terminate "$DEVICE_ID" com.lou.inkpage 2>/dev/null
 # never need to download it (no VPN needed).
 echo "InkPage: downloading handwriting model in simulator..."
 xcrun simctl launch "$DEVICE_ID" com.lou.inkpage -InkPageDownloadModel >/dev/null 2>&1
-sleep 45
+sleep 30
 CONTAINER=$(xcrun simctl get_app_container "$DEVICE_ID" com.lou.inkpage data 2>/dev/null)
 echo "InkPage: sim container $CONTAINER"
 if [ -n "$CONTAINER" ]; then
