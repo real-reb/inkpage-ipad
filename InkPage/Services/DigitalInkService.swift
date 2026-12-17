@@ -102,7 +102,7 @@ final class DigitalInkService {
     private func makeRecognizer() -> DigitalInkRecognizer? {
         if let recognizer { return recognizer }
         guard let model = makeModel() else { return nil }
-        let options = MLKDigitalInkRecognizerOptions(model: model)
+        let options = DigitalInkRecognizerOptions(model: model)
         let created = DigitalInkRecognizer.digitalInkRecognizer(options: options)
         recognizer = created
         return created
