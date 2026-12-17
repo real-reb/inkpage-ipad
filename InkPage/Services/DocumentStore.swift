@@ -179,8 +179,8 @@ final class DocumentStore: ObservableObject {
                 at: folderURL(for: item), withIntermediateDirectories: true)
             try data.write(to: pdfURL(for: item), options: .atomic)
             try saveInk(DocumentInkData(), for: item)
-            items.insert(item, at: 0)
-            persistLibrary()
+            item.modifiedAt = Date()
+            upsert(item)
             return item
         } catch {
             errorMessage = "保存扫描失败：\(error.localizedDescription)"
