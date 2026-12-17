@@ -41,9 +41,10 @@ final class EditorViewModel: ObservableObject {
     init(item: LibraryItem, store: DocumentStore) {
         self.item = item
         self.store = store
-        self.document = store.loadDocument(for: item)
+        let loadedDocument = store.loadDocument(for: item)
+        self.document = loadedDocument
         self.ink = store.loadInk(for: item)
-        self.pageCount = document?.pageCount ?? item.pageCount
+        self.pageCount = loadedDocument?.pageCount ?? item.pageCount
         if let data = UserDefaults.standard.data(forKey: Self.settingsKey),
            let decoded = try? JSONDecoder().decode(ToolSettings.self, from: data) {
             self.settings = decoded
