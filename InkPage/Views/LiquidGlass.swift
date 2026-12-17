@@ -1,7 +1,9 @@
 import SwiftUI
 
-/// Liquid Glass surface (iOS 26 design language).
-/// On iOS 26 with a new enough SDK this uses the real `glassEffect`;
+/// Liquid Glass surface (iOS 26/27 design language).
+/// On iOS 26/27 with a new enough SDK this uses the real `glassEffect`
+/// (.clear variant for the extra transparency Lou asked for; on iOS 27 it
+/// also follows the system Liquid Glass slider automatically);
 /// on older systems it falls back to a hand-tuned glass material with
 /// specular edge highlight, so the look stays consistent everywhere.
 struct LiquidGlassModifier: ViewModifier {
@@ -14,7 +16,7 @@ struct LiquidGlassModifier: ViewModifier {
         if #available(iOS 26.0, *) {
             return AnyView(
                 content.glassEffect(
-                    interactive ? .regular.interactive() : .regular,
+                    interactive ? .clear.interactive() : .clear,
                     in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                 )
             )
