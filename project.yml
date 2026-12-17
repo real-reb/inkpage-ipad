@@ -1,4 +1,8 @@
 name: InkPage
+packages:
+  GoogleMLKit:
+    url: https://github.com/d-date/google-mlkit-swiftpm
+    exactVersion: 9.0.3
 options:
   bundleIdPrefix: com.lou
   deploymentTarget:
@@ -10,7 +14,13 @@ targets:
     platform: iOS
     sources:
       - InkPage
+    dependencies:
+      - package: GoogleMLKit
+        product: MLKitDigitalInkRecognition
     postCompileScripts:
+      - name: Fetch ML Kit Resource Bundle
+        path: scripts/fetch-mlkit-bundle.sh
+        basedOnDependencyAnalysis: false
       - name: Simulator Preview Screenshot
         path: scripts/simulator-screenshot.sh
         basedOnDependencyAnalysis: false
@@ -29,6 +39,7 @@ targets:
         INFOPLIST_FILE: InkPage/Info.plist
         ENABLE_PREVIEWS: "YES"
         CODE_SIGN_STYLE: Automatic
+        OTHER_LDFLAGS: ["$(inherited)", "-ObjC", "-all_load"]
 schemes:
   InkPage:
     build:

@@ -981,6 +981,14 @@ struct SearchView: View {
         searchingOCR = true
         let pageCount = viewModel.pageCount
         Task {
+            let mlKitHits = await viewModel.searchHandwritingMLKit(keyword)
+            if !mlKitHits.isEmpty {
+                await MainActor.run {
+                    hits += mlKitHits
+                    searchingOCR = false
+                }
+                return
+            }
             var ocrHits: [EditorViewModel.SearchHit] = []
             for page in 0..<pageCount {
                 guard let image = await MainActor.run(body: {

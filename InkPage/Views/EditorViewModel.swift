@@ -602,6 +602,26 @@ final class EditorViewModel: ObservableObject {
         }
     }
 
+    /// Search handwriting with ML Kit Digital Ink, line by line.
+    func searchHandwritingMLKit(_ keyword: String) async -> [SearchHit] {
+        var hits: [SearchHit] = []
+        for page in 0..<pageCount {
+            let strokes = ink.strokes(for: page)
+                .filter { $0.tool != .highlighter && $0.tool != .shape }
+            for line in DigitalInkService.lines(from: strokes) {
+                guard let text = await DigitalInkService.shared
+                    .recognizeLine(line),
+                      text.localizedCaseInsensitiveContains(keyword) else {
+                    continue
+                }
+                hits.append(SearchHit(
+                    page: page, snippet: text, source: "手写识别",
+                    rects: [DigitalInkService.lineBounds(line)]))
+            }
+        }
+        return hits
+    }
+
     func pageSize(_ page: Int) -> CGSize {
         document?.page(at: page)?.bounds(for: .cropBox).size
             ?? CGSize(width: 595, height: 842)
@@ -642,6 +662,11 @@ final class EditorViewModel: ObservableObject {
             for stroke in strokes {
                 StrokeRenderer.draw(stroke, context: cg, includeGrain: false)
             }
+        }
+        // ML Kit Digital Ink (stroke trajectories) first; Vision OCR fallback.
+        if let text = await DigitalInkService.shared.recognize(strokes: strokes),
+           !text.isEmpty {
+            return text
         }
         guard let cgImage = image.cgImage else { return "" }
         return await Self.recognizeHandwriting(in: cgImage)
