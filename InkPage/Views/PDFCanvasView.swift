@@ -12,7 +12,9 @@ struct PDFCanvasView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> PDFView {
         let pdfView = PDFView()
-        pdfView.document = viewModel.document
+        // Overlay provider must be set before the document, otherwise
+        // PDFKit never asks for per-page overlay views.
+        pdfView.pageOverlayViewProvider = context.coordinator
         pdfView.autoScales = true
         pdfView.displayMode = .singlePageContinuous
         pdfView.displayDirection = .vertical
@@ -20,7 +22,8 @@ struct PDFCanvasView: UIViewRepresentable {
         pdfView.backgroundColor = .secondarySystemBackground
         pdfView.minScaleFactor = 0.4
         pdfView.maxScaleFactor = 6
-        pdfView.pageOverlayViewProvider = context.coordinator
+        pdfView.document = viewModel.document
+        pdfView.layoutDocumentView()
         context.coordinator.pdfView = pdfView
         context.coordinator.startObserving(pdfView)
 
@@ -33,6 +36,7 @@ struct PDFCanvasView: UIViewRepresentable {
     func updateUIView(_ pdfView: PDFView, context: Context) {
         if pdfView.document !== viewModel.document {
             pdfView.document = viewModel.document
+            pdfView.layoutDocumentView()
         }
         context.coordinator.configureGestures(pdfView)
         context.coordinator.refreshCanvases()
