@@ -35,7 +35,7 @@ enum ToolKind: String, Codable, CaseIterable, Identifiable {
 
     var systemImage: String {
         switch self {
-        case .fountainPen: return "pen.nib"
+        case .fountainPen: return "scribble.variable"
         case .ballpoint: return "pencil.tip"
         case .pencil: return "pencil"
         case .highlighter: return "highlighter"

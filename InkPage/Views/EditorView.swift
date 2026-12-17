@@ -257,24 +257,6 @@ struct EditorView: View {
                 Spacer(minLength: 0)
 
                 HStack(spacing: 2) {
-                    Button { showingLayers = true } label: {
-                        Image(systemName: "square.3.layers.3d")
-                            .frame(width: 36, height: 36)
-                    }
-                    .accessibilityLabel("图层")
-                    .popover(isPresented: $showingLayers) {
-                        LayersPanel(viewModel: viewModel)
-                            .frame(width: 340, height: 480)
-                    }
-                    Button { showingSettings = true } label: {
-                        Image(systemName: "slider.horizontal.3")
-                            .frame(width: 36, height: 36)
-                    }
-                    .accessibilityLabel("笔刷设置")
-                    .popover(isPresented: $showingSettings) {
-                        BrushSettingsView(viewModel: viewModel)
-                            .frame(width: 340, height: 560)
-                    }
                     Menu {
                         Button { viewModel.addBlankPageAfterCurrent() } label: {
                             Label("添加页面（在后面）", systemImage: "doc.badge.plus")
