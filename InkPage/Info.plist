@@ -5,7 +5,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>zh_CN</string>
 	<key>CFBundleDisplayName</key>
-	<string>Markability</string>
+	<string>Markable</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -39,9 +39,9 @@
 		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Markability 使用麦克风录制与笔记同步的录音。</string>
+	<string>Markable 使用麦克风录制与笔记同步的录音。</string>
 	<key>NSPhotoLibraryUsageDescription</key>
-	<string>Markability 从照片图库插入图片到笔记。</string>
+	<string>Markable 从照片图库插入图片到笔记。</string>
 	<key>UIFileSharingEnabled</key>
 	<true/>
 	<key>LSSupportsOpeningDocumentsInPlace</key>

@@ -59,7 +59,7 @@ final class AudioService: NSObject, ObservableObject {
             DispatchQueue.main.async {
                 guard let self else { return }
                 guard granted else {
-                    self.errorMessage = "没有麦克风权限，请在系统设置里允许 Markability 使用麦克风。"
+                    self.errorMessage = "没有麦克风权限，请在系统设置里允许 Markable 使用麦克风。"
                     return
                 }
                 do {
