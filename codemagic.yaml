@@ -1,0 +1,73 @@
+workflows:
+  ipad-unsigned:
+    name: InkPage Xcode 27 unsigned IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 30
+    environment:
+      xcode: latest
+    scripts:
+    - name: Show Xcode version
+      script: |
+        set -eo pipefail
+        xcodebuild -version
+        sdk=$(xcrun --sdk iphoneos --show-sdk-version)
+        echo "iPhoneOS SDK $sdk"
+        xcodebuild -version | grep -E '^Xcode 27[.]|^Xcode 27$'
+        test "${sdk%%.*}" = 27
+    - name: Install XcodeGen
+      script: |-
+        set -eo pipefail
+        command -v xcodegen || brew install xcodegen
+    - name: Restore app icon (stored as base64 text)
+      script: |
+        set -eo pipefail
+        base64 -D -i InkPage/Assets.xcassets/AppIcon.appiconset/icon-1024.png.b64 -o InkPage/Assets.xcassets/AppIcon.appiconset/icon-1024.png
+    - name: Generate Xcode project
+      script: |
+        set -eo pipefail
+        xcodegen generate
+        grep -q "NSMicrophoneUsageDescription" InkPage/Info.plist
+        grep -q "NSPhotoLibraryUsageDescription" InkPage/Info.plist
+        grep -q "NSCameraUsageDescription" InkPage/Info.plist
+    - name: Build unsigned app
+      script: |
+        set -eo pipefail
+        xcodebuild build \
+          -project InkPage.xcodeproj \
+          -scheme InkPage \
+          -configuration Release \
+          -sdk iphoneos \
+          -destination 'generic/platform=iOS' \
+          -derivedDataPath build/DerivedData \
+          CODE_SIGN_STYLE=Manual \
+          CODE_SIGN_IDENTITY="" \
+          CODE_SIGNING_REQUIRED=NO \
+          CODE_SIGNING_ALLOWED=NO
+    - name: Package unsigned IPA
+      script: |
+        set -eo pipefail
+        APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/InkPage.app"
+        test -d "$APP_PATH"
+        if [ ! -d "$APP_PATH/Frameworks/LAME.framework" ]; then
+          LAME_FW=$(find build/DerivedData -path "*ios-arm64/LAME.framework" -not -path "*simulator*" | head -1)
+          if [ -n "$LAME_FW" ]; then
+            mkdir -p "$APP_PATH/Frameworks"
+            cp -R "$LAME_FW" "$APP_PATH/Frameworks/"
+            echo "Embedded LAME.framework from $LAME_FW"
+          fi
+        fi
+        test -d "$APP_PATH/Frameworks/LAME.framework"
+        mkdir -p build/Payload
+        cp -R "$APP_PATH" build/Payload/
+        cd build
+        zip -r InkPage-unsigned.ipa Payload
+        shasum -a 256 InkPage-unsigned.ipa | tee InkPage-unsigned.ipa.sha256
+
+        test -s InkPage-unsigned.ipa
+        unzip -tq InkPage-unsigned.ipa
+        shasum -a 256 -c InkPage-unsigned.ipa.sha256
+        /usr/libexec/PlistBuddy -c 'Print :DTSDKName' Payload/InkPage.app/Info.plist | grep '^iphoneos27'
+        test ! -e Payload/InkPage.app/_CodeSignature
+    artifacts:
+    - build/InkPage-unsigned.ipa
+    - build/InkPage-unsigned.ipa.sha256
