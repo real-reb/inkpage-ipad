@@ -159,6 +159,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         hover.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.pencil.rawValue)]
         addGestureRecognizer(hover)
         addGestureRecognizer(readingTap)
+        let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
+        tap.cancelsTouchesInView = false
+        tap.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue),
+                                 NSNumber(value: UITouch.TouchType.pencil.rawValue)]
+        addGestureRecognizer(tap)
         cursor.fillColor = UIColor.systemTeal.withAlphaComponent(0.2).cgColor
         cursor.strokeColor = UIColor.systemTeal.cgColor
         surface.owner = self
@@ -326,14 +331,13 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     func syncTextEditor(_ model: EditorViewModel) {
         textModel = model
         guard let editor = inlineText else { return }
-        if model.settings.selectedTool != .text || model.editingTextPage != pageIndex {
+        if model.editingTextPage != pageIndex {
             DispatchQueue.main.async { editor.resignFirstResponder() }
         } else { positionText(editor) }
     }
 
     private func beginText(at point: CGPoint) {
-        guard let model = textModel else { return }
-        window?.endEditing(true)
+        guard let model = textModel, inlineText == nil else { return }
         model.textTap(page: pageIndex, point: point)
         guard model.showTextEditor else { return }
         let existing = model.editingText
@@ -543,6 +547,45 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             invalidateCache()
         }
         onSelectionChanged?(nil)
+    }
+
+    func adoptSelection(_ newSelection: LassoSelection?) {
+        selection = newSelection
+        if let newSelection {
+            lassoPolygon = controls(newSelection.bounds)
+        } else {
+            lassoPolygon = []
+        }
+        updateOutline()
+        invalidateCache()
+    }
+
+    @objc private func handleTap(_ gesture: UITapGestureRecognizer) {
+        guard inlineText == nil, let model = textModel else { return }
+        let point = pagePoint(from: gesture.location(in: self))
+        // Finger or Pencil tap on an existing text box edits it, any tool.
+        if content.texts.contains(where: {
+            StrokeRenderer.actualTextRect($0).insetBy(dx: -10, dy: -8).contains(point)
+        }) {
+            beginText(at: point)
+            return
+        }
+        // Finger tap on blank area evokes Paste.
+        let isFinger = gesture.numberOfTouches > 0
+        guard isFinger else { return }
+        let hasInk = UIPasteboard.general.data(forPasteboardType: "com.lou.inkpage.selection") != nil
+        guard hasInk || UIPasteboard.general.hasImages else { return }
+        becomeFirstResponder()
+        let menu = UIMenuController.shared
+        menu.menuItems = [UIMenuItem(title: "粘贴", action: #selector(pasteFromMenu))]
+        pasteTargetPoint = point
+        menu.showMenu(from: self, rect: CGRect(origin: gesture.location(in: self), size: CGSize(width: 1, height: 1)))
+    }
+
+    private var pasteTargetPoint: CGPoint = .zero
+    override var canBecomeFirstResponder: Bool { true }
+    @objc private func pasteFromMenu() {
+        textModel?.pasteInk(at: pasteTargetPoint, page: pageIndex)
     }
 
     /// True if `pagePt` lies inside the active lasso loop or its padded selection bounds.
@@ -1458,9 +1501,12 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         textModel?.trace.add(rectangleOutline ? "rectangle" : "lasso", hits.isEmpty ? "miss" : "hit",
                              pageIndex, path: lassoPolygon, hits: hits, bounds: hitBoxes)
         if result.isEmpty {
-            selection = nil
-            lassoPolygon = []
-            onSelectionChanged?(nil)
+            // Empty region is still a selection: 拷贝 screenshots it.
+            result.bounds = InkGeometry.bounds(of: lassoPolygon)
+            textModel?.selectionCanvas = self
+            selection = result
+            onSelectionChanged?(result)
+            updateOutline()
         } else {
             result.bounds = boxes.reduce(CGRect.null) { $0.union($1) }
             textModel?.selectionCanvas = self

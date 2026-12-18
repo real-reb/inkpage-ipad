@@ -145,6 +145,7 @@ private struct EditorWorkspaceView: View {
     @State private var showingLayers = false
     @State private var showingPalette = false
     @State private var showingLassoColorPopover = false
+    @State private var showingSelectionMore = false
     @State private var showColorRow = true
     @State private var showingSplitPicker = false
     @State private var conversion: ConversionRequest?
@@ -727,9 +728,6 @@ private struct EditorWorkspaceView: View {
                     Text("自由套索").tag(false)
                     Text("矩形套索").tag(true)
                 }.pickerStyle(.segmented).frame(width: 200)
-                Button { activeViewModel.pasteInk() } label: {
-                    Label("粘贴", systemImage: "doc.on.clipboard")
-                }.font(.caption)
             }
             if showColorRow && tool == .eraser {
                 HStack(spacing: 10) {
@@ -1122,18 +1120,23 @@ private struct EditorWorkspaceView: View {
                 Menu("编辑") { editButtons }.frame(width: 54,height: 44)
             }
             Button("转换") { convertWriting() }.buttonStyle(SelectionActionStyle())
-            Menu {
-                Button("组合") { activeViewModel.groupSelection(true) }
-                Button("取消组合") { activeViewModel.groupSelection(false) }
-                Button("缩小") { activeViewModel.scaleSelection(factor: 0.85) }
-                Button("放大") { activeViewModel.scaleSelection(factor: 1.18) }
-            } label: {
+            Button { showingSelectionMore.toggle() } label: {
                 Image(systemName: "chevron.right")
                     .font(.system(size: 15, weight: .semibold))
                     .frame(width: 36, height: 36)
                     .background(Color.primary.opacity(0.05), in: Circle())
             }
             .accessibilityLabel("更多选区操作")
+            .popover(isPresented: $showingSelectionMore, arrowEdge: .top) {
+                VStack(spacing: 4) {
+                    Button("放大") { activeViewModel.scaleSelection(factor: 1.18) }
+                    Button("缩小") { activeViewModel.scaleSelection(factor: 0.85) }
+                    Button("组合") { activeViewModel.groupSelection(true) }
+                    Button("取消组合") { activeViewModel.groupSelection(false) }
+                }
+                .buttonStyle(.bordered)
+                .padding(12)
+            }
         }
         .foregroundStyle(.primary)
         .padding(.horizontal, 5)

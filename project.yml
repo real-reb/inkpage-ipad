@@ -1,8 +1,14 @@
 name: InkPage
 packages:
+  SwiftMath:
+    url: https://github.com/mgriebling/SwiftMath.git
+    exactVersion: 1.8.0
   GoogleMLKit:
     url: https://github.com/d-date/google-mlkit-swiftpm
     exactVersion: 9.0.3
+  LAME:
+    url: https://github.com/BB9z/LAME-xcframework
+    exactVersion: 3.100.3
 options:
   bundleIdPrefix: com.lou
   deploymentTarget:
@@ -15,8 +21,11 @@ targets:
     sources:
       - InkPage
     dependencies:
+      - package: SwiftMath
       - package: GoogleMLKit
         product: MLKitDigitalInkRecognition
+      - package: LAME
+        product: LAME
     postCompileScripts:
       - name: Fetch ML Kit Resource Bundle
         path: scripts/fetch-mlkit-bundle.sh
@@ -24,38 +33,6 @@ targets:
       - name: Simulator Preview Screenshot
         path: scripts/simulator-screenshot.sh
         basedOnDependencyAnalysis: false
-    info:
-      path: InkPage/Info.plist
-      properties:
-        CFBundleDevelopmentRegion: zh_CN
-        CFBundleDisplayName: Markable
-        CFBundleExecutable: $(EXECUTABLE_NAME)
-        CFBundleIdentifier: $(PRODUCT_BUNDLE_IDENTIFIER)
-        CFBundleInfoDictionaryVersion: "6.0"
-        CFBundleName: $(PRODUCT_NAME)
-        CFBundlePackageType: APPL
-        CFBundleShortVersionString: $(MARKETING_VERSION)
-        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
-        LSRequiresIPhoneOS: true
-        UIApplicationSceneManifest:
-          UIApplicationSupportsMultipleScenes: true
-        UILaunchScreen: {}
-        UIRequiresFullScreen: false
-        UISupportedInterfaceOrientations:
-          - UIInterfaceOrientationPortrait
-          - UIInterfaceOrientationPortraitUpsideDown
-          - UIInterfaceOrientationLandscapeLeft
-          - UIInterfaceOrientationLandscapeRight
-        NSMicrophoneUsageDescription: Markable 使用麦克风录制与笔记同步的录音。
-        NSPhotoLibraryUsageDescription: Markable 从照片图库插入图片到笔记。
-        UIFileSharingEnabled: true
-        LSSupportsOpeningDocumentsInPlace: true
-        CFBundleDocumentTypes:
-          - CFBundleTypeName: PDF Document
-            CFBundleTypeRole: Editor
-            LSHandlerRank: Alternate
-            LSItemContentTypes:
-              - com.adobe.pdf
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.lou.inkpage
@@ -63,12 +40,13 @@ targets:
         TARGETED_DEVICE_FAMILY: "2"
         SWIFT_VERSION: "5.0"
         MARKETING_VERSION: "1.2"
-        CURRENT_PROJECT_VERSION: "3"
+        CURRENT_PROJECT_VERSION: "10"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         GENERATE_INFOPLIST_FILE: "NO"
         INFOPLIST_FILE: InkPage/Info.plist
         ENABLE_PREVIEWS: "YES"
         CODE_SIGN_STYLE: Automatic
+        LD_RUNPATH_SEARCH_PATHS: ["$(inherited)", "@executable_path/Frameworks"]
         OTHER_LDFLAGS: ["$(inherited)", "-ObjC", "-all_load"]
 schemes:
   InkPage:

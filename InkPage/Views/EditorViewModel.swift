@@ -490,18 +490,53 @@ final class EditorViewModel: ObservableObject {
                                 texts: page.texts.filter { sel.textIDs.contains($0.id) },
                                 images: page.images.filter { sel.imageIDs.contains($0.id) },
                                 tapes: page.tapes.filter { sel.tapeIDs.contains($0.id) })
-        let clip = ClipboardInk(origin: sel.bounds.origin, content: items)
-        guard !items.isEmpty, let data = try? JSONEncoder().encode(clip) else { return }
-        UIPasteboard.general.setItems([[Self.clipType: data]], options: [.localOnly: true])
-        if cut && UIPasteboard.general.data(forPasteboardType: Self.clipType) == data { deleteSelection() }
+        // 拷贝 = region screenshot including background + ink, always,
+        // even when the lasso contains no editable items.
+        var pasteItems: [[String: Any]] = []
+        if let full = store.renderPageImage(item: item, ink: ink, page: sel.pageIndex, scale: 2),
+           let cg = full.cgImage {
+            let crop = CGRect(x: sel.bounds.minX * 2, y: sel.bounds.minY * 2,
+                              width: sel.bounds.width * 2, height: sel.bounds.height * 2)
+                .intersection(CGRect(x: 0, y: 0, width: cg.width, height: cg.height))
+            if crop.width > 4, crop.height > 4, let cropped = cg.cropping(to: crop) {
+                pasteItems.append(["public.png": UIImage(cgImage: cropped)])
+            }
+        }
+        if !items.isEmpty {
+            let clip = ClipboardInk(origin: sel.bounds.origin, content: items)
+            if let data = try? JSONEncoder().encode(clip) {
+                if pasteItems.isEmpty { pasteItems.append([:]) }
+                pasteItems[0][Self.clipType] = data
+            }
+        }
+        guard !pasteItems.isEmpty else { return }
+        UIPasteboard.general.setItems(pasteItems, options: [.localOnly: true])
+        if cut && !items.isEmpty { deleteSelection() }
     }
 
     func pasteInk(at point: CGPoint? = nil, page: Int? = nil) {
         let finishTrace = traceMutation()
         defer { finishTrace() }
-        guard ink.isEditable(layerID: ink.activeLayer.id),
-              let data = UIPasteboard.general.data(forPasteboardType: Self.clipType),
-              let clip = try? JSONDecoder().decode(ClipboardInk.self, from: data) else { return }
+        guard ink.isEditable(layerID: ink.activeLayer.id) else { return }
+        guard let data = UIPasteboard.general.data(forPasteboardType: Self.clipType),
+              let clip = try? JSONDecoder().decode(ClipboardInk.self, from: data) else {
+            // Fall back to pasting a clipboard image as an image annotation.
+            if let image = UIPasteboard.general.image,
+               let jpeg = image.jpegData(compressionQuality: 0.85) {
+                let origin = point ?? CGPoint(x: 80, y: 80)
+                let width = min(360.0, image.size.width / 2)
+                let height = width * image.size.height / max(image.size.width, 1)
+                mutateContent(page: page ?? currentPage) { content in
+                    var annotation = ImageAnnotation(
+                        imageBase64: jpeg.base64EncodedString(),
+                        x: origin.x, y: origin.y, width: width, height: height,
+                        layerID: ink.activeLayer.id)
+                    annotation.id = UUID()
+                    content.images.append(annotation)
+                }
+            }
+            return
+        }
         let target = point ?? selection?.bounds.origin.applying(CGAffineTransform(translationX: 18, y: 18)) ?? clip.origin
         let layer = ink.activeLayer.id
         var items = clip.content
@@ -543,6 +578,7 @@ final class EditorViewModel: ObservableObject {
         let finishTrace = traceMutation()
         defer { finishTrace() }
         guard let sel = selection else { return }
+        var duplicated: PageContent?
         mutateContent(page: sel.pageIndex) { page in
             var items = PageContent(strokes: page.strokes.filter { sel.strokeIDs.contains($0.id) },
                                     texts: page.texts.filter { sel.textIDs.contains($0.id) },
@@ -554,8 +590,20 @@ final class EditorViewModel: ObservableObject {
             page.texts += items.texts
             page.images += items.images
             page.tapes += items.tapes
+            duplicated = items
         }
-        clearSelection()
+        if let duplicated, !duplicated.isEmpty {
+            selection = LassoSelection(pageIndex: sel.pageIndex,
+                strokeIDs: Set(duplicated.strokes.map(\.id)),
+                textIDs: Set(duplicated.texts.map(\.id)),
+                imageIDs: Set(duplicated.images.map(\.id)),
+                tapeIDs: Set(duplicated.tapes.map(\.id)),
+                bounds: sel.bounds.offsetBy(dx: 18, dy: 18))
+            isSelectionToolbarVisible = true
+            selectionCanvas?.adoptSelection(selection)
+        } else {
+            clearSelection()
+        }
     }
 
     func recolorSelection(hex: String) {
