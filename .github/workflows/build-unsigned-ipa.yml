@@ -9,7 +9,7 @@ on:
 jobs:
   build:
     name: Build InkPage (unsigned)
-    runs-on: macos-26
+    runs-on: xcode-27
     steps:
       - name: Checkout
         uses: actions/checkout@v4
