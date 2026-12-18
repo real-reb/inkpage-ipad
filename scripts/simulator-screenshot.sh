@@ -75,6 +75,13 @@ xcrun simctl io "$DEVICE_ID" screenshot "$SHOT"
 cp "$SHOT" "$SRCROOT/build/lasso-preview.png"
 xcrun simctl terminate "$DEVICE_ID" com.lou.inkpage 2>/dev/null
 
+for mode in List Home; do
+  xcrun simctl launch "$DEVICE_ID" com.lou.inkpage "-InkPage${mode}Check"
+  sleep 4
+  xcrun simctl io "$DEVICE_ID" screenshot "$SRCROOT/build/library-$mode.png"
+  xcrun simctl terminate "$DEVICE_ID" com.lou.inkpage 2>/dev/null
+done
+
 # Download the Chinese handwriting model inside the simulator (CI has
 # network), then harvest it into the app bundle as a seed so end users
 # never need to download it (no VPN needed).

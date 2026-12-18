@@ -70,6 +70,7 @@ workflows:
         test ! -e Payload/InkPage.app/_CodeSignature
     artifacts:
     - build/lasso-preview.png
+    - build/library-*.png
     - build/ink-check.txt
     - build/ink-check.png
     - build/InkPage-unsigned.ipa

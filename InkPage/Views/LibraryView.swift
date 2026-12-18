@@ -21,7 +21,9 @@ struct LibraryView: View {
     @State private var showingTips = false
 
     @State private var sortMode: LibrarySortMode = .modifiedDesc
+    @State private var isHome = true
     @State private var isListMode = false
+    private var home: Bool { isHome && selectedFolder == nil && searchText.isEmpty && !isSelecting }
     @State private var isSelecting = false
     @State private var selectedItemIDs: Set<UUID> = []
     @State private var confirmingBatchDelete = false
@@ -57,7 +59,7 @@ struct LibraryView: View {
         let filtered = store.items.filter { item in
             let inFolder = selectedFolder == nil
                 || item.folder == selectedFolder
-                || item.folder.hasPrefix((selectedFolder ?? "") + "/")
+                || (!searchText.isEmpty && item.folder.hasPrefix((selectedFolder ?? "") + "/"))
             let matchesSearch = searchText.isEmpty
                 || item.title.localizedCaseInsensitiveContains(searchText)
             return inFolder && matchesSearch
@@ -82,7 +84,25 @@ struct LibraryView: View {
     }
 
     private func subfolders(of top: String) -> [String] {
-        store.folders.filter { $0.hasPrefix(top + "/") }
+        var seen = Set<String>()
+        return store.folders.compactMap { path in
+            guard path.hasPrefix(top + "/"),
+                  let child = path.dropFirst(top.count + 1).split(separator: "/").first else { return nil }
+            let full = top + "/" + child
+            return seen.insert(full).inserted ? full : nil
+        }
+    }
+
+    private var tree: [String] {
+        func branch(_ path: String) -> [String] {
+            [path] + (expandedFolders.contains(path) ? subfolders(of: path).flatMap(branch) : [])
+        }
+        return topLevelFolders.flatMap(branch)
+    }
+
+    private var children: [String] {
+        guard let selectedFolder, searchText.isEmpty, !isSelecting else { return [] }
+        return subfolders(of: selectedFolder)
     }
 
     var body: some View {
@@ -95,6 +115,19 @@ struct LibraryView: View {
             }
             .background(Color(red: 0.96, green: 0.97, blue: 0.98))
             .navigationBarHidden(true)
+            #if targetEnvironment(simulator)
+            .onAppear {
+                if CommandLine.arguments.contains("-InkPageListCheck") {
+                    let demo = store.demoItem()
+                    store.addFolder("课程/电机学/实验")
+                    store.move(demo, to: "课程/电机学")
+                    expandedFolders = ["课程","课程/电机学"]
+                    selectedFolder = "课程/电机学"
+                    isHome = false
+                    isListMode = true
+                }
+            }
+            #endif
             .navigationDestination(isPresented: $openQuickItem) {
                 if let quickItem { EditorView(item: quickItem, store: store, startRecording: wantsRecording) }
             }
@@ -301,27 +334,27 @@ struct LibraryView: View {
             .padding(.bottom, 12)
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 3) {
-                    folderRow(title: "全部笔记", path: nil,
-                              color: .gray, indent: 0,
-                              count: store.items.count, expandable: false)
-                    ForEach(Array(topLevelFolders.enumerated()), id: \.element) { index, top in
-                        let subs = subfolders(of: top)
-                        folderRow(title: top, path: top,
-                                  color: folderColors[index % folderColors.count],
-                                  indent: 0, count: store.count(in: top),
-                                  expandable: !subs.isEmpty)
-                        if expandedFolders.contains(top) {
-                            ForEach(subs, id: \.self) { sub in
-                                folderRow(
-                                    title: sub.components(separatedBy: "/")
-                                        .dropFirst().joined(separator: "/"),
-                                    path: sub,
-                                    color: folderColors[index % folderColors.count],
-                                    indent: 24, count: store.count(in: sub),
-                                    expandable: false)
-                            }
-                        }
+                LazyVStack(alignment: .leading, spacing: 5) {
+                    Button {
+                        isHome = true
+                        selectedFolder = nil
+                        searchText = ""
+                        isSelecting = false
+                        selectedItemIDs.removeAll()
+                    } label: {
+                        Label("首页", systemImage: "house")
+                            .padding(.horizontal, 12).frame(maxWidth: .infinity, minHeight: 46, alignment: .leading)
+                            .background(Color.primary.opacity(home ? 0.06 : 0), in: RoundedRectangle(cornerRadius: 12))
+                            .contentShape(Rectangle())
+                    }.buttonStyle(.plain)
+                    folderRow(title: "笔记", path: nil, color: .gray, indent: 0, count: store.items.count, expandable: false)
+                    Text("文件夹").font(.subheadline.bold()).foregroundStyle(.secondary).padding(12)
+                    ForEach(Array(tree.enumerated()), id: \.element) { i,path in
+                        let parts = path.components(separatedBy: "/")
+                        folderRow(title: parts.last ?? path, path: path,
+                                  color: folderColors[i % folderColors.count],
+                                  indent: CGFloat(min(5,parts.count-1))*24, count: store.count(in: path),
+                                  expandable: !subfolders(of: path).isEmpty)
                     }
                 }
                 .padding(.horizontal, 10)
@@ -350,7 +383,7 @@ struct LibraryView: View {
     private func folderRow(title: String, path: String?, color: Color,
                            indent: CGFloat, count: Int,
                            expandable: Bool) -> some View {
-        let selected = selectedFolder == path
+        let selected = !home && selectedFolder == path
         return HStack(spacing: 10) {
             Image(systemName: path == nil ? "tray.full.fill" : "folder.fill")
                 .font(.system(size: 14))
@@ -384,7 +417,7 @@ struct LibraryView: View {
         }
         .padding(.leading, 12 + indent)
         .padding(.trailing, 10)
-        .padding(.vertical, 9)
+        .frame(minHeight: 46)
         .background {
             if selected {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -397,6 +430,7 @@ struct LibraryView: View {
         }
         .contentShape(Rectangle())
         .onTapGesture {
+            isHome = false
             selectedFolder = path
             if expandable, let path, !expandedFolders.contains(path) {
                 expandedFolders.insert(path)
@@ -430,7 +464,7 @@ struct LibraryView: View {
     private var mainContent: some View {
         VStack(spacing: 0) {
             HStack(alignment: .center, spacing: 10) {
-                Text(selectedFolder?.components(separatedBy: "/").last ?? "全部笔记")
+                Text(home ? "" : selectedFolder?.components(separatedBy: "/").last ?? "全部笔记")
                     .font(.system(size: 32, weight: .bold))
                     .lineLimit(1)
 
@@ -473,6 +507,7 @@ struct LibraryView: View {
                         Section("布局与管理") {
                             Button {
                                 withAnimation(.easeOut(duration: 0.20)) {
+                                    isHome = false
                                     isListMode.toggle()
                                 }
                             } label: {
@@ -508,12 +543,26 @@ struct LibraryView: View {
             .padding(.top, 20)
             .padding(.bottom, 14)
 
-            if !isSelecting {
-                quickActions
-                    .padding(.horizontal, 24)
-                    .padding(.bottom, 12)
-            }
-            if visibleItems.isEmpty {
+            if home {
+                ScrollView {
+                    VStack(spacing: 20) {
+                        Image(systemName: "pencil.and.outline").font(.system(size: 56)).foregroundStyle(.blue)
+                        Text(Date.now.formatted(.dateTime.month().day().weekday(.wide))).font(.title2)
+                        quickActions
+                        Text("最近的笔记").font(.title3.bold()).frame(maxWidth: .infinity, alignment: .leading).padding(.top, 20)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            LazyHStack(spacing: 20) {
+                                ForEach(store.items.sorted { $0.modifiedAt > $1.modifiedAt }.prefix(20)) { item in
+                                    NavigationLink { EditorView(item: item, store: store) } label: {
+                                        DocumentCard(item: item, selectionState: nil).frame(width: 202)
+                                    }.buttonStyle(.plain).contextMenu { itemContextMenu(item) }
+                                }
+                            }.padding(.vertical, 12)
+                        }
+                        if store.items.isEmpty { Text("新建或导入第一篇笔记").foregroundStyle(.secondary) }
+                    }.padding(26)
+                }
+            } else if visibleItems.isEmpty && children.isEmpty {
                 emptyState
             } else if isListMode {
                 listContent
@@ -528,38 +577,39 @@ struct LibraryView: View {
             let folder = selectedFolder ?? "未分类"
             HStack(spacing: 10) {
                 Button { openNew(store.createWhiteboard(template: .dotted, folder: folder)) } label: {
-                    Label("白板", systemImage: "rectangle.dashed")
+                    Label("白板", systemImage: "rectangle.dashed").frame(maxWidth: .infinity, minHeight: 34)
                 }
                 Button { openNew(store.createNotebook(template: .lined, folder: folder), record: true) } label: {
-                    Label("录制", systemImage: "mic")
+                    Label("录制", systemImage: "mic").frame(maxWidth: .infinity, minHeight: 34)
                 }
-                Button { showingImporter = true } label: { Label("导入", systemImage: "square.and.arrow.down") }
+                Button { showingImporter = true } label: { Label("导入", systemImage: "square.and.arrow.down").frame(maxWidth: .infinity, minHeight: 34) }
                 Menu {
                     ForEach(PageTemplate.allCases) { template in
                         Button(template.title) { openNew(store.createNotebook(template: template, folder: folder)) }
                     }
-                } label: { Label("模板", systemImage: "square.grid.2x2") }
+                } label: { Label("模板", systemImage: "square.grid.2x2").frame(maxWidth: .infinity, minHeight: 34) }
             }
             .buttonStyle(.bordered)
             .font(.subheadline)
-            let folders = selectedFolder.map { subfolders(of: $0) } ?? topLevelFolders
-            if !folders.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack {
-                        ForEach(folders, id: \.self) { path in
-                            Button {
-                                selectedFolder = path
-                                expandedFolders.insert(String(path.split(separator: "/").first ?? ""))
-                            } label: {
-                                Label(String(path.split(separator: "/").last ?? ""), systemImage: "folder.fill")
-                                    .padding(12).background(Color(uiColor: .secondarySystemGroupedBackground),
-                                                            in: RoundedRectangle(cornerRadius: 12))
-                            }
-                        }
-                    }
-                }
-            }
-        }.frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private var folderLinks: some View {
+        ForEach(Array(children.enumerated()), id: \.element) { i,path in
+            Button {
+                selectedFolder = path
+                expandedFolders.insert(path)
+            } label: {
+                HStack {
+                    Image(systemName: "folder.fill").foregroundStyle(folderColors[i % folderColors.count])
+                    Text(path.components(separatedBy: "/").last ?? path).font(.headline)
+                    Spacer()
+                    Text(String(store.count(in: path)))
+                    Image(systemName: "chevron.right").font(.caption)
+                }.padding(.horizontal, 16).frame(minHeight: 50).contentShape(Rectangle())
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.secondary.opacity(0.25)))
+            }.buttonStyle(.plain).padding(.vertical, 4)
+        }
     }
 
     private var batchSelectionBar: some View {
@@ -609,6 +659,7 @@ struct LibraryView: View {
 
     private var gridContent: some View {
         ScrollView {
+            VStack(spacing: 0) { folderLinks }.padding(.horizontal,26)
             LazyVGrid(columns: columns, spacing: 22) {
                 ForEach(visibleItems) { item in
                     if isSelecting {
@@ -619,7 +670,6 @@ struct LibraryView: View {
                         } label: {
                             DocumentCard(
                                 item: item,
-                                thumbnail: store.thumbnail(for: item),
                                 selectionState: checked
                             )
                         }
@@ -630,7 +680,6 @@ struct LibraryView: View {
                         } label: {
                             DocumentCard(
                                 item: item,
-                                thumbnail: store.thumbnail(for: item),
                                 selectionState: nil
                             )
                         }
@@ -647,38 +696,25 @@ struct LibraryView: View {
     }
 
     private var listContent: some View {
-        List {
-            ForEach(visibleItems) { item in
-                NavigationLink {
-                    EditorView(item: item, store: store)
-                } label: {
-                    HStack(spacing: 14) {
-                        Image(systemName: item.isWhiteboard
-                              ? "rectangle.dashed"
-                              : (item.isNotebook ? "note.text" : "doc.richtext"))
-                            .font(.title3)
-                            .foregroundStyle(Color(red: 0, green: 0.45, blue: 0.48))
-                            .frame(width: 32)
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(item.title)
-                                .font(.headline)
-                            Text("\(item.folder) · \(item.isWhiteboard ? "无限白板" : "\(item.pageCount) 页")")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Text(item.modifiedAt.formatted(.dateTime.year().month().day()))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(.vertical, 4)
+        ScrollView {
+            LazyVStack(spacing: 0) {
+                folderLinks
+                ForEach(visibleItems) { item in
+                    NavigationLink { EditorView(item: item, store: store) } label: {
+                        HStack(spacing: 16) {
+                            LibraryCover(item: item).frame(width: 70,height: 70)
+                                .clipShape(RoundedRectangle(cornerRadius: 9))
+                                .shadow(color: .black.opacity(0.10), radius: 6,y: 2)
+                            Text(item.title).font(.headline).lineLimit(2)
+                            Spacer()
+                            Text(item.modifiedAt.formatted(.dateTime.year().month().day()))
+                                .font(.subheadline).foregroundStyle(.secondary)
+                        }.padding(.vertical,8).contentShape(Rectangle())
+                        .overlay(alignment: .bottom) { Divider().padding(.leading,86) }
+                    }.buttonStyle(.plain).contextMenu { itemContextMenu(item) }
                 }
-                .contextMenu {
-                    itemContextMenu(item)
-                }
-            }
+            }.padding(.horizontal,26)
         }
-        .listStyle(.insetGrouped)
     }
 
     @ViewBuilder
@@ -806,9 +842,42 @@ struct LibraryView: View {
 
 // MARK: - Strictly Uniform Document Card (Zero Overflow across PDF / PPT / Whiteboard)
 
+private struct LibraryCover: View {
+    let item: LibraryItem
+    @EnvironmentObject private var store: DocumentStore
+    @State private var image: UIImage?
+    private static let queue = DispatchQueue(label: "InkPage.covers", qos: .userInitiated)
+    private static let cache: NSCache<NSString,UIImage> = {
+        let c = NSCache<NSString,UIImage>()
+        c.totalCostLimit = 32*1024*1024
+        return c
+    }()
+    var body: some View {
+        let key = "\(item.id)-\(item.modifiedAt.timeIntervalSince1970)"
+        Color.white.overlay {
+            if let image { Image(uiImage: image).resizable().scaledToFill() }
+            else { Image(systemName: "doc").foregroundStyle(.secondary) }
+        }.clipped().task(id: key) {
+            image = Self.cache.object(forKey: key as NSString)
+            guard image == nil else { return }
+            try? await Task.sleep(nanoseconds: 45_000_000)
+            guard !Task.isCancelled else { return }
+            let renderer = store, note = item
+            let result: UIImage? = await withCheckedContinuation { continuation in
+                Self.queue.async {
+                    continuation.resume(returning: autoreleasepool { renderer.thumbnail(for: note) })
+                }
+            }
+            if let result, !Task.isCancelled {
+                Self.cache.setObject(result, forKey: key as NSString, cost: Int(result.size.width*result.size.height*4))
+                image = result
+            }
+        }
+    }
+}
+
 private struct DocumentCard: View {
     let item: LibraryItem
-    let thumbnail: UIImage?
     /// `nil` = normal browse mode; `Bool` = selected state in batch selection mode.
     let selectionState: Bool?
 
@@ -822,43 +891,7 @@ private struct DocumentCard: View {
             Color(red: 0.93, green: 0.95, blue: 0.96)
                 .aspectRatio(1.24, contentMode: .fit)
                 .overlay {
-                    if let thumbnail {
-                        Image(uiImage: thumbnail)
-                            .resizable()
-                            .scaledToFit()
-                            .background(Color.white)
-                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .strokeBorder(Color.black.opacity(0.07), lineWidth: 0.6)
-                            )
-                            .shadow(color: .black.opacity(0.08), radius: 5, y: 2)
-                            .padding(10)
-                    } else {
-                        Image(systemName: item.isWhiteboard
-                              ? "rectangle.dashed"
-                              : (item.isNotebook ? "note.text" : "doc.richtext"))
-                            .font(.system(size: 38))
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .overlay(alignment: .bottomTrailing) {
-                    Text(item.isWhiteboard ? "无限白板" : "\(item.pageCount) 页")
-                        .font(.system(size: 11, weight: .semibold))
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .foregroundStyle(.secondary)
-                        .padding(8)
-                }
-                .overlay(alignment: .topTrailing) {
-                    if let checked = selectionState {
-                        Image(systemName: checked ? "checkmark.circle.fill" : "circle")
-                            .font(.system(size: 23, weight: .semibold))
-                            .foregroundStyle(checked ? tealAccent : .secondary)
-                            .background(Circle().fill(Color.white).padding(2))
-                            .padding(10)
-                    }
+                    LibraryCover(item: item)
                 }
                 .clipped()
 

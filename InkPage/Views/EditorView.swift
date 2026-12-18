@@ -147,7 +147,7 @@ private struct EditorWorkspaceView: View {
     @State private var showingLassoColorPopover = false
     @State private var showColorRow = true
     @State private var showingSplitPicker = false
-    @State private var recognizedText: String?
+    @State private var conversion: ConversionRequest?
     @State private var sidebarTab = 0
     @State private var showingAddOutline = false
     @State private var newOutlineTitle = ""
@@ -273,11 +273,8 @@ private struct EditorWorkspaceView: View {
             )
             .ignoresSafeArea()
         }
-        .sheet(item: Binding(
-            get: { recognizedText.map { RecognizedTextItem(text: $0) } },
-            set: { recognizedText = $0?.text }
-        )) { item in
-            recognizedTextSheet(item.text)
+        .sheet(item: $conversion) { request in
+            WritingConversion(request: request)
         }
         .alert("出错了", isPresented: Binding(
             get: { activeViewModel.errorMessage != nil },
@@ -1075,28 +1072,27 @@ private struct EditorWorkspaceView: View {
         .liquidGlass(cornerRadius: 999, interactive: true)
     }
 
+    private func convertWriting() {
+        let strokes = activeViewModel.conversionStrokes()
+        guard let page = activeViewModel.selection?.pageIndex, !strokes.isEmpty else {
+            activeViewModel.errorMessage = "请圈选可编辑的手写笔迹"
+            return
+        }
+        conversion = ConversionRequest(model: activeViewModel,page: page,strokes: strokes)
+    }
+
+    @ViewBuilder private var editButtons: some View {
+        Button("复制") { activeViewModel.duplicateSelection() }
+        Button("剪切") { activeViewModel.copyInk(cut: true) }
+        Button("拷贝") { activeViewModel.copyInk() }
+        Button("粘贴") { activeViewModel.pasteInk() }
+        Button("删除") { activeViewModel.deleteSelection() }
+    }
+
     private var selectionBar: some View {
         HStack(spacing: 0) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 0) {
-                    Button("样式") { showingLassoColorPopover.toggle() }
-                    Divider().frame(height: 18)
-                    Button("复制") { activeViewModel.duplicateSelection() }
-                    Divider().frame(height: 18)
-                    Button("剪切") { activeViewModel.copyInk(cut: true) }
-                    Divider().frame(height: 18)
-                    Button("拷贝") { activeViewModel.copyInk() }
-                    Divider().frame(height: 18)
-                    Button("粘贴") { activeViewModel.pasteInk() }
-                    Divider().frame(height: 18)
-                    Button("删除") { activeViewModel.deleteSelection() }
-                    Divider().frame(height: 18)
-                    Button("转换") {
-                        Task { recognizedText = await activeViewModel.recognizeSelectionText() }
-                    }
-                }
-                .buttonStyle(SelectionActionStyle())
-            }
+            Button("样式") { showingLassoColorPopover.toggle() }
+            .buttonStyle(SelectionActionStyle())
             .popover(isPresented: $showingLassoColorPopover, arrowEdge: .top) {
                 HStack(spacing: 11) {
                     ForEach(["#1C1C1E", "#0A5CFF", "#FF3B30", "#34C759",
@@ -1121,12 +1117,16 @@ private struct EditorWorkspaceView: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
             }
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 0) { editButtons }.fixedSize().buttonStyle(SelectionActionStyle())
+                Menu("编辑") { editButtons }.frame(width: 54,height: 44)
+            }
+            Button("转换") { convertWriting() }.buttonStyle(SelectionActionStyle())
             Menu {
                 Button("组合") { activeViewModel.groupSelection(true) }
                 Button("取消组合") { activeViewModel.groupSelection(false) }
                 Button("缩小") { activeViewModel.scaleSelection(factor: 0.85) }
                 Button("放大") { activeViewModel.scaleSelection(factor: 1.18) }
-                Button("完成") { activeViewModel.clearSelection() }
             } label: {
                 Image(systemName: "chevron.right")
                     .font(.system(size: 15, weight: .semibold))
@@ -1138,13 +1138,13 @@ private struct EditorWorkspaceView: View {
         .foregroundStyle(.primary)
         .padding(.horizontal, 5)
         .frame(height: 44)
-        .liquidGlass(cornerRadius: 22, interactive: true)
+        .liquidGlass(cornerRadius: 22, interactive: false)
     }
 
     private struct SelectionActionStyle: ButtonStyle {
         func makeBody(configuration: Configuration) -> some View {
             configuration.label.font(.system(size: 15))
-                .frame(width: 59, height: 42)
+                .frame(width: 57, height: 44)
                 .contentShape(Rectangle())
                 .background(Color.primary.opacity(configuration.isPressed ? 0.1 : 0))
         }
@@ -1216,17 +1216,7 @@ private struct EditorWorkspaceView: View {
             LazyVStack(spacing: 14) {
                 if activeViewModel.item.isWhiteboard {
                     VStack(spacing: 8) {
-                        if let image = activeViewModel.thumbnail(page: 0) {
-                            Image(uiImage: image)
-                                .resizable()
-                                .scaledToFit()
-                                .frame(width: 180)
-                                .clipShape(RoundedRectangle(cornerRadius: 8))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 8)
-                                        .stroke(Color(red: 0, green: 0.45, blue: 0.48), lineWidth: 2)
-                                )
-                        }
+                        PagePreview(model: activeViewModel,page: 0).frame(width: 180)
                         Text("无限白板（可向任意方向自由拖动扩展）")
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -1244,24 +1234,8 @@ private struct EditorWorkspaceView: View {
                     ForEach(0..<activeViewModel.pageCount, id: \.self) { page in
                         Button { activeViewModel.goToPage(page) } label: {
                             VStack(spacing: 4) {
-                                if let image = activeViewModel.thumbnail(page: page) {
-                                    Image(uiImage: image)
-                                        .resizable()
-                                        .scaledToFit()
-                                        .frame(width: 160)
-                                        .clipShape(RoundedRectangle(cornerRadius: 6))
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: 6)
-                                                .stroke(page == activeViewModel.currentPage
-                                                        ? Color(red: 0, green: 0.45, blue: 0.48)
-                                                        : Color.secondary.opacity(0.3),
-                                                        lineWidth: page == activeViewModel.currentPage ? 2.5 : 1)
-                                        )
-                                } else {
-                                    RoundedRectangle(cornerRadius: 6)
-                                        .fill(Color.secondary.opacity(0.15))
-                                        .frame(width: 160, height: 210)
-                                }
+                                PagePreview(model: activeViewModel,page: page).frame(width: 160)
+                                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(page == activeViewModel.currentPage ? Color.teal : Color.secondary.opacity(0.3),lineWidth: 2))
                                 HStack(spacing: 4) {
                                     if activeViewModel.ink.bookmarks.contains(where: { $0.page == page }) {
                                         Image(systemName: "bookmark.fill")
@@ -1410,30 +1384,7 @@ private struct EditorWorkspaceView: View {
         .presentationDetents([.medium, .large])
     }
 
-    private func recognizedTextSheet(_ text: String) -> some View {
-        NavigationStack {
-            ScrollView {
-                Text(text.isEmpty ? "没有识别到文字，试着写得更工整一些，或圈选范围小一点。" : text)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding()
-                    .textSelection(.enabled)
-            }
-            .navigationTitle("手写识别")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { recognizedText = nil }
-                }
-                ToolbarItem(placement: .primaryAction) {
-                    Button("复制") {
-                        UIPasteboard.general.string = text
-                    }
-                    .disabled(text.isEmpty)
-                }
-            }
-        }
-        .presentationDetents([.medium])
-    }
+
 }
 
 // MARK: - Notability-Style Wave Icon & Brush Settings Popover
@@ -2370,9 +2321,21 @@ struct PalettePanel: View {
     }
 }
 
-struct RecognizedTextItem: Identifiable {
-    var id = UUID()
-    var text: String
+private struct PagePreview: View {
+    let model: EditorViewModel
+    let page: Int
+    @State private var image: UIImage?
+    var body: some View {
+        Group {
+            if let image { Image(uiImage: image).resizable().scaledToFit() }
+            else { Color.secondary.opacity(0.08).aspectRatio(0.76, contentMode: .fit) }
+        }.task(id: "\(model.item.id)-\(page)-\(model.searchGeneration)") {
+            try? await Task.sleep(nanoseconds: 65_000_000)
+            guard !Task.isCancelled else { return }
+            let next = await model.searchPreview(page: page)
+            if !Task.isCancelled { image = next }
+        }
+    }
 }
 
 // MARK: - Export Options (Centered Page Thumbnails + Synced Range Text & Manual Checkboxes)
@@ -2400,7 +2363,6 @@ struct ExportOptionsView: View {
     @State private var picking = false
     @State private var original: Set<Int> = []
     @State private var initialized = false
-    @State private var thumbnails = NSCache<NSNumber, UIImage>()
     private var allPages: Set<Int> { Set(0..<viewModel.pageCount) }
     private var allSelected: Bool { selectedPages.count == viewModel.pageCount }
 
@@ -2439,7 +2401,6 @@ struct ExportOptionsView: View {
         .onAppear {
             guard !initialized else { return }
             initialized = true
-            thumbnails.countLimit = 36
             applySelection(viewModel.item.isWhiteboard ? [0] : allPages)
         }
     }
@@ -2514,14 +2475,6 @@ struct ExportOptionsView: View {
         }
     }
 
-    private func preview(_ page: Int) -> UIImage? {
-        let key = NSNumber(value: page)
-        if let cached = thumbnails.object(forKey: key) { return cached }
-        guard let image = viewModel.thumbnail(page: page) else { return nil }
-        thumbnails.setObject(image, forKey: key)
-        return image
-    }
-
     private func runExport() {
         let pages = viewModel.item.isWhiteboard ? [0] : selectedPages.sorted()
         var options = DocumentStore.ExportOptions(pages: pages)
@@ -2571,16 +2524,7 @@ struct ExportOptionsView: View {
                     ZStack {
                         RoundedRectangle(cornerRadius: 16, style: .continuous)
                             .fill(Color.white)
-                        if let img = preview(page) {
-                            Image(uiImage: img)
-                                .resizable()
-                                .scaledToFit()
-                                .padding(4)
-                        } else {
-                            Image(systemName: "doc")
-                                .font(.title2)
-                                .foregroundStyle(.secondary)
-                        }
+                        PagePreview(model: viewModel,page: page).padding(4)
                     }
                     .frame(maxWidth: .infinity).frame(height: 152)
                     .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))

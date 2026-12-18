@@ -150,8 +150,23 @@ final class InkStream {
             }
             widths.append(max(0.2,w))
         }
-        path.addLines(between: BrushMath.ribbonPolygon(points: points, widths: widths))
-        path.closeSubpath()
+        // A reversal swaps the ribbon edges. Join two round caps in one fill.
+        func appendRun(_ first: Int, _ last: Int) {
+            let polygon = BrushMath.ribbonPolygon(points: Array(points[first...last]),
+                                                   widths: Array(widths[first...last]))
+            path.addLines(between: polygon)
+            path.closeSubpath()
+        }
+        var run = 0
+        for i in 1..<(points.count-1) {
+            let u = points[i].x-points[i-1].x, v = points[i].y-points[i-1].y
+            let x = points[i+1].x-points[i].x, y = points[i+1].y-points[i].y
+            if u*x + v*y < 0 {
+                appendRun(run,i)
+                run = i
+            }
+        }
+        appendRun(run, points.count-1)
         return path
     }
 }

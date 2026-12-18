@@ -17,7 +17,12 @@ final class InkDiagnostics: NSObject {
     private var drawTimes: [Double] = []
     private var budget = 1.0 / 60
 
-    func start() {
+    private var sampleTime = 0.0
+    private var sampleMax = 0.0
+    func sampled(_ timestamp: Double) { sampleTime = timestamp }
+
+    func start(screen: UIScreen) {
+        sampleMax = 0
         link?.invalidate()
         started = CACurrentMediaTime()
         previous = started
@@ -27,10 +32,11 @@ final class InkDiagnostics: NSObject {
         slow = 0
         streak = 0
         worstStreak = 0
-        budget = 1.0 / Double(max(1, UIScreen.main.maximumFramesPerSecond))
+        budget = 1.0 / Double(max(1, screen.maximumFramesPerSecond))
         drawTimes.removeAll(keepingCapacity: true)
         let display = CADisplayLink(target: self, selector: #selector(tick))
-        display.preferredFramesPerSecond = UIScreen.main.maximumFramesPerSecond
+        let hz = Float(max(1, screen.maximumFramesPerSecond))
+        display.preferredFrameRateRange = CAFrameRateRange(minimum: min(100, hz), maximum: hz, preferred: hz)
         display.add(to: .main, forMode: .common)
         link = display
     }
@@ -48,6 +54,10 @@ final class InkDiagnostics: NSObject {
 
     func rendered(since time: Double) {
         guard link != nil else { return }
+        if sampleTime > 0 {
+            sampleMax = max(sampleMax, CACurrentMediaTime() - sampleTime)
+            sampleTime = 0
+        }
         let elapsed = CACurrentMediaTime() - time
         if drawTimes.count < 8192 { drawTimes.append(elapsed) }
         renderMax = max(renderMax, elapsed)
@@ -61,7 +71,7 @@ final class InkDiagnostics: NSObject {
         let gap = max(longest, now - previous)
         let p95 = drawTimes.isEmpty ? 0 : drawTimes.sorted()[Int(Double(drawTimes.count-1)*0.95)]
         let mode = whiteboard ? "board" : "pdf"
-        record("\(mode) \(tool.rawValue) points=\(count) scale=\(Int(zoom*100))% duration_ms=\(Int((now-started)*1000)) draw_p95_us=\(Int(p95*1e6)) worst_gap_streak=\(worstStreak) budget_us=\(Int(budget*1e6)) callbacks=\(frames) gaps_over25ms=\(slow) max_gap_ms=\(Int(gap*1000)) max_draw_ms=\(Int(renderMax*1000))")
+        record("\(mode) \(tool.rawValue) points=\(count) scale=\(Int(zoom*100))% duration_ms=\(Int((now-started)*1000)) draw_p95_us=\(Int(p95*1e6)) worst_gap_streak=\(worstStreak) budget_us=\(Int(budget*1e6)) sample_to_draw_max_us=\(Int(sampleMax*1e6)) callbacks=\(frames) gaps_over25ms=\(slow) max_gap_ms=\(Int(gap*1000)) max_draw_ms=\(Int(renderMax*1000))")
     }
 
     func record(_ message: String) {

@@ -884,30 +884,49 @@ final class EditorViewModel: ObservableObject {
             }
         }
 
+        for (key, images) in ink.imagePages {
+            guard let page = Int(key) else { continue }
+            for image in images {
+                guard let latex = image.latex, latex.localizedCaseInsensitiveContains(query) else { continue }
+                results.append(SearchHit(page: page, snippet: latex, source: "LaTeX",
+                    rects: [CGRect(x: image.x,y: image.y,width: image.width,height: image.height)]))
+            }
+        }
         return results
     }
 
     @MainActor func pdfMatches(_ query: String) async -> [SearchHit] {
         guard !item.isWhiteboard, document != nil else { return [] }
         let url = store.pdfURL(for: item)
-        return await Task.detached(priority: .userInitiated) { () -> [SearchHit] in
+        guard !query.isEmpty else { return [] }
+        let worker = Task.detached(priority: .userInitiated) { () -> [SearchHit] in
             guard let document = PDFDocument(url: url) else { return [] }
-            let pdfHits = document.findString(query, withOptions: [.caseInsensitive]).compactMap { selection -> SearchHit? in
-                guard let page = selection.pages.first else { return nil }
-                let index = document.index(for: page)
+            var pdfHits: [SearchHit] = []
+            for index in 0..<document.pageCount {
+                if Task.isCancelled { return [] }
+                guard let page = document.page(at: index), let string = page.string else { continue }
+                let text = string as NSString
+                var start = 0
+                while start < text.length && !Task.isCancelled {
+                    let range = text.range(of: query, options: .caseInsensitive, range: NSRange(location: start, length: text.length-start))
+                    guard range.location != NSNotFound, range.length > 0 else { break }
+                    start = NSMaxRange(range)
+                    guard let selection = page.selection(for: range) else { continue }
                 let pageBounds = page.bounds(for: .cropBox)
                 let rect = selection.bounds(for: page)
                 let highlight = CGRect(
                     x: rect.minX - pageBounds.minX,
                     y: pageBounds.height - (rect.maxY - pageBounds.minY),
                     width: rect.width, height: rect.height)
-                return SearchHit(page: index,
+                    pdfHits.append(SearchHit(page: index,
                                  snippet: selection.string ?? query,
                                  source: "PDF 文本",
-                                 rects: [highlight])
+                                 rects: [highlight]))
+                }
             }
             return pdfHits
-        }.value
+        }
+        return await withTaskCancellationHandler(operation: { await worker.value }, onCancel: { worker.cancel() })
     }
 
     /// Search handwriting with ML Kit Digital Ink, line/cluster by line/cluster.
@@ -991,16 +1010,43 @@ final class EditorViewModel: ObservableObject {
 
     // MARK: Handwriting recognition (Chinese)
 
-    func recognizeSelectionText() async -> String {
-        guard let selection else { return "" }
-        let content = ink.content(for: selection.pageIndex)
-        let strokes = content.strokes.filter { selection.strokeIDs.contains($0.id) }
-        let texts = content.texts.filter { selection.textIDs.contains($0.id) }.map(\.text)
-        if strokes.isEmpty {
-            return texts.joined(separator: "\n")
+    func conversionStrokes() -> [InkStroke] {
+        guard let selection else { return [] }
+        return ink.content(for: selection.pageIndex).strokes.filter {
+            selection.strokeIDs.contains($0.id) && [.fountainPen, .ballpoint, .pencil].contains($0.tool)
+                && $0.shapeKind == nil && !$0.points.isEmpty && ink.isEditable(layerID: $0.layerID)
         }
-        let bounds = selection.bounds.insetBy(dx: -24, dy: -24)
-        let scale: CGFloat = 3
+    }
+
+    func replaceWriting(_ original: [InkStroke], page: Int, value: String, formula: UIImage?) -> Bool {
+        guard selection?.pageIndex == page, !value.isEmpty, let first = original.first,
+              original == conversionStrokes(), original.allSatisfy({ $0.layerID == first.layerID }) else { return false }
+        let box = MathInk.bounds(original).insetBy(dx: -2,dy: -2)
+        let ids = Set(original.map(\.id))
+        let data = formula?.pngData()
+        guard formula == nil || data != nil else { return false }
+        mutateContent(page: page) { content in
+            content.strokes.removeAll { ids.contains($0.id) }
+            if let formula, let data {
+                let ratio = min(box.width/max(1,formula.size.width), box.height/max(1,formula.size.height))
+                let w = formula.size.width*ratio, h = formula.size.height*ratio
+                content.images.append(ImageAnnotation(latex: value, imageBase64: data.base64EncodedString(),
+                    x: box.midX-w/2, y: box.midY-h/2, width: w, height: h, layerID: first.layerID))
+            } else {
+                let size = min(96,max(8,box.height / CGFloat(value.components(separatedBy: "\n").count) * 0.78))
+                content.texts.append(TextAnnotation(text: value,x: box.minX,y: box.minY,width: max(48,box.width+12),
+                    fontSize: size,colorHex: first.colorHex,layerID: first.layerID))
+            }
+        }
+        clearSelection()
+        return true
+    }
+
+    static func recognizeWriting(_ strokes: [InkStroke]) async -> String {
+        if let text = await DigitalInkService.shared.recognize(strokes: strokes), !text.isEmpty { return text }
+        guard !Task.isCancelled else { return "" }
+        let bounds = MathInk.bounds(strokes).insetBy(dx: -24, dy: -24)
+        let scale: CGFloat = min(3,1800/max(bounds.width,bounds.height))
         let size = CGSize(width: max(20, bounds.width * scale), height: max(20, bounds.height * scale))
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
@@ -1015,13 +1061,8 @@ final class EditorViewModel: ObservableObject {
                 StrokeRenderer.draw(stroke, context: cg, includeGrain: false)
             }
         }
-        if let text = await DigitalInkService.shared.recognize(strokes: strokes),
-           !text.isEmpty {
-            return (texts + [text]).joined(separator: "\n")
-        }
-        guard let cgImage = image.cgImage else { return texts.joined(separator: "\n") }
-        let ocr = await Self.recognizeHandwriting(in: cgImage)
-        return (texts + (ocr.isEmpty ? [] : [ocr])).joined(separator: "\n")
+        guard let cgImage = image.cgImage else { return "" }
+        return await Self.recognizeHandwriting(in: cgImage)
     }
 
     static func recognizeHandwriting(in cgImage: CGImage) async -> String {

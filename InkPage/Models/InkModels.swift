@@ -236,6 +236,7 @@ struct ImageAnnotation: Codable, Identifiable, Equatable {
     var rotation: Double? = nil
     var id: UUID = UUID()
     /// JPEG data, base64. Kept in the ink sidecar so export/backup is one file.
+    var latex: String? = nil
     var imageBase64: String
     var x: Double
     var y: Double

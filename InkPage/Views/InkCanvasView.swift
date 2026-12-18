@@ -570,10 +570,12 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 visible.tapes.removeAll { selection.tapeIDs.contains($0.id) }
             }
             let worldRect = visibleWorldRect
+            var cull = worldRect
             if isErasing {
                 let dirty = CGRect(origin: pagePoint(from: rect.origin),
                                    size: CGSize(width: rect.width / scaleX, height: rect.height / scaleY))
                     .insetBy(dx: -4, dy: -4)
+                cull = dirty
                 if let eraseGrid { visible.strokes = eraseGrid.visible(in: dirty) }
             }
             context.saveGState()
@@ -584,7 +586,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 content: visible,
                 layers: layers,
                 in: worldRect,
-                cullRect: worldRect,
+                cullRect: cull,
                 context: context,
                 includeGrain: true
             )
@@ -852,11 +854,20 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
     private func commitStrokeLocally(_ stroke: InkStroke) {
         let topLayer = layers.last(where: { $0.visible }) ?? layers.first
+        func overlapsForeground() -> Bool {
+            let box = InkGeometry.strokeBounds(stroke).insetBy(dx: -4,dy: -4)
+            if content.texts.contains(where: { StrokeRenderer.actualTextRect($0).intersects(box) }) { return true }
+            if content.tapes.contains(where: { tape in
+                InkGeometry.bounds(of: tape.points.map(\.cgPoint)).insetBy(dx: -tape.width,dy: -tape.width).intersects(box)
+            }) { return true }
+            guard stroke.tool == .highlighter else { return false }
+            return !content.images.isEmpty || content.strokes.contains {
+                $0.tool != .highlighter && InkGeometry.strokeBounds($0).intersects(box)
+            }
+        }
         let canIncrementalComposite = cachedImage != nil
             && cachedBoundsSize == bounds.size
-            && stroke.tool != .highlighter
-            && content.texts.isEmpty
-            && content.tapes.isEmpty
+            && !overlapsForeground()
             && (topLayer == nil || (topLayer!.id == (stroke.layerID ?? layers.first?.id) && abs(topLayer!.opacity - 1.0) < 0.001))
 
         if canIncrementalComposite && pendingInk.count < 96 {
@@ -937,7 +948,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         activeTouch = touch
         let currentTool = settings.selectedTool
         lockedTool = currentTool
-        InkDiagnostics.shared.start()
+        InkDiagnostics.shared.start(screen: window?.screen ?? .main)
+        InkDiagnostics.shared.sampled(touch.timestamp)
         recordPencilStartIfNeeded(touch)
         onTouchActiveChanged?(true)
 
@@ -973,14 +985,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                                               y: point.y < box.midY ? box.maxY : box.minY)
                 }
                 isMovingSelection = true
-                if let selection { beginDrag(selection) }
                 isPendingOutsideLasso = false
                 isDrawingLasso = false
                 moveStart = point
                 moveOffset = .zero
-                cacheExcludingSelection = true
-                onSelectionDragActiveChanged?(true)
-                invalidateCache()
+
             } else if selection != nil {
                 // Defer clearing until we know whether this outside touch is a tap-to-cancel or a new lasso drag.
                 isPendingOutsideLasso = true
@@ -1030,6 +1039,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let settings = settingsProvider()
         let currentTool = lockedTool ?? settings.selectedTool
         lastMoveTime = active.timestamp
+        InkDiagnostics.shared.sampled(active.timestamp)
         let point = pagePoint(from: active.location(in: self))
 
         switch currentTool {
@@ -1046,6 +1056,13 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             lassoMaxViewTravel = max(lassoMaxViewTravel, viewDist)
 
             if isMovingSelection {
+                guard lassoMaxViewTravel >= (handle == nil ? 7 : 2.01) else { return }
+                if !cacheExcludingSelection, let selection {
+                    beginDrag(selection)
+                    cacheExcludingSelection = true
+                    onSelectionDragActiveChanged?(true)
+                    invalidateCache()
+                }
                 if handle != nil { previewTransform(at: point); return }
                 moveOffset = CGPoint(x: point.x - moveStart.x, y: point.y - moveStart.y)
                 translateDrag(moveOffset)
@@ -1080,7 +1097,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             if let last = tapePoints.last,
                hypot(point.x - last.x, point.y - last.y) > 3 {
                 tapePoints.append(point)
+                let margin = settings.width(for: .tape) + 4
+                let rect = InkGeometry.bounds(of: [last,point]).insetBy(dx: -margin,dy: -margin)
+                setNeedsDisplay(viewRect(fromPage: rect))
             }
+            return
         case .text, .hand:
             break
         default:
@@ -1131,7 +1152,6 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 } else if lassoMaxViewTravel < 7 {
                     // Single tap INSIDE selection -> evoke the modification toolbar!
                     moveOffset = .zero
-                    invalidateCache()
                     onSelectionTappedInside?()
                 } else {
                     let dx = Double(moveOffset.x)
@@ -1535,12 +1555,12 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             }
         }
         var next = content
-        if !settings.eraserHighlighterOnly {
+        if !settings.eraserHighlighterOnly && !next.tapes.isEmpty {
             let start = prev ?? center
             next.tapes.removeAll { tape in
                 guard isEditable(tape.layerID) else { return false }
                 let reach = radius + tape.width / 2
-                let pts = tape.points.map(\.cgPoint)
+                let pts = tape.points.lazy.map(\.cgPoint)
                 if pts.contains(where: { BrushMath.distance(from: $0, toSegment: start, center) <= reach }) { return true }
                 return zip(pts, pts.dropFirst()).contains { a, b in
                     InkGeometry.segmentsIntersect(start, center, a, b)
@@ -1610,6 +1630,17 @@ extension InkCanvasView {
         let stopped = InkStream().path(rested, predictions: [], finished: true, clip: .infinite)
         check(lifted.boundingBoxOfPath.maxX > 550 && lifted.boundingBoxOfPath.maxX < stopped.boundingBoxOfPath.maxX,
               "moving lift narrows, both tips extend in a round cap")
+        var turn = pen
+        turn.id = UUID()
+        turn.velocityThinning = false
+        let offsets: [Double] = [0,4,8,12,16,19,19.92,20,19.8,19.5,19,16]
+        turn.points = offsets.enumerated().map { i,y in
+            InkPoint(x: 100, y: 80+y, pressure: 0.5, altitude: 1, azimuth: 0, time: Double(i)*0.005)
+        }
+        let tip = InkStream().path(turn, predictions: [], finished: true, clip: .infinite)
+        check(tip.contains(CGPoint(x: 100,y: 100.45)) && tip.contains(CGPoint(x: 100.3,y: 100.3)),
+              "vertical reversal round shoulder")
+        check(MathInk.image("\\frac{x^{2}}{\\pi}") != nil && MathInk.normalize("π×x²") == "\\pi \\times x^{2}", "LaTeX normalization and typesetting")
         let grid = EraseGrid([pen,line])
         let dirty = CGRect(x: 300,y: 147,width: 6,height: 6)
         check(grid.candidates(in: dirty) == [1], "eraser spatial query")
