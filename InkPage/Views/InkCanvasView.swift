@@ -161,8 +161,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         addGestureRecognizer(readingTap)
         let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
         tap.cancelsTouchesInView = false
-        tap.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue),
-                                 NSNumber(value: UITouch.TouchType.pencil.rawValue)]
+        // Finger only: Pencil is for writing, never tap-to-edit/paste.
+        tap.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
         addGestureRecognizer(tap)
         cursor.fillColor = UIColor.systemTeal.withAlphaComponent(0.2).cgColor
         cursor.strokeColor = UIColor.systemTeal.cgColor
@@ -563,7 +563,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     @objc private func handleTap(_ gesture: UITapGestureRecognizer) {
         guard inlineText == nil, let model = textModel else { return }
         let point = pagePoint(from: gesture.location(in: self))
-        // Finger or Pencil tap on an existing text box edits it, any tool.
+        // Finger tap on an existing text box edits it, any tool.
         if content.texts.contains(where: {
             StrokeRenderer.actualTextRect($0).insetBy(dx: -10, dy: -8).contains(point)
         }) {
