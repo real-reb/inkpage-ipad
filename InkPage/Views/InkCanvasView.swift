@@ -354,6 +354,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         editor.textContainerInset = .zero
         editor.textContainer.lineFragmentPadding = 0
         editor.isScrollEnabled = false
+        editor.contentInsetAdjustmentBehavior = .never
         editor.text = existing?.text ?? ""
         editor.delegate = self
         inlineText = editor
@@ -366,23 +367,30 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
     private func positionText(_ editor: UITextView) {
         let settings = settingsProvider()
-        let size = settings.width(for: .text) * scaleX
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        let density = max(1,zoomRenderScale)
+        let size = settings.width(for: .text) * scaleX * density
         let font = settings.textBold ? UIFont.boldSystemFont(ofSize: size) : UIFont.systemFont(ofSize: size)
         if editor.font != font { editor.font = font }
-        editor.textColor = UIColor(hex: settings.colorHex(for: .text))
-        let width = max(1, textWidth * scaleX)
+        let color = UIColor(hex: settings.colorHex(for: .text))
+        if editor.textColor != color { editor.textColor = color }
+        let width = max(1, textWidth * scaleX * density)
         let height = editor.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
         editor.layer.anchorPoint = .zero
+        editor.layer.borderWidth = 0.7 * density / zoomRenderScale
         editor.bounds = CGRect(x: 0,y: 0,width: width,height: max(font.lineHeight + 3, height))
         editor.layer.position = viewPoint(fromPage: textOrigin)
-        editor.transform = CGAffineTransform(rotationAngle: textAngle)
+        editor.transform = CGAffineTransform(rotationAngle: textAngle).scaledBy(x: 1/density,y: 1/density)
+        if editor.contentOffset != .zero { editor.setContentOffset(.zero, animated: false) }
         let unit = 1 / zoomRenderScale
         for control in editorControls {
             let x = control.tag == 0 ? 0 : (control.tag == 1 ? width * 0.5 : width)
             control.bounds = CGRect(x: 0, y: 0, width: 30, height: 30)
             control.layer.cornerRadius = 15
             control.transform = CGAffineTransform(scaleX: unit, y: unit)
-            let p = editor.convert(CGPoint(x: x, y: -20 * unit), to: self)
+            let p = editor.convert(CGPoint(x: x, y: -20 * unit * density), to: self)
             control.center = CGPoint(x: min(bounds.maxX-16*unit,max(16*unit,p.x)),
                                      y: min(bounds.maxY-16*unit,max(16*unit,p.y)))
         }
@@ -392,12 +400,19 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
     func textViewDidEndEditing(_ textView: UITextView) {
         guard inlineText === textView else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
         inlineText = nil
+        if let model = textModel {
+            model.saveText(textView.text, origin: textOrigin, width: textWidth, rotation: textAngle)
+            content = model.ink.content(for: pageIndex)
+        }
+        invalidateCache()
+        surface.layer.displayIfNeeded()
         textView.removeFromSuperview()
         editorControls.forEach { $0.removeFromSuperview() }
         editorControls.removeAll()
-        textModel?.saveText(textView.text, origin: textOrigin, width: textWidth, rotation: textAngle)
-        invalidateCache()
     }
 
     override func willMove(toWindow newWindow: UIWindow?) {
@@ -536,6 +551,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             surface.center = CGPoint(x: area.midX,y: area.midY)
             surface.contentScaleFactor = target
         }
+        if let editor = inlineText { positionText(editor) }
         invalidateCache()
     }
 
@@ -1798,6 +1814,17 @@ extension InkCanvasView {
         let scale = zoomed.surface.contentScaleFactor
         check(abs(scale-6*window.screen.scale) < 0.01 && first.width < zoomed.bounds.width &&
               first.contains(CGPoint(x: 80,y: 150)), "6x Retina viewport without page-size bitmap")
+        let input = UITextView()
+        input.text = "中文 Ink"
+        zoomed.textOrigin = CGPoint(x: 80,y: 145)
+        zoomed.addSubview(input)
+        zoomed.positionText(input)
+        let frameBefore = input.frame
+        input.text += "Page"
+        zoomed.positionText(input)
+        check(input.frame.origin == frameBefore.origin && abs(input.frame.width-320) < 0.01 &&
+              (input.font?.pointSize ?? 0) > 80, "6x inline text density and stable origin")
+        input.removeFromSuperview()
         zoomed.surface.layer.displayIfNeeded()
         let crop = CGRect(x: 72, y: 132, width: 84, height: 36)
         let format = UIGraphicsImageRendererFormat()

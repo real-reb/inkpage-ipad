@@ -14,8 +14,18 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Show Xcode version
-        run: xcodebuild -version
+      - name: Select Xcode 27 and iOS 27 SDK
+        run: |
+          set -euo pipefail
+          app=$(find /Applications -maxdepth 1 -name 'Xcode_27*.app' | sort -V | tail -1)
+          if [ -n "$app" ]; then
+            export DEVELOPER_DIR="$app/Contents/Developer"
+            echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          fi
+          xcodebuild -version | tee /tmp/inkpage-xcode.txt
+          grep -E '^Xcode 27([.]|$)' /tmp/inkpage-xcode.txt
+          sdk=$(xcrun --sdk iphoneos --show-sdk-version)
+          test "${sdk%%.*}" = 27
 
       - name: Install XcodeGen
         run: brew install xcodegen

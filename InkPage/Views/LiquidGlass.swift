@@ -30,7 +30,7 @@ struct LiquidGlassModifier: ViewModifier {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         #if compiler(>=6.2)
         if #available(iOS 26.0, *) {
-            let glass = Glass.regular.tint((tint ?? Color.white).opacity(surfaceOpacity * 0.18))
+            let glass = Glass.regular.tint((tint ?? Color(uiColor: .systemBackground)).opacity(surfaceOpacity * 0.18))
             content.glassEffect(interactive ? glass.interactive() : glass, in: shape)
         } else {
             content.background { fallbackBackground(in: shape) }

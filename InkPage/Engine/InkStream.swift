@@ -129,7 +129,7 @@ final class InkStream {
         // Keep the end broad enough for its semicircle to remain visible.
         // Use a near-identical live taper so lifting does not pinch the last frame.
         let rounded = stroke.inkVersion == 3
-        let taperAmount = rounded ? min(0.38, amount * 0.46) : amount
+        let taperAmount = rounded ? min(0.32, amount * 0.38) : amount
         let live = rounded ? 0.90 : 0.55 * motion
         let strength = lift ? short * taperAmount * (finished ? 1 : live) : 0
         for (i,p) in points.enumerated() {
