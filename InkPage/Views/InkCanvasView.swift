@@ -577,6 +577,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         path.addLine(to: previous)
         if !isDrawingLasso { path.closeSubpath() }
         outline.path = path
+        let dimOutline = !rectangleOutline && !isDrawingLasso && selection != nil
+        outline.strokeColor = UIColor.systemBlue.withAlphaComponent(dimOutline ? 0.5 : 1).cgColor
         outline.fillColor = UIColor.systemBlue.withAlphaComponent(isDrawingLasso ? 0 : 0.05).cgColor
         let unit = 1 / zoomRenderScale
         outline.lineWidth = unit
