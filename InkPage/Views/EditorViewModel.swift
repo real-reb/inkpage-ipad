@@ -145,6 +145,7 @@ final class EditorViewModel: ObservableObject {
 
     func setCanvasTouchActive(_ active: Bool) {
         isCanvasTouchActive = active
+        if !active && waitingForIdle { scheduleSave() }
         if !active && pendingSqueezeRestore {
             pendingSqueezeRestore = false
             if let previous = toolBeforeSqueeze {
@@ -170,6 +171,7 @@ final class EditorViewModel: ObservableObject {
 
     private var pendingSave: DispatchWorkItem?
     private var saveRevision = 0
+    private var waitingForIdle = false
     private let encodingQueue = DispatchQueue(label: "com.lou.inkpage.sidecar", qos: .utility)
 
     func flushPendingSave() {
@@ -177,20 +179,31 @@ final class EditorViewModel: ObservableObject {
     }
 
     private func scheduleSave() {
+        waitingForIdle = false
         pendingSave?.cancel()
         saveRevision += 1
         let revision = saveRevision
         let work = DispatchWorkItem { [self] in
             guard revision == saveRevision else { return }
+            if isCanvasTouchActive {
+                waitingForIdle = true
+                return
+            }
             let snapshot = ink
             let destination = store.inkURL(for: item)
             let staged = destination.deletingLastPathComponent().appendingPathComponent(".save-" + UUID().uuidString)
             encodingQueue.async { [self] in
                 let encoded = Result { try JSONEncoder().encode(snapshot).write(to: staged) }
                 DispatchQueue.main.async { [self] in
-                    defer { try? FileManager.default.removeItem(at: staged) }
+                    defer { encodingQueue.async { try? FileManager.default.removeItem(at: staged) } }
                     // A later edit or synchronous lifecycle flush supersedes this snapshot.
                     guard revision == saveRevision else { return }
+                    // An input gesture can start while the worker encodes a large page.
+                    // Defer index publishing and file replacement until the next idle window.
+                    if isCanvasTouchActive {
+                        waitingForIdle = true
+                        return
+                    }
                     pendingSave = nil
                     do {
                         try encoded.get()
@@ -213,6 +226,7 @@ final class EditorViewModel: ObservableObject {
     }
 
     private func persistInk() {
+        waitingForIdle = false
         saveRevision += 1
         pendingSave?.cancel()
         pendingSave = nil

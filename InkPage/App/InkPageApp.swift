@@ -17,7 +17,7 @@ struct InkPageApp: App {
                 .task {
                     #if targetEnvironment(simulator)
                     if CommandLine.arguments.contains("-InkPageVerify") {
-                        InkCanvasView.verifyRendering()
+                        await InkCanvasView.verifyRendering()
                         return
                     }
                     #endif

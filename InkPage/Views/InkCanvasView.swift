@@ -1606,7 +1606,7 @@ extension InkCanvasView {
         updateOutline()
     }
 
-    static func verifyRendering() {
+    static func verifyRendering() async {
         let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         var messages: [String] = []
         func check(_ passed: Bool, _ name: String) {
@@ -1730,6 +1730,43 @@ extension InkCanvasView {
         settings.eraserHighlighterOnly = false
         eraser.applyEraser(at: CGPoint(x: 300,y: 150),settings: settings)
         check(eraser.content.tapes.isEmpty,"erase tape segment")
+        editor.addStroke(page: 0,stroke: pen)
+        editor.setCanvasTouchActive(true)
+        try? await Task.sleep(nanoseconds: 650_000_000)
+        check(testStore.loadInk(for: notebook).content(for: 0) == originalContent, "defer autosave during active gesture")
+        editor.setCanvasTouchActive(false)
+        for _ in 0..<40 {
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            if testStore.loadInk(for: notebook).strokes(for: 0).last?.id == pen.id { break }
+        }
+        check(testStore.loadInk(for: notebook).strokes(for: 0).last == pen, "publish latest ink after idle")
+        editor.addStroke(page: 0, stroke: marker)
+        editor.setCanvasTouchActive(true)
+        editor.flushPendingSave()
+        check(testStore.loadInk(for: notebook).strokes(for: 0).last == marker, "lifecycle flush bypasses input deferral")
+        editor.setCanvasTouchActive(false)
+        editor.undo()
+        editor.undo()
+        let longStream = InkStream()
+        var longPen = pen
+        longPen.points = []
+        var tailTimes = [Double]()
+        for i in 0..<4096 {
+            let t = Double(i)
+            let p = InkPoint(x: t*0.8, y: 20*sin(t*0.04), pressure: 0.5, altitude: 1, azimuth: 0, time: t/240)
+            longPen.points.append(p)
+            if i%2 == 1 {
+                let clip = CGRect(x: p.x-32, y: p.y-32, width: 64, height: 64)
+                let start = CACurrentMediaTime()
+                let tail = longStream.path(longPen, predictions: [], finished: false, clip: clip)
+                if !tail.isEmpty { tailTimes.append((CACurrentMediaTime()-start)*1000) }
+            }
+        }
+        check(tailTimes.count == 2048 && longStream.path(longPen, predictions: [], finished: true, clip: .infinite) ==
+              InkStream().path(longPen, predictions: [], finished: true, clip: .infinite), "4096 samples incremental replay")
+        if !tailTimes.isEmpty {
+            messages.append("simulator long tail geometry p95_ms=\(tailTimes.sorted()[Int(Double(tailTimes.count)*0.95)])")
+        }
         try? (messages.joined(separator: "\n")+"\n").write(to: dir.appendingPathComponent("ink-check.txt"),
                                                   atomically: true, encoding: .utf8)
     }
