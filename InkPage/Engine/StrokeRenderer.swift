@@ -9,13 +9,11 @@ enum StrokeRenderer {
         let source: InkStroke
         let path: CGPath
         let color: CGColor
-        let caps: [CGRect]
 
-        init(_ source: InkStroke, path: CGPath, color: CGColor, caps: [CGRect]) {
+        init(_ source: InkStroke, path: CGPath, color: CGColor) {
             self.source = source
             self.path = path
             self.color = color
-            self.caps = caps
         }
 
         func fill(in context: CGContext) {
@@ -23,7 +21,6 @@ enum StrokeRenderer {
             context.beginPath()
             context.addPath(path)
             context.fillPath()
-            for cap in caps { context.fillEllipse(in: cap) }
         }
     }
 
@@ -197,7 +194,7 @@ enum StrokeRenderer {
 
         // 2) Smooth, round-ended, round-joined highlighter (supports solid / dashed / dotted).
         if stroke.tool == .highlighter {
-            drawStyledPath(stroke, alpha: 0.38, style: stroke.lineStyle ?? .uniform, context: context)
+            drawStyledPath(stroke, alpha: stroke.highlighterOpacity ?? 0.38, style: stroke.lineStyle ?? .uniform, context: context)
             return
         }
 
@@ -208,7 +205,7 @@ enum StrokeRenderer {
             return
         }
 
-        if stroke.tool == .fountainPen, let cached = ribbons.object(forKey: stroke.id as NSUUID),
+        if cacheGeometry, let cached = ribbons.object(forKey: stroke.id as NSUUID),
            cached.source == stroke {
             cached.fill(in: context)
             return
@@ -219,8 +216,7 @@ enum StrokeRenderer {
         guard points.count >= 2 else {
             let point = stroke.points[0]
             let radius = max(BrushMath.width(for: stroke, point: point, direction: 0, velocity: 0) / 2, 0.2)
-            context.setFillColor(UIColor(hex: stroke.colorHex)
-                .withAlphaComponent(CGFloat(BrushMath.alpha(for: stroke, point: point))).cgColor)
+            context.setFillColor(inkColor(stroke, alpha: BrushMath.alpha(for: stroke, point: point)).cgColor)
             context.fillEllipse(in: CGRect(x: point.x - radius, y: point.y - radius,
                                            width: radius * 2, height: radius * 2))
             return
@@ -229,38 +225,30 @@ enum StrokeRenderer {
         let polygon = BrushMath.ribbonPolygon(points: points, widths: widths)
         guard polygon.count >= 3 else { return }
 
-        let baseColor = UIColor(hex: stroke.colorHex)
         let averageAlpha = points.reduce(0.0) { $0 + BrushMath.alpha(for: stroke, point: $1) }
             / Double(points.count)
         let path = CGMutablePath()
         path.addLines(between: polygon)
         path.closeSubpath()
-        let caps = [(points.first!, widths.first!), (points.last!, widths.last!)].map { point, width in
-            CGRect(x: point.x - width / 2, y: point.y - width / 2, width: width, height: width)
-        }
-        let color = baseColor.withAlphaComponent(CGFloat(averageAlpha)).cgColor
-        let ribbon = Ribbon(stroke, path: path, color: color, caps: caps)
+        let color = inkColor(stroke, alpha: averageAlpha).cgColor
+        let ribbon = Ribbon(stroke, path: path, color: color)
         ribbon.fill(in: context)
-        if stroke.tool == .fountainPen && cacheGeometry {
+        if cacheGeometry {
             let cost = 512 + polygon.count * 32 + stroke.points.count * MemoryLayout<InkPoint>.stride
             ribbons.setObject(ribbon, forKey: stroke.id as NSUUID, cost: cost)
         }
 
-        if stroke.tool == .pencil && includeGrain {
-            drawPencilGrain(stroke: stroke, points: points, widths: widths,
-                            color: baseColor, context: context)
-        }
     }
 
     private static func drawStyledPath(_ stroke: InkStroke, alpha: CGFloat,
                                        style: StrokeLineStyle, context: CGContext) {
-        let baseColor = UIColor(hex: stroke.colorHex).withAlphaComponent(alpha)
+        let baseColor = inkColor(stroke, alpha: alpha)
         let step = max(1.4, stroke.baseWidth * 0.25)
         let points = BrushMath.resample(stroke.points, step: step)
         context.saveGState()
         if points.count < 2 {
             let p = stroke.points[0]
-            let r = max(stroke.baseWidth / 2, 0.8)
+            let r = stroke.baseWidth / 2
             context.setFillColor(baseColor.cgColor)
             context.fillEllipse(in: CGRect(x: p.x - r, y: p.y - r, width: r * 2, height: r * 2))
             context.restoreGState()
@@ -313,7 +301,7 @@ enum StrokeRenderer {
         }
 
         if pts.count == 1 {
-            let r = max(stroke.baseWidth / 2, 0.8)
+            let r = stroke.baseWidth / 2
             context.fillEllipse(in: CGRect(x: pts[0].x - r, y: pts[0].y - r, width: r * 2, height: r * 2))
             context.restoreGState()
             return
@@ -357,28 +345,35 @@ enum StrokeRenderer {
         context.restoreGState()
     }
 
-    /// Graphite grain: deterministic speckles scattered across the ribbon.
-    private static func drawPencilGrain(stroke: InkStroke, points: [InkPoint],
-                                        widths: [Double], color: UIColor,
-                                        context: CGContext) {
-        var seed: UInt64 = 0
-        for byte in stroke.id.uuidString.utf8 { seed = seed &* 31 &+ UInt64(byte) }
-        var rng = SplitMix64(seed: seed)
-        for (index, point) in points.enumerated() {
-            let width = widths[index]
-            let count = max(1, Int(width * 1.1))
-            for _ in 0..<count {
-                let angle = rng.nextDouble() * 2 * Double.pi
-                let radius = (rng.nextDouble() + rng.nextDouble()) / 2 * width / 2
-                let x = point.x + cos(angle) * radius
-                let y = point.y + sin(angle) * radius
-                let size = 0.4 + rng.nextDouble() * 0.8
-                let alpha = 0.10 + rng.nextDouble() * 0.20
-                context.setFillColor(color.withAlphaComponent(CGFloat(alpha)).cgColor)
-                context.fillEllipse(in: CGRect(x: x - size / 2, y: y - size / 2,
-                                               width: size, height: size))
+    // A fixed paper-space tile keeps graphite stable across redraws and new stroke IDs.
+    private static let graphiteTiles: NSCache<NSString, UIColor> = {
+        let cache = NSCache<NSString, UIColor>()
+        cache.countLimit = 32
+        return cache
+    }()
+
+    static func inkColor(_ stroke: InkStroke, alpha: CGFloat) -> UIColor {
+        let color = UIColor(hex: stroke.colorHex)
+        guard stroke.tool == .pencil else { return color.withAlphaComponent(alpha) }
+        let key = stroke.colorHex as NSString
+        if let tile = graphiteTiles.object(forKey: key) { return tile.withAlphaComponent(alpha) }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 3
+        let tile = UIGraphicsImageRenderer(size: CGSize(width: 32, height: 32), format: format).image { renderer in
+            let cg = renderer.cgContext
+            var rng = SplitMix64(seed: 0xAB739)
+            cg.setFillColor(color.withAlphaComponent(0.24).cgColor)
+            cg.fill(CGRect(x: 0, y: 0, width: 32, height: 32))
+            for _ in 0..<2400 {
+                let x = rng.nextDouble() * 32, y = rng.nextDouble() * 32
+                let size = 0.18 + rng.nextDouble() * 0.64
+                cg.setFillColor(color.withAlphaComponent(0.24 + rng.nextDouble() * 0.74).cgColor)
+                cg.fillEllipse(in: CGRect(x: x, y: y, width: size * 1.35, height: size))
             }
         }
+        let pattern = UIColor(patternImage: tile)
+        graphiteTiles.setObject(pattern, forKey: key)
+        return pattern.withAlphaComponent(alpha)
     }
 
     // MARK: Notebook & Whiteboard templates (world-coordinate aligned)

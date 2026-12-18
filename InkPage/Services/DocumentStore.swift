@@ -407,7 +407,7 @@ final class DocumentStore: ObservableObject {
     func exportFlattenedPDF(item: LibraryItem, ink: DocumentInkData) -> URL? {
         var opts = ExportOptions(pages: Array(0..<max(1, item.pageCount)))
         opts.includeNotes = true
-        opts.includeTape = true
+        opts.includeTape = false
         opts.includeBackground = true
         opts.asPNG = false
         return exportCustom(item: item, ink: ink, options: opts)
@@ -476,7 +476,7 @@ final class DocumentStore: ObservableObject {
     struct ExportOptions {
         var pages: [Int]
         var includeNotes = true
-        var includeTape = true
+        var includeTape = false
         var includeBackground = true
         var asPNG = false
         var includeAudio = false

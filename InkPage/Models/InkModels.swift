@@ -211,6 +211,7 @@ struct InkStroke: Codable, Identifiable, Equatable {
     var shapeKind: ShapeKind?
     var shapeRoundedCorners: Bool?
     var lineStyle: StrokeLineStyle?
+    var highlighterOpacity: Double? = nil
 }
 
 struct TextAnnotation: Codable, Identifiable, Equatable {
@@ -425,6 +426,7 @@ struct ToolSettings: Codable, Equatable {
     var stabilization: Double = 0.35       // 0...1, One Euro smoothing strength
     var pressureSensitivity: Double = 0.55 // 0...1
     var followsPencil = false
+    var highlighterOpacity = 0.38
     var rectangularLasso = false
     var tipSharpness: Double = 0.32
     var velocityThinning: Bool = false
@@ -465,7 +467,7 @@ struct ToolSettings: Codable, Equatable {
     private enum CodingKeys: String, CodingKey {
         case selectedTool, colors, widths, widthPresets, activeWidthSlot, lineStyles
         case stabilization, pressureSensitivity
-        case followsPencil, rectangularLasso, tipSharpness, velocityThinning, eraserMode
+        case highlighterOpacity, followsPencil, rectangularLasso, tipSharpness, velocityThinning, eraserMode
         case eraserHighlighterOnly, fingerDrawing, palmRejection
         case shapeKind, shapeRoundedCorners, shapeSnapEnabled
         case textBold, favorites, tiltShading, minWidthFactor, recentColors
@@ -483,6 +485,7 @@ struct ToolSettings: Codable, Equatable {
         stabilization = try c.decodeIfPresent(Double.self, forKey: .stabilization) ?? 0.35
         pressureSensitivity = try c.decodeIfPresent(Double.self, forKey: .pressureSensitivity) ?? 0.55
         followsPencil = try c.decodeIfPresent(Bool.self, forKey: .followsPencil) ?? false
+        highlighterOpacity = try c.decodeIfPresent(Double.self, forKey: .highlighterOpacity) ?? 0.38
         rectangularLasso = try c.decodeIfPresent(Bool.self, forKey: .rectangularLasso) ?? false
         tipSharpness = try c.decodeIfPresent(Double.self, forKey: .tipSharpness) ?? 0.6
         velocityThinning = try c.decodeIfPresent(Bool.self, forKey: .velocityThinning) ?? true

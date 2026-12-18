@@ -81,7 +81,7 @@ enum BrushMath {
         case .pencil:
             return 0.25 + 0.65 * shapedPressure(point.pressure, sensitivity: stroke.pressureSensitivity)
         case .highlighter:
-            return 0.38
+            return stroke.highlighterOpacity ?? 0.38
         case .ballpoint:
             return 0.96
         default:
@@ -182,7 +182,21 @@ enum BrushMath {
             left.append(CGPoint(x: points[i].x - dy * half, y: points[i].y + dx * half))
             right.append(CGPoint(x: points[i].x + dy * half, y: points[i].y - dx * half))
         }
-        return left + right.reversed()
+        // Trace both semicircles as part of the same fill, including translucent ink.
+        func endArc(_ i: Int, from edge: CGPoint) -> [CGPoint] {
+            let p = points[i]
+            let start = atan2(edge.y - p.y, edge.x - p.x)
+            let radius = widths[i] * 0.5
+            return (1..<16).map { step in
+                let angle = start - Double(step) * .pi / 16
+                return CGPoint(x: p.x + radius * cos(angle), y: p.y + radius * sin(angle))
+            }
+        }
+        let end = left.last!
+        left += endArc(points.count - 1, from: end)
+        left.append(contentsOf: right.reversed())
+        left += endArc(0, from: right[0])
+        return left
     }
 
     // MARK: Geometry helpers (eraser hit testing & exact clipping)
@@ -444,7 +458,16 @@ enum InkGeometry {
 
     static func strokeBounds(_ stroke: InkStroke) -> CGRect {
         let half = BrushMath.effectiveHalfWidth(for: stroke)
-        return bounds(of: stroke.points.map(\.cgPoint)).insetBy(dx: -half, dy: -half)
+        guard let first = stroke.points.first else { return .null }
+        var x0 = first.x, x1 = first.x, y0 = first.y, y1 = first.y
+        for point in stroke.points.dropFirst() {
+            x0 = min(x0, point.x)
+            x1 = max(x1, point.x)
+            y0 = min(y0, point.y)
+            y1 = max(y1, point.y)
+        }
+        return CGRect(x: x0 - half, y: y0 - half,
+                      width: x1 - x0 + 2 * half, height: y1 - y0 + 2 * half)
     }
 
     /// Exact geometric perimeter points for a shape dragged from `start` to `end`.

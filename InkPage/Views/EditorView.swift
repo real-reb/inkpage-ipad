@@ -186,9 +186,6 @@ private struct EditorWorkspaceView: View {
                     if activeViewModel.isShowingZoomBadge {
                         zoomBadge
                     }
-                    if activeViewModel.selection != nil && activeViewModel.isSelectionToolbarVisible {
-                        selectionBar
-                    }
                     Spacer()
                     if !activeViewModel.item.isWhiteboard {
                         HStack {
@@ -200,6 +197,24 @@ private struct EditorWorkspaceView: View {
                 .padding(.horizontal, 12)
                 .padding(.top, 6)
                 .padding(.bottom, 14)
+                if activeViewModel.selection != nil && activeViewModel.isSelectionToolbarVisible {
+                    GeometryReader { geo in
+                        TimelineView(.animation(minimumInterval: 1.0 / 30)) { _ in
+                            if let frame = activeViewModel.selectionCanvas?.toolbarRect {
+                                let origin = geo.frame(in: .global).origin
+                                let x = frame.midX - origin.x
+                                let top = frame.minY - origin.y
+                                let bottom = frame.maxY - origin.y
+                                let half = min(202, geo.size.width / 2)
+                                let y = top > 160 ? top - 34 : bottom + 34
+                                selectionBar
+                                    .labelStyle(.iconOnly)
+                                    .position(x: min(max(half, x), geo.size.width - half),
+                                              y: min(max(40, y), geo.size.height - 38))
+                            }
+                        }
+                    }
+                }
             }
 
             if showingThumbnails {
@@ -651,7 +666,15 @@ private struct EditorWorkspaceView: View {
                         ))
                         .toggleStyle(.button)
                         .font(.caption.weight(.semibold))
-                    } else if tool == .tape || tool == .shape || tool == .highlighter {
+                    } else if tool == .highlighter {
+                        notabilityThicknessDots
+                        Slider(value: Binding(get: { settings.highlighterOpacity },
+                                              set: { activeViewModel.settings.highlighterOpacity = $0 }),
+                               in: 0.05...1, step: 0.01)
+                            .frame(width: 96).accessibilityLabel("荧光笔不透明度")
+                        Text(settings.highlighterOpacity, format: .percent.precision(.fractionLength(0)))
+                            .font(.caption.monospacedDigit()).frame(width: 40)
+                    } else if tool == .tape || tool == .shape {
                         notabilityThicknessDots
                     } else {
                         notabilityThicknessDots
@@ -2318,7 +2341,7 @@ struct ExportOptionsView: View {
     @FocusState private var rangeFieldFocused: Bool
 
     @State private var includeNotes = true
-    @State private var includeTape = true
+    @State private var includeTape = false
     @State private var includeBackground = true
     @State private var asPNG = false
     @State private var includeAudio = false

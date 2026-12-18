@@ -46,6 +46,7 @@ final class EditorViewModel: ObservableObject {
     @Published var canUndo = false
     @Published var canRedo = false
     @Published var selection: LassoSelection?
+    weak var selectionCanvas: InkCanvasView?
     @Published var isSelectionToolbarVisible: Bool = false
     @Published var selectionClearToken: Int = 0
     @Published var selectionScaleEvent: SelectionScaleEvent?
@@ -347,8 +348,7 @@ final class EditorViewModel: ObservableObject {
         if newSelection == nil {
             isSelectionToolbarVisible = false
         } else if wasEmpty {
-            // Fresh lasso selection: wait for user tap inside selection to evoke modification toolbar.
-            isSelectionToolbarVisible = false
+            isSelectionToolbarVisible = true
         }
     }
 
