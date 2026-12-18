@@ -618,7 +618,7 @@ final class EditorViewModel: ObservableObject {
         } else if let point = pendingTextPoint, !trimmed.isEmpty {
             let annotation = TextAnnotation(
                 rotation: rotation, text: trimmed,
-                x: origin?.x ?? point.x, y: origin?.y ?? point.y,
+                x: Double((origin ?? point).x), y: Double((origin ?? point).y),
                 width: width ?? 320,
                 fontSize: settings.width(for: .text),
                 colorHex: settings.colorHex(for: .text),

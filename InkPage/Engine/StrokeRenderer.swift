@@ -200,6 +200,12 @@ enum StrokeRenderer {
         context.restoreGState()
     }
 
+    static func freeze(_ stroke: InkStroke, stream: InkStream) {
+        let path = stream.path(stroke, predictions: [], finished: true, clip: .infinite)
+        let ribbon = Ribbon(stroke, path: path, color: stream.color(stroke))
+        ribbons.setObject(ribbon, forKey: stroke.id as NSUUID, cost: 1024 + stroke.points.count * 320)
+    }
+
     static func draw(_ stroke: InkStroke, context: CGContext, includeGrain: Bool = true, cacheGeometry: Bool = true) {
         guard !stroke.points.isEmpty else { return }
 

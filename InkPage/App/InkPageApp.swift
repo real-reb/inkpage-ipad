@@ -15,6 +15,12 @@ struct InkPageApp: App {
             }
                 .environmentObject(store)
                 .task {
+                    #if targetEnvironment(simulator)
+                    if CommandLine.arguments.contains("-InkPageVerify") {
+                        InkCanvasView.verifyRendering()
+                        return
+                    }
+                    #endif
                     DigitalInkService.installBundledModelSeedIfNeeded()
                     if CommandLine.arguments.contains("-InkPageDownloadModel") {
                         _ = await DigitalInkService.shared.ensureModelDownloaded()

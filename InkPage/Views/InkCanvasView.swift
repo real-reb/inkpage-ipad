@@ -697,8 +697,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
     var toolbarRect: CGRect? {
         guard window != nil, selection != nil, !isMovingSelection, !lassoPolygon.isEmpty else { return nil }
-        let frame = viewRect(fromPage: InkGeometry.bounds(of: lassoPolygon))
-        return convert(frame, to: nil)
+        return convert(selectionFrame.path?.boundingBoxOfPath ?? selectionBox, to: nil)
     }
 
     private func updateOutline() {
@@ -792,7 +791,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             texts: content.texts.filter { selection.textIDs.contains($0.id) },
             images: content.images.filter { selection.imageIDs.contains($0.id) },
             tapes: content.tapes.filter { selection.tapeIDs.contains($0.id) })
-        StrokeRenderer.drawPage(template: .none, content: selected,
+        StrokeRenderer.drawPage(template: .none, content: selected, layers: layers,
                                 in: visibleWorldRect,
                                 context: context, includeGrain: true)
     }
@@ -838,7 +837,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private var inkDamage: CGRect = .null
 
     private func damage(_ points: ArraySlice<InkPoint>, width: Double) -> CGRect {
-        let pad = max(8, width * scaleX * 2)
+        let pad = max(8, width * scaleX * 4.8)
         return points.reduce(CGRect.null) { area, point in
             area.union(CGRect(origin: viewPoint(fromPage: point.cgPoint), size: .zero))
         }.insetBy(dx: -pad, dy: -pad)
@@ -1003,7 +1002,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             }
             tapePoints = [point]
         default:
-            let start = max(0, livePoints.count - 12)
+            let start = max(0, livePoints.count - 20)
             append(touch: touch, event: event, settings: settings)
             let previous = previewDamage
             let width = settings.width(for: currentTool)
@@ -1066,6 +1065,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     }
                 }
             }
+            updateOutline()
+            return
         case .shape:
             shapeCurrent = point
         case .tape:
@@ -1076,7 +1077,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         case .text, .hand:
             break
         default:
-            let start = max(0, livePoints.count - 12)
+            let start = max(0, livePoints.count - 20)
             append(touch: active, event: event, settings: settings)
             let previous = previewDamage
             let width = settings.width(for: currentTool)
@@ -1180,6 +1181,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         case .hand:
             break
         default:
+            let preview = predictions.last?.cgPoint
             append(touch: active, event: event, settings: settings)
             if !livePoints.isEmpty {
                 var stroke = makeStroke(points: livePoints, tool: currentTool, settings: settings)
@@ -1199,6 +1201,13 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                         InkPoint(x: $0.x, y: $0.y, pressure: 0.6,
                                  altitude: 1, azimuth: 0, time: 0)
                     }
+                }
+                if let end = livePoints.last {
+                    let shift = preview.map { hypot($0.x-end.x,$0.y-end.y) * scaleX * zoomRenderScale } ?? 0
+                    InkDiagnostics.shared.record("lift samples=\(livePoints.count) preview_delta_pt=\(shift) held=\(stroke.restedAtLift == true)")
+                }
+                if stroke.points.count > 1 && stroke.tool != .shape {
+                    StrokeRenderer.freeze(stroke, stream: inkStream)
                 }
                 commitStrokeLocally(stroke)
                 onStrokeFinished?(pageIndex, stroke)
@@ -1276,10 +1285,12 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         // Automatically connect end point back to start point.
         lassoPolygon = InkGeometry.closedPolygon(lassoPolygon)
 
+        let loopBounds = InkGeometry.bounds(of: lassoPolygon)
         var hits: [DiagnosticHit] = []
         var result = LassoSelection(pageIndex: pageIndex)
         var boxes: [CGRect] = []
         for stroke in content.strokes where isEditable(stroke.layerID) {
+            guard InkGeometry.strokeBounds(stroke).intersects(loopBounds) else { continue }
             if let hit = InkGeometry.polygonSelectsPolyline(lassoPolygon, points: stroke.points.map(\.cgPoint)) {
                 hits.append(DiagnosticHit(kind: "stroke", id: stroke.id, point: hit))
                 result.strokeIDs.insert(stroke.id)
@@ -1376,7 +1387,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             if let last = livePoints.last, sample.timestamp - strokeStartTime <= last.time { continue }
             if let point = inkPoint(from: sample, settings: settings, filtered: true) {
                 if let last = livePoints.last,
-                   hypot(point.x - last.x, point.y - last.y) < 0.15 {
+                   hypot(point.x - last.x, point.y - last.y) * scaleX * zoomRenderScale < 0.15 {
                     continue
                 }
                 var real = point
@@ -1423,7 +1434,15 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         var x = Double(location.x)
         var y = Double(location.y)
         if filtered {
-            let params = OneEuroFilter.parameters(stabilization: settings.stabilization)
+            var stabilization = settings.stabilization
+            if livePoints.count >= 2 {
+                let a = livePoints[livePoints.count-2], b = livePoints[livePoints.count-1]
+                let u = b.x-a.x, v = b.y-a.y
+                let dx = x-b.x, dy = y-b.y
+                let alignment = (u*dx+v*dy)/max(0.0001, hypot(u,v)*hypot(dx,dy))
+                stabilization *= 0.25 + 0.75*BrushMath.smoothstep(0.1,0.9,alignment)
+            }
+            let params = OneEuroFilter.parameters(stabilization: stabilization)
             x = filterX.filter(x, timestamp: touch.timestamp,
                                minCutoff: params.minCutoff, beta: params.beta)
             y = filterY.filter(y, timestamp: touch.timestamp,
@@ -1528,3 +1547,85 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         else { setNeedsDisplay(viewRect(fromPage: damage).insetBy(dx: -4, dy: -4)) }
     }
 }
+
+#if targetEnvironment(simulator)
+extension InkCanvasView {
+    /// Exercised only by the CI simulator launch. Uses production geometry and ink rendering.
+    static func verifyRendering() {
+        let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        var messages: [String] = []
+        func check(_ passed: Bool, _ name: String) {
+            messages.append((passed ? "PASS " : "FAIL ") + name)
+        }
+        let canvas = InkCanvasView(frame: CGRect(x: 0,y: 0,width: 640,height: 440))
+        canvas.pageSize = canvas.bounds.size
+        var settings = ToolSettings()
+        settings.setWidth(5, for: .fountainPen)
+        let samples: [InkPoint] = (0...220).map { i in
+            let t = Double(i) / 220
+            return InkPoint(x: 80 + 470*t, y: 100 + 32*sin(12*t), pressure: 0.15+0.54*t,
+                            altitude: 1, azimuth: 0, time: t*0.95)
+        }
+        var pen = canvas.makeStroke(points: samples, tool: .fountainPen, settings: settings)
+        pen.lineStyle = .variable
+        let stream = InkStream()
+        var timings: [Double] = []
+        for i in stride(from: 3, to: samples.count, by: 3) {
+            var partial = pen
+            partial.points = Array(samples.prefix(i))
+            let t = CACurrentMediaTime()
+            _ = stream.path(partial, predictions: [samples[i]], finished: false, clip: .infinite)
+            timings.append((CACurrentMediaTime()-t)*1000)
+        }
+        messages.append("simulator geometry p95_ms=\(timings.sorted()[Int(Double(timings.count)*0.95)])")
+        let final = stream.path(pen, predictions: [], finished: true, clip: .infinite)
+        let replay = InkStream().path(pen, predictions: [], finished: true, clip: .infinite)
+        check(!final.isEmpty && final == replay, "preview discarded and replay identical")
+        var line = pen
+        line.points = samples.map { p in var q = p; q.y = 150; q.pressure = 0.65; return q }
+        var rested = line
+        rested.restedAtLift = true
+        let lifted = InkStream().path(line, predictions: [], finished: true, clip: .infinite)
+        let stopped = InkStream().path(rested, predictions: [], finished: true, clip: .infinite)
+        check(lifted.boundingBoxOfPath.maxX > 550 && lifted.boundingBoxOfPath.maxX < stopped.boundingBoxOfPath.maxX,
+              "moving lift narrows, both tips extend in a round cap")
+        let grid = EraseGrid([pen,line])
+        let dirty = CGRect(x: 300,y: 147,width: 6,height: 6)
+        check(grid.candidates(in: dirty) == [1], "eraser spatial query")
+        let pieces = EraserEngine.erasePath(strokes: [line], from: nil, to: CGPoint(x:300,y:150),
+                                            radius: 10, mode: .partial, highlighterOnly: false)
+        grid.replace(1, with: pieces)
+        check(pieces.count == 2 && grid.finalStrokes().first?.id == pen.id, "split and preserve layer order")
+        var samplePage = PageContent(strokes: [pen,line])
+        var sel = LassoSelection(pageIndex: 0)
+        sel.strokeIDs.insert(line.id)
+        samplePage.transformAll(by: CGAffineTransform(rotationAngle: .pi/2), scale: 1, angle: .pi/2, selection: sel)
+        check(samplePage.strokes[0] == pen && abs(samplePage.strokes[1].points[0].x+150) < 0.001, "selection rotation")
+        if let data = try? JSONEncoder().encode(samplePage) {
+            check((try? JSONDecoder().decode(PageContent.self, from: data)) == samplePage, "saved ink round trip")
+        }
+        canvas.content = PageContent(strokes: [pen,line])
+        canvas.lassoPolygon = [CGPoint(x:50,y:48),CGPoint(x:590,y:48),CGPoint(x:590,y:184),CGPoint(x:50,y:184)]
+        canvas.finishLasso()
+        canvas.updateOutline()
+        check(canvas.selection?.count == 2 && canvas.outline.fillColor == nil &&
+              canvas.outline.strokeColor?.alpha == 0.5 && !canvas.knobs.isHidden, "transparent lasso, half opacity, handles")
+        let image = UIGraphicsImageRenderer(size: canvas.bounds.size).image { output in
+            UIColor.white.setFill()
+            output.fill(canvas.bounds)
+            canvas.layer.render(in: output.cgContext)
+            for (i,tool) in [ToolKind.pencil,.highlighter,.ballpoint].enumerated() {
+                var sample = canvas.makeStroke(points: samples, tool: tool, settings: settings)
+                sample.baseWidth = tool == .highlighter ? 14 : 4
+                output.cgContext.saveGState()
+                output.cgContext.translateBy(x:0,y:CGFloat(180+i*56))
+                StrokeRenderer.draw(sample, context: output.cgContext)
+                output.cgContext.restoreGState()
+            }
+        }
+        try? image.pngData()?.write(to: dir.appendingPathComponent("ink-check.png"))
+        try? messages.joined(separator: "\n").write(to: dir.appendingPathComponent("ink-check.txt"),
+                                                  atomically: true, encoding: .utf8)
+    }
+}
+#endif

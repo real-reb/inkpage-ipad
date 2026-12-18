@@ -50,6 +50,18 @@ fi
 xcrun simctl boot "$DEVICE_ID" 2>/dev/null
 ( xcrun simctl bootstatus "$DEVICE_ID" -b >/dev/null 2>&1 & BPID=$!; sleep 90; kill $BPID 2>/dev/null )
 xcrun simctl install "$DEVICE_ID" "$SIM_APP"
+xcrun simctl launch "$DEVICE_ID" com.lou.inkpage -InkPageVerify
+VERIFY_DIR=$(xcrun simctl get_app_container "$DEVICE_ID" com.lou.inkpage data)
+for attempt in $(seq 1 30); do
+  [ -s "$VERIFY_DIR/Documents/ink-check.txt" ] && break
+  sleep 1
+done
+if [ -s "$VERIFY_DIR/Documents/ink-check.txt" ]; then
+  cp "$VERIFY_DIR/Documents/ink-check.txt" "$SRCROOT/build/ink-check.txt"
+  cp "$VERIFY_DIR/Documents/ink-check.png" "$SRCROOT/build/ink-check.png"
+  cat "$SRCROOT/build/ink-check.txt"
+fi
+xcrun simctl terminate "$DEVICE_ID" com.lou.inkpage 2>/dev/null
 xcrun simctl launch "$DEVICE_ID" com.lou.inkpage -InkPageDemo
 sleep 6
 SHOT="$TARGET_BUILD_DIR/$WRAPPER_NAME/demo-screenshot.png"

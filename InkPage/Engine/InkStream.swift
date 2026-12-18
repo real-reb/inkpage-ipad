@@ -59,11 +59,11 @@ final class InkStream {
         var points = [sample(start)]
         var widths = [Double]()
         var lengths = [phase]
-        let startIndex = start
-        for i in startIndex..<end {
+        for i in start..<end {
             let a = sample(i-1), b = sample(i), c = sample(i+1), d = sample(i+2)
             let distance = hypot(c.x-b.x, c.y-b.y)
-            let n = max(1, min(24, Int(ceil(distance / step))))
+            let resolution = variable ? min(step,0.55) : step
+            let n = max(1, min(48, Int(ceil(distance / resolution))))
             let dot = (b.x-a.x)*(c.x-b.x) + (b.y-a.y)*(c.y-b.y)
             let corner = dot < 0 || distance < 0.25
             for j in 1...n {
@@ -77,12 +77,20 @@ final class InkStream {
                     p.y = BrushMath.clamp(p.y, y-limit, y+limit)
                 }
                 let last = points[points.count-1]
-                state.length += hypot(p.x-last.x, p.y-last.y)
+                let ds = hypot(p.x-last.x, p.y-last.y)
+                if ds < 0.0001 { continue }
+                state.length += ds
                 lengths.append(state.length)
                 points.append(p)
             }
         }
         let path = CGMutablePath()
+        if points.count < 2 {
+            let p = points[0]
+            let w = variable ? BrushMath.width(for: stroke, point: p, direction: 0, velocity: 0) : stroke.baseWidth
+            path.addEllipse(in: CGRect(x:p.x-w/2, y:p.y-w/2, width:w, height:w))
+            return path
+        }
         if !variable {
             path.addLines(between: points.map(\.cgPoint))
             let w = stroke.baseWidth
@@ -97,13 +105,28 @@ final class InkStream {
             return center.copy(strokingWithWidth: w, lineCap: .round, lineJoin: .round, miterLimit: 2)
         }
         let sharp = BrushMath.clamp(stroke.tipSharpness, 0, 1)
-        let last = sample(end), prior = sample(max(0, end-3))
-        let speed = hypot(last.x-prior.x, last.y-prior.y) / max(0.002, last.time-prior.time)
-        let release = max(BrushMath.smoothstep(0.015, 0.18, prior.pressure-last.pressure),
-                          BrushMath.smoothstep(140, 800, speed))
-        let canLift = finished && stroke.tool == .fountainPen && stroke.restedAtLift != true
-        let taper = min(10, min(state.length * 0.32, state.length - phase))
-        let strength = canLift ? sharp * release * BrushMath.smoothstep(1, 6, state.length) : 0
+        // Look back by distance: sparse fast flicks and dense slow samples both
+        // get a continuous profile. Never extend ink beyond a measured tip.
+        let last = sample(end)
+        var prior = last
+        var travel = 0.0
+        for index in stride(from: end-1, through: start, by: -1) {
+            let p = sample(index)
+            travel += hypot(prior.x-p.x,prior.y-p.y)
+            prior = p
+            if travel >= max(2.5, stroke.baseWidth*1.6) || last.time-prior.time >= 0.04 { break }
+        }
+        let speed = travel / max(0.004, last.time-prior.time)
+        let motion = BrushMath.smoothstep(20, 320, speed)
+        let release = max(BrushMath.smoothstep(0.015, 0.15, prior.pressure-last.pressure), motion)
+        let pen = stroke.tool == .fountainPen
+        let endChunk = end == real.count + predictions.count - 1
+        let lift = pen && endChunk && stroke.restedAtLift != true
+        let desired = max(2, stroke.baseWidth * (1.25 + release * 2.2))
+        let taper = min(desired, min(state.length * 0.36, state.length - phase))
+        let short = BrushMath.smoothstep(1.2, max(4, stroke.baseWidth*2), state.length)
+        let amount = min(0.91, (0.24 + 0.68 * sharp) * (0.64 + 0.96 * release))
+        let strength = lift ? short * amount * (finished ? 1 : 0.55 * motion) : 0
         for (i,p) in points.enumerated() {
             let a = points[max(0,i-1)]
             let b = i == points.count-1 ? sample(end+1) : points[i+1]
@@ -121,8 +144,8 @@ final class InkStream {
                 let entry = 1 - BrushMath.smoothstep(0, max(1,stroke.baseWidth*1.5), lengths[i])
                 w *= 1 - 0.35 * sharp * light * entry
                 if taper > 0.1 {
-                    let lift = 1 - BrushMath.smoothstep(0, taper, state.length-lengths[i])
-                    w *= 1 - 0.88 * strength * lift
+                    let profile = 1 - BrushMath.smoothstep(0, taper, state.length-lengths[i])
+                    w *= 1 - strength * profile
                 }
             }
             widths.append(max(0.2,w))
