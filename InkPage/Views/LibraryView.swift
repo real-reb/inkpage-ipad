@@ -113,7 +113,7 @@ struct LibraryView: View {
                 Divider()
                 mainContent
             }
-            .background(Color(red: 0.96, green: 0.97, blue: 0.98))
+            .background(Color(uiColor: .systemBackground))
             .navigationBarHidden(true)
             #if targetEnvironment(simulator)
             .onAppear {
@@ -551,14 +551,14 @@ struct LibraryView: View {
                         quickActions
                         Text("最近的笔记").font(.title3.bold()).frame(maxWidth: .infinity, alignment: .leading).padding(.top, 20)
                         ScrollView(.horizontal, showsIndicators: false) {
-                            LazyHStack(spacing: 20) {
+                            LazyHStack(alignment: .top, spacing: 20) {
                                 ForEach(store.items.sorted { $0.modifiedAt > $1.modifiedAt }.prefix(20)) { item in
                                     NavigationLink { EditorView(item: item, store: store) } label: {
                                         DocumentCard(item: item, selectionState: nil).frame(width: 202)
                                     }.buttonStyle(.plain).contextMenu { itemContextMenu(item) }
                                 }
                             }.padding(.vertical, 12)
-                        }
+                        }.frame(height: store.items.isEmpty ? 0 : 272)
                         if store.items.isEmpty { Text("新建或导入第一篇笔记").foregroundStyle(.secondary) }
                     }.padding(26)
                 }

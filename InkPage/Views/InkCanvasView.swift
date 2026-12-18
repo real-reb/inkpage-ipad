@@ -472,8 +472,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         selection = nil
         lassoPolygon = []
         updateOutline()
-        cacheExcludingSelection = false
-        invalidateCache()
+        if cacheExcludingSelection {
+            cacheExcludingSelection = false
+            invalidateCache()
+        }
         onSelectionChanged?(nil)
     }
 
@@ -1001,6 +1003,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 rectangleOutline = settings.rectangularLasso
                 lassoPolygon = [point]
             }
+            updateOutline()
+            return
         case .text:
             break
         case .shape:
@@ -1268,6 +1272,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
 
     private func resetTouchState() {
+        let wasLasso = lockedTool == .lasso
         activeTouch = nil
         lockedTool = nil
         let wasInk = !livePoints.isEmpty
@@ -1294,7 +1299,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         shapeStart = nil
         shapeCurrent = nil
         tapePoints = []
-        if !wasInk { setNeedsDisplay() }
+        if wasLasso { updateOutline() }
+        else if !wasInk { setNeedsDisplay() }
         inkDamage = .null
     }
 
@@ -1389,7 +1395,6 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             selection = result
             onSelectionChanged?(result)
         }
-        setNeedsDisplay()
     }
 
     private func tape(at point: CGPoint) -> TapeAnnotation? {
@@ -1475,6 +1480,16 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                                minCutoff: params.minCutoff, beta: params.beta)
             y = filterY.filter(y, timestamp: touch.timestamp,
                                minCutoff: params.minCutoff, beta: params.beta)
+            // Bound positional lag in display points independently of page zoom.
+            if touch.type == .pencil {
+                let dx = x - location.x, dy = y - location.y
+                let distance = hypot(dx,dy) * scaleX * zoomRenderScale
+                let allowance = 0.38 + 1.8 * stabilization
+                if distance > allowance {
+                    x = location.x + dx * allowance / distance
+                    y = location.y + dy * allowance / distance
+                }
+            }
             pressure = filterPressure.filter(pressure, timestamp: touch.timestamp,
                                              minCutoff: 4, beta: 0.01)
         }
@@ -1682,6 +1697,39 @@ extension InkCanvasView {
             }
         }
         try? image.pngData()?.write(to: dir.appendingPathComponent("ink-check.png"))
+        let testStore = DocumentStore()
+        let notebook = testStore.demoItem()
+        let editor = EditorViewModel(item: notebook, store: testStore)
+        let originalContent = editor.ink.content(for: 0)
+        pen.layerID = editor.ink.activeLayer.id
+        var marker = line
+        marker.layerID = editor.ink.activeLayer.id
+        marker.id = UUID()
+        marker.tool = .highlighter
+        marker.highlighterOpacity = 0.33
+        editor.addStroke(page: 0,stroke: marker)
+        editor.addStroke(page: 0,stroke: pen)
+        editor.selection = LassoSelection(pageIndex: 0,strokeIDs: [pen.id,marker.id])
+        let expression = "\\frac{a}{b}"
+        let replaced = editor.replaceWriting([pen],page: 0,value: expression,formula: MathInk.image(expression))
+        let converted = editor.ink.content(for: 0)
+        check(replaced && converted.images.last?.latex == expression && converted.strokes.last == marker &&
+              !converted.strokes.contains(pen) && editor.searchText(expression).count == 1,
+              "replace handwriting, preserve marker and search LaTeX")
+        let options = DocumentStore.ExportOptions(pages: [0])
+        let urls = testStore.exportCustomURLs(item: notebook, ink: editor.ink, options: options)
+        check(!options.includeTape && urls.first.flatMap { CGPDFDocument($0 as CFURL) }?.numberOfPages == 1,
+              "reopen exported PDF with formula and marker")
+        editor.undo()
+        check(editor.ink.content(for: 0).strokes.last == pen, "undo formula restores handwriting")
+        editor.undo()
+        editor.undo()
+        check(editor.ink.content(for: 0) == originalContent, "undo restores original page")
+        let eraser = InkCanvasView(frame: canvas.bounds)
+        eraser.content.tapes = [TapeAnnotation(points: line.points, width: 10, colorHex: "#FF0000", layerID: nil)]
+        settings.eraserHighlighterOnly = false
+        eraser.applyEraser(at: CGPoint(x: 300,y: 150),settings: settings)
+        check(eraser.content.tapes.isEmpty,"erase tape segment")
         try? (messages.joined(separator: "\n")+"\n").write(to: dir.appendingPathComponent("ink-check.txt"),
                                                   atomically: true, encoding: .utf8)
     }

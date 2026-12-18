@@ -77,7 +77,7 @@ xcrun simctl terminate "$DEVICE_ID" com.lou.inkpage 2>/dev/null
 
 for mode in List Home; do
   xcrun simctl launch "$DEVICE_ID" com.lou.inkpage "-InkPage${mode}Check"
-  sleep 4
+  sleep 12
   xcrun simctl io "$DEVICE_ID" screenshot "$SRCROOT/build/library-$mode.png"
   xcrun simctl terminate "$DEVICE_ID" com.lou.inkpage 2>/dev/null
 done

@@ -183,15 +183,22 @@ final class EditorViewModel: ObservableObject {
         let work = DispatchWorkItem { [self] in
             guard revision == saveRevision else { return }
             let snapshot = ink
+            let destination = store.inkURL(for: item)
+            let staged = destination.deletingLastPathComponent().appendingPathComponent(".save-" + UUID().uuidString)
             encodingQueue.async { [self] in
-                let encoded = Result { try JSONEncoder().encode(snapshot) }
+                let encoded = Result { try JSONEncoder().encode(snapshot).write(to: staged) }
                 DispatchQueue.main.async { [self] in
+                    defer { try? FileManager.default.removeItem(at: staged) }
                     // A later edit or synchronous lifecycle flush supersedes this snapshot.
                     guard revision == saveRevision else { return }
                     pendingSave = nil
                     do {
-                        let data = try encoded.get()
-                        try data.write(to: store.inkURL(for: item), options: .atomic)
+                        try encoded.get()
+                        if FileManager.default.fileExists(atPath: destination.path) {
+                            _ = try FileManager.default.replaceItemAt(destination, withItemAt: staged)
+                        } else {
+                            try FileManager.default.moveItem(at: staged, to: destination)
+                        }
                         store.touch(item, pageCount: pageCount)
                         trace.add("persist", "ok", currentPage)
                     } catch {
