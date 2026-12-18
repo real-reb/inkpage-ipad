@@ -15,11 +15,18 @@ final class EditorViewModel: ObservableObject {
     @Published var ink: DocumentInkData {
         didSet {
             counts = nil
+            searchThumbnails.removeAllObjects()
             searchGeneration += 1
             recognizedPages.removeAll(keepingCapacity: true)
             visionPages.removeAll(keepingCapacity: true)
         }
     }
+    private let searchThumbnails: NSCache<NSNumber, UIImage> = {
+        let cache = NSCache<NSNumber, UIImage>()
+        cache.totalCostLimit = 12 * 1024 * 1024
+        return cache
+    }()
+    private let thumbnailQueue = DispatchQueue(label: "com.lou.inkpage.search.preview", qos: .utility)
     private var counts: [UUID: Int]?
     private(set) var searchGeneration = 0
     private var recognizedPages: [Int: [SearchHit]] = [:]
@@ -162,6 +169,8 @@ final class EditorViewModel: ObservableObject {
     }
 
     private var pendingSave: DispatchWorkItem?
+    private var saveRevision = 0
+    private let encodingQueue = DispatchQueue(label: "com.lou.inkpage.sidecar", qos: .utility)
 
     func flushPendingSave() {
         if pendingSave != nil { persistInk() }
@@ -169,12 +178,35 @@ final class EditorViewModel: ObservableObject {
 
     private func scheduleSave() {
         pendingSave?.cancel()
-        let work = DispatchWorkItem { [self] in persistInk() }
+        saveRevision += 1
+        let revision = saveRevision
+        let work = DispatchWorkItem { [self] in
+            guard revision == saveRevision else { return }
+            let snapshot = ink
+            encodingQueue.async { [self] in
+                let encoded = Result { try JSONEncoder().encode(snapshot) }
+                DispatchQueue.main.async { [self] in
+                    // A later edit or synchronous lifecycle flush supersedes this snapshot.
+                    guard revision == saveRevision else { return }
+                    pendingSave = nil
+                    do {
+                        let data = try encoded.get()
+                        try data.write(to: store.inkURL(for: item), options: .atomic)
+                        store.touch(item, pageCount: pageCount)
+                        trace.add("persist", "ok", currentPage)
+                    } catch {
+                        trace.add("persist", error.localizedDescription, currentPage)
+                        errorMessage = "保存批注失败：\(error.localizedDescription)"
+                    }
+                }
+            }
+        }
         pendingSave = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.32, execute: work)
     }
 
     private func persistInk() {
+        saveRevision += 1
         pendingSave?.cancel()
         pendingSave = nil
         do {
@@ -210,7 +242,7 @@ final class EditorViewModel: ObservableObject {
         defer { finishTrace() }
         ink.setContent(content, for: page)
         inkVersion += 1
-        persistInk()
+        scheduleSave()
     }
 
     func clearCurrentPage() {
@@ -373,7 +405,7 @@ final class EditorViewModel: ObservableObject {
         mutate(&content)
         ink.setContent(content, for: page)
         inkVersion += 1
-        persistInk()
+        scheduleSave()
     }
 
     func moveSelection(page: Int, selection moved: LassoSelection, dx: Double, dy: Double) {
@@ -429,6 +461,8 @@ final class EditorViewModel: ObservableObject {
     private static let clipType = "com.lou.inkpage.selection"
 
     func copyInk(cut: Bool = false) {
+        let finishTrace = traceMutation()
+        defer { finishTrace() }
         guard let sel = selection else { return }
         let page = ink.content(for: sel.pageIndex)
         let items = PageContent(strokes: page.strokes.filter { sel.strokeIDs.contains($0.id) },
@@ -438,10 +472,12 @@ final class EditorViewModel: ObservableObject {
         let clip = ClipboardInk(origin: sel.bounds.origin, content: items)
         guard !items.isEmpty, let data = try? JSONEncoder().encode(clip) else { return }
         UIPasteboard.general.setItems([[Self.clipType: data]], options: [.localOnly: true])
-        if cut && UIPasteboard.general.contains(pasteboardTypes: [Self.clipType]) { deleteSelection() }
+        if cut && UIPasteboard.general.data(forPasteboardType: Self.clipType) == data { deleteSelection() }
     }
 
     func pasteInk(at point: CGPoint? = nil, page: Int? = nil) {
+        let finishTrace = traceMutation()
+        defer { finishTrace() }
         guard ink.isEditable(layerID: ink.activeLayer.id),
               let data = UIPasteboard.general.data(forPasteboardType: Self.clipType),
               let clip = try? JSONDecoder().decode(ClipboardInk.self, from: data) else { return }
@@ -461,6 +497,8 @@ final class EditorViewModel: ObservableObject {
     }
 
     func groupSelection(_ grouped: Bool) {
+        let finishTrace = traceMutation()
+        defer { finishTrace() }
         guard let sel = selection else { return }
         let id: UUID? = grouped ? UUID() : nil
         mutateContent(page: sel.pageIndex) { content in
@@ -472,6 +510,8 @@ final class EditorViewModel: ObservableObject {
     }
 
     func transformSelection(_ sel: LassoSelection, by transform: CGAffineTransform, scale: Double, angle: Double) {
+        let finishTrace = traceMutation()
+        defer { finishTrace() }
         mutateContent(page: sel.pageIndex) { content in
             content.transformAll(by: transform, scale: scale, angle: angle, selection: sel)
         }
@@ -479,6 +519,8 @@ final class EditorViewModel: ObservableObject {
     }
 
     func duplicateSelection() {
+        let finishTrace = traceMutation()
+        defer { finishTrace() }
         guard let sel = selection else { return }
         mutateContent(page: sel.pageIndex) { page in
             var items = PageContent(strokes: page.strokes.filter { sel.strokeIDs.contains($0.id) },
@@ -726,7 +768,7 @@ final class EditorViewModel: ObservableObject {
         defer { finishTrace() }
         ink.activeLayerID = layer.id
         inkVersion += 1
-        persistInk()
+        scheduleSave()
     }
 
     func addLayer() {
@@ -758,7 +800,7 @@ final class EditorViewModel: ObservableObject {
         snapshotForUndo()
         ink.layers.swapAt(index, target)
         inkVersion += 1
-        persistInk()
+        scheduleSave()
     }
 
     func deleteLayer(_ layer: InkLayer) {
@@ -915,6 +957,26 @@ final class EditorViewModel: ObservableObject {
     func pageSize(_ page: Int) -> CGSize {
         document?.page(at: page)?.bounds(for: .cropBox).size
             ?? CGSize(width: 595, height: 842)
+    }
+
+    @MainActor func searchPreview(page: Int) async -> UIImage? {
+        let key = NSNumber(value: page)
+        if let cached = searchThumbnails.object(forKey: key) { return cached }
+        let version = searchGeneration
+        let source = ink, note = item, renderer = store
+        let image: UIImage? = await withCheckedContinuation { continuation in
+            thumbnailQueue.async {
+                let result = autoreleasepool {
+                    renderer.pageThumbnail(for: note, page: page, ink: source)
+                }
+                continuation.resume(returning: result)
+            }
+        }
+        guard version == searchGeneration else { return nil }
+        if let image {
+            searchThumbnails.setObject(image, forKey: key, cost: Int(image.size.width * image.size.height * 4))
+        }
+        return image
     }
 
     func thumbnail(page: Int) -> UIImage? {

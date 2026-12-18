@@ -146,9 +146,16 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         selectionFrame.fillColor = nil
         selectionFrame.strokeColor = selectionTint.cgColor
         knobs.fillColor = selectionTint.cgColor
-        rotationIcon.contents = UIImage(systemName: "arrow.triangle.2.circlepath.circle",
-            withConfiguration: UIImage.SymbolConfiguration(pointSize: 36, weight: .light))?
-            .withTintColor(selectionTint, renderingMode: .alwaysOriginal).cgImage
+        let iconSize = CGSize(width: 32, height: 32)
+        rotationIcon.contents = UIGraphicsImageRenderer(size: iconSize).image { _ in
+            let ring = UIBezierPath(ovalIn: CGRect(x: 1, y: 1, width: 30, height: 30))
+            selectionTint.setStroke()
+            ring.lineWidth = 1.5
+            ring.stroke()
+            let icon = UIImage(systemName: "arrow.triangle.2.circlepath")?
+                .withTintColor(selectionTint, renderingMode: .alwaysOriginal)
+            icon?.draw(in: CGRect(x: 8, y: 9, width: 16, height: 14))
+        }.cgImage
         layer.addSublayer(cursor)
         outline.strokeColor = UIColor.systemBlue.cgColor
         outline.lineJoin = .round
@@ -1333,6 +1340,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         for item in content.tapes where result.tapeIDs.contains(item.id) {
             if let id = item.groupID { groups.insert(id) }
         }
+        let hitBoxes = boxes
         if !groups.isEmpty {
             for item in content.strokes where isEditable(item.layerID) && item.groupID.map({ groups.contains($0) }) == true {
                 if result.strokeIDs.insert(item.id).inserted { boxes.append(InkGeometry.strokeBounds(item)) }
@@ -1350,7 +1358,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             lassoPolygon = InkGeometry.closedPolygon(controls(box))
         }
         textModel?.trace.add(rectangleOutline ? "rectangle" : "lasso", hits.isEmpty ? "miss" : "hit",
-                             pageIndex, path: lassoPolygon, hits: hits, bounds: boxes)
+                             pageIndex, path: lassoPolygon, hits: hits, bounds: hitBoxes)
         if result.isEmpty {
             selection = nil
             lassoPolygon = []
@@ -1551,6 +1559,18 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 #if targetEnvironment(simulator)
 extension InkCanvasView {
     /// Exercised only by the CI simulator launch. Uses production geometry and ink rendering.
+    func previewSelection() {
+        guard let model = textModel, window != nil, pageIndex == 0 else { return }
+        model.settings.selectedTool = .lasso
+        rectangleOutline = false
+        lassoPolygon = (0..<96).map { i in
+            let t = 2.0 * Double.pi * Double(i) / 96
+            return CGPoint(x: 190 + 100*cos(t), y: 355 + 48*sin(t))
+        }
+        finishLasso()
+        updateOutline()
+    }
+
     static func verifyRendering() {
         let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         var messages: [String] = []
@@ -1582,6 +1602,7 @@ extension InkCanvasView {
         let replay = InkStream().path(pen, predictions: [], finished: true, clip: .infinite)
         check(!final.isEmpty && final == replay, "preview discarded and replay identical")
         var line = pen
+        line.id = UUID()
         line.points = samples.map { p in var q = p; q.y = 150; q.pressure = 0.65; return q }
         var rested = line
         rested.restedAtLift = true
@@ -1605,11 +1626,17 @@ extension InkCanvasView {
             check((try? JSONDecoder().decode(PageContent.self, from: data)) == samplePage, "saved ink round trip")
         }
         canvas.content = PageContent(strokes: [pen,line])
-        canvas.lassoPolygon = [CGPoint(x:50,y:48),CGPoint(x:590,y:48),CGPoint(x:590,y:184),CGPoint(x:50,y:184)]
+        canvas.lassoPolygon = (0..<80).map { i in
+            let theta = 2.0 * Double.pi * Double(i) / 80
+            return CGPoint(x: 320 + 285*cos(theta), y: 110 + 74*sin(theta))
+        }
         canvas.finishLasso()
         canvas.updateOutline()
         check(canvas.selection?.count == 2 && canvas.outline.fillColor == nil &&
               canvas.outline.strokeColor?.alpha == 0.5 && !canvas.knobs.isHidden, "transparent lasso, half opacity, handles")
+        let box = canvas.selectionBox
+        check(canvas.controlHit(canvas.rotationPoint(box)) == .rotate &&
+              canvas.controlHit(box.origin) == .resize, "rotation and resize hit targets")
         let image = UIGraphicsImageRenderer(size: canvas.bounds.size).image { output in
             UIColor.white.setFill()
             output.fill(canvas.bounds)
@@ -1624,7 +1651,7 @@ extension InkCanvasView {
             }
         }
         try? image.pngData()?.write(to: dir.appendingPathComponent("ink-check.png"))
-        try? messages.joined(separator: "\n").write(to: dir.appendingPathComponent("ink-check.txt"),
+        try? (messages.joined(separator: "\n")+"\n").write(to: dir.appendingPathComponent("ink-check.txt"),
                                                   atomically: true, encoding: .utf8)
     }
 }

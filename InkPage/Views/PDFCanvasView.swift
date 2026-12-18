@@ -287,6 +287,11 @@ struct PDFCanvasView: UIViewRepresentable {
             }
             canvas.isUserInteractionEnabled = true
             configureGestures(view, force: true)
+            #if targetEnvironment(simulator)
+            if index == 0 && CommandLine.arguments.contains("-InkPageLassoPreview") {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak canvas] in canvas?.previewSelection() }
+            }
+            #endif
             return canvas
         }
 

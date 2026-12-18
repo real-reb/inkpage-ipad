@@ -1916,8 +1916,10 @@ private struct SearchPreview: View {
             } else { Color.clear.frame(height: 60) }
         }
         .task(id: hit.id) {
-            await Task.yield()
-            if !Task.isCancelled { image = viewModel.thumbnail(page: hit.page) }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            guard !Task.isCancelled else { return }
+            let preview = await viewModel.searchPreview(page: hit.page)
+            if !Task.isCancelled { image = preview }
         }
     }
 }

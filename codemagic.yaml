@@ -69,6 +69,7 @@ workflows:
         /usr/libexec/PlistBuddy -c 'Print :DTSDKName' Payload/InkPage.app/Info.plist | grep '^iphoneos27'
         test ! -e Payload/InkPage.app/_CodeSignature
     artifacts:
+    - build/lasso-preview.png
     - build/ink-check.txt
     - build/ink-check.png
     - build/InkPage-unsigned.ipa
