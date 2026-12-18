@@ -9,7 +9,7 @@ on:
 jobs:
   build:
     name: Build InkPage (unsigned)
-    runs-on: macos-26
+    runs-on: xcode-27
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -17,11 +17,6 @@ jobs:
       - name: Select Xcode 27 and iOS 27 SDK
         run: |
           set -euo pipefail
-          app=$(find /Applications -maxdepth 1 -name 'Xcode_27*.app' | sort -V | tail -1)
-          if [ -n "$app" ]; then
-            export DEVELOPER_DIR="$app/Contents/Developer"
-            echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
-          fi
           xcodebuild -version | tee /tmp/inkpage-xcode.txt
           grep -E '^Xcode 27([.]|$)' /tmp/inkpage-xcode.txt
           sdk=$(xcrun --sdk iphoneos --show-sdk-version)
@@ -57,6 +52,7 @@ jobs:
 
       - name: Package unsigned IPA
         run: |
+          sh scripts/verify-ink.sh
           APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/InkPage.app"
           test -d "$APP_PATH"
           if [ ! -d "$APP_PATH/Frameworks/LAME.framework" ]; then
