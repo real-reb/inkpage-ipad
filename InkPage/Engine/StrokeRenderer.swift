@@ -222,7 +222,7 @@ enum StrokeRenderer {
             context.fillEllipse(in: CGRect(x: center.x-radius, y: center.y-radius, width: radius*2, height: radius*2))
             return
         }
-        if stroke.inkVersion == 2, stroke.points.count > 1 {
+        if (stroke.inkVersion == 2 || stroke.inkVersion == 3), stroke.points.count > 1 {
             if cacheGeometry, let cached = ribbons.object(forKey: stroke.id as NSUUID),
                cached.source == stroke {
                 cached.fill(in: context)

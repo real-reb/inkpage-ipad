@@ -427,14 +427,14 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let color = UIColor(hex: settings.colorHex(for: tool))
         var alpha: CGFloat = 0.9
         if tool.isDrawingTool && settings.lineStyle(for: tool) == .variable {
-            let sample = InkPoint(x: 0, y: 0, pressure: 0.28, altitude: altitude, azimuth: angle, time: 0)
+            let sample = InkPoint(x: 0, y: 0, pressure: tool == .fountainPen ? 0.08 : 0.28, altitude: altitude, azimuth: angle, time: 0)
             let stroke = makeStroke(points: [sample], tool: tool, settings: settings)
-            width = BrushMath.width(for: stroke, point: sample, direction: 0, velocity: 0)
+            width = tool == .fountainPen ? BrushMath.entryWidth(stroke,sample) : BrushMath.width(for: stroke, point: sample, direction: 0, velocity: 0)
             alpha = tool == .pencil ? 0.72 : 1
-            recentHover = (tool, CACurrentMediaTime(), p, max(0.4,width)/stroke.baseWidth)
+            recentHover = (tool, CACurrentMediaTime(), p, max(tool == .fountainPen ? 0.2 : 0.4,width)/stroke.baseWidth)
         }
         let variable = tool.isDrawingTool && settings.lineStyle(for: tool) == .variable
-        let r = max(variable ? 0.2 : 0, width / 2) * scaleX
+        let r = max(variable && tool != .fountainPen ? 0.2 : 0, width / 2) * scaleX
         let box = CGRect(x: -r, y: -r, width: 2*r, height: 2*r)
         var path = UIBezierPath(ovalIn: box)
         cursor.lineDashPattern = nil
@@ -496,8 +496,15 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
     private func updateBackingScaleIfNeeded() { refreshViewport() }
 
+    static func scrollDrag(_ speed: CGFloat) -> CGFloat {
+        11 - 7.5 * BrushMath.smoothstep(120,2400,speed)
+    }
+
     static func renderWindow(page: CGRect, visible: CGRect, magnification: CGFloat) -> CGRect {
-        let margin = 100 / max(0.01,magnification)
+        // A normal sheet fits in one surface. Don't reallocate it every
+        // few centimetres as its top or bottom scrolls into view.
+        if page.width*magnification <= 1150 && page.height*magnification <= 1550 { return page }
+        let margin = 210 / max(0.01,magnification)
         let padded = visible.insetBy(dx: -margin,dy: -margin)
         return page.intersection(padded)
     }
@@ -1621,7 +1628,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
 
     private func makeStroke(points: [InkPoint], tool: ToolKind, settings: ToolSettings) -> InkStroke {
-        InkStroke(
+        var stroke = InkStroke(
             tool: tool,
             colorHex: settings.colorHex(for: tool),
             baseWidth: settings.width(for: tool),
@@ -1637,6 +1644,12 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             highlighterOpacity: tool == .highlighter ? settings.highlighterOpacity : nil,
             inkVersion: 2, landingWidthRatio: landingRatio
         )
+        if tool == .fountainPen, stroke.lineStyle == .variable, let first = points.first {
+            stroke.inkVersion = 3
+            let actual = BrushMath.entryWidth(stroke,first) / stroke.baseWidth
+            stroke.landingWidthRatio = min(landingRatio ?? actual, actual)
+        }
+        return stroke
     }
 
     private func makeShapeStroke(points: [CGPoint], kind: ShapeKind, rounded: Bool,
@@ -1726,6 +1739,11 @@ extension InkCanvasView {
 
     private static func verifyZoomAndTools(_ editor: EditorViewModel, line: InkStroke, output: URL,
                                            check: (Bool,String) -> Void) {
+        check(scrollDrag(100) > scrollDrag(1200) && scrollDrag(1200) > scrollDrag(3000),
+              "velocity dependent glide")
+        let sheet = CGRect(x:0,y:0,width:595,height:842)
+        check(renderWindow(page: sheet,visible: CGRect(x:0,y:0,width:595,height:80),magnification:1.3) == sheet,
+              "normal page pan reuses surface")
         var tools = ToolSettings()
         tools.selectWidthSlot(0,for: .fountainPen)
         let oldDot = tools.dotDiameter(for: .fountainPen,slot: 0)
@@ -1833,6 +1851,20 @@ extension InkCanvasView {
         line.points = samples.map { p in var q = p; q.y = 150; q.pressure = 0.65; return q }
         var rested = line
         rested.restedAtLift = true
+        var light = line
+        light.points = light.points.map { var p = $0; p.pressure = 0.08; return p }
+        canvas.landingRatio = 0.548
+        let fresh = canvas.makeStroke(points: light.points, tool: .fountainPen, settings: settings)
+        canvas.landingRatio = nil
+        let entry = BrushMath.entryWidth(fresh,light.points[0])
+        let freshPath = InkStream().path(fresh,predictions: [],finished: true,clip: .infinite)
+        check(entry < fresh.baseWidth*0.548 && abs(80-freshPath.boundingBoxOfPath.minX-entry/2) < 0.01,
+              "light pressure overrides thick hover")
+        var legacy = fresh
+        legacy.inkVersion = 2
+        let priorPath = InkStream().path(legacy,predictions: [],finished: true,clip: .infinite)
+        check(freshPath.boundingBoxOfPath.maxX > priorPath.boundingBoxOfPath.maxX &&
+              freshPath.contains(CGPoint(x:550.15,y:150)), "fast lift retains rounded cap")
         let lifted = InkStream().path(line, predictions: [], finished: true, clip: .infinite)
         let stopped = InkStream().path(rested, predictions: [], finished: true, clip: .infinite)
         check(lifted.boundingBoxOfPath.maxX > 550 && lifted.boundingBoxOfPath.maxX < stopped.boundingBoxOfPath.maxX,

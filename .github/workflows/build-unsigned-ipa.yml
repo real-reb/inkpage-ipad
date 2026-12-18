@@ -71,6 +71,9 @@ jobs:
           path: |
             build/InkPage-unsigned.ipa
             build/InkPage-unsigned.ipa.sha256
+            build/ink-check.txt
+            build/ink-check.png
+            build/zoom-check.png
           retention-days: 30
 
 

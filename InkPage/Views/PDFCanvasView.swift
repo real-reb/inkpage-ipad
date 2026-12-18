@@ -358,6 +358,13 @@ struct PDFCanvasView: UIViewRepresentable {
         /// Apple Pencil touches so rapid handwriting NEVER triggers double-tap zoom, and pauses
         /// finger pan/pinch while Apple Pencil is actively writing when palm rejection is enabled.
         private var gestureState: [Bool] = []
+        @objc private func updateGlide(_ pan: UIPanGestureRecognizer) {
+            guard let scroll = configuredScroll, pan.state == .changed || pan.state == .began else { return }
+            let velocity = pan.velocity(in: scroll)
+            let drag = InkCanvasView.scrollDrag(hypot(velocity.x,velocity.y))
+            scroll.decelerationRate = UIScrollView.DecelerationRate(rawValue: exp(-drag/1000))
+        }
+
         private var viewportObservation: NSKeyValueObservation?
         private weak var configuredScroll: UIScrollView?
         func configureGestures(_ pdfView: PDFView, force: Bool = false) {
@@ -372,6 +379,8 @@ struct PDFCanvasView: UIViewRepresentable {
             guard force || scroll !== configuredScroll || state != gestureState else { return }
             let gestureModeChanged = gestureState.first != drawingMode || configuredScroll !== scroll || gestureState.dropFirst(2).first != settings.palmRejection
             if configuredScroll !== scroll {
+                configuredScroll?.panGestureRecognizer.removeTarget(self,action: #selector(updateGlide(_:)))
+                scroll?.panGestureRecognizer.addTarget(self,action: #selector(updateGlide(_:)))
                 viewportObservation = scroll?.observe(\.bounds, options: [.new]) { [weak self] scrollView, _ in
                     guard let self else { return }
                     for canvas in self.canvases.values { canvas.refreshViewport(duringPinch: scrollView.isZooming) }
@@ -380,7 +389,6 @@ struct PDFCanvasView: UIViewRepresentable {
             configuredScroll = scroll
             gestureState = state
             if let scrollView = scroll {
-                scrollView.decelerationRate = .fast
                 scrollView.delaysContentTouches = false
                 scrollView.canCancelContentTouches = !(drawingMode && settings.fingerDrawing) && !isDraggingLassoSelection
                 if (drawingMode && settings.fingerDrawing) || palmBlocking || isDraggingLassoSelection {

@@ -34,6 +34,16 @@ enum BrushMath {
         return pow(clamp(pressure, 0, 1), gamma)
     }
 
+    // Hover has no force reading. Estimate a light touch, then use actual
+    // pressure when available. A stationary first sample has no velocity boost.
+    static func entryWidth(_ stroke: InkStroke, _ point: InkPoint) -> Double {
+        var sample = point
+        sample.pressure = min(0.16, point.pressure)
+        var tip = stroke
+        tip.velocityThinning = false
+        return max(0.2, width(for: tip, point: sample, direction: 0, velocity: 0))
+    }
+
     // MARK: Width model
 
     static func width(for stroke: InkStroke, point: InkPoint,

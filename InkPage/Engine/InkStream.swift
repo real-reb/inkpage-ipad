@@ -126,13 +126,21 @@ final class InkStream {
         let taper = min(desired, min(state.length * 0.36, state.length - phase))
         let short = BrushMath.smoothstep(1.2, max(4, stroke.baseWidth*2), state.length)
         let amount = min(0.91, (0.24 + 0.68 * sharp) * (0.64 + 0.96 * release))
-        let strength = lift ? short * amount * (finished ? 1 : 0.55 * motion) : 0
+        // Keep the end broad enough for its semicircle to remain visible.
+        // Use a near-identical live taper so lifting does not pinch the last frame.
+        let rounded = stroke.inkVersion == 3
+        let taperAmount = rounded ? min(0.38, amount * 0.46) : amount
+        let live = rounded ? 0.90 : 0.55 * motion
+        let strength = lift ? short * taperAmount * (finished ? 1 : live) : 0
         for (i,p) in points.enumerated() {
             let a = points[max(0,i-1)]
             let b = i == points.count-1 ? sample(end+1) : points[i+1]
             let v = hypot(b.x-a.x, b.y-a.y) / max(0.001, b.time-a.time)
             let direction = atan2(b.y-a.y, b.x-a.x)
             var w = BrushMath.width(for: stroke, point: p, direction: direction, velocity: v)
+            if rounded && lengths[i] == 0, let ratio = stroke.landingWidthRatio {
+                w = stroke.baseWidth * ratio
+            }
             if let old = state.width {
                 let dist = i == 0 ? 0 : lengths[i]-lengths[i-1]
                 let factor = 1 - exp(-dist / (w > old ? 2.6 : 1.6))

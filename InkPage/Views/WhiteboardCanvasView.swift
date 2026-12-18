@@ -82,28 +82,43 @@ struct WhiteboardCanvasView: UIViewRepresentable {
         private var panGesture: UIPanGestureRecognizer?
         private var pinchGesture: UIPinchGestureRecognizer?
         private var didInitializeCamera = false
-        private var coast: Task<Void, Never>?
+        private var coast: CADisplayLink?
+        private var speed = CGPoint.zero
+        private var lastTick = 0.0
+        private var drag: CGFloat = 10
+
+        private func stopGlide() {
+            coast?.invalidate()
+            coast = nil
+            canvas?.isNavigatingWhiteboard = false
+            viewModel?.whiteboardViewportRect = canvas?.visibleWorldRect ?? .zero
+        }
 
         private func glide(_ velocity: CGPoint) {
-            coast?.cancel()
-            coast = Task { @MainActor [weak self] in
-                var last = CACurrentMediaTime()
-                var speed = velocity
-                while hypot(speed.x, speed.y) > 25 {
-                    try? await Task.sleep(nanoseconds: 8_333_333)
-                    guard !Task.isCancelled, let canvas = self?.canvas else { return }
-                    if canvas.hasActiveTouch { break }
-                    let now = CACurrentMediaTime()
-                    let dt = min(now - last, 0.04)
-                    last = now
-                    let decay = exp(-10 * dt)
-                    canvas.cameraOffset = CGPoint(x: canvas.cameraOffset.x + speed.x * (1 - decay) / 10,
-                                                  y: canvas.cameraOffset.y + speed.y * (1 - decay) / 10)
-                    speed = CGPoint(x: speed.x * decay, y: speed.y * decay)
-                }
-                self?.canvas?.isNavigatingWhiteboard = false
-                self?.viewModel?.whiteboardViewportRect = self?.canvas?.visibleWorldRect ?? .zero
-            }
+            coast?.invalidate()
+            let magnitude = hypot(velocity.x,velocity.y)
+            guard magnitude > 35, let canvas else { stopGlide(); return }
+            let limit = min(1,6000/magnitude)
+            speed = CGPoint(x: velocity.x*limit,y: velocity.y*limit)
+            drag = InkCanvasView.scrollDrag(magnitude)
+            lastTick = CACurrentMediaTime()
+            let link = CADisplayLink(target: self, selector: #selector(advanceGlide(_:)))
+            let hz = Float(canvas.window?.screen.maximumFramesPerSecond ?? 60)
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: min(60,hz),maximum: hz,preferred: hz)
+            coast = link
+            link.add(to: .main,forMode: .common)
+        }
+
+        @objc private func advanceGlide(_ link: CADisplayLink) {
+            guard let canvas, canvas.window != nil, !canvas.hasActiveTouch,
+                  hypot(speed.x,speed.y) > 12 else { stopGlide(); return }
+            let dt = CGFloat(min(0.05,max(0,link.timestamp-lastTick)))
+            lastTick = max(link.timestamp,lastTick)
+            let decay = exp(-drag*dt)
+            let step = (1-decay)/drag
+            canvas.cameraOffset = CGPoint(x: canvas.cameraOffset.x + speed.x*step,
+                                          y: canvas.cameraOffset.y + speed.y*step)
+            speed = CGPoint(x: speed.x*decay,y: speed.y*decay)
         }
         private var pinchStartZoom: CGFloat = 1.0
         private var palmGuardWorkItem: DispatchWorkItem?
@@ -285,7 +300,8 @@ struct WhiteboardCanvasView: UIViewRepresentable {
             onActivate?()
             switch gesture.state {
             case .began:
-                coast?.cancel()
+                coast?.invalidate()
+                coast = nil
                 gesture.setTranslation(.zero, in: canvas)
                 canvas.isNavigatingWhiteboard = true
             case .changed:
@@ -308,7 +324,8 @@ struct WhiteboardCanvasView: UIViewRepresentable {
             onActivate?()
             switch gesture.state {
             case .began:
-                coast?.cancel()
+                coast?.invalidate()
+                coast = nil
                 pinchStartZoom = canvas.whiteboardZoom
                 canvas.isNavigatingWhiteboard = true
             case .changed:
