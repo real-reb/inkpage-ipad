@@ -73,5 +73,6 @@ workflows:
     - build/library-*.png
     - build/ink-check.txt
     - build/ink-check.png
+    - build/zoom-check.png
     - build/InkPage-unsigned.ipa
     - build/InkPage-unsigned.ipa.sha256

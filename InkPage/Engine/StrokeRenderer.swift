@@ -215,6 +215,13 @@ enum StrokeRenderer {
             return
         }
 
+        if stroke.points.count == 1, let ratio = stroke.landingWidthRatio {
+            let center = stroke.points[0].cgPoint
+            let radius = stroke.baseWidth * ratio * 0.5
+            context.setFillColor(InkStream().color(stroke))
+            context.fillEllipse(in: CGRect(x: center.x-radius, y: center.y-radius, width: radius*2, height: radius*2))
+            return
+        }
         if stroke.inkVersion == 2, stroke.points.count > 1 {
             if cacheGeometry, let cached = ribbons.object(forKey: stroke.id as NSUUID),
                cached.source == stroke {
@@ -622,6 +629,7 @@ enum EraserEngine {
         return runs.map { run in
             var copy = stroke
             copy.id = UUID()
+            if run.first != stroke.points.first { copy.landingWidthRatio = nil }
             copy.points = run
             return copy
         }

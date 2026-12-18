@@ -148,6 +148,10 @@ final class InkStream {
                     w *= 1 - strength * profile
                 }
             }
+            if let ratio = stroke.landingWidthRatio {
+                let mix = BrushMath.smoothstep(0, max(1,stroke.baseWidth*1.5), lengths[i])
+                w = BrushMath.lerp(stroke.baseWidth * ratio, w, mix)
+            }
             widths.append(max(0.2,w))
         }
         // A reversal swaps the ribbon edges. Join two round caps in one fill.

@@ -1,4 +1,7 @@
 import UIKit
+#if targetEnvironment(simulator)
+import PDFKit
+#endif
 
 /// What a lasso drag captured on one page / whiteboard.
 struct LassoSelection: Equatable {
@@ -45,7 +48,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             if !isNavigatingWhiteboard && oldValue {
                 invalidateCache()
             } else {
-                setNeedsDisplay()
+                requestInkDisplay()
             }
         }
     }
@@ -57,7 +60,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         didSet { if template != oldValue { invalidateCache() } }
     }
     var searchHighlightRects: [CGRect] = [] {
-        didSet { if searchHighlightRects != oldValue { setNeedsDisplay() } }
+        didSet { if searchHighlightRects != oldValue { requestInkDisplay() } }
     }
     var layers: [InkLayer] = [] {
         didSet { if layers != oldValue { invalidateCache() } }
@@ -72,7 +75,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
     var settingsProvider: () -> ToolSettings = { ToolSettings() }
     var highlightUntil: Date? {
-        didSet { if highlightUntil != oldValue { setNeedsDisplay() } }
+        didSet { if highlightUntil != oldValue { requestInkDisplay() } }
     }
 
     var onPaneActivated: (() -> Void)?
@@ -90,6 +93,23 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     var onTapeToggle: ((Int, UUID) -> Void)?
 
     private var cachedImage: UIImage?
+    // The PDFKit overlay stays page sized for hit testing. Only the visible
+    // window (plus a pan margin) gets a Retina backing store.
+    private final class Surface: UIView {
+        weak var owner: InkCanvasView?
+        override func draw(_ rect: CGRect) {
+            owner?.paintInk(rect)
+        }
+    }
+    private let surface = Surface(frame: .zero)
+
+    private func requestInkDisplay(_ rect: CGRect? = nil) {
+        if let rect {
+            let damage = rect.intersection(surface.bounds)
+            if !damage.isNull { surface.setNeedsDisplay(damage) }
+        } else { surface.setNeedsDisplay() }
+    }
+
     private var cachedBoundsSize: CGSize = .zero
     private var cachedScale: CGFloat = 0
     private var cacheExcludingSelection = false
@@ -138,8 +158,15 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let hover = UIHoverGestureRecognizer(target: self, action: #selector(trackHover(_:)))
         hover.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.pencil.rawValue)]
         addGestureRecognizer(hover)
+        addGestureRecognizer(readingTap)
         cursor.fillColor = UIColor.systemTeal.withAlphaComponent(0.2).cgColor
         cursor.strokeColor = UIColor.systemTeal.cgColor
+        surface.owner = self
+        surface.isUserInteractionEnabled = false
+        surface.isOpaque = false
+        surface.backgroundColor = .clear
+        surface.contentMode = .redraw
+        addSubview(surface)
         layer.addSublayer(dragLayer)
         layer.addSublayer(outline)
         for part in [selectionFrame, knobs, rotationIcon] { layer.addSublayer(part) }
@@ -218,6 +245,21 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private let dragLayer = CALayer()
     private let outline = CAShapeLayer()
     private let cursor = CAShapeLayer()
+    private var recentHover: (tool: ToolKind, time: Double, location: CGPoint, ratio: Double)?
+    private var landingRatio: Double?
+    private lazy var readingTap: UITapGestureRecognizer = {
+        let tap = UITapGestureRecognizer(target: self, action: #selector(readingPencilTap(_:)))
+        tap.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.pencil.rawValue)]
+        tap.cancelsTouchesInView = false
+        tap.delaysTouchesEnded = false
+        return tap
+    }()
+
+    @objc private func readingPencilTap(_ tap: UITapGestureRecognizer) {
+        guard settingsProvider().selectedTool == .hand,
+              let tape = tape(at: pagePoint(from: tap.location(in: self))) else { return }
+        onTapeToggle?(pageIndex, tape.id)
+    }
     private weak var textModel: EditorViewModel?
     private var inlineText: UITextView?
     private var textStart = CGPoint.zero
@@ -381,10 +423,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let color = UIColor(hex: settings.colorHex(for: tool))
         var alpha: CGFloat = 0.9
         if tool.isDrawingTool && settings.lineStyle(for: tool) == .variable {
-            let sample = InkPoint(x: 0, y: 0, pressure: 0.5, altitude: altitude, azimuth: angle, time: 0)
+            let sample = InkPoint(x: 0, y: 0, pressure: 0.28, altitude: altitude, azimuth: angle, time: 0)
             let stroke = makeStroke(points: [sample], tool: tool, settings: settings)
             width = BrushMath.width(for: stroke, point: sample, direction: 0, velocity: 0)
-            alpha = BrushMath.alpha(for: stroke, point: sample)
+            alpha = tool == .pencil ? 0.72 : 1
+            recentHover = (tool, CACurrentMediaTime(), p, max(0.4,width)/stroke.baseWidth)
         }
         let variable = tool.isDrawingTool && settings.lineStyle(for: tool) == .variable
         let r = max(variable ? 0.2 : 0, width / 2) * scaleX
@@ -437,34 +480,57 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
 
     func setZoomRenderScale(_ scale: CGFloat) {
-        let clamped = max(1.0, min(scale, 6.0))
-        guard abs(clamped - zoomRenderScale) > 0.08 else { return }
-        outline.removeAnimation(forKey: "march")
-        zoomRenderScale = clamped
-        updateBackingScaleIfNeeded()
+        let next = max(0.01,scale)
+        if abs(next - zoomRenderScale) > 0.001 {
+            outline.removeAnimation(forKey: "march")
+            zoomRenderScale = next
+        }
+        refreshViewport()
+    }
+
+    private func computeTargetBackingScale() -> CGFloat { surface.contentScaleFactor }
+
+    private func updateBackingScaleIfNeeded() { refreshViewport() }
+
+    static func renderWindow(page: CGRect, visible: CGRect, magnification: CGFloat) -> CGRect {
+        let margin = 100 / max(0.01,magnification)
+        let padded = visible.insetBy(dx: -margin,dy: -margin)
+        return page.intersection(padded)
+    }
+
+    func refreshViewport(duringPinch: Bool = false) {
+        guard !bounds.isEmpty else { return }
+        let retina = window?.screen.scale ?? UIScreen.main.scale
+        var area = bounds
+        var factor: CGFloat = 1
+        if !isInfiniteWhiteboard, let window {
+            let unit = convert(CGRect(x: 0,y: 0,width: 1,height: 1), to: window)
+            factor = max(0.01,unit.width,unit.height)
+            let visible = convert(window.bounds,from: window).intersection(bounds)
+            guard !visible.isEmpty else { return }
+            let required = visible.insetBy(dx: -10/factor,dy: -10/factor).intersection(bounds)
+            if duringPinch && surface.bounds.contains(required) && bounds.contains(surface.bounds) {
+                zoomRenderScale = factor
+                return
+            }
+            let canReuse = surface.bounds.contains(required) && bounds.contains(surface.bounds)
+                && abs(surface.contentScaleFactor - retina*factor) < 0.001
+            area = canReuse ? surface.bounds : Self.renderWindow(page: bounds,visible: visible,magnification: factor)
+            zoomRenderScale = factor
+        }
+        let target = retina*factor
+        guard surface.bounds != area || abs(surface.contentScaleFactor-target) > 0.001 else { return }
+        UIView.performWithoutAnimation {
+            surface.bounds = area
+            surface.center = CGPoint(x: area.midX,y: area.midY)
+            surface.contentScaleFactor = target
+        }
         invalidateCache()
-    }
-
-    private func computeTargetBackingScale() -> CGFloat {
-        let screenScale = window?.screen.scale ?? UIScreen.main.scale
-        if isInfiniteWhiteboard {
-            return screenScale
-        }
-        let maxSide = max(bounds.width, bounds.height, 1)
-        let maxSafeScale = max(screenScale, floor((4608.0 / maxSide) * 10) / 10)
-        return min(screenScale * max(1.0, zoomRenderScale), maxSafeScale)
-    }
-
-    private func updateBackingScaleIfNeeded() {
-        let target = computeTargetBackingScale()
-        if abs(contentScaleFactor - target) > 0.05 {
-            contentScaleFactor = target
-        }
     }
 
     func refresh() {
         invalidateCache()
-        setNeedsDisplay()
+        requestInkDisplay()
     }
 
     func clearSelection() {
@@ -506,7 +572,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private func invalidateCache() {
         pendingInk = []
         cachedImage = nil
-        setNeedsDisplay()
+        requestInkDisplay()
     }
 
     // MARK: Coordinate conversion (view points <-> PDF/world points)
@@ -551,7 +617,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
     // MARK: Drawing
 
-    override func draw(_ rect: CGRect) {
+    private func paintInk(_ rect: CGRect) {
         let drawStart = CACurrentMediaTime()
         defer { InkDiagnostics.shared.rendered(since: drawStart) }
         guard let context = UIGraphicsGetCurrentContext(), bounds.width > 0 else { return }
@@ -600,7 +666,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 cachedBoundsSize = bounds.size
                 cachedScale = targetScale
             }
-            cachedImage?.draw(in: bounds)
+            cachedImage?.draw(in: surface.bounds)
             if !pendingInk.isEmpty {
                 context.saveGState()
                 context.translateBy(x: offsetX, y: offsetY)
@@ -772,7 +838,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private func beginDrag(_ selected: LassoSelection) {
         let area = selected.bounds.insetBy(dx: -48, dy: -48)
         let format = UIGraphicsImageRendererFormat()
-        format.scale = min(contentScaleFactor * scaleX, 2048 / max(area.width, area.height))
+        format.scale = min(surface.contentScaleFactor * scaleX, 2048 / max(area.width, area.height))
         let preview = UIGraphicsImageRenderer(size: area.size, format: format).image { renderer in
             renderer.cgContext.translateBy(x: -area.minX, y: -area.minY)
             drawSelectionContent(selected, context: renderer.cgContext)
@@ -812,7 +878,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let format = UIGraphicsImageRendererFormat()
         format.scale = scale
         format.opaque = isInfiniteWhiteboard
-        let renderer = UIGraphicsImageRenderer(size: bounds.size, format: format)
+        let area = surface.bounds
+        guard !area.isEmpty else { return nil }
+        let renderer = UIGraphicsImageRenderer(size: area.size, format: format)
         var visible = content
         if inlineText != nil, let id = textModel?.editingText?.id {
             visible.texts = visible.texts.filter { $0.id != id }
@@ -826,6 +894,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let worldRect = visibleWorldRect
         return renderer.image { rendererContext in
             let context = rendererContext.cgContext
+            context.translateBy(x: -area.minX, y: -area.minY)
             if isInfiniteWhiteboard {
                 UIColor.white.setFill()
                 context.fill(bounds)
@@ -837,7 +906,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 content: visible,
                 layers: layers,
                 in: worldRect,
-                cullRect: isInfiniteWhiteboard ? worldRect : nil,
+                cullRect: isInfiniteWhiteboard ? worldRect : CGRect(origin: pagePoint(from: area.origin), size: CGSize(width: area.width/scaleX,height: area.height/scaleY)),
                 context: context
             )
         }
@@ -878,7 +947,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             appendingInk = true
             content.strokes.append(stroke)
             appendingInk = false
-            setNeedsDisplay(area.union(inkDamage))
+            requestInkDisplay(area.union(inkDamage))
         } else {
             content.strokes.append(stroke)
         }
@@ -935,20 +1004,22 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let settings = settingsProvider()
         guard activeTouch == nil else { return }
 
-        if settings.selectedTool == .hand {
-            if let touch = touches.first(where: { $0.type == .pencil }) {
-                let point = pagePoint(from: touch.location(in: self))
-                if let tape = tape(at: point) {
-                    onTapeToggle?(pageIndex, tape.id)
-                }
-            }
-            return
-        }
+        if settings.selectedTool == .hand { return }
 
         guard let touch = touches.first(where: { accepts($0, settings: settings) }) else { return }
         cursor.path = nil
+        refreshViewport()
         activeTouch = touch
         let currentTool = settings.selectedTool
+        landingRatio = nil
+        if touch.type == .pencil, settings.lineStyle(for: currentTool) == .variable,
+           let hover = recentHover, hover.tool == currentTool, CACurrentMediaTime()-hover.time < 0.18 {
+            let location = touch.preciseLocation(in: self)
+            if hypot(location.x-hover.location.x,location.y-hover.location.y)*zoomRenderScale < 24 {
+                landingRatio = hover.ratio
+            }
+        }
+        recentHover = nil
         lockedTool = currentTool
         InkDiagnostics.shared.start(screen: window?.screen ?? .main)
         InkDiagnostics.shared.sampled(touch.timestamp)
@@ -1029,10 +1100,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             previewDamage = damage(predictions[...], width: width)
             let area = damage(livePoints[start...], width: width).union(previous).union(previewDamage)
             inkDamage = inkDamage.union(area)
-            if !area.isNull { setNeedsDisplay(area) }
+            if !area.isNull { requestInkDisplay(area) }
             return
         }
-        setNeedsDisplay()
+        requestInkDisplay()
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -1103,7 +1174,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 tapePoints.append(point)
                 let margin = settings.width(for: .tape) + 4
                 let rect = InkGeometry.bounds(of: [last,point]).insetBy(dx: -margin,dy: -margin)
-                setNeedsDisplay(viewRect(fromPage: rect))
+                requestInkDisplay(viewRect(fromPage: rect))
             }
             return
         case .text, .hand:
@@ -1116,10 +1187,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             previewDamage = damage(predictions[...], width: width)
             let area = damage(livePoints[start...], width: width).union(previous).union(previewDamage)
             inkDamage = inkDamage.union(area)
-            if !area.isNull { setNeedsDisplay(area) }
+            if !area.isNull { requestInkDisplay(area) }
             return
         }
-        setNeedsDisplay()
+        requestInkDisplay()
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -1272,6 +1343,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
 
     private func resetTouchState() {
+        landingRatio = nil
         let wasLasso = lockedTool == .lasso
         activeTouch = nil
         lockedTool = nil
@@ -1300,7 +1372,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         shapeCurrent = nil
         tapePoints = []
         if wasLasso { updateOutline() }
-        else if !wasInk { setNeedsDisplay() }
+        else if !wasInk { requestInkDisplay() }
         inkDamage = .null
     }
 
@@ -1517,7 +1589,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             minWidthFactor: settings.minWidthFactor,
             lineStyle: settings.lineStyle(for: tool),
             highlighterOpacity: tool == .highlighter ? settings.highlighterOpacity : nil,
-            inkVersion: 2
+            inkVersion: 2, landingWidthRatio: landingRatio
         )
     }
 
@@ -1586,8 +1658,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }
         let tapeRemoved = next.tapes.count != content.tapes.count
         if tapeRemoved { content = next }
-        if tapeRemoved { setNeedsDisplay() }
-        else { setNeedsDisplay(viewRect(fromPage: damage).insetBy(dx: -4, dy: -4)) }
+        if tapeRemoved { requestInkDisplay() }
+        else { requestInkDisplay(viewRect(fromPage: damage).insetBy(dx: -4, dy: -4)) }
     }
 }
 
@@ -1606,6 +1678,79 @@ extension InkCanvasView {
         updateOutline()
     }
 
+    private static func verifyZoomAndTools(_ editor: EditorViewModel, line: InkStroke, output: URL,
+                                           check: (Bool,String) -> Void) {
+        var tools = ToolSettings()
+        tools.selectWidthSlot(0,for: .fountainPen)
+        let oldDot = tools.dotDiameter(for: .fountainPen,slot: 0)
+        tools.setWidth(7.8,for: .fountainPen)
+        tools.selectWidthSlot(2,for: .pencil)
+        tools.setWidth(1.2,for: .pencil)
+        tools.lineStyles[ToolKind.ballpoint.rawValue] = .variable
+        let saved = try? JSONEncoder().encode(tools)
+        let restored = saved.flatMap { try? JSONDecoder().decode(ToolSettings.self, from: $0) }
+        check(restored?.presetsFor(.fountainPen)[0] == 7.8 && restored?.presetsFor(.pencil)[2] == 1.2 &&
+              tools.dotDiameter(for: .fountainPen,slot: 0) > oldDot &&
+              tools.dotDiameter(for: .pencil,slot: 2) < tools.dotDiameter(for: .pencil,slot: 1),
+              "dynamic dots and independent persisted pen slots")
+        check(ToolSettings.availableStyles(for: .ballpoint) == [.uniform,.dashed,.dotted] &&
+              restored?.lineStyle(for: .ballpoint) == .uniform && tools.lineStyle(for: .fountainPen) == .variable,
+              "only ballpoint variable style removed")
+
+        let pdf = PDFView(frame: CGRect(x:0,y:0,width:480,height:640))
+        pdf.document = editor.document
+        pdf.layoutDocumentView()
+        let coordinator = PDFCanvasView.Coordinator(viewModel: editor,onActivate: nil)
+        let old = editor.settings.selectedTool
+        editor.settings.selectedTool = .hand
+        coordinator.configureGestures(pdf)
+        let scroll = PDFCanvasView.Coordinator.findScrollView(in: pdf)
+        let stylus = NSNumber(value: UITouch.TouchType.pencil.rawValue)
+        let canPan = scroll?.panGestureRecognizer.allowedTouchTypes.contains(stylus) == true
+        editor.settings.selectedTool = .fountainPen
+        coordinator.configureGestures(pdf)
+        check(canPan && scroll?.panGestureRecognizer.allowedTouchTypes.contains(stylus) == false,
+              "PDF Pencil pan enabled only in reading mode")
+        editor.settings.selectedTool = old
+
+        let zoomed = InkCanvasView(frame: CGRect(x: 0,y: 0,width: 640,height: 840))
+        zoomed.pageSize = zoomed.bounds.size
+        var stroke = line
+        stroke.id = UUID()
+        stroke.landingWidthRatio = 0.74
+        let path = InkStream().path(stroke,predictions: [],finished: true,clip: .infinite)
+        let r = CGFloat(stroke.baseWidth*0.74/2)
+        check(abs(path.boundingBoxOfPath.minX - (80-r)) < 0.01,"hover diameter matches first cap")
+        zoomed.content = PageContent(strokes: [stroke])
+        guard let window = UIApplication.shared.connectedScenes.compactMap({ ($0 as? UIWindowScene)?.windows.first }).first else {
+            check(false,"simulator window"); return
+        }
+        zoomed.transform = CGAffineTransform(scaleX: 6,y: 6)
+        zoomed.center = CGPoint(x: (320-72)*6, y: (420-126)*6)
+        window.addSubview(zoomed)
+        defer { zoomed.removeFromSuperview() }
+        zoomed.refreshViewport()
+        let first = zoomed.surface.bounds
+        let scale = zoomed.surface.contentScaleFactor
+        check(abs(scale-6*window.screen.scale) < 0.01 && first.width < zoomed.bounds.width &&
+              first.contains(CGPoint(x: 80,y: 150)), "6x Retina viewport without page-size bitmap")
+        zoomed.surface.layer.displayIfNeeded()
+        let crop = CGRect(x: 72, y: 132, width: 84, height: 36)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = scale
+        let image = UIGraphicsImageRenderer(size: crop.size, format: format).image { ctx in
+            UIColor.white.setFill()
+            ctx.fill(CGRect(origin: .zero,size: crop.size))
+            ctx.cgContext.translateBy(x: -crop.minX,y: -crop.minY)
+            zoomed.layer.render(in: ctx.cgContext)
+        }
+        try? image.pngData()?.write(to: output.appendingPathComponent("zoom-check.png"))
+        zoomed.center.x -= 6*260
+        zoomed.refreshViewport()
+        check(zoomed.surface.bounds.minX > first.minX && zoomed.surface.bounds.contains(CGPoint(x:350,y:150)),
+              "pan replaces viewport at maximum zoom")
+    }
+
     static func verifyRendering() async {
         let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         var messages: [String] = []
@@ -1613,6 +1758,7 @@ extension InkCanvasView {
             messages.append((passed ? "PASS " : "FAIL ") + name)
         }
         let canvas = InkCanvasView(frame: CGRect(x: 0,y: 0,width: 640,height: 440))
+        canvas.refreshViewport()
         canvas.pageSize = canvas.bounds.size
         var settings = ToolSettings()
         settings.setWidth(5, for: .fountainPen)
@@ -1700,6 +1846,7 @@ extension InkCanvasView {
         let testStore = DocumentStore()
         let notebook = testStore.demoItem()
         let editor = EditorViewModel(item: notebook, store: testStore)
+        verifyZoomAndTools(editor, line: line, output: dir, check: check)
         let originalContent = editor.ink.content(for: 0)
         pen.layerID = editor.ink.activeLayer.id
         var marker = line

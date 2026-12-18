@@ -358,6 +358,7 @@ struct PDFCanvasView: UIViewRepresentable {
         /// Apple Pencil touches so rapid handwriting NEVER triggers double-tap zoom, and pauses
         /// finger pan/pinch while Apple Pencil is actively writing when palm rejection is enabled.
         private var gestureState: [Bool] = []
+        private var viewportObservation: NSKeyValueObservation?
         private weak var configuredScroll: UIScrollView?
         func configureGestures(_ pdfView: PDFView, force: Bool = false) {
             guard let viewModel else { return }
@@ -370,6 +371,12 @@ struct PDFCanvasView: UIViewRepresentable {
             let state = [drawingMode, settings.fingerDrawing, settings.palmRejection, palmBlocking, isDraggingLassoSelection]
             guard force || scroll !== configuredScroll || state != gestureState else { return }
             let gestureModeChanged = gestureState.first != drawingMode || configuredScroll !== scroll || gestureState.dropFirst(2).first != settings.palmRejection
+            if configuredScroll !== scroll {
+                viewportObservation = scroll?.observe(\.bounds, options: [.new]) { [weak self] scrollView, _ in
+                    guard let self else { return }
+                    for canvas in self.canvases.values { canvas.refreshViewport(duringPinch: scrollView.isZooming) }
+                }
+            }
             configuredScroll = scroll
             gestureState = state
             if let scrollView = scroll {
@@ -380,7 +387,7 @@ struct PDFCanvasView: UIViewRepresentable {
                     scrollView.panGestureRecognizer.isEnabled = false
                 } else {
                     scrollView.panGestureRecognizer.isEnabled = true
-                    scrollView.panGestureRecognizer.allowedTouchTypes = directOnly
+                    scrollView.panGestureRecognizer.allowedTouchTypes = drawingMode ? directOnly : directOnly + [NSNumber(value: UITouch.TouchType.pencil.rawValue)]
                 }
                 if let pinch = scrollView.pinchGestureRecognizer {
                     pinch.allowedTouchTypes = directOnly
@@ -435,7 +442,7 @@ struct PDFCanvasView: UIViewRepresentable {
             }
         }
 
-        private static func findScrollView(in view: UIView) -> UIScrollView? {
+        static func findScrollView(in view: UIView) -> UIScrollView? {
             if let scrollView = view as? UIScrollView { return scrollView }
             for subview in view.subviews {
                 if let found = findScrollView(in: subview) { return found }

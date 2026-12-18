@@ -215,6 +215,7 @@ struct InkStroke: Codable, Identifiable, Equatable {
     var highlighterOpacity: Double? = nil
     var inkVersion: Int? = nil
     var restedAtLift: Bool? = nil
+    var landingWidthRatio: Double? = nil
 }
 
 struct TextAnnotation: Codable, Identifiable, Equatable {
@@ -554,9 +555,10 @@ struct ToolSettings: Codable, Equatable {
 
     mutating func setWidth(_ width: Double, for tool: ToolKind) {
         let clamped = min(max(width, tool.widthRange.lowerBound), tool.widthRange.upperBound)
-        widths[tool.rawValue] = clamped
         var presets = presetsFor(tool)
         let slot = selectedWidthSlot(for: tool)
+        activeWidthSlot[tool.rawValue] = slot
+        widths[tool.rawValue] = clamped
         if presets.indices.contains(slot) {
             presets[slot] = clamped
             widthPresets[tool.rawValue] = presets
@@ -600,8 +602,19 @@ struct ToolSettings: Codable, Equatable {
         widths[tool.rawValue] = presets[slot]
     }
 
+    func dotDiameter(for tool: ToolKind, slot: Int) -> CGFloat {
+        let width = slot == selectedWidthSlot(for: tool) ? self.width(for: tool) : presetsFor(tool)[slot]
+        let range = tool.widthRange
+        let t = (width - range.lowerBound) / max(0.01, range.upperBound - range.lowerBound)
+        return 3.5 + 16 * pow(min(1,max(0,t)), 0.72)
+    }
+
+    static func availableStyles(for tool: ToolKind) -> [StrokeLineStyle] {
+        StrokeLineStyle.allCases.filter { tool != .ballpoint || $0 != .variable }
+    }
+
     func lineStyle(for tool: ToolKind) -> StrokeLineStyle {
-        if let saved = lineStyles[tool.rawValue] { return saved }
+        if let saved = lineStyles[tool.rawValue], tool != .ballpoint || saved != .variable { return saved }
         switch tool {
         case .fountainPen, .pencil: return .variable
         default: return .uniform
@@ -609,7 +622,7 @@ struct ToolSettings: Codable, Equatable {
     }
 
     mutating func setLineStyle(_ style: StrokeLineStyle, for tool: ToolKind) {
-        lineStyles[tool.rawValue] = style
+        lineStyles[tool.rawValue] = tool == .ballpoint && style == .variable ? .uniform : style
     }
 }
 

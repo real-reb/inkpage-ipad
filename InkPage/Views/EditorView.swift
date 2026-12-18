@@ -874,7 +874,6 @@ private struct EditorWorkspaceView: View {
 
     private var notabilityThicknessDots: some View {
         let activeSlot = settings.selectedWidthSlot(for: tool)
-        let dotVisualSizes: [CGFloat] = [7, 11.5, 16.5]
         let dotColor: Color = tool == .eraser
             ? Color.primary.opacity(0.75)
             : Color(hex: settings.colorHex(for: tool))
@@ -882,6 +881,7 @@ private struct EditorWorkspaceView: View {
         return HStack(spacing: 10) {
             ForEach(0..<3, id: \.self) { slot in
                 let isSelected = activeSlot == slot
+                let diameter = settings.dotDiameter(for: tool, slot: slot)
                 Button {
                     if isSelected {
                         showingWidthFinePopover = true
@@ -897,7 +897,7 @@ private struct EditorWorkspaceView: View {
                         }
                         Circle()
                             .fill(dotColor)
-                            .frame(width: dotVisualSizes[slot], height: dotVisualSizes[slot])
+                            .frame(width: diameter, height: diameter)
                     }
                     .frame(width: 25, height: 25)
                     .contentShape(Circle())
@@ -1483,7 +1483,7 @@ struct NotabilityBrushPopover: View {
                     .foregroundStyle(.primary)
 
                 HStack(spacing: 10) {
-                    ForEach(StrokeLineStyle.allCases) { style in
+                    ForEach(ToolSettings.availableStyles(for: tool)) { style in
                         let selected = currentStyle == style
                         Button {
                             viewModel.settings.setLineStyle(style, for: tool)
