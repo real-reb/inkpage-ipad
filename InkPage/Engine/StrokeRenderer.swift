@@ -72,7 +72,7 @@ enum StrokeRenderer {
                 draw(stroke, context: context, includeGrain: includeGrain)
             }
             for image in content.images where inLayer(image.layerID) {
-                let imgRect = CGRect(x: image.x, y: image.y, width: image.width, height: image.height)
+                let imgRect = rotatedBounds(CGRect(x: image.x, y: image.y, width: image.width, height: image.height), image.rotation)
                 if let visibleRect, !imgRect.intersects(visibleRect) { continue }
                 drawImage(image, context: context)
             }
@@ -113,10 +113,24 @@ enum StrokeRenderer {
         let rect = CGRect(x: annotation.x, y: annotation.y,
                           width: annotation.width, height: annotation.height)
         context.saveGState()
+        rotate(annotation.rotation, origin: rect.origin, context: context)
         context.translateBy(x: 0, y: rect.minY * 2 + rect.height)
         context.scaleBy(x: 1, y: -1)
         context.draw(cgImage, in: rect)
         context.restoreGState()
+    }
+
+    private static func rotate(_ angle: Double?, origin: CGPoint, context: CGContext) {
+        guard let angle else { return }
+        context.translateBy(x: origin.x, y: origin.y)
+        context.rotate(by: angle)
+        context.translateBy(x: -origin.x, y: -origin.y)
+    }
+
+    static func rotatedBounds(_ rect: CGRect, _ angle: Double?) -> CGRect {
+        guard let angle else { return rect }
+        return CGRect(origin: .zero, size: rect.size).applying(CGAffineTransform(rotationAngle: angle))
+            .offsetBy(dx: rect.minX, dy: rect.minY)
     }
 
     static func textAttributes(_ annotation: TextAnnotation) -> [NSAttributedString.Key: Any] {
@@ -143,10 +157,13 @@ enum StrokeRenderer {
             attributes: textAttributes(annotation), context: nil)
         let w = min(annotation.width, max(annotation.fontSize, ceil(measured.width) + 4))
         let h = max(annotation.fontSize * 1.3, ceil(measured.height) + 2)
-        return CGRect(x: annotation.x, y: annotation.y, width: w, height: h)
+        return rotatedBounds(CGRect(x: annotation.x, y: annotation.y, width: w, height: h), annotation.rotation)
     }
 
     static func drawText(_ annotation: TextAnnotation, context: CGContext) {
+        context.saveGState()
+        defer { context.restoreGState() }
+        rotate(annotation.rotation, origin: CGPoint(x: annotation.x, y: annotation.y), context: context)
         UIGraphicsPushContext(context)
         let rect = CGRect(x: annotation.x, y: annotation.y,
                           width: annotation.width, height: textHeight(annotation) + 4)
@@ -189,6 +206,23 @@ enum StrokeRenderer {
         // 1) Crisp geometric rendering for shapes (no Catmull-Rom spline distortion!).
         if stroke.tool == .shape {
             drawShape(stroke, context: context)
+            return
+        }
+
+        if stroke.inkVersion == 2, stroke.points.count > 1 {
+            if cacheGeometry, let cached = ribbons.object(forKey: stroke.id as NSUUID),
+               cached.source == stroke {
+                cached.fill(in: context)
+                return
+            }
+            let stream = InkStream()
+            let path = stream.path(stroke, predictions: [], finished: true, clip: .infinite)
+            let ribbon = Ribbon(stroke, path: path, color: stream.color(stroke))
+            ribbon.fill(in: context)
+            if cacheGeometry {
+                ribbons.setObject(ribbon, forKey: stroke.id as NSUUID,
+                                  cost: 1024 + stroke.points.count * 320)
+            }
             return
         }
 

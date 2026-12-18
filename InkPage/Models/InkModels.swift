@@ -194,6 +194,7 @@ struct InkPoint: Codable, Equatable {
 }
 
 struct InkStroke: Codable, Identifiable, Equatable {
+    var groupID: UUID? = nil
     var id: UUID = UUID()
     var tool: ToolKind
     var colorHex: String
@@ -212,9 +213,13 @@ struct InkStroke: Codable, Identifiable, Equatable {
     var shapeRoundedCorners: Bool?
     var lineStyle: StrokeLineStyle?
     var highlighterOpacity: Double? = nil
+    var inkVersion: Int? = nil
+    var restedAtLift: Bool? = nil
 }
 
 struct TextAnnotation: Codable, Identifiable, Equatable {
+    var groupID: UUID? = nil
+    var rotation: Double? = nil
     var id: UUID = UUID()
     var text: String
     var x: Double
@@ -227,6 +232,8 @@ struct TextAnnotation: Codable, Identifiable, Equatable {
 }
 
 struct ImageAnnotation: Codable, Identifiable, Equatable {
+    var groupID: UUID? = nil
+    var rotation: Double? = nil
     var id: UUID = UUID()
     /// JPEG data, base64. Kept in the ink sidecar so export/backup is one file.
     var imageBase64: String
@@ -238,6 +245,7 @@ struct ImageAnnotation: Codable, Identifiable, Equatable {
 }
 
 struct TapeAnnotation: Codable, Identifiable, Equatable {
+    var groupID: UUID? = nil
     var id: UUID = UUID()
     var points: [InkPoint]
     var width: Double = 28
@@ -257,7 +265,7 @@ struct InkLayer: Codable, Identifiable, Equatable {
 }
 
 /// Everything drawn on one page.
-struct PageContent: Equatable {
+struct PageContent: Equatable, Codable {
     var strokes: [InkStroke] = []
     var texts: [TextAnnotation] = []
     var images: [ImageAnnotation] = []

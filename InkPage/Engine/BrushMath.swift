@@ -109,7 +109,7 @@ enum BrushMath {
         return result
     }
 
-    private static func catmullRom(_ p0: InkPoint, _ p1: InkPoint,
+    static func catmullRom(_ p0: InkPoint, _ p1: InkPoint,
                                    _ p2: InkPoint, _ p3: InkPoint, _ t: Double) -> InkPoint {
         func spline(_ a: Double, _ b: Double, _ c: Double, _ d: Double) -> Double {
             let t2 = t * t

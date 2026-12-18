@@ -34,7 +34,9 @@ struct EditorView: View {
 
     let store: DocumentStore
 
-    init(item: LibraryItem, store: DocumentStore) {
+    @State private var beginRecording = false
+    init(item: LibraryItem, store: DocumentStore, startRecording: Bool = false) {
+        _beginRecording = State(initialValue: startRecording)
         self.store = store
         _primaryViewModel = StateObject(wrappedValue: EditorViewModel(item: item, store: store))
         _primaryAudio = StateObject(wrappedValue: AudioService(folder: store.audioFolderURL(for: item)))
@@ -82,6 +84,10 @@ struct EditorView: View {
             }
         )
         .onAppear {
+            if beginRecording {
+                beginRecording = false
+                primaryAudio.toggleRecording()
+            }
             if let sec = secondarySession?.viewModel {
                 wireSettingsSync(secondary: sec)
             }
@@ -205,10 +211,10 @@ private struct EditorWorkspaceView: View {
                                 let x = frame.midX - origin.x
                                 let top = frame.minY - origin.y
                                 let bottom = frame.maxY - origin.y
-                                let half = min(202, geo.size.width / 2)
-                                let y = top > 160 ? top - 34 : bottom + 34
+                                let half = min(239, geo.size.width / 2)
+                                let y = bottom + 158 < geo.size.height ? bottom + 130 : top - 50
                                 selectionBar
-                                    .labelStyle(.iconOnly)
+                                    .frame(width: max(1, half * 2 - 8))
                                     .position(x: min(max(half, x), geo.size.width - half),
                                               y: min(max(40, y), geo.size.height - 38))
                             }
@@ -217,7 +223,13 @@ private struct EditorWorkspaceView: View {
                 }
             }
 
-            if showingThumbnails {
+            if showingSearch {
+                Divider()
+                SearchView(viewModel: activeViewModel, showing: $showingSearch)
+                    .id(activeViewModel.item.id)
+                    .frame(width: 290)
+                    .transition(.move(edge: .trailing))
+            } else if showingThumbnails {
                 Divider()
                 thumbnailSidebar
                     .transition(.move(edge: .trailing))
@@ -246,9 +258,7 @@ private struct EditorWorkspaceView: View {
             }
             .presentationDetents([.large])
         }
-        .sheet(isPresented: $showingSearch) {
-            SearchView(viewModel: activeViewModel)
-        }
+
         .sheet(isPresented: $showingPhotoPicker) {
             PhotoLibraryPicker(
                 selectionLimit: 1,
@@ -719,7 +729,10 @@ private struct EditorWorkspaceView: View {
                 )) {
                     Text("自由套索").tag(false)
                     Text("矩形套索").tag(true)
-                }.pickerStyle(.segmented).frame(width: 220)
+                }.pickerStyle(.segmented).frame(width: 200)
+                Button { activeViewModel.pasteInk() } label: {
+                    Label("粘贴", systemImage: "doc.on.clipboard")
+                }.font(.caption)
             }
             if showColorRow && tool == .eraser {
                 HStack(spacing: 10) {
@@ -748,8 +761,8 @@ private struct EditorWorkspaceView: View {
             }
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .liquidGlass(cornerRadius: 24, interactive: true)
+        .padding(.vertical, 3)
+        .liquidGlass(cornerRadius: 22, interactive: true)
         .animation(.easeOut(duration: 0.20), value: tool)
         .animation(.easeOut(duration: 0.20), value: showColorRow)
     }
@@ -1063,26 +1076,26 @@ private struct EditorWorkspaceView: View {
     }
 
     private var selectionBar: some View {
-        HStack(spacing: 14) {
-            Text("已选 \(activeViewModel.selection?.count ?? 0) 项")
-                .font(.caption.weight(.semibold))
-            Button(role: .destructive) { activeViewModel.deleteSelection() } label: {
-                Label("删除", systemImage: "trash")
-            }
-            Button { activeViewModel.duplicateSelection() } label: {
-                Label("复制", systemImage: "plus.square.on.square")
-            }
-            Button {
-                Task {
-                    recognizedText = await activeViewModel.recognizeSelectionText()
+        HStack(spacing: 0) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 0) {
+                    Button("样式") { showingLassoColorPopover.toggle() }
+                    Divider().frame(height: 18)
+                    Button("复制") { activeViewModel.duplicateSelection() }
+                    Divider().frame(height: 18)
+                    Button("剪切") { activeViewModel.copyInk(cut: true) }
+                    Divider().frame(height: 18)
+                    Button("拷贝") { activeViewModel.copyInk() }
+                    Divider().frame(height: 18)
+                    Button("粘贴") { activeViewModel.pasteInk() }
+                    Divider().frame(height: 18)
+                    Button("删除") { activeViewModel.deleteSelection() }
+                    Divider().frame(height: 18)
+                    Button("转换") {
+                        Task { recognizedText = await activeViewModel.recognizeSelectionText() }
+                    }
                 }
-            } label: {
-                Label("转文字", systemImage: "text.viewfinder")
-            }
-            Button {
-                showingLassoColorPopover.toggle()
-            } label: {
-                Label("改色", systemImage: "paintpalette")
+                .buttonStyle(SelectionActionStyle())
             }
             .popover(isPresented: $showingLassoColorPopover, arrowEdge: .top) {
                 HStack(spacing: 11) {
@@ -1108,22 +1121,33 @@ private struct EditorWorkspaceView: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
             }
-            HStack(spacing: 8) {
-                Button { activeViewModel.scaleSelection(factor: 0.85) } label: {
-                    Image(systemName: "minus.magnifyingglass")
-                }
-                Button { activeViewModel.scaleSelection(factor: 1.18) } label: {
-                    Image(systemName: "plus.magnifyingglass")
-                }
+            Menu {
+                Button("组合") { activeViewModel.groupSelection(true) }
+                Button("取消组合") { activeViewModel.groupSelection(false) }
+                Button("缩小") { activeViewModel.scaleSelection(factor: 0.85) }
+                Button("放大") { activeViewModel.scaleSelection(factor: 1.18) }
+                Button("完成") { activeViewModel.clearSelection() }
+            } label: {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 15, weight: .semibold))
+                    .frame(width: 36, height: 36)
+                    .background(Color.primary.opacity(0.05), in: Circle())
             }
-            Button { activeViewModel.clearSelection() } label: {
-                Label("完成", systemImage: "checkmark")
-            }
+            .accessibilityLabel("更多选区操作")
         }
-        .font(.caption)
-        .padding(.horizontal, 16)
-        .padding(.vertical, 9)
-        .liquidGlass(cornerRadius: 999, interactive: true, tint: .blue)
+        .foregroundStyle(.primary)
+        .padding(.horizontal, 5)
+        .frame(height: 44)
+        .liquidGlass(cornerRadius: 22, interactive: true)
+    }
+
+    private struct SelectionActionStyle: ButtonStyle {
+        func makeBody(configuration: Configuration) -> some View {
+            configuration.label.font(.system(size: 15))
+                .frame(width: 59, height: 42)
+                .contentShape(Rectangle())
+                .background(Color.primary.opacity(configuration.isPressed ? 0.1 : 0))
+        }
     }
 
     // MARK: - Right Sidebar (Pages / Bookmarks / Outline / Layers + Search)
@@ -1879,9 +1903,28 @@ struct AudioNotesView: View {
 
 // MARK: - Search (PDF text + TextBoxes + Handwriting OCR with region focus)
 
+private struct SearchPreview: View {
+    let viewModel: EditorViewModel
+    let hit: EditorViewModel.SearchHit
+    @State private var image: UIImage?
+    var body: some View {
+        Group {
+            if let image {
+                Image(uiImage: image).resizable().scaledToFit()
+                    .frame(maxWidth: .infinity, maxHeight: 160)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+            } else { Color.clear.frame(height: 60) }
+        }
+        .task(id: hit.id) {
+            await Task.yield()
+            if !Task.isCancelled { image = viewModel.thumbnail(page: hit.page) }
+        }
+    }
+}
+
 struct SearchView: View {
     @ObservedObject var viewModel: EditorViewModel
-    @Environment(\.dismiss) private var dismiss
+    @Binding var showing: Bool
     @State private var query = ""
     @State private var hits: [EditorViewModel.SearchHit] = []
     @State private var searchingOCR = false
@@ -1914,7 +1957,6 @@ struct SearchView: View {
                 List(hits) { hit in
                     Button {
                         viewModel.showSearchHit(hit)
-                        dismiss()
                     } label: {
                         VStack(alignment: .leading, spacing: 3) {
                             HStack {
@@ -1928,6 +1970,9 @@ struct SearchView: View {
                                         .font(.caption2.monospacedDigit())
                                         .foregroundStyle(.secondary)
                                 }
+                            }
+                            if !viewModel.item.isWhiteboard {
+                                SearchPreview(viewModel: viewModel, hit: hit)
                             }
                             Text(hit.snippet)
                                 .font(.subheadline)
@@ -1950,7 +1995,7 @@ struct SearchView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { dismiss() }
+                    Button("关闭") { showing = false }
                 }
                 if !viewModel.searchHighlights.isEmpty {
                     ToolbarItem(placement: .primaryAction) {

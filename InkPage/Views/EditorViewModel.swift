@@ -421,39 +421,76 @@ final class EditorViewModel: ObservableObject {
         clearSelection()
     }
 
+    private struct ClipboardInk: Codable {
+        let origin: CGPoint
+        let content: PageContent
+    }
+
+    private static let clipType = "com.lou.inkpage.selection"
+
+    func copyInk(cut: Bool = false) {
+        guard let sel = selection else { return }
+        let page = ink.content(for: sel.pageIndex)
+        let items = PageContent(strokes: page.strokes.filter { sel.strokeIDs.contains($0.id) },
+                                texts: page.texts.filter { sel.textIDs.contains($0.id) },
+                                images: page.images.filter { sel.imageIDs.contains($0.id) },
+                                tapes: page.tapes.filter { sel.tapeIDs.contains($0.id) })
+        let clip = ClipboardInk(origin: sel.bounds.origin, content: items)
+        guard !items.isEmpty, let data = try? JSONEncoder().encode(clip) else { return }
+        UIPasteboard.general.setItems([[Self.clipType: data]], options: [.localOnly: true])
+        if cut && UIPasteboard.general.contains(pasteboardTypes: [Self.clipType]) { deleteSelection() }
+    }
+
+    func pasteInk(at point: CGPoint? = nil, page: Int? = nil) {
+        guard ink.isEditable(layerID: ink.activeLayer.id),
+              let data = UIPasteboard.general.data(forPasteboardType: Self.clipType),
+              let clip = try? JSONDecoder().decode(ClipboardInk.self, from: data) else { return }
+        let target = point ?? selection?.bounds.origin.applying(CGAffineTransform(translationX: 18, y: 18)) ?? clip.origin
+        let layer = ink.activeLayer.id
+        var items = clip.content
+        items.transformAll(by: CGAffineTransform(translationX: target.x-clip.origin.x,
+                                                  y: target.y-clip.origin.y), scale: 1, angle: 0)
+        items.renewIDs(layer: layer)
+        mutateContent(page: page ?? selection?.pageIndex ?? currentPage) { content in
+            content.strokes += items.strokes
+            content.images += items.images
+            content.texts += items.texts
+            content.tapes += items.tapes
+        }
+        clearSelection()
+    }
+
+    func groupSelection(_ grouped: Bool) {
+        guard let sel = selection else { return }
+        let id: UUID? = grouped ? UUID() : nil
+        mutateContent(page: sel.pageIndex) { content in
+            for i in content.strokes.indices where sel.strokeIDs.contains(content.strokes[i].id) { content.strokes[i].groupID = id }
+            for i in content.texts.indices where sel.textIDs.contains(content.texts[i].id) { content.texts[i].groupID = id }
+            for i in content.images.indices where sel.imageIDs.contains(content.images[i].id) { content.images[i].groupID = id }
+            for i in content.tapes.indices where sel.tapeIDs.contains(content.tapes[i].id) { content.tapes[i].groupID = id }
+        }
+    }
+
+    func transformSelection(_ sel: LassoSelection, by transform: CGAffineTransform, scale: Double, angle: Double) {
+        mutateContent(page: sel.pageIndex) { content in
+            content.transformAll(by: transform, scale: scale, angle: angle, selection: sel)
+        }
+        selection = sel
+    }
+
     func duplicateSelection() {
-        let finishTrace = traceMutation()
-        defer { finishTrace() }
-        guard let selection else { return }
-        let offset = 18.0
-        mutateContent(page: selection.pageIndex) { content in
-            let strokes = content.strokes.filter { selection.strokeIDs.contains($0.id) }
-            content.strokes += strokes.map { stroke in
-                var copy = stroke
-                copy.id = UUID()
-                copy.points = stroke.points.map {
-                    var point = $0; point.x += offset; point.y += offset; return point
-                }
-                return copy
-            }
-            let texts = content.texts.filter { selection.textIDs.contains($0.id) }
-            content.texts += texts.map { text in
-                var copy = text; copy.id = UUID()
-                copy.x += offset; copy.y += offset; return copy
-            }
-            let images = content.images.filter { selection.imageIDs.contains($0.id) }
-            content.images += images.map { image in
-                var copy = image; copy.id = UUID()
-                copy.x += offset; copy.y += offset; return copy
-            }
-            let tapes = content.tapes.filter { selection.tapeIDs.contains($0.id) }
-            content.tapes += tapes.map { tape in
-                var copy = tape; copy.id = UUID()
-                copy.points = tape.points.map {
-                    var point = $0; point.x += offset; point.y += offset; return point
-                }
-                return copy
-            }
+        guard let sel = selection else { return }
+        mutateContent(page: sel.pageIndex) { page in
+            var items = PageContent(strokes: page.strokes.filter { sel.strokeIDs.contains($0.id) },
+                                    texts: page.texts.filter { sel.textIDs.contains($0.id) },
+                                    images: page.images.filter { sel.imageIDs.contains($0.id) },
+                                    tapes: page.tapes.filter { sel.tapeIDs.contains($0.id) })
+            items.transformAll(by: CGAffineTransform(translationX: 18, y: 18), scale: 1, angle: 0)
+            items.renewIDs(layer: nil)
+            page.strokes += items.strokes
+            page.texts += items.texts
+            page.images += items.images
+            page.tapes += items.tapes
         }
         clearSelection()
     }
@@ -560,7 +597,7 @@ final class EditorViewModel: ObservableObject {
         showTextEditor = true
     }
 
-    func saveText(_ text: String) {
+    func saveText(_ text: String, origin: CGPoint? = nil, width: Double? = nil, rotation: Double? = nil) {
         let finishTrace = traceMutation()
         defer { finishTrace() }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -569,6 +606,9 @@ final class EditorViewModel: ObservableObject {
                 if trimmed.isEmpty {
                     content.texts.removeAll { $0.id == editing.id }
                 } else if let index = content.texts.firstIndex(where: { $0.id == editing.id }) {
+                    if let origin { content.texts[index].x = origin.x; content.texts[index].y = origin.y }
+                    if let width { content.texts[index].width = width }
+                    if let rotation { content.texts[index].rotation = rotation }
                     content.texts[index].text = trimmed
                     content.texts[index].fontSize = settings.width(for: .text)
                     content.texts[index].colorHex = settings.colorHex(for: .text)
@@ -577,9 +617,9 @@ final class EditorViewModel: ObservableObject {
             }
         } else if let point = pendingTextPoint, !trimmed.isEmpty {
             let annotation = TextAnnotation(
-                text: trimmed,
-                x: point.x, y: point.y,
-                width: 320,
+                rotation: rotation, text: trimmed,
+                x: origin?.x ?? point.x, y: origin?.y ?? point.y,
+                width: width ?? 320,
                 fontSize: settings.width(for: .text),
                 colorHex: settings.colorHex(for: .text),
                 bold: settings.textBold,

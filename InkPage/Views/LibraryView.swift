@@ -42,6 +42,17 @@ struct LibraryView: View {
     private let folderColors: [Color] = [.teal, .blue, .purple, .orange,
                                          .pink, .green, .indigo, .brown]
 
+    @State private var quickItem: LibraryItem?
+    @State private var openQuickItem = false
+    @State private var wantsRecording = false
+
+    private func openNew(_ item: LibraryItem?, record: Bool = false) {
+        guard let item else { return }
+        quickItem = item
+        wantsRecording = record
+        openQuickItem = true
+    }
+
     private var visibleItems: [LibraryItem] {
         let filtered = store.items.filter { item in
             let inFolder = selectedFolder == nil
@@ -84,6 +95,9 @@ struct LibraryView: View {
             }
             .background(Color(red: 0.96, green: 0.97, blue: 0.98))
             .navigationBarHidden(true)
+            .navigationDestination(isPresented: $openQuickItem) {
+                if let quickItem { EditorView(item: quickItem, store: store, startRecording: wantsRecording) }
+            }
             .fileImporter(isPresented: $showingImporter,
                           allowedContentTypes: [.pdf],
                           allowsMultipleSelection: true) { result in
@@ -494,6 +508,11 @@ struct LibraryView: View {
             .padding(.top, 20)
             .padding(.bottom, 14)
 
+            if !isSelecting {
+                quickActions
+                    .padding(.horizontal, 24)
+                    .padding(.bottom, 12)
+            }
             if visibleItems.isEmpty {
                 emptyState
             } else if isListMode {
@@ -502,6 +521,45 @@ struct LibraryView: View {
                 gridContent
             }
         }
+    }
+
+    private var quickActions: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            let folder = selectedFolder ?? "未分类"
+            HStack(spacing: 10) {
+                Button { openNew(store.createWhiteboard(template: .dotted, folder: folder)) } label: {
+                    Label("白板", systemImage: "rectangle.dashed")
+                }
+                Button { openNew(store.createNotebook(template: .lined, folder: folder), record: true) } label: {
+                    Label("录制", systemImage: "mic")
+                }
+                Button { showingImporter = true } label: { Label("导入", systemImage: "square.and.arrow.down") }
+                Menu {
+                    ForEach(PageTemplate.allCases) { template in
+                        Button(template.title) { openNew(store.createNotebook(template: template, folder: folder)) }
+                    }
+                } label: { Label("模板", systemImage: "square.grid.2x2") }
+            }
+            .buttonStyle(.bordered)
+            .font(.subheadline)
+            let folders = selectedFolder.map { subfolders(of: $0) } ?? topLevelFolders
+            if !folders.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack {
+                        ForEach(folders, id: \.self) { path in
+                            Button {
+                                selectedFolder = path
+                                expandedFolders.insert(String(path.split(separator: "/").first ?? ""))
+                            } label: {
+                                Label(String(path.split(separator: "/").last ?? ""), systemImage: "folder.fill")
+                                    .padding(12).background(Color(uiColor: .secondarySystemGroupedBackground),
+                                                            in: RoundedRectangle(cornerRadius: 12))
+                            }
+                        }
+                    }
+                }
+            }
+        }.frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var batchSelectionBar: some View {
