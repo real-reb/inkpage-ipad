@@ -53,6 +53,12 @@ extension PageContent {
             let p = CGPoint(x: texts[i].x, y: texts[i].y).applying(transform)
             texts[i].x = p.x
             texts[i].y = p.y
+            if selection?.count == 1 && angle == 0 && (texts[i].rotation ?? 0) == 0 && (transform.a != 1 || transform.d != 1) && transform.a > 0 && transform.d > 0 {
+                let rect = StrokeRenderer.actualTextRect(texts[i])
+                texts[i].width = max(20,rect.width * transform.a)
+                texts[i].minimumHeight = max(12,rect.height * transform.d)
+                continue
+            }
             texts[i].width *= scale
             texts[i].fontSize *= scale
             if let height = texts[i].minimumHeight { texts[i].minimumHeight = height*scale }

@@ -108,7 +108,7 @@ enum StrokeRenderer {
                     || (id != nil && !effectiveLayers.contains { $0.id == id }
                         && layer.id == effectiveLayers.first?.id)
             }
-            for image in content.images where inLayer(image.layerID) {
+            for image in content.images where image.aboveContent != true && inLayer(image.layerID) {
                 let imgRect = rotatedBounds(CGRect(x: image.x, y: image.y, width: image.width, height: image.height), image.rotation)
                 if let visibleRect, !imgRect.intersects(visibleRect) { continue }
                 drawImage(image, context: context)
@@ -134,6 +134,11 @@ enum StrokeRenderer {
                     if !tapeBounds.intersects(visibleRect) { continue }
                 }
                 drawTape(tape, context: context)
+            }
+            for image in content.images where image.aboveContent == true && inLayer(image.layerID) {
+                let imgRect = rotatedBounds(CGRect(x: image.x, y: image.y, width: image.width, height: image.height), image.rotation)
+                if let visibleRect, !imgRect.intersects(visibleRect) { continue }
+                drawImage(image, context: context)
             }
             context.restoreGState()
         }
@@ -292,6 +297,19 @@ enum StrokeRenderer {
             return
         }
 
+        if !includeGrain && stroke.points.count > 1 && stroke.tool != .highlighter {
+            context.saveGState()
+            context.setStrokeColor(UIColor(hex: stroke.colorHex).cgColor)
+            context.setLineCap(.round)
+            context.setLineJoin(.round)
+            context.setLineWidth(stroke.baseWidth)
+            context.beginPath()
+            context.move(to:stroke.points[0].cgPoint)
+            for p in stroke.points.dropFirst() { context.addLine(to:p.cgPoint) }
+            context.strokePath()
+            context.restoreGState()
+            return
+        }
         if stroke.points.count == 1, let ratio = stroke.landingWidthRatio ?? (stroke.inkVersion == 4 ? 1.0 : nil) {
             let center = stroke.points[0].cgPoint
             let radius = stroke.baseWidth * ratio * 0.5
@@ -621,6 +639,7 @@ enum StrokeRenderer {
                 : floor(rect.minX / spacing) * spacing
             let endX = isPagedOrigin ? rect.maxX - spacing / 2 : rect.maxX
             var y = startY
+            if !isPagedOrigin && abs(context.ctm.a) < 0.4 { break }
             var dotCount = 0
             while y <= endY && dotCount < 25000 {
                 var x = startX

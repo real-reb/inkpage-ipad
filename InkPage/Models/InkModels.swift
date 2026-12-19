@@ -96,7 +96,8 @@ enum ToolKind: String, Codable, CaseIterable, Identifiable {
         case .shape: return 0.5...10
         case .tape: return 10...60
         case .text: return 10...48
-        case .laserPointer, .lasso, .hand: return 1...1
+        case .laserPointer: return 1...12
+        case .lasso, .hand: return 1...1
         }
     }
 
@@ -112,7 +113,8 @@ enum ToolKind: String, Codable, CaseIterable, Identifiable {
         case .shape: return 2.5
         case .tape: return 28
         case .text: return 18
-        case .laserPointer, .lasso, .hand: return 1
+        case .laserPointer: return 3.2
+        case .lasso, .hand: return 1
         }
     }
 
@@ -274,6 +276,7 @@ struct TextAnnotation: Codable, Identifiable, Equatable {
 }
 
 struct ImageAnnotation: Codable, Identifiable, Equatable {
+    var aboveContent: Bool? = nil
     var mirroredX: Bool? = nil
     var mirroredY: Bool? = nil
     var groupID: UUID? = nil
@@ -506,6 +509,7 @@ struct ToolSettings: Codable, Equatable {
     var velocityThinning: Bool = true
     var eraserMode: EraserMode = .partial
     var eraserHighlighterOnly: Bool = false
+    var excludedKinds: Set<String> = []
     var laserMode: LaserPointerMode = .trail
     var fingerDrawing: Bool = false        // default: finger scrolls, pencil draws
     var palmRejection: Bool = true         // optional palm / accidental zoom rejection
@@ -554,7 +558,7 @@ struct ToolSettings: Codable, Equatable {
         case selectedTool, colors, widths, widthPresets, activeWidthSlot, lineStyles
         case stabilization, pressureSensitivity
         case highlighterOpacity, followsPencil, rectangularLasso, tipSharpness, velocityThinning, eraserMode
-        case eraserHighlighterOnly, laserMode, fingerDrawing, palmRejection, twoFingerUndoEnabled
+        case excludedKinds, eraserHighlighterOnly, laserMode, fingerDrawing, palmRejection, twoFingerUndoEnabled
         case shapeKind, shapeRoundedCorners, shapeSnapEnabled
         case textBold, favorites, tiltShading, minWidthFactor, recentColors
         case glassOpacity, toolbarOrder, hiddenTools
@@ -579,6 +583,7 @@ struct ToolSettings: Codable, Equatable {
         velocityThinning = try c.decodeIfPresent(Bool.self, forKey: .velocityThinning) ?? true
         eraserMode = try c.decodeIfPresent(EraserMode.self, forKey: .eraserMode) ?? .partial
         eraserHighlighterOnly = try c.decodeIfPresent(Bool.self, forKey: .eraserHighlighterOnly) ?? false
+        excludedKinds = try c.decodeIfPresent(Set<String>.self, forKey: .excludedKinds) ?? []
         laserMode = try c.decodeIfPresent(LaserPointerMode.self, forKey: .laserMode) ?? .trail
         fingerDrawing = try c.decodeIfPresent(Bool.self, forKey: .fingerDrawing) ?? false
         palmRejection = try c.decodeIfPresent(Bool.self, forKey: .palmRejection) ?? true

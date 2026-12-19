@@ -448,11 +448,12 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private enum Handle { case rotate, resize }
     private var handle: Handle?
     private var transformCenter = CGPoint.zero
+    private var dragY: CGFloat = 1
     private var dragScale: CGFloat = 1
     private var dragAngle: CGFloat = 0
     private var geometryTransform: CGAffineTransform {
         CGAffineTransform(translationX: transformCenter.x, y: transformCenter.y)
-            .rotated(by: dragAngle).scaledBy(x: dragScale, y: dragScale)
+            .rotated(by: dragAngle).scaledBy(x: dragScale, y: dragY)
             .translatedBy(x: -transformCenter.x, y: -transformCenter.y)
     }
 
@@ -480,9 +481,15 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let u = moveStart.x-transformCenter.x, v = moveStart.y-transformCenter.y
         if handle == .rotate { dragAngle = atan2(y,x)-atan2(v,u) }
         else { dragScale = min(8, max(0.1, hypot(x,y)/max(0.01,hypot(u,v)))) }
+        dragY = dragScale
+        if handle == .resize, let selection, selection.count == 1, let id = selection.textIDs.first,
+           let text = content.texts.first(where: { $0.id == id }), (text.rotation ?? 0) == 0, abs(u)>0.1, abs(v)>0.1 {
+            dragScale = min(20,max(0.1,x/u))
+            dragY = min(20,max(0.1,y/v))
+        }
         let origin = viewPoint(fromPage: transformCenter)
         let t = CGAffineTransform(translationX: origin.x, y: origin.y)
-            .rotated(by: dragAngle).scaledBy(x: dragScale, y: dragScale)
+            .rotated(by: dragAngle).scaledBy(x: dragScale, y: dragY)
             .translatedBy(x: -origin.x, y: -origin.y)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -1159,7 +1166,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 navigationWorld = world.insetBy(dx: -margin / scaleX, dy: -margin / scaleY)
                 navigationZoom = scaleX
                 clearNavigationLayer()
-                navigationImage = renderCache(scale: min(1.25, targetScale), margin: margin)
+                navigationImage = renderCache(scale: min(0.85, targetScale), margin: margin)
             }
             if positionNavigationLayer() { return }
             clearNavigationLayer()
@@ -1287,7 +1294,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
     // MARK: - GoodNotes-style Laser Pointer (120fps GPU CAShapeLayers: Dot & Trail modes, zero saved ink)
 
-    private var laserTrail: [(point: CGPoint, time: CFTimeInterval)] = []
+    private var laserSegment = 0
+    private var laserTrail: [(point: CGPoint, time: CFTimeInterval, segment: Int)] = []
     private var laserLink: CADisplayLink?
     private let laserHoldDuration: CFTimeInterval = 0.35
     private let laserFadeDuration: CFTimeInterval = 1.05
@@ -1296,11 +1304,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let settings = settingsProvider()
         let now = CACurrentMediaTime()
         if settings.laserMode == .dot {
-            laserTrail = [(pagePt, now)]
+            laserTrail = [(pagePt, now, laserSegment)]
             updateLaserLayers(colorHex: settings.colorHex(for: .laserPointer), mode: .dot)
             return
         }
-        if let last = laserTrail.last {
+        if let last = laserTrail.last, last.segment == laserSegment {
             let vp1 = viewPoint(fromPage: last.point)
             let vp2 = viewPoint(fromPage: pagePt)
             if hypot(vp2.x - vp1.x, vp2.y - vp1.y) < 1.2 {
@@ -1309,7 +1317,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 return
             }
         }
-        laserTrail.append((pagePt, now))
+        laserTrail.append((pagePt, now, laserSegment))
         if laserTrail.count > 220 { laserTrail.removeFirst(laserTrail.count - 220) }
         if laserLink == nil {
             let link = CADisplayLink(target: self, selector: #selector(tickLaserFade))
@@ -1347,6 +1355,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
 
+        let laserSize = CGFloat(settingsProvider().width(for:.laserPointer)) / 3.2
         guard let head = laserTrail.last else {
             laserGlowLayer.path = nil
             laserCoreLayer.path = nil
@@ -1370,8 +1379,16 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             let first = viewPoint(fromPage: laserTrail[0].point)
             path.move(to: first)
             var prev = first
+            var segment = laserTrail[0].segment
             for item in laserTrail.dropFirst() {
                 let next = viewPoint(fromPage: item.point)
+                if item.segment != segment {
+                    path.addLine(to:prev)
+                    path.move(to:next)
+                    prev = next
+                    segment = item.segment
+                    continue
+                }
                 let mid = CGPoint(x: (prev.x + next.x) * 0.5, y: (prev.y + next.y) * 0.5)
                 path.addQuadCurve(to: mid, control: prev)
                 prev = next
@@ -1380,12 +1397,12 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
             laserGlowLayer.path = path
             laserGlowLayer.strokeColor = baseColor.withAlphaComponent(0.38).cgColor
-            laserGlowLayer.lineWidth = 10.0 * invZoom
+            laserGlowLayer.lineWidth = 10.0 * invZoom * laserSize
             laserGlowLayer.opacity = fadeAlpha
 
             laserCoreLayer.path = path
             laserCoreLayer.strokeColor = UIColor.white.withAlphaComponent(0.92).cgColor
-            laserCoreLayer.lineWidth = 3.2 * invZoom
+            laserCoreLayer.lineWidth = 3.2 * invZoom * laserSize
             laserCoreLayer.opacity = fadeAlpha
         } else {
             laserGlowLayer.path = nil
@@ -1396,8 +1413,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let showHead = (mode == .dot) || (activeTouch != nil)
         if showHead {
             let p = viewPoint(fromPage: head.point)
-            let haloR: CGFloat = (mode == .dot ? 12.0 : 9.5) * invZoom
-            let coreR: CGFloat = (mode == .dot ? 5.2 : 4.2) * invZoom
+            let haloR: CGFloat = (mode == .dot ? 12.0 : 9.5) * invZoom * laserSize
+            let coreR: CGFloat = (mode == .dot ? 5.2 : 4.2) * invZoom * laserSize
             let haloPath = CGPath(ellipseIn: CGRect(x: p.x - haloR, y: p.y - haloR, width: haloR * 2, height: haloR * 2), transform: nil)
             let corePath = CGPath(ellipseIn: CGRect(x: p.x - coreR, y: p.y - coreR, width: coreR * 2, height: coreR * 2), transform: nil)
             laserDotLayer.path = haloPath
@@ -1590,7 +1607,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 layers: layers,
                 in: worldRect,
                 cullRect: isInfiniteWhiteboard ? worldRect : CGRect(origin: pagePoint(from: area.origin), size: CGSize(width: area.width/scaleX,height: area.height/scaleY)),
-                context: context
+                context: context, includeGrain: margin == 0 || scaleX > 0.85
             )
         }
     }
@@ -1610,6 +1627,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let topLayer = layers.last(where: { $0.visible }) ?? layers.first
         func overlapsForeground() -> Bool {
             let box = InkGeometry.strokeBounds(stroke).insetBy(dx: -4,dy: -4)
+            if content.images.contains(where: { $0.aboveContent == true }) { return true }
             if content.texts.contains(where: { StrokeRenderer.actualTextRect($0).intersects(box) }) { return true }
             if content.tapes.contains(where: { tape in
                 InkGeometry.bounds(of: tape.points.map(\.cgPoint)).insetBy(dx: -tape.width,dy: -tape.width).intersects(box)
@@ -1897,6 +1915,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             }
             tapePoints = [point]
         case .laserPointer:
+            laserSegment &+= 1
             appendLaserPoint(point)
             return
         default:
@@ -2262,6 +2281,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         isMovingSelection = false
         handle = nil
         dragScale = 1
+        dragY = 1
         dragAngle = 0
         translateDrag(.zero)
         lassoMaxViewTravel = 0
@@ -2314,10 +2334,14 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             clearSelection()
             return
         }
+        let excluded = settingsProvider().excludedKinds
+        func includes(_ stroke: InkStroke) -> Bool {
+            !excluded.contains(stroke.tool == .highlighter ? "荧光笔" : (stroke.tool == .shape || stroke.shapeKind != nil ? "形状" : "手写"))
+        }
         var hits: [DiagnosticHit] = []
         var result = LassoSelection(pageIndex: pageIndex)
         var boxes: [CGRect] = []
-        for stroke in content.strokes where isEditable(stroke.layerID) {
+        for stroke in content.strokes where includes(stroke) && isEditable(stroke.layerID) {
             guard InkGeometry.strokeBounds(stroke).intersects(loopBounds) else { continue }
             if let hit = InkGeometry.polygonSelectsPolyline(lassoPolygon, points: stroke.points.map(\.cgPoint)) {
                 hits.append(DiagnosticHit(kind: "stroke", id: stroke.id, point: hit))
@@ -2325,7 +2349,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 boxes.append(InkGeometry.strokeBounds(stroke))
             }
         }
-        for text in content.texts where isEditable(text.layerID) {
+        for text in content.texts where !excluded.contains("文本框") && isEditable(text.layerID) {
             let rect = StrokeRenderer.actualTextRect(text)
             if let hit = InkGeometry.polygonSelectsRect(lassoPolygon, rect: rect) {
                 hits.append(DiagnosticHit(kind: "text", id: text.id, point: hit))
@@ -2333,7 +2357,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 boxes.append(rect)
             }
         }
-        for image in content.images where isEditable(image.layerID) {
+        for image in content.images where !excluded.contains("图片") && isEditable(image.layerID) {
             let rect = StrokeRenderer.rotatedBounds(CGRect(x: image.x, y: image.y, width: image.width, height: image.height), image.rotation)
             if let hit = InkGeometry.polygonSelectsRect(lassoPolygon, rect: rect) {
                 hits.append(DiagnosticHit(kind: "image", id: image.id, point: hit))
@@ -2341,7 +2365,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 boxes.append(rect)
             }
         }
-        for tape in content.tapes where isEditable(tape.layerID) {
+        for tape in content.tapes where !excluded.contains("胶带") && isEditable(tape.layerID) {
             if let hit = InkGeometry.polygonSelectsPolyline(lassoPolygon, points: tape.points.map(\.cgPoint)) {
                 hits.append(DiagnosticHit(kind: "tape", id: tape.id, point: hit))
                 result.tapeIDs.insert(tape.id)
@@ -2363,16 +2387,16 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }
         let hitBoxes = boxes
         if !groups.isEmpty {
-            for item in content.strokes where isEditable(item.layerID) && item.groupID.map({ groups.contains($0) }) == true {
+            for item in content.strokes where includes(item) && isEditable(item.layerID) && item.groupID.map({ groups.contains($0) }) == true {
                 if result.strokeIDs.insert(item.id).inserted { boxes.append(InkGeometry.strokeBounds(item)) }
             }
-            for item in content.images where isEditable(item.layerID) && item.groupID.map({ groups.contains($0) }) == true {
+            for item in content.images where !excluded.contains("图片") && isEditable(item.layerID) && item.groupID.map({ groups.contains($0) }) == true {
                 if result.imageIDs.insert(item.id).inserted { boxes.append(StrokeRenderer.rotatedBounds(CGRect(x:item.x,y:item.y,width:item.width,height:item.height),item.rotation)) }
             }
-            for item in content.texts where isEditable(item.layerID) && item.groupID.map({ groups.contains($0) }) == true {
+            for item in content.texts where !excluded.contains("文本框") && isEditable(item.layerID) && item.groupID.map({ groups.contains($0) }) == true {
                 if result.textIDs.insert(item.id).inserted { boxes.append(StrokeRenderer.actualTextRect(item)) }
             }
-            for item in content.tapes where isEditable(item.layerID) && item.groupID.map({ groups.contains($0) }) == true {
+            for item in content.tapes where !excluded.contains("胶带") && isEditable(item.layerID) && item.groupID.map({ groups.contains($0) }) == true {
                 if result.tapeIDs.insert(item.id).inserted { boxes.append(InkGeometry.bounds(of:item.points.map(\.cgPoint))) }
             }
             let box = boxes.reduce(CGRect.null) { $0.union($1) }.insetBy(dx: -3, dy: -3)

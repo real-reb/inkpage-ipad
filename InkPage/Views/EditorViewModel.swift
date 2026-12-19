@@ -737,6 +737,11 @@ final class EditorViewModel: ObservableObject {
                 for (i, element) in zip(slots,elements) { rows[i] = element }
             }
         }
+        if action == .front || action == .back {
+            for i in content.images.indices where sel.imageIDs.contains(content.images[i].id) && ink.isEditable(layerID:content.images[i].layerID) {
+                content.images[i].aboveContent = action == .front
+            }
+        }
         reorder(&content.images,sel.imageIDs,\.layerID)
         reorder(&content.texts,sel.textIDs,\.layerID)
         reorder(&content.strokes,sel.strokeIDs,\.layerID)

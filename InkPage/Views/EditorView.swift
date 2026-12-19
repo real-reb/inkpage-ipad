@@ -288,9 +288,9 @@ private struct EditorWorkspaceView: View {
                                 let x = frame.midX - origin.x
                                 let top = frame.minY - origin.y
                                 let bottom = frame.maxY - origin.y
-                                let half = min(activeViewModel.selection?.isEmpty == true ? 80 : 239, geo.size.width / 2)
+                                let half = min(activeViewModel.selection?.isEmpty == true ? 80 : 304, geo.size.width / 2)
                                 let y = (imageSelected || singleText) && top > 112 ? top - 50 : (bottom + 158 < geo.size.height ? bottom + 130 : top - 50)
-                                selectionBar
+                                ScrollView(.horizontal, showsIndicators:false) { selectionBar.fixedSize().frame(minWidth:max(1, half * 2 - 8)) }.frame(height:54)
                                     #if targetEnvironment(simulator)
                                     .onAppear {
                                         if CommandLine.arguments.contains("-InkPageLassoPreview") {
@@ -900,6 +900,7 @@ private struct EditorWorkspaceView: View {
                 HStack(spacing: 10) {
                     colorPalette
                     if tool == .laserPointer {
+                        Slider(value: Binding(get: { settings.width(for:.laserPointer) }, set: { activeViewModel.settings.setWidth($0,for:.laserPointer) }), in:1...12,step:0.2).frame(width:110).accessibilityLabel("激光笔粗细")
                         Divider().frame(height: 22)
                         HStack(spacing: 4) {
                             ForEach(LaserPointerMode.allCases) { mode in
@@ -1012,6 +1013,14 @@ private struct EditorWorkspaceView: View {
 
             // Row 2 (Eraser tool): Partial/Whole mode | 3 Eraser thickness dots | Highlighter-only toggle
             if showColorRow && tool == .lasso {
+                Menu("选择内容") {
+                    ForEach(["手写","荧光笔","形状","图片","文本框","胶带"],id: \.self) { kind in
+                        Toggle(kind,isOn:Binding(get:{ !activeViewModel.settings.excludedKinds.contains(kind) },set:{ enabled in
+                            if enabled { activeViewModel.settings.excludedKinds.remove(kind) }
+                            else { activeViewModel.settings.excludedKinds.insert(kind) }
+                        }))
+                    }
+                }
                 Picker("套索", selection: Binding(
                     get: { settings.rectangularLasso },
                     set: { activeViewModel.settings.rectangularLasso = $0 }
@@ -1405,8 +1414,8 @@ private struct EditorWorkspaceView: View {
     }
 
     @ViewBuilder private var layerTargets: some View {
-        Button(imageSelected ? "置于本层图片顶层" : "置于本层顶层") { activeViewModel.reorderSelection(.front) }
-        Button(imageSelected ? "置于本层图片底层" : "置于本层底层") { activeViewModel.reorderSelection(.back) }
+        Button(imageSelected ? "置于本层顶层" : "置于本层顶层") { activeViewModel.reorderSelection(.front) }
+        Button(imageSelected ? "置于本层底层" : "置于本层底层") { activeViewModel.reorderSelection(.back) }
         Menu("移到图层") {
             Button("新建上层并移入") { activeViewModel.moveSelectedObjects() }
             Divider()
@@ -1449,19 +1458,20 @@ private struct EditorWorkspaceView: View {
                     }.padding()
                 }.accessibilityLabel("文字颜色")
                 stepButtons
+                Button { activeViewModel.duplicateSelection() } label: { Image(systemName:"plus.square.on.square").frame(width:44,height:44) }.accessibilityLabel("复制")
+                Button { activeViewModel.copyInk(cut:true) } label: { Image(systemName:"scissors").frame(width:44,height:44) }.accessibilityLabel("剪切")
+                Button { activeViewModel.copyInk() } label: { Image(systemName:"doc.on.doc").frame(width:44,height:44) }.accessibilityLabel("拷贝")
+                Button { activeViewModel.pasteInk() } label: { Image(systemName:"doc.on.clipboard").frame(width:44,height:44) }.accessibilityLabel("粘贴")
                 Button { activeViewModel.deleteSelection() } label: {
                     Image(systemName:"trash").foregroundStyle(.red).frame(width:44,height:44)
                 }.accessibilityLabel("删除")
-                Menu { editButtons; Divider(); layerTargets } label: {
+                Menu { layerTargets } label: {
                     Image(systemName:"ellipsis.circle").frame(width:44,height:44)
                 }
             }.buttonStyle(SelectionIconStyle()).padding(.horizontal,6).liquidGlass(cornerRadius: 18)
         } else if imageSelected {
             HStack(spacing: 0) {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 0) { editButtons }.fixedSize().buttonStyle(SelectionActionStyle())
-                    Menu("编辑") { editButtons }.frame(width: 54, height: 44)
-                }
+                HStack(spacing: 0) { editButtons }.buttonStyle(SelectionActionStyle())
                 stepButtons
                 Menu {
                     Button("适合页面") { activeViewModel.editSelectedImage(.fit) }
@@ -1548,10 +1558,7 @@ private struct EditorWorkspaceView: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
             }
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 0) { editButtons }.fixedSize().buttonStyle(SelectionActionStyle())
-                Menu("编辑") { editButtons }.frame(width: 54,height: 44)
-            }
+            HStack(spacing: 0) { editButtons }.buttonStyle(SelectionActionStyle())
             stepButtons
             if activeViewModel.selection?.strokeIDs.isEmpty == false {
                 Button("转换") { activeViewModel.isSelectionToolbarVisible = false; convertWriting() }.buttonStyle(SelectionActionStyle())
@@ -1564,7 +1571,7 @@ private struct EditorWorkspaceView: View {
                 Button("取消组合") { activeViewModel.groupSelection(false) }
             } label: {
                 Image(systemName: "chevron.right").frame(width: 44,height: 44).contentShape(Rectangle())
-            }.accessibilityLabel("更多选区操作")
+            }.menuStyle(.button).buttonStyle(.plain).accessibilityLabel("更多选区操作")
         }
         .buttonStyle(SelectionIconStyle())
         .foregroundStyle(.primary)
@@ -1577,7 +1584,7 @@ private struct EditorWorkspaceView: View {
         func makeBody(configuration: Configuration) -> some View {
             configuration.label.contentShape(Rectangle())
                 .background {
-                    if #available(iOS 26.0, *) {
+                    if #available(iOS 26.0, *), configuration.isPressed {
                         Color.clear.glassEffect(.regular.interactive(), in: Capsule())
                             .opacity(configuration.isPressed ? 1 : 0)
                     } else {
@@ -1592,10 +1599,10 @@ private struct EditorWorkspaceView: View {
     private struct SelectionActionStyle: ButtonStyle {
         func makeBody(configuration: Configuration) -> some View {
             configuration.label.font(.system(size: 15))
-                .frame(width: 57, height: 44)
+                .frame(width: 50, height: 44)
                 .contentShape(Rectangle())
                 .background {
-                    if #available(iOS 26.0, *) {
+                    if #available(iOS 26.0, *), configuration.isPressed {
                         Color.clear.glassEffect(.regular.interactive(),in: Capsule())
                             .opacity(configuration.isPressed ? 1 : 0)
                     } else { Capsule().fill(Color.primary.opacity(configuration.isPressed ? 0.1 : 0)) }
