@@ -4,7 +4,7 @@
 # Never fails the build.
 set +e
 
-if [ "$INKPAGE_SCREENSHOT" = "1" ]; then
+if [ "$INKPAGE_SCREENSHOT" = "1" ] || [ "$INKPAGE_DEFER_SIMULATOR" = "1" ]; then
   exit 0
 fi
 if [ "$PLATFORM_NAME" != "iphoneos" ]; then
@@ -14,6 +14,10 @@ fi
 echo "InkPage: capturing simulator preview screenshot..."
 SIM_DD="$SRCROOT/build/sim-dd"
 mkdir -p "$SIM_DD"
+PKG_ARGS=""
+if [ -d "$SRCROOT/build/DerivedData/SourcePackages" ]; then
+  PKG_ARGS="-clonedSourcePackagesDirPath $SRCROOT/build/DerivedData/SourcePackages"
+fi
 env -i PATH="$PATH" HOME="$HOME" DEVELOPER_DIR="$DEVELOPER_DIR" INKPAGE_SCREENSHOT=1 xcodebuild build \
   -project "$PROJECT_FILE_PATH" \
   -scheme InkPage \
@@ -21,8 +25,9 @@ env -i PATH="$PATH" HOME="$HOME" DEVELOPER_DIR="$DEVELOPER_DIR" INKPAGE_SCREENSH
   -sdk iphonesimulator \
   -destination 'generic/platform=iOS Simulator' \
   -derivedDataPath "$SIM_DD" \
+  $PKG_ARGS \
   CODE_SIGNING_ALLOWED=NO ARCHS=arm64 ONLY_ACTIVE_ARCH=YES \
-  INKPAGE_SCREENSHOT=1 >/tmp/inkpage-sim-build.log 2>&1
+  INKPAGE_SCREENSHOT=1 >/tmp/inkpage-sim-build.log 2>&1 </dev/null
 
 SIM_APP=$(find "$SIM_DD/Build/Products" -name "InkPage.app" -maxdepth 3 | head -1)
 if [ -z "$SIM_APP" ]; then
@@ -38,7 +43,7 @@ if [ -z "$DEVICE_ID" ]; then
 fi
 if [ -z "$DEVICE_ID" ]; then
   echo "InkPage: no simulator device; downloading iOS platform runtime..."
-  ( xcodebuild -downloadPlatform iOS >/tmp/inkpage-sim-platform.log 2>&1 & DPID=$!; sleep 240; kill $DPID 2>/dev/null )
+  ( xcodebuild -downloadPlatform iOS >/tmp/inkpage-sim-platform.log 2>&1 </dev/null & DPID=$!; sleep 240; kill $DPID 2>/dev/null )
   DEVICE_ID=$(xcrun simctl list devices available | grep -E "iPad|iPhone" | head -1 | sed -E 's/.*\(([0-9A-F-]{36})\).*/\1/')
 fi
 if [ -z "$DEVICE_ID" ]; then
@@ -47,24 +52,16 @@ if [ -z "$DEVICE_ID" ]; then
   exit 0
 fi
 
-xcrun simctl boot "$DEVICE_ID" 2>/dev/null
-xcrun simctl bootstatus "$DEVICE_ID" -b >/dev/null 2>&1 &
-BPID=$!
-for attempt in $(seq 1 90); do
-  kill -0 "$BPID" 2>/dev/null || break
-  sleep 1
-done
-kill "$BPID" 2>/dev/null || true
-xcrun simctl install "$DEVICE_ID" "$SIM_APP"
+xcrun simctl boot "$DEVICE_ID" >/dev/null 2>&1 </dev/null || true
+xcrun simctl bootstatus "$DEVICE_ID" -b >/dev/null 2>&1 </dev/null || true
+xcrun simctl install "$DEVICE_ID" "$SIM_APP" >/dev/null 2>&1 </dev/null
 VERIFY_DIR=$(xcrun simctl get_app_container "$DEVICE_ID" com.lou.inkpage data)
 if [ -n "$VERIFY_DIR" ]; then
   rm -f "$VERIFY_DIR/Documents/ink-check.txt" "$VERIFY_DIR/Documents/ink-progress.txt"
 fi
-xcrun simctl launch --terminate-running-process --console "$DEVICE_ID" com.lou.inkpage -InkPageVerify >"$SRCROOT/build/verify-stderr.txt" 2>&1 &
-VERIFY_LAUNCH=$!
-for attempt in $(seq 1 90); do
+xcrun simctl launch --terminate-running-process "$DEVICE_ID" com.lou.inkpage -InkPageVerify >/dev/null 2>&1 </dev/null
+for attempt in $(seq 1 60); do
   [ -s "$VERIFY_DIR/Documents/ink-check.txt" ] && break
-  kill -0 "$VERIFY_LAUNCH" 2>/dev/null || break
   sleep 1
 done
 if [ -s "$VERIFY_DIR/Documents/ink-check.txt" ]; then
@@ -94,20 +91,20 @@ PY
   done
   xcrun simctl spawn "$DEVICE_ID" log show --last 2m --style compact --predicate 'process == "InkPage" AND (messageType == error OR messageType == fault)' | tail -30
 fi
-xcrun simctl terminate "$DEVICE_ID" com.lou.inkpage 2>/dev/null
+xcrun simctl terminate "$DEVICE_ID" com.lou.inkpage >/dev/null 2>&1 </dev/null || true
 SHOT="$TARGET_BUILD_DIR/$WRAPPER_NAME/demo-screenshot.png"
 for mode in Lasso Search; do
   name=$(echo "$mode" | tr '[:upper:]' '[:lower:]')
   ready="$VERIFY_DIR/Documents/$name-ready"
   if [ -n "$VERIFY_DIR" ]; then rm -f "$ready"; fi
-  xcrun simctl launch "$DEVICE_ID" com.lou.inkpage -InkPageDemo "-InkPage${mode}Preview"
+  xcrun simctl launch "$DEVICE_ID" com.lou.inkpage -InkPageDemo "-InkPage${mode}Preview" >/dev/null 2>&1 </dev/null
   for attempt in $(seq 1 45); do
     [ -s "$ready" ] && break
     sleep 1
   done
   # Let the keyboard and navigation animations settle after SwiftUI's onAppear.
   sleep 2
-  xcrun simctl io "$DEVICE_ID" screenshot "$SRCROOT/build/$name-preview.png"
+  xcrun simctl io "$DEVICE_ID" screenshot "$SRCROOT/build/$name-preview.png" >/dev/null 2>&1 </dev/null
   if [ -s "$ready" ]; then
     echo "InkPage: $mode UI appeared"
     cp "$ready" "$SRCROOT/build/$name-ready"
@@ -115,14 +112,14 @@ for mode in Lasso Search; do
     echo "InkPage: $mode UI timed out"
   fi
   if [ "$mode" = Lasso ]; then cp "$SRCROOT/build/$name-preview.png" "$SHOT"; fi
-  xcrun simctl terminate "$DEVICE_ID" com.lou.inkpage 2>/dev/null
+  xcrun simctl terminate "$DEVICE_ID" com.lou.inkpage >/dev/null 2>&1 </dev/null || true
 done
 
 # Download the Chinese handwriting model inside the simulator (CI has
 # network), then harvest it into the app bundle as a seed so end users
 # never need to download it (no VPN needed).
 echo "InkPage: downloading handwriting model in simulator..."
-xcrun simctl launch "$DEVICE_ID" com.lou.inkpage -InkPageDownloadModel >/dev/null 2>&1
+xcrun simctl launch "$DEVICE_ID" com.lou.inkpage -InkPageDownloadModel >/dev/null 2>&1 </dev/null
 CONTAINER=$(xcrun simctl get_app_container "$DEVICE_ID" com.lou.inkpage data 2>/dev/null)
 MODEL_DIR="$CONTAINER/Library/Application Support/com.google.mlkit.vision.digitalinkrecognition"
 for attempt in $(seq 1 20); do
@@ -146,7 +143,8 @@ if [ -n "$CONTAINER" ]; then
     echo "InkPage: seeded model dir $(du -sh "$SEED" | cut -f1)"
   fi
 fi
-xcrun simctl terminate "$DEVICE_ID" com.lou.inkpage 2>/dev/null
+xcrun simctl terminate "$DEVICE_ID" com.lou.inkpage >/dev/null 2>&1 </dev/null || true
+xcrun simctl shutdown "$DEVICE_ID" >/dev/null 2>&1 </dev/null || true
 if [ -f "$SHOT" ]; then
   echo "InkPage: screenshot embedded at $SHOT"
 else

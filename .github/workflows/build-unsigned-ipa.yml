@@ -41,6 +41,8 @@ jobs:
           grep -q "NSCameraUsageDescription" InkPage/Info.plist
 
       - name: Build unsigned app
+        env:
+          INKPAGE_DEFER_SIMULATOR: "1"
         run: |
           xcodebuild build \
             -project InkPage.xcodeproj \
@@ -53,6 +55,17 @@ jobs:
             CODE_SIGN_IDENTITY="" \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO
+
+      - name: Run simulator verification and preview screenshots
+        env:
+          PLATFORM_NAME: iphoneos
+          INKPAGE_DEFER_SIMULATOR: "0"
+        run: |
+          export SRCROOT="$PWD"
+          export PROJECT_FILE_PATH="$PWD/InkPage.xcodeproj"
+          export TARGET_BUILD_DIR="$PWD/build/DerivedData/Build/Products/Release-iphoneos"
+          export WRAPPER_NAME="InkPage.app"
+          sh scripts/simulator-screenshot.sh
 
       - name: Package unsigned IPA
         run: |
