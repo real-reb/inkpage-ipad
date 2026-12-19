@@ -1979,11 +1979,119 @@ extension InkCanvasView {
               "pan replaces viewport at maximum zoom")
     }
 
+    private static func renderedDensity(_ page: PageContent) -> Int {
+        var pixels = [UInt8](repeating: 255, count: 512 * 16 * 4)
+        pixels.withUnsafeMutableBytes { bytes in
+            guard let cg = CGContext(data: bytes.baseAddress, width: 512, height: 16,
+                bitsPerComponent: 8, bytesPerRow: 2048, space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return }
+            cg.translateBy(x: -64, y: -142)
+            StrokeRenderer.drawPage(template: .none, content: page,
+                                    in: CGRect(x: 64,y: 142,width: 512,height: 16), context: cg)
+        }
+        return pixels.reduce(0) { $0 + 255 - Int($1) }
+    }
+
+    private static func verifyGraphiteAndCamera(_ canvas: InkCanvasView, line: InkStroke, settings: ToolSettings,
+                                                check: (Bool, String) -> Void) {
+        var pencil = canvas.makeStroke(points: line.points, tool: .pencil, settings: settings)
+        pencil.baseWidth = 8
+        pencil.colorHex = "#000000"
+        func pencilDensity(_ pressure: Double) -> Int {
+            pencil.points = pencil.points.map { var point = $0; point.pressure = pressure; return point }
+            return renderedDensity(PageContent(strokes: [pencil]))
+        }
+        pencil.lineStyle = .uniform
+        let lightGraphite = pencilDensity(0.025)
+        let deepGraphite = pencilDensity(0.52)
+        check(lightGraphite > 0 && deepGraphite > lightGraphite, "graphite pressure increases rendered density")
+        let board = InkCanvasView(frame: canvas.bounds)
+        board.isInfiniteWhiteboard = true
+        board.refreshViewport()
+        board.isNavigatingWhiteboard = true
+        _ = UIGraphicsImageRenderer(size: board.bounds.size).image { _ in
+            board.paintInk(board.bounds)
+            let before = board.navigationImage
+            board.cameraOffset = CGPoint(x: 10, y: 8)
+            board.whiteboardZoom = 1.05
+            check(board.navigationLayer.contents != nil && board.navigationLayer.frame.contains(board.bounds),
+                  "navigation uses compositor layer")
+            board.paintInk(board.bounds)
+            check(before != nil && before === board.navigationImage, "whiteboard pan and pinch reuse composite")
+        }
+        board.isNavigatingWhiteboard = false
+        check(board.navigationImage == nil, "navigation returns to vector rendering")
+    }
+
+    private static func verifySearch(_ editor: EditorViewModel, dir: URL, check: (Bool, String) -> Void) async {
+        let preview = await editor.searchPreview(page: 0)
+
+        check((preview?.cgImage?.width ?? 0) > 100, "search page thumbnail rendered")
+        let matches = editor.searchText("Markable")
+        let hit = matches.first ?? EditorViewModel.SearchHit(page: 0, snippet: "", source: "")
+        check(!hit.rects.isEmpty, "demo query returns text bounds")
+        editor.showSearchHit(hit)
+        let area = CGRect(origin: .zero, size: editor.pageSize(0))
+        let result = SearchPageImage(image: preview, area: area, rects: hit.rects, selected: true).snapshot()
+        try? result?.pngData()?.write(to: dir.appendingPathComponent("search-check.png"))
+        check(result != nil, "SwiftUI search result with hit overlay")
+        let didHighlight = editor.searchHighlights[0] == hit.rects
+        editor.clearSearchHighlights()
+        check(didHighlight && editor.searchHighlights.isEmpty, "search highlight and clear")
+    }
+
+    private static func verifyObjectActions(_ editor: EditorViewModel, canvas: InkCanvasView,
+                                            marker: InkStroke, check: (Bool, String) -> Void) {
+        let objectCanvas = InkCanvasView(frame: canvas.bounds)
+        objectCanvas.pageSize = canvas.bounds.size
+        objectCanvas.settingsProvider = { editor.settings }
+        objectCanvas.syncTextEditor(editor)
+        editor.settings.selectedTool = .lasso
+        objectCanvas.adoptSelection(LassoSelection(pageIndex: 0, bounds: CGRect(x: 0,y: 0,width: 50,height: 50)))
+        editor.selection = objectCanvas.selection
+        objectCanvas.resolveTap(at: CGPoint(x: 380,y: 200), pencil: false, model: editor)
+        objectCanvas.syncTextEditor(editor)
+        check(editor.selection == nil && objectCanvas.selection == nil, "tap dismisses empty lasso")
+        let paper = UIGraphicsImageRenderer(size: CGSize(width: 32,height: 16)).image { output in
+            UIColor.white.setFill()
+            output.fill(CGRect(x: 0,y: 0,width: 32,height: 16))
+        }
+        let photo = ImageAnnotation(imageBase64: paper.pngData()?.base64EncodedString() ?? "",
+            x: 64, y: 142, width: 512, height: 16, layerID: marker.layerID)
+        let highlighted = PageContent(strokes: [marker], images: [photo])
+        check(renderedDensity(highlighted) > 0 && renderedDensity(PageContent(images: [photo])) == 0,
+              "highlighter visible above opaque photo")
+        objectCanvas.content = highlighted
+        objectCanvas.resolveTap(at: CGPoint(x: 100,y: 150), pencil: false, model: editor)
+        check(editor.selection?.imageIDs == Set([photo.id]), "finger hit selects image")
+        editor.clearSelection()
+        editor.insertImage(paper)
+        check(editor.selection?.imageIDs.count == 1 && editor.isSelectionToolbarVisible,
+              "import image enters object selection")
+        editor.editSelectedImage(.flipX)
+        check(editor.ink.images(for: 0).last?.mirroredX == true, "mirror selected image")
+        editor.undo()
+        editor.selectObjects(in: PageContent(images: editor.ink.images(for: 0)), page: 0)
+        editor.duplicateSelection()
+        check(editor.selection?.imageIDs.count == 1 && !editor.isSelectionToolbarVisible,
+              "duplicate selects new image and dismisses tools")
+        let copies = editor.ink.images(for: 0)
+        editor.selectObjects(in: PageContent(images: copies), page: 0)
+        editor.groupSelection(true)
+        check(editor.selection?.imageIDs.count == 2 && !editor.isSelectionToolbarVisible &&
+              editor.ink.images(for: 0).first?.groupID != nil, "group selects both photos with tools hidden")
+        editor.undo()
+        editor.undo()
+        editor.undo()
+    }
+
     static func verifyRendering() async {
         let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         var messages: [String] = []
         func check(_ passed: Bool, _ name: String) {
             messages.append((passed ? "PASS " : "FAIL ") + name)
+            try? messages.joined(separator: "\n").write(to: dir.appendingPathComponent("ink-progress.txt"),
+                                                       atomically: true, encoding: .utf8)
         }
         let canvas = InkCanvasView(frame: CGRect(x: 0,y: 0,width: 640,height: 440))
         canvas.refreshViewport()
@@ -2013,45 +2121,7 @@ extension InkCanvasView {
         var line = pen
         line.id = UUID()
         line.points = samples.map { p in var q = p; q.y = 150; q.pressure = 0.65; return q }
-        var pencil = canvas.makeStroke(points: line.points, tool: .pencil, settings: settings)
-        pencil.baseWidth = 8
-        pencil.colorHex = "#000000"
-        func renderedDensity(_ page: PageContent) -> Int {
-            var pixels = [UInt8](repeating: 255, count: 512 * 16 * 4)
-            pixels.withUnsafeMutableBytes { bytes in
-                guard let cg = CGContext(data: bytes.baseAddress, width: 512, height: 16,
-                    bitsPerComponent: 8, bytesPerRow: 2048, space: CGColorSpaceCreateDeviceRGB(),
-                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return }
-                cg.translateBy(x: -64, y: -142)
-                StrokeRenderer.drawPage(template: .none, content: page,
-                                        in: CGRect(x: 64,y: 142,width: 512,height: 16), context: cg)
-            }
-            return pixels.reduce(0) { $0 + 255 - Int($1) }
-        }
-        func pencilDensity(_ pressure: Double) -> Int {
-            pencil.points = pencil.points.map { var point = $0; point.pressure = pressure; return point }
-            return renderedDensity(PageContent(strokes: [pencil]))
-        }
-        pencil.lineStyle = .uniform
-        let lightGraphite = pencilDensity(0.025)
-        let deepGraphite = pencilDensity(0.52)
-        check(lightGraphite > 0 && deepGraphite > lightGraphite, "graphite pressure increases rendered density")
-        let board = InkCanvasView(frame: canvas.bounds)
-        board.isInfiniteWhiteboard = true
-        board.refreshViewport()
-        board.isNavigatingWhiteboard = true
-        _ = UIGraphicsImageRenderer(size: board.bounds.size).image { _ in
-            board.paintInk(board.bounds)
-            let before = board.navigationImage
-            board.cameraOffset = CGPoint(x: 10, y: 8)
-            board.whiteboardZoom = 1.05
-            check(board.navigationLayer.contents != nil && board.navigationLayer.frame.contains(board.bounds),
-                  "navigation uses compositor layer")
-            board.paintInk(board.bounds)
-            check(before != nil && before === board.navigationImage, "whiteboard pan and pinch reuse composite")
-        }
-        board.isNavigatingWhiteboard = false
-        check(board.navigationImage == nil, "navigation returns to vector rendering")
+        verifyGraphiteAndCamera(canvas, line: line, settings: settings, check: check)
         var rested = line
         rested.restedAtLift = true
         var light = line
@@ -2128,68 +2198,15 @@ extension InkCanvasView {
         let notebook = testStore.demoItem()
         let editor = EditorViewModel(item: notebook, store: testStore)
         verifyZoomAndTools(editor, line: line, output: dir, check: check)
-        let preview = await editor.searchPreview(page: 0)
-
-        check((preview?.cgImage?.width ?? 0) > 100, "search page thumbnail rendered")
-        let matches = editor.searchText("Markable")
-        let hit = matches.first ?? EditorViewModel.SearchHit(page: 0, snippet: "", source: "")
-        check(!hit.rects.isEmpty, "demo query returns text bounds")
-        editor.showSearchHit(hit)
-        let area = CGRect(origin: .zero, size: editor.pageSize(0))
-        let result = SearchPageImage(image: preview, area: area, rects: hit.rects, selected: true).snapshot()
-        try? result?.pngData()?.write(to: dir.appendingPathComponent("search-check.png"))
-        check(result != nil, "SwiftUI search result with hit overlay")
-        let didHighlight = editor.searchHighlights[0] == hit.rects
-        editor.clearSearchHighlights()
-        check(didHighlight && editor.searchHighlights.isEmpty, "search highlight and clear")
+        await verifySearch(editor, dir: dir, check: check)
         let originalContent = editor.ink.content(for: 0)
-        let objectCanvas = InkCanvasView(frame: canvas.bounds)
-        objectCanvas.pageSize = canvas.bounds.size
-        objectCanvas.settingsProvider = { editor.settings }
-        objectCanvas.syncTextEditor(editor)
-        editor.settings.selectedTool = .lasso
-        objectCanvas.adoptSelection(LassoSelection(pageIndex: 0, bounds: CGRect(x: 0,y: 0,width: 50,height: 50)))
-        editor.selection = objectCanvas.selection
-        objectCanvas.resolveTap(at: CGPoint(x: 380,y: 200), pencil: false, model: editor)
-        objectCanvas.syncTextEditor(editor)
-        check(editor.selection == nil && objectCanvas.selection == nil, "tap dismisses empty lasso")
         pen.layerID = editor.ink.activeLayer.id
         var marker = line
         marker.layerID = editor.ink.activeLayer.id
         marker.id = UUID()
         marker.tool = .highlighter
         marker.highlighterOpacity = 0.33
-        let paper = UIGraphicsImageRenderer(size: CGSize(width: 32,height: 16)).image { output in
-            UIColor.white.setFill()
-            output.fill(CGRect(x: 0,y: 0,width: 32,height: 16))
-        }
-        let photo = ImageAnnotation(imageBase64: paper.pngData()?.base64EncodedString() ?? "",
-            x: 64, y: 142, width: 512, height: 16, layerID: marker.layerID)
-        let highlighted = PageContent(strokes: [marker], images: [photo])
-        check(renderedDensity(highlighted) > 0 && renderedDensity(PageContent(images: [photo])) == 0,
-              "highlighter visible above opaque photo")
-        objectCanvas.content = highlighted
-        objectCanvas.resolveTap(at: CGPoint(x: 100,y: 150), pencil: false, model: editor)
-        check(editor.selection?.imageIDs == Set([photo.id]), "finger hit selects image")
-        editor.clearSelection()
-        editor.insertImage(paper)
-        check(editor.selection?.imageIDs.count == 1 && editor.isSelectionToolbarVisible,
-              "import image enters object selection")
-        editor.editSelectedImage(.flipX)
-        check(editor.ink.images(for: 0).last?.mirroredX == true, "mirror selected image")
-        editor.undo()
-        editor.selectObjects(in: PageContent(images: editor.ink.images(for: 0)), page: 0)
-        editor.duplicateSelection()
-        check(editor.selection?.imageIDs.count == 1 && !editor.isSelectionToolbarVisible,
-              "duplicate selects new image and dismisses tools")
-        let copies = editor.ink.images(for: 0)
-        editor.selectObjects(in: PageContent(images: copies), page: 0)
-        editor.groupSelection(true)
-        check(editor.selection?.imageIDs.count == 2 && !editor.isSelectionToolbarVisible &&
-              editor.ink.images(for: 0).first?.groupID != nil, "group selects both photos with tools hidden")
-        editor.undo()
-        editor.undo()
-        editor.undo()
+        verifyObjectActions(editor, canvas: canvas, marker: marker, check: check)
         editor.addStroke(page: 0,stroke: marker)
         editor.addStroke(page: 0,stroke: pen)
         editor.selection = LassoSelection(pageIndex: 0,strokeIDs: [pen.id,marker.id])

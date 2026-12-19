@@ -56,9 +56,12 @@ for attempt in $(seq 1 90); do
 done
 kill "$BPID" 2>/dev/null || true
 xcrun simctl install "$DEVICE_ID" "$SIM_APP"
-xcrun simctl launch "$DEVICE_ID" com.lou.inkpage -InkPageVerify
 VERIFY_DIR=$(xcrun simctl get_app_container "$DEVICE_ID" com.lou.inkpage data)
-for attempt in $(seq 1 30); do
+if [ -n "$VERIFY_DIR" ]; then
+  rm -f "$VERIFY_DIR/Documents/ink-check.txt" "$VERIFY_DIR/Documents/ink-progress.txt"
+fi
+xcrun simctl launch --terminate-running-process --stderr="$SRCROOT/build/verify-stderr.txt" "$DEVICE_ID" com.lou.inkpage -InkPageVerify
+for attempt in $(seq 1 90); do
   [ -s "$VERIFY_DIR/Documents/ink-check.txt" ] && break
   sleep 1
 done
@@ -68,6 +71,11 @@ if [ -s "$VERIFY_DIR/Documents/ink-check.txt" ]; then
   cp "$VERIFY_DIR/Documents/zoom-check.png" "$SRCROOT/build/zoom-check.png"
   cp "$VERIFY_DIR/Documents/search-check.png" "$SRCROOT/build/search-check.png"
   cat "$SRCROOT/build/ink-check.txt"
+else
+  echo "InkPage: Missing final simulator report. Last completed checks:"
+  cat "$VERIFY_DIR/Documents/ink-progress.txt"
+  tail -60 "$SRCROOT/build/verify-stderr.txt"
+  xcrun simctl spawn "$DEVICE_ID" log show --last 2m --style compact --predicate 'process == "InkPage" AND (messageType == error OR messageType == fault)' | tail -30
 fi
 xcrun simctl terminate "$DEVICE_ID" com.lou.inkpage 2>/dev/null
 xcrun simctl launch "$DEVICE_ID" com.lou.inkpage -InkPageDemo -InkPageLassoPreview
