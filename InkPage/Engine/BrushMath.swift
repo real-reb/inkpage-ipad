@@ -523,6 +523,12 @@ enum InkGeometry {
                 return CGPoint(x: center.x + rect.width / 2 * cos(angle),
                                y: center.y + rect.height / 2 * sin(angle))
             }
+        case .pentagon, .hexagon:
+            let sides = kind == .pentagon ? 5 : 6
+            return (0...sides).map { index in
+                let angle = 2 * Double.pi * Double(index % sides) / Double(sides) - .pi / 2
+                return CGPoint(x: rect.midX + cos(angle)*rect.width/2, y: rect.midY + sin(angle)*rect.height/2)
+            }
         case .triangle:
             let vertices = [
                 CGPoint(x: rect.midX, y: rect.minY),
@@ -610,50 +616,97 @@ enum InkGeometry {
     /// Returns recognized `(ShapeKind, [CGPoint])`, or nil to keep the freehand stroke.
     static func recognizedShape(from points: [CGPoint],
                                 roundedCorners: Bool = false) -> (ShapeKind, [CGPoint])? {
-        guard points.count > 4, let first = points.first, let last = points.last else { return nil }
-        let rect = bounds(of: points)
-        guard rect.width > 18 || rect.height > 18 else { return nil }
-
-        let chord = hypot(last.x - first.x, last.y - first.y)
-        if chord > 30 {
-            var maxDistance: Double = 0
-            for point in points {
-                let distance = abs((last.y - first.y) * point.x
-                                   - (last.x - first.x) * point.y
-                                   + last.x * first.y - last.y * first.x) / chord
-                maxDistance = max(maxDistance, distance)
+        guard points.count >= 3, let first = points.first, let last = points.last else { return nil }
+        let box = bounds(of: points)
+        let span = hypot(box.width,box.height)
+        guard span > 20 else { return nil }
+        func length(_ a: CGPoint, _ b: CGPoint) -> CGFloat { hypot(a.x-b.x,a.y-b.y) }
+        let travel = zip(points,points.dropFirst()).reduce(CGFloat.zero) { $0 + length($1.0,$1.1) }
+        let chord = length(first,last)
+        if chord > span * 0.9, travel < chord * 1.18,
+           points.allSatisfy({ BrushMath.distance(from: $0,toSegment: first,last) < max(2,chord*0.045) }) {
+            return (.line,[first,last])
+        }
+        // Split at the largest deviation, with bounded recursion even for scribbles.
+        func simplify(_ path: ArraySlice<CGPoint>, _ depth: Int) -> [CGPoint] {
+            guard let a = path.first, let b = path.last else { return [] }
+            var peak = span * 0.034
+            var split: Int?
+            for i in path.indices {
+                let d = BrushMath.distance(from: path[i],toSegment: a,b)
+                if d > peak { peak = d; split = i }
             }
-            if maxDistance < max(4, chord * 0.035) {
-                return (.line, [first, last])
+            guard let i = split, depth < 8 else { return [a,b] }
+            return Array(simplify(path[...i],depth+1).dropLast()) + simplify(path[i...],depth+1)
+        }
+        if chord > span*0.42 {
+            let v = simplify(points[...],0)
+            guard (4...6).contains(v.count), length(first,v[1]) > span*0.78,
+                  travel < span*2.45 else { return nil }
+            let tip = v[1]
+            let dx = tip.x-first.x, dy = tip.y-first.y
+            var left = false, right = false
+            for wing in v.dropFirst(2) {
+                let x = tip.x-wing.x, y = tip.y-wing.y
+                let along = (dx*x+dy*y)/(span*span)
+                let across = (dx*y-dy*x)/(span*span)
+                guard along > -0.08, along < 0.5, abs(across) < 0.35 else { return nil }
+                if along > 0.05 && across > 0.04 { left = true }
+                if along > 0.05 && across < -0.04 { right = true }
+            }
+            guard left && right else { return nil }
+            return (.arrow,shapePoints(kind: .arrow,from: first,to: tip))
+        }
+        guard chord < span*0.22, min(box.width,box.height) > 10, travel < span*3.25 else { return nil }
+        let far = points.indices.max { length(first,points[$0]) < length(first,points[$1]) } ?? 0
+        let loop = Array(points[far...]) + Array(points[...far])
+        var v = Array(simplify(loop[...],0).dropLast())
+        guard v.count >= 3 else { return nil }
+        if BrushMath.distance(from: v[0],toSegment: v.last!,v[1]) < span*0.04 { v.removeFirst() }
+        guard v.count >= 3 else { return nil }
+        var winding: CGFloat = 0
+        for i in v.indices {
+            let a = v[i], b = v[(i+1)%v.count], c = v[(i+2)%v.count]
+            let cross = (b.x-a.x)*(c.y-b.y) - (b.y-a.y)*(c.x-b.x)
+            if cross*winding < 0 { return nil }
+            winding = cross
+        }
+        var w = box.width, h = box.height
+        if abs(w-h) < max(w,h)*0.09 { w = (w+h)/2; h = w }
+        let a = CGPoint(x: box.midX-w/2,y: box.midY-h/2)
+        let b = CGPoint(x: box.midX+w/2,y: box.midY+h/2)
+        if v.count == 3 { return (.triangle,v+[v[0]]) }
+        if v.count == 4 {
+            let u = CGPoint(x: v[1].x-v[0].x,y: v[1].y-v[0].y)
+            let t = CGPoint(x: v[2].x-v[1].x,y: v[2].y-v[1].y)
+            guard abs(u.x*t.x+u.y*t.y) < 0.38*hypot(u.x,u.y)*hypot(t.x,t.y) else { return nil }
+            let angle = atan2(u.y,u.x)
+            if abs(sin(2*angle)) < 0.25 {
+                return (.rectangle,shapePoints(kind: .rectangle,from: a,to: b,roundedCorners: roundedCorners))
+            }
+            let size = hypot(u.x,u.y)
+            let normal = CGPoint(x: -u.y/size,y: u.x/size)
+            let height = normal.x*t.x+normal.y*t.y
+            let offset = CGPoint(x: normal.x*height,y: normal.y*height)
+            return (.rectangle,[v[0],v[1],CGPoint(x:v[1].x+offset.x,y:v[1].y+offset.y),
+                                CGPoint(x:v[0].x+offset.x,y:v[0].y+offset.y),v[0]])
+        }
+        if v.count == 5 || v.count == 6 {
+            let center = CGPoint(x: v.reduce(0.0){$0+$1.x}/Double(v.count),y: v.reduce(0.0){$0+$1.y}/Double(v.count))
+            let radius = v.reduce(0.0){$0+length($1,center)}/Double(v.count)
+            let angle = atan2(v[0].y-center.y,v[0].x-center.x)
+            let step = (winding > 0 ? 2.0 : -2.0)*Double.pi/Double(v.count)
+            let regular = v.indices.map { i -> CGPoint in
+                let theta = angle + step*Double(i)
+                return CGPoint(x: center.x+radius*cos(theta),y: center.y+radius*sin(theta))
+            }
+            if zip(v,regular).allSatisfy({ length($0.0,$0.1) < span*0.1 }) {
+                return (v.count == 5 ? .pentagon : .hexagon,regular+[regular[0]])
             }
         }
-
-        let closing = hypot(last.x - first.x, last.y - first.y)
-        let diagonal = hypot(rect.width, rect.height)
-        guard closing < diagonal * 0.35, rect.width > 24, rect.height > 24 else { return nil }
-        var sharpCorners = 0
-        let step = max(1, points.count / 24)
-        var index = step
-        while index + step < points.count {
-            let a = points[index - step]
-            let b = points[index]
-            let c = points[index + step]
-            let v1 = CGVector(dx: b.x - a.x, dy: b.y - a.y)
-            let v2 = CGVector(dx: c.x - b.x, dy: c.y - b.y)
-            let m1 = hypot(v1.dx, v1.dy)
-            let m2 = hypot(v2.dx, v2.dy)
-            if m1 > 2, m2 > 2 {
-                let cosine = (v1.dx * v2.dx + v1.dy * v2.dy) / (m1 * m2)
-                if cosine < 0.35 { sharpCorners += 1 }
-            }
-            index += step
-        }
-        let topLeft = CGPoint(x: rect.minX, y: rect.minY)
-        let bottomRight = CGPoint(x: rect.maxX, y: rect.maxY)
-        if sharpCorners >= 3 {
-            return (.rectangle, shapePoints(kind: .rectangle, from: topLeft, to: bottomRight,
-                                            roundedCorners: roundedCorners))
-        }
-        return (.ellipse, shapePoints(kind: .ellipse, from: topLeft, to: bottomRight))
+        guard points.allSatisfy({ p in
+            abs(hypot((p.x-box.midX)*2/box.width,(p.y-box.midY)*2/box.height)-1) < 0.28
+        }) else { return nil }
+        return (.ellipse,shapePoints(kind: .ellipse,from: a,to: b))
     }
 }

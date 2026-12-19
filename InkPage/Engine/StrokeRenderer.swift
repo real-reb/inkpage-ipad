@@ -235,7 +235,7 @@ enum StrokeRenderer {
         guard !stroke.points.isEmpty else { return }
 
         // 1) Crisp geometric rendering for shapes (no Catmull-Rom spline distortion!).
-        if stroke.tool == .shape {
+        if stroke.tool == .shape || stroke.shapeKind != nil {
             drawShape(stroke, context: context)
             return
         }
@@ -354,7 +354,13 @@ enum StrokeRenderer {
     private static func drawShape(_ stroke: InkStroke, context: CGContext) {
         let pts = stroke.points.map(\.cgPoint)
         guard !pts.isEmpty else { return }
-        let color = UIColor(hex: stroke.colorHex)
+        let alpha: CGFloat
+        switch stroke.tool {
+        case .highlighter: alpha = stroke.highlighterOpacity ?? 0.38
+        case .pencil: alpha = 0.25 + 0.75 * (stroke.points.first?.pressure ?? 0.5)
+        default: alpha = 1
+        }
+        let color = inkColor(stroke, alpha: alpha)
         context.saveGState()
         context.setStrokeColor(color.cgColor)
         context.setFillColor(color.cgColor)

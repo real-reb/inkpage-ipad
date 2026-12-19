@@ -155,7 +155,7 @@ enum PageTemplate: String, Codable, CaseIterable, Identifiable {
 }
 
 enum ShapeKind: String, Codable, CaseIterable, Identifiable {
-    case line, arrow, rectangle, ellipse, triangle
+    case line, arrow, rectangle, ellipse, triangle, pentagon, hexagon
     var id: String { rawValue }
     var title: String {
         switch self {
@@ -164,6 +164,8 @@ enum ShapeKind: String, Codable, CaseIterable, Identifiable {
         case .rectangle: return "矩形"
         case .ellipse: return "椭圆"
         case .triangle: return "三角"
+        case .pentagon: return "五边形"
+        case .hexagon: return "六边形"
         }
     }
     var systemImage: String {
@@ -173,6 +175,8 @@ enum ShapeKind: String, Codable, CaseIterable, Identifiable {
         case .rectangle: return "rectangle"
         case .ellipse: return "oval"
         case .triangle: return "triangle"
+        case .pentagon: return "pentagon"
+        case .hexagon: return "hexagon"
         }
     }
     var supportsCornerStyle: Bool {

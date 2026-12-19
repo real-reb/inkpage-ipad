@@ -519,7 +519,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             cursor.fillColor = UIColor.white.withAlphaComponent(0.45).cgColor
             cursor.strokeColor = UIColor.darkGray.cgColor
         case .highlighter: cursor.fillColor = color.withAlphaComponent(settings.highlighterOpacity).cgColor
-        case .tape: path = UIBezierPath(roundedRect: box, cornerRadius: r * 0.22)
+        case .tape:
+            let dot = 2.5 / zoomRenderScale
+            path = UIBezierPath(ovalIn: CGRect(x: -dot, y: -dot, width: 2*dot, height: 2*dot))
+            cursor.strokeColor = UIColor.label.withAlphaComponent(0.45).cgColor
         case .lasso:
             let size = 1.0 / zoomRenderScale
             path = UIBezierPath(ovalIn: CGRect(x: -size/2, y: -size/2, width: size, height: size))
@@ -906,7 +909,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             path.stroke()
         }
 
-        if !livePoints.isEmpty, currentTool.isDrawingTool {
+        if let snapped = snapPreview {
+            StrokeRenderer.draw(snapped, context: context, cacheGeometry: false)
+        } else if !livePoints.isEmpty, currentTool.isDrawingTool {
             let stroke = makeStroke(points: livePoints,
                                     tool: currentTool, settings: settings)
             if livePoints.count + predictions.count > 1 {
@@ -1206,6 +1211,77 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }
     }
 
+    private var snapTimer: Timer?
+    private var snapAnchor: CGPoint?
+    private var snapOriginal: [InkPoint] = []
+    private var snapPreview: InkStroke?
+
+    private func armSnap(at point: CGPoint) {
+        if let old = snapAnchor, hypot(old.x-point.x, old.y-point.y) * scaleX * zoomRenderScale < 3 { return }
+        snapAnchor = point
+        if let timer = snapTimer {
+            timer.fireDate = Date(timeIntervalSinceNow: 0.45)
+            return
+        }
+        let timer = Timer(timeInterval: 0.45, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.snapTimer = nil
+                guard self.activeTouch != nil, let tool = self.lockedTool, tool.isDrawingTool else { return }
+                self.recognizeHold(tool: tool)
+            }
+        }
+        timer.fireDate = Date(timeIntervalSinceNow: 0.45)
+        snapTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    private func recognizeHold(tool: ToolKind) {
+        let settings = settingsProvider()
+        guard settings.shapeSnapEnabled,
+              let (kind, vertices) = InkGeometry.recognizedShape(from: livePoints.map(\.cgPoint)) else { return }
+        let pressure = livePoints.reduce(0.0) { $0 + $1.pressure } / Double(livePoints.count)
+        snapOriginal = vertices.map { InkPoint(x: $0.x,y: $0.y,pressure: pressure,altitude: 1,azimuth: 0,time: 0) }
+        var stroke = makeStroke(points: snapOriginal, tool: tool, settings: settings)
+        stroke.shapeKind = kind
+        stroke.shapeRoundedCorners = false
+        snapPreview = stroke
+        predictions = []
+        inkDamage = inkDamage.union(damage(snapOriginal[...], width: stroke.baseWidth))
+        requestInkDisplay(inkDamage)
+    }
+
+    private func resizeSnap(to point: CGPoint) {
+        guard let anchor = snapAnchor, var stroke = snapPreview, let start = snapOriginal.first?.cgPoint else { return }
+        let delta = CGPoint(x: point.x-anchor.x,y: point.y-anchor.y)
+        if hypot(delta.x,delta.y) * scaleX * zoomRenderScale < 3 { stroke.points = snapOriginal }
+        else if let kind = stroke.shapeKind, kind == .line || kind == .arrow {
+            let vertices = InkGeometry.shapePoints(kind: kind, from: start, to: point)
+            stroke.points = zip(snapOriginal, vertices).map { sample, vertex in
+                var result = sample
+                result.x = vertex.x
+                result.y = vertex.y
+                return result
+            }
+        } else {
+            let box = InkGeometry.bounds(of: snapOriginal.map(\.cgPoint))
+            let center = CGPoint(x: box.midX,y: box.midY)
+            let radius = max(1,hypot(anchor.x-center.x,anchor.y-center.y))
+            let factor = min(12,max(0.08,hypot(point.x-center.x,point.y-center.y)/radius))
+            stroke.points = snapOriginal.map { sample in
+                var result = sample
+                result.x = center.x + (sample.x-center.x)*factor
+                result.y = center.y + (sample.y-center.y)*factor
+                return result
+            }
+        }
+        let previous = damage(snapPreview!.points[...], width: stroke.baseWidth)
+        snapPreview = stroke
+        let area = previous.union(damage(stroke.points[...], width: stroke.baseWidth))
+        inkDamage = inkDamage.union(area)
+        requestInkDisplay(area)
+    }
+
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         onPaneActivated?()
         if let editor = inlineText {
@@ -1392,7 +1468,12 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             break
         default:
             let start = max(0, livePoints.count - 20)
+            if snapPreview != nil {
+                resizeSnap(to: point)
+                return
+            }
             append(touch: active, event: event, settings: settings)
+            if currentTool.isDrawingTool && settings.shapeSnapEnabled { armSnap(at: point) }
             let previous = previewDamage
             let width = settings.width(for: currentTool)
             previewDamage = damage(predictions[...], width: width)
@@ -1508,26 +1589,12 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 var stroke = makeStroke(points: livePoints, tool: currentTool, settings: settings)
                 let heldFor = active.timestamp - lastMoveTime
                 stroke.restedAtLift = active.timestamp - strokeStartTime - (livePoints.last?.time ?? 0) > 0.055 || heldFor > 0.055
-                if settings.shapeSnapEnabled, heldFor > 0.42,
-                   currentTool != .highlighter,
-                   let (recognizedKind, snapped) = InkGeometry.recognizedShape(
-                       from: livePoints.map(\.cgPoint),
-                       roundedCorners: settings.shapeRoundedCorners) {
-                    stroke.tool = .shape
-                    stroke.shapeKind = recognizedKind
-                    stroke.shapeRoundedCorners = settings.shapeRoundedCorners
-                    stroke.tipSharpness = 0
-                    stroke.velocityThinning = false
-                    stroke.points = snapped.map {
-                        InkPoint(x: $0.x, y: $0.y, pressure: 0.6,
-                                 altitude: 1, azimuth: 0, time: 0)
-                    }
-                }
+                if let snapped = snapPreview { stroke = snapped }
                 if let end = livePoints.last {
                     let shift = preview.map { hypot($0.x-end.x,$0.y-end.y) * scaleX * zoomRenderScale } ?? 0
                     InkDiagnostics.shared.record("lift samples=\(livePoints.count) preview_delta_pt=\(shift) held=\(stroke.restedAtLift == true)")
                 }
-                if stroke.points.count > 1 && stroke.tool != .shape {
+                if stroke.points.count > 1 && stroke.shapeKind == nil && stroke.tool != .shape {
                     StrokeRenderer.freeze(stroke, stream: inkStream)
                 }
                 commitStrokeLocally(stroke)
@@ -1562,6 +1629,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
 
     private func resetTouchState() {
+        snapTimer?.invalidate()
+        snapTimer = nil
+        snapAnchor = nil
+        snapPreview = nil
+        snapOriginal = []
         landingRatio = nil
         let wasLasso = lockedTool == .lasso
         activeTouch = nil
@@ -2063,6 +2135,28 @@ extension InkCanvasView {
         objectCanvas.pageSize = canvas.bounds.size
         objectCanvas.settingsProvider = { editor.settings }
         objectCanvas.syncTextEditor(editor)
+        let oldSnap = editor.settings.shapeSnapEnabled
+        editor.settings.shapeSnapEnabled = true
+        for tool in [ToolKind.fountainPen, .ballpoint, .pencil, .highlighter] {
+            objectCanvas.livePoints = (0...10).map { i in
+                InkPoint(x: Double(i)*10,y: Double(i%2),pressure: 0.6,altitude: 1,azimuth: 0,time: Double(i)*0.01)
+            }
+            objectCanvas.snapAnchor = CGPoint(x: 100,y: 0)
+            objectCanvas.recognizeHold(tool: tool)
+            objectCanvas.resizeSnap(to: CGPoint(x: 150,y: 0))
+            check(objectCanvas.snapPreview?.tool == tool && objectCanvas.snapPreview?.shapeKind == .line &&
+                  objectCanvas.snapPreview?.points.last?.x == 150, "hold and resize " + tool.rawValue)
+            objectCanvas.snapPreview = nil
+        }
+        editor.settings.shapeSnapEnabled = false
+        objectCanvas.recognizeHold(tool: .pencil)
+        check(objectCanvas.snapPreview == nil, "disabled shape detection")
+        objectCanvas.resetTouchState()
+        editor.settings.shapeSnapEnabled = oldSnap
+        for kind in ShapeKind.allCases where kind != .line {
+            let path = InkGeometry.shapePoints(kind: kind, from: .zero, to: CGPoint(x: 120,y: 120))
+            check(InkGeometry.recognizedShape(from: path)?.0 == kind, "recognize " + kind.rawValue)
+        }
         editor.settings.selectedTool = .lasso
         objectCanvas.adoptSelection(LassoSelection(pageIndex: 0, bounds: CGRect(x: 0,y: 0,width: 50,height: 50)))
         editor.selection = objectCanvas.selection
