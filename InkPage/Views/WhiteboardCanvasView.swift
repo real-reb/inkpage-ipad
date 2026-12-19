@@ -13,6 +13,10 @@ struct WhiteboardCanvasView: UIViewRepresentable {
         Coordinator(viewModel: viewModel, onActivate: onActivate)
     }
 
+    static func dismantleUIView(_ canvas: InkCanvasView, coordinator: Coordinator) {
+        coordinator.saveCamera(canvas)
+    }
+
     func makeUIView(context: Context) -> InkCanvasView {
         let canvas = InkCanvasView()
         canvas.isInfiniteWhiteboard = true
@@ -75,6 +79,7 @@ struct WhiteboardCanvasView: UIViewRepresentable {
     }
 
     final class Coordinator: NSObject, UIGestureRecognizerDelegate, UIPencilInteractionDelegate {
+        let noteID: UUID
         weak var viewModel: EditorViewModel?
         var onActivate: (() -> Void)?
         weak var canvas: InkCanvasView?
@@ -128,13 +133,27 @@ struct WhiteboardCanvasView: UIViewRepresentable {
         var lastZoomResetToken = 0
 
         init(viewModel: EditorViewModel, onActivate: (() -> Void)?) {
+            noteID = viewModel.item.id
             self.viewModel = viewModel
             self.onActivate = onActivate
+        }
+
+        func saveCamera(_ canvas: InkCanvasView) {
+            guard didInitializeCamera else { return }
+            let id = noteID
+            let rect = canvas.visibleWorldRect
+            UserDefaults.standard.set([Double(rect.midX),Double(rect.midY),Double(canvas.whiteboardZoom)],forKey:"board."+id.uuidString)
         }
 
         func initializeCameraIfNeeded(_ canvas: InkCanvasView) {
             guard !didInitializeCamera, canvas.bounds.width > 10, canvas.bounds.height > 10 else { return }
             didInitializeCamera = true
+            if let id = viewModel?.item.id, let a = UserDefaults.standard.array(forKey:"board."+id.uuidString) as? [Double], a.count == 3 {
+                canvas.whiteboardZoom = CGFloat(a[2])
+                canvas.cameraOffset = CGPoint(x:canvas.bounds.midX-CGFloat(a[0]*a[2]),y:canvas.bounds.midY-CGFloat(a[1]*a[2]))
+                viewModel?.whiteboardViewportRect = canvas.visibleWorldRect
+                return
+            }
             // Center world origin (0, 0) nicely in the upper-left/center workspace,
             // or center on existing content if this whiteboard already has notes.
             let content = viewModel?.ink.content(for: 0) ?? PageContent()

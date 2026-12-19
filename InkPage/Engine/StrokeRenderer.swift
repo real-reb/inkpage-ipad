@@ -108,6 +108,30 @@ enum StrokeRenderer {
                     || (id != nil && !effectiveLayers.contains { $0.id == id }
                         && layer.id == effectiveLayers.first?.id)
             }
+            if content.ranked {
+                var order: [UUID:Int] = [:]
+                for (i,id) in content.stackOrder(inLayer).enumerated() { order[id] = i }
+                enum Part { case ink(InkStroke), photo(ImageAnnotation), box(TextAnnotation), tape(TapeAnnotation) }
+                var entries: [(Int,Part)] = []
+                for v in strokes { entries.append((order[v.id] ?? 0,.ink(v))) }
+                for v in content.images where inLayer(v.layerID) { entries.append((order[v.id] ?? 0,.photo(v))) }
+                for v in content.texts where inLayer(v.layerID) { entries.append((order[v.id] ?? 0,.box(v))) }
+                for v in content.tapes where inLayer(v.layerID) { entries.append((order[v.id] ?? 0,.tape(v))) }
+                for (_,part) in entries.sorted(by: { $0.0 < $1.0 }) {
+                    switch part {
+                    case .ink(let v):
+                        if let visibleRect, !InkGeometry.strokeBounds(v).intersects(visibleRect) { continue }
+                        draw(v,context:context,includeGrain:includeGrain)
+                    case .photo(let v):
+                        if let visibleRect, !rotatedBounds(CGRect(x:v.x,y:v.y,width:v.width,height:v.height),v.rotation).intersects(visibleRect) { continue }
+                        drawImage(v,context:context)
+                    case .box(let v): drawText(v,context:context)
+                    case .tape(let v): drawTape(v,context:context)
+                    }
+                }
+                context.restoreGState()
+                continue
+            }
             for image in content.images where image.aboveContent != true && inLayer(image.layerID) {
                 let imgRect = rotatedBounds(CGRect(x: image.x, y: image.y, width: image.width, height: image.height), image.rotation)
                 if let visibleRect, !imgRect.intersects(visibleRect) { continue }

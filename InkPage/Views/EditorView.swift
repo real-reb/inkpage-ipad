@@ -184,6 +184,7 @@ private struct EditorWorkspaceView: View {
     @State private var showingPhotoPicker = false
     @State private var showingLayers = false
     @State private var showingPalette = false
+    @State private var showFilters = false
     @State private var showingLassoColorPopover = false
     @State private var showColorRow = true
     @State private var showingSplitPicker = false
@@ -1013,13 +1014,17 @@ private struct EditorWorkspaceView: View {
 
             // Row 2 (Eraser tool): Partial/Whole mode | 3 Eraser thickness dots | Highlighter-only toggle
             if showColorRow && tool == .lasso {
-                Menu("选择内容") {
+                HStack(spacing:12) {
+                Button("选择内容") { showFilters.toggle() }
+                .popover(isPresented:$showFilters) {
+                    VStack(spacing:14) {
                     ForEach(["手写","荧光笔","形状","图片","文本框","胶带"],id: \.self) { kind in
                         Toggle(kind,isOn:Binding(get:{ !activeViewModel.settings.excludedKinds.contains(kind) },set:{ enabled in
                             if enabled { activeViewModel.settings.excludedKinds.remove(kind) }
                             else { activeViewModel.settings.excludedKinds.insert(kind) }
                         }))
                     }
+                    }.toggleStyle(.switch).frame(width:220).padding(18)
                 }
                 Picker("套索", selection: Binding(
                     get: { settings.rectangularLasso },
@@ -1028,6 +1033,7 @@ private struct EditorWorkspaceView: View {
                     Text("自由套索").tag(false)
                     Text("矩形套索").tag(true)
                 }.pickerStyle(.segmented).frame(width: 200)
+                }
             }
             if showColorRow && tool == .eraser {
                 HStack(spacing: 10) {
@@ -1586,11 +1592,12 @@ private struct EditorWorkspaceView: View {
                 .background {
                     if #available(iOS 26.0, *), configuration.isPressed {
                         Color.clear.glassEffect(.regular.interactive(), in: Capsule())
-                            .opacity(configuration.isPressed ? 1 : 0)
+                            .overlay(Capsule().fill(Color.teal.opacity(0.19))).allowsHitTesting(false)
                     } else {
                         Capsule().fill(Color.primary.opacity(configuration.isPressed ? 0.12 : 0))
                     }
                 }
+                .hoverEffect(.highlight)
                 .scaleEffect(configuration.isPressed ? 1.08 : 1)
                 .animation(.spring(response: 0.22,dampingFraction: 0.78),value: configuration.isPressed)
         }
@@ -1604,9 +1611,10 @@ private struct EditorWorkspaceView: View {
                 .background {
                     if #available(iOS 26.0, *), configuration.isPressed {
                         Color.clear.glassEffect(.regular.interactive(),in: Capsule())
-                            .opacity(configuration.isPressed ? 1 : 0)
+                            .overlay(Capsule().fill(Color.teal.opacity(0.19))).allowsHitTesting(false)
                     } else { Capsule().fill(Color.primary.opacity(configuration.isPressed ? 0.1 : 0)) }
                 }
+                .hoverEffect(.highlight)
                 .scaleEffect(configuration.isPressed ? 1.06 : 1)
                 .animation(.spring(response: 0.22,dampingFraction: 0.78),value: configuration.isPressed)
         }

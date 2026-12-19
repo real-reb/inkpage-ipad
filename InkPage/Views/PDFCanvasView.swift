@@ -14,6 +14,13 @@ struct PDFCanvasView: UIViewRepresentable {
         Coordinator(viewModel: viewModel, onActivate: onActivate)
     }
 
+    static func dismantleUIView(_ view: PDFView, coordinator: Coordinator) {
+        let id = coordinator.noteID
+        guard let page = view.currentPage, let doc = view.document else { return }
+        let p = view.convert(CGPoint(x:view.bounds.midX,y:view.bounds.midY),to:page)
+        UserDefaults.standard.set([Double(doc.index(for:page)),Double(p.x),Double(p.y),Double(view.scaleFactor)],forKey:"reader."+id.uuidString)
+    }
+
     func makeUIView(context: Context) -> PDFView {
         let pdfView = PDFView()
         pdfView.pageOverlayViewProvider = context.coordinator
@@ -71,6 +78,16 @@ struct PDFCanvasView: UIViewRepresentable {
         let pencilInteraction = UIPencilInteraction()
         pencilInteraction.delegate = context.coordinator
         pdfView.addInteraction(pencilInteraction)
+        if let a = UserDefaults.standard.array(forKey:"reader."+viewModel.item.id.uuidString) as? [Double], a.count == 4,
+           viewModel.requestedPage == nil, let page = pdfView.document?.page(at:Int(a[0])) {
+            DispatchQueue.main.async { [weak pdfView] in
+                guard let v = pdfView else { return }
+                v.scaleFactor = CGFloat(a[3])
+                v.layoutDocumentView()
+                let size = v.convert(v.bounds,to:page).size
+                v.go(to:PDFDestination(page:page,at:CGPoint(x:CGFloat(a[1])-size.width/2,y:CGFloat(a[2])+size.height/2)))
+            }
+        }
         return pdfView
     }
 
@@ -117,12 +134,19 @@ struct PDFCanvasView: UIViewRepresentable {
     }
 
     final class Coordinator: NSObject, PDFPageOverlayViewProvider, UIPencilInteractionDelegate, UIGestureRecognizerDelegate {
+        let noteID: UUID
         weak var viewModel: EditorViewModel?
         var onActivate: (() -> Void)?
         weak var pdfView: PDFView?
         weak var activationTapRecognizer: UITapGestureRecognizer?
         weak var twoFingerUndoRecognizer: UITapGestureRecognizer?
         weak var threeFingerRedoRecognizer: UITapGestureRecognizer?
+        private let pageCache: NSCache<NSNumber,InkCanvasView> = {
+            let cache = NSCache<NSNumber,InkCanvasView>()
+            cache.countLimit = 3
+            cache.totalCostLimit = 48000000
+            return cache
+        }()
         private var canvases: [Int: InkCanvasView] = [:]
         private var pageObserver: NSObjectProtocol?
         private var scaleObserver: NSObjectProtocol?
@@ -134,6 +158,7 @@ struct PDFCanvasView: UIViewRepresentable {
         var lastZoomResetToken = 0
 
         init(viewModel: EditorViewModel, onActivate: (() -> Void)?) {
+            noteID = viewModel.item.id
             self.viewModel = viewModel
             self.onActivate = onActivate
         }
@@ -270,7 +295,9 @@ struct PDFCanvasView: UIViewRepresentable {
         func pdfView(_ view: PDFView, overlayViewFor page: PDFPage) -> UIView? {
             guard let viewModel, let document = view.document else { return nil }
             let index = document.index(for: page)
-            let canvas = canvases[index] ?? InkCanvasView()
+            let key = NSNumber(value:index)
+            let canvas = canvases[index] ?? pageCache.object(forKey:key) ?? InkCanvasView()
+            pageCache.removeObject(forKey:key)
             canvases[index] = canvas
             canvas.isInfiniteWhiteboard = false
             canvas.pageIndex = index
@@ -342,6 +369,9 @@ struct PDFCanvasView: UIViewRepresentable {
         func pdfView(_ view: PDFView, willEndDisplayingOverlayView overlayView: UIView,
                      for page: PDFPage) {
             if let canvas = overlayView as? InkCanvasView {
+                if !canvas.hasActiveTouch && canvas.canCachePage {
+                    pageCache.setObject(canvas,forKey:NSNumber(value:canvas.pageIndex),cost:Int(canvas.bounds.width*canvas.bounds.height*16))
+                }
                 canvases.removeValue(forKey: canvas.pageIndex)
             }
         }
@@ -427,6 +457,9 @@ struct PDFCanvasView: UIViewRepresentable {
                 scroll?.panGestureRecognizer.addTarget(self,action: #selector(updateGlide(_:)))
                 viewportObservation = scroll?.observe(\.bounds, options: [.new]) { [weak self] scrollView, _ in
                     guard let self else { return }
+                    if (scrollView.isDragging || scrollView.isZooming || scrollView.isDecelerating), self.viewModel?.isSelectionToolbarVisible == true {
+                        self.viewModel?.isSelectionToolbarVisible = false
+                    }
                     if let screen = scrollView.window?.screen,
                        scrollView.isDragging || scrollView.isDecelerating || scrollView.isZooming {
                         InkDiagnostics.shared.viewportChanged(screen: screen, board: false,

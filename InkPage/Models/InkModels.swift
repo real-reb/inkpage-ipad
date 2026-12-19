@@ -225,6 +225,7 @@ struct InkPoint: Codable, Equatable {
 }
 
 struct InkStroke: Codable, Identifiable, Equatable {
+    var stackRank: Int? = nil
     var groupID: UUID? = nil
     var id: UUID = UUID()
     var tool: ToolKind
@@ -257,6 +258,7 @@ struct InkStroke: Codable, Identifiable, Equatable {
 }
 
 struct TextAnnotation: Codable, Identifiable, Equatable {
+    var stackRank: Int? = nil
     var groupID: UUID? = nil
     var rotation: Double? = nil
     var id: UUID = UUID()
@@ -279,6 +281,7 @@ struct ImageAnnotation: Codable, Identifiable, Equatable {
     var aboveContent: Bool? = nil
     var mirroredX: Bool? = nil
     var mirroredY: Bool? = nil
+    var stackRank: Int? = nil
     var groupID: UUID? = nil
     var rotation: Double? = nil
     var id: UUID = UUID()
@@ -293,6 +296,7 @@ struct ImageAnnotation: Codable, Identifiable, Equatable {
 }
 
 struct TapeAnnotation: Codable, Identifiable, Equatable {
+    var stackRank: Int? = nil
     var groupID: UUID? = nil
     var id: UUID = UUID()
     var points: [InkPoint]
@@ -832,4 +836,20 @@ extension UIColor {
 extension Color {
     init(hex: String) { self.init(UIColor(hex: hex)) }
     var hexString: String { UIColor(self).hexString }
+}
+
+extension PageContent {
+    func stackOrder(_ belongs: (UUID?) -> Bool) -> [UUID] {
+        var rows: [(UUID,Int)] = []
+        for i in images where belongs(i.layerID) && i.aboveContent != true { rows.append((i.id,i.stackRank ?? Int.max)) }
+        for i in strokes where belongs(i.layerID) { rows.append((i.id,i.stackRank ?? Int.max)) }
+        for i in texts where belongs(i.layerID) { rows.append((i.id,i.stackRank ?? Int.max)) }
+        for i in tapes where belongs(i.layerID) { rows.append((i.id,i.stackRank ?? Int.max)) }
+        for i in images where belongs(i.layerID) && i.aboveContent == true { rows.append((i.id,i.stackRank ?? Int.max)) }
+        return rows.sorted { $0.1 < $1.1 }.map { $0.0 }
+    }
+    var ranked: Bool {
+        images.contains { $0.stackRank != nil } || texts.contains { $0.stackRank != nil } ||
+        tapes.contains { $0.stackRank != nil } || strokes.contains { $0.stackRank != nil }
+    }
 }

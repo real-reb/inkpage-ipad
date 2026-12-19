@@ -715,37 +715,27 @@ final class EditorViewModel: ObservableObject {
         let page = sel.pageIndex
         var content = ink.content(for: page)
         let original = content
-        func reorder<T: Identifiable>(_ rows: inout [T], _ ids: Set<UUID>, _ layer: KeyPath<T,UUID?>) where T.ID == UUID {
-            guard !ids.isEmpty else { return }
-            let groups = Dictionary(grouping: rows.indices) { ink.layer(for: rows[$0][keyPath:layer])?.id }
-            for (owner, slots) in groups where ink.isEditable(layerID: owner) && slots.count > 1 {
-                var elements = slots.map { rows[$0] }
-                switch action {
-                case .front, .back:
-                    let chosen = elements.filter { ids.contains($0.id) }
-                    let other = elements.filter { !ids.contains($0.id) }
-                    elements = action == .front ? other + chosen : chosen + other
-                case .up:
-                    for i in (1..<elements.count).reversed() where ids.contains(elements[i-1].id) && !ids.contains(elements[i].id) {
-                        elements.swapAt(i-1,i)
-                    }
-                case .down:
-                    for i in 1..<elements.count where ids.contains(elements[i].id) && !ids.contains(elements[i-1].id) {
-                        elements.swapAt(i-1,i)
-                    }
-                }
-                for (i, element) in zip(slots,elements) { rows[i] = element }
+        let chosen = sel.imageIDs.union(sel.strokeIDs).union(sel.textIDs).union(sel.tapeIDs)
+        for layer in ink.layers where ink.isEditable(layerID:layer.id) {
+            var ids = content.stackOrder { ink.layer(for:$0)?.id == layer.id }
+            guard ids.count > 1, ids.contains(where: chosen.contains) else { continue }
+            switch action {
+            case .front, .back:
+                let picked = ids.filter(chosen.contains)
+                ids.removeAll(where:chosen.contains)
+                ids.insert(contentsOf:picked,at:action == .front ? ids.count : 0)
+            case .up:
+                for i in (1..<ids.count).reversed() where chosen.contains(ids[i-1]) && !chosen.contains(ids[i]) { ids.swapAt(i-1,i) }
+            case .down:
+                for i in 1..<ids.count where chosen.contains(ids[i]) && !chosen.contains(ids[i-1]) { ids.swapAt(i-1,i) }
             }
+            var ranks: [UUID:Int] = [:]
+            for (i,id) in ids.enumerated() { ranks[id] = i }
+            for i in content.images.indices { if let rank = ranks[content.images[i].id] { content.images[i].stackRank = rank } }
+            for i in content.texts.indices { if let rank = ranks[content.texts[i].id] { content.texts[i].stackRank = rank } }
+            for i in content.strokes.indices { if let rank = ranks[content.strokes[i].id] { content.strokes[i].stackRank = rank } }
+            for i in content.tapes.indices { if let rank = ranks[content.tapes[i].id] { content.tapes[i].stackRank = rank } }
         }
-        if action == .front || action == .back {
-            for i in content.images.indices where sel.imageIDs.contains(content.images[i].id) && ink.isEditable(layerID:content.images[i].layerID) {
-                content.images[i].aboveContent = action == .front
-            }
-        }
-        reorder(&content.images,sel.imageIDs,\.layerID)
-        reorder(&content.texts,sel.textIDs,\.layerID)
-        reorder(&content.strokes,sel.strokeIDs,\.layerID)
-        reorder(&content.tapes,sel.tapeIDs,\.layerID)
         guard content != original else { return }
         mutateContent(page: page) { $0 = content }
         isSelectionToolbarVisible = true

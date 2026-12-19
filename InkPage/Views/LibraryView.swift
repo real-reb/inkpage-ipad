@@ -23,7 +23,7 @@ struct LibraryView: View {
     @State private var sortMode: LibrarySortMode = .modifiedDesc
     @State private var isHome = true
     @State private var isListMode = false
-    private var home: Bool { isHome && selectedFolder == nil && searchText.isEmpty && !isSelecting }
+    private var home: Bool { isHome && selectedFolder == nil && searchText.isEmpty }
     @State private var isSelecting = false
     @State private var selectedItemIDs: Set<UUID> = []
     @State private var confirmingBatchDelete = false
@@ -144,7 +144,7 @@ struct LibraryView: View {
     }
 
     private var children: [String] {
-        guard let selectedFolder, searchText.isEmpty, !isSelecting else { return [] }
+        guard let selectedFolder, searchText.isEmpty else { return [] }
         return subfolders(of: selectedFolder)
     }
 
@@ -515,11 +515,15 @@ struct LibraryView: View {
         }
         .contentShape(Rectangle())
         .draggable(path.map { "folder:\($0)" } ?? "")
-        .dropDestination(for: String.self) { items, _ in
+        .dropDestination(for: String.self) { items, location in
             guard let targetPath = path,
                   let raw = items.first, raw.hasPrefix("folder:") else { return false }
             let dragged = String(raw.dropFirst("folder:".count))
-            guard dragged != targetPath else { return false }
+            guard dragged != targetPath, !targetPath.hasPrefix(dragged+"/") else { return false }
+            if location.y < 14 && dragged.split(separator:"/").dropLast().elementsEqual(targetPath.split(separator:"/").dropLast()) {
+                store.reorderFolder(dragged,before:targetPath)
+                return true
+            }
             // Drop folder onto another folder -> auto-nest as subfolder!
             if let moved = store.reparentFolder(dragged, into: targetPath) {
                 expandedFolders.insert(targetPath)
@@ -539,6 +543,12 @@ struct LibraryView: View {
         }
         .contextMenu {
             if let path {
+                let parent = path.split(separator:"/").dropLast().joined(separator:"/")
+                let siblings = parent.isEmpty ? topLevelFolders : subfolders(of:parent)
+                if let i = siblings.firstIndex(of:path) {
+                    if i > 0 { Button("上移") { store.reorderFolder(path,before:siblings[i-1]) } }
+                    if i+1 < siblings.count { Button("下移") { store.reorderFolder(siblings[i+1],before:path) } }
+                }
                 Button {
                     newFolderParent = path
                     newFolderName = ""
@@ -661,7 +671,7 @@ struct LibraryView: View {
             .padding(.top, 20)
             .padding(.bottom, 14)
 
-            if !home && !isHome && selectedFolder == nil && !isSelecting { tabs }
+            if !home && !isHome && selectedFolder == nil { tabs }
             if home {
                 ScrollView {
                     VStack(spacing: 20) {
@@ -672,9 +682,9 @@ struct LibraryView: View {
                         ScrollView(.horizontal, showsIndicators: false) {
                             LazyHStack(alignment: .top, spacing: 20) {
                                 ForEach(store.items.sorted { $0.modifiedAt > $1.modifiedAt }.prefix(20)) { item in
-                                    NavigationLink { EditorView(item: item, store: store).onAppear { remember(item) } } label: {
+                                    noteLink(item) {
                                         DocumentCard(item: item, selectionState: nil).frame(width: 202)
-                                    }.buttonStyle(.plain).contextMenu { itemContextMenu(item) }
+                                    }
                                 }
                             }.padding(.vertical, 12)
                         }.frame(height: store.items.isEmpty ? 0 : 272)
@@ -814,12 +824,28 @@ struct LibraryView: View {
         }
     }
 
+    @ViewBuilder private func noteLink<Label:View>(_ item: LibraryItem, @ViewBuilder label: () -> Label) -> some View {
+        if isSelecting {
+            Button {
+                if !selectedItemIDs.insert(item.id).inserted { selectedItemIDs.remove(item.id) }
+            } label: {
+                label().overlay(alignment:.topLeading) {
+                    Image(systemName:selectedItemIDs.contains(item.id) ? "checkmark.circle.fill" : "circle")
+                        .font(.title2).foregroundStyle(.teal).background(.white,in:Circle()).padding(6)
+                }
+            }.buttonStyle(.plain)
+        } else {
+            NavigationLink { EditorView(item:item,store:store).onAppear { remember(item) } } label: { label() }
+                .buttonStyle(.plain).contextMenu { itemContextMenu(item) }
+        }
+    }
+
     private var listContent: some View {
         ScrollView {
             LazyVStack(spacing: 0) {
                 folderLinks
                 ForEach(visibleItems) { item in
-                    NavigationLink { EditorView(item: item, store: store).onAppear { remember(item) } } label: {
+                    noteLink(item) {
                         HStack(spacing: 16) {
                             LibraryCover(item: item).frame(width: 70,height: 70)
                                 .clipShape(RoundedRectangle(cornerRadius: 9))
@@ -830,7 +856,7 @@ struct LibraryView: View {
                                 .font(.subheadline).foregroundStyle(.secondary)
                         }.padding(.vertical,8).contentShape(Rectangle())
                         .overlay(alignment: .bottom) { Divider().padding(.leading,86) }
-                    }.buttonStyle(.plain).contextMenu { itemContextMenu(item) }
+                    }
                 }
             }.padding(.horizontal,26)
         }
@@ -1051,6 +1077,12 @@ private struct DocumentCard: View {
                 .strokeBorder(selectionState == true ? tealAccent : Color.black.opacity(0.05),
                               lineWidth: selectionState == true ? 2.5 : 0.8)
         )
+        .overlay(alignment:.topLeading) {
+            if let selectionState {
+                Image(systemName:selectionState ? "checkmark.circle.fill" : "circle")
+                    .font(.title2).foregroundStyle(.teal).background(.white,in:Circle()).padding(8)
+            }
+        }
         .shadow(color: .black.opacity(0.08), radius: 10, y: 4)
     }
 }

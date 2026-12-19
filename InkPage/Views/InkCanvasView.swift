@@ -32,6 +32,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
 
     var pageIndex: Int = 0
+    var canCachePage: Bool { selection == nil && inlineText == nil }
     var pageSize: CGSize = CGSize(width: 595, height: 842)
 
     // Infinite whiteboard camera parameters (viewPoint = worldPoint * whiteboardZoom + cameraOffset).
@@ -45,6 +46,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         didSet { if abs(whiteboardZoom - oldValue) > 0.0001 { cameraChanged() } }
     }
     // Overscan allows most pan/pinch frames to reuse a single composite.
+    private var lastBoardPreview: (UIImage,CGRect,CGFloat)?
     private var navigationImage: UIImage?
     private var navigationWorld = CGRect.null
     private var navigationZoom: CGFloat = 1
@@ -87,6 +89,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     var isNavigatingWhiteboard: Bool = false {
         didSet {
             guard oldValue != isNavigatingWhiteboard else { return }
+            if isNavigatingWhiteboard { textModel?.isSelectionToolbarVisible = false }
             editorControls.forEach { $0.isHidden = isNavigatingWhiteboard }
             textBackdrop?.isHidden = isNavigatingWhiteboard
             if isNavigatingWhiteboard {
@@ -100,8 +103,16 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 outline.isHidden = false
                 updateOutline()
                 if let editor = inlineText { positionText(editor) }
+                let preview = navigationImage.map { ($0,navigationWorld,navigationZoom) }
                 invalidateCache()
+                lastBoardPreview = preview
             } else {
+                if let (image,world,zoom) = lastBoardPreview, world.contains(visibleWorldRect), scaleX <= zoom*1.65 {
+                    navigationImage = image
+                    navigationWorld = world
+                    navigationZoom = zoom
+                }
+                lastBoardPreview = nil
                 requestInkDisplay()
             }
         }
@@ -614,10 +625,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         textBackdrop = material
         editor.layer.borderWidth = 0.7 / zoomRenderScale
         editor.layer.borderColor = selectionTint.cgColor
-        for (index, symbol) in ["line.3.horizontal","arrow.left.and.right","arrow.clockwise"].enumerated() {
+        for (index, symbol) in ["line.3.horizontal","circle.fill","circle.fill","circle.fill","circle.fill"].enumerated() {
             let control = UIButton(type: .system)
             control.setImage(UIImage(systemName: symbol), for: .normal)
-            control.backgroundColor = .secondarySystemBackground
+            control.backgroundColor = index == 0 ? .secondarySystemBackground : .clear
             control.tintColor = selectionTint
             control.tag = index
             control.addGestureRecognizer(UIPanGestureRecognizer(target: self, action: #selector(adjustText(_:))))
@@ -645,11 +656,21 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         case 0:
             textOrigin.x += delta.x/scaleX
             textOrigin.y += delta.y/scaleY
-        case 1:
-            textWidth = max(40, textWidth + (delta.x*cos(textAngle)+delta.y*sin(textAngle))/scaleX)
         default:
-            let p = pagePoint(from: pan.location(in: self))
-            textAngle = atan2(p.y-textOrigin.y,p.x-textOrigin.x) - .pi/2
+            let tag = pan.view?.tag ?? 1
+            let left = tag == 1 || tag == 3
+            let top = tag <= 2
+            let c = cos(textAngle), d = sin(textAngle)
+            let dx = (delta.x*c+delta.y*d)/scaleX
+            let dy = (delta.y*c-delta.x*d)/scaleY
+            let h = editor.bounds.height/(scaleX*max(1,zoomRenderScale))
+            let w = max(40,textWidth + (left ? -dx : dx))
+            boxHeight = max(16,h + (top ? -dy : dy))
+            let x = left ? textWidth-w : 0
+            let y = top ? h-boxHeight : 0
+            textOrigin.x += x*c-y*d
+            textOrigin.y += x*d+y*c
+            textWidth = w
         }
         positionText(editor)
     }
@@ -757,11 +778,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             textActions?.alpha = editor.text.isEmpty ? 0.45 : 1
         }
         for control in editorControls {
-            let x = control.tag == 0 ? width * 0.5 : (control.tag == 1 ? width : 0)
+            let x = control.tag == 0 ? width * 0.5 : (control.tag % 2 == 0 ? width : 0)
             control.bounds = CGRect(x: 0, y: 0, width: 30, height: 30)
             control.layer.cornerRadius = 15
             control.transform = CGAffineTransform(scaleX: unit, y: unit)
-            let p = editor.convert(CGPoint(x: x, y: control.tag == 2 ? editor.bounds.height + 20*unit*density : -20 * unit * density), to: self)
+            let p = editor.convert(CGPoint(x: x, y: control.tag == 0 ? -20 * unit * density : (control.tag >= 3 ? editor.bounds.height : 0)), to: self)
             control.center = CGPoint(x: min(bounds.maxX-16*unit,max(16*unit,p.x)),
                                      y: min(bounds.maxY-16*unit,max(16*unit,p.y)))
         }
@@ -1098,6 +1119,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
 
     private func invalidateCache() {
+        lastBoardPreview = nil
         navigationImage = nil
         clearNavigationLayer()
         pendingInk = []
@@ -1536,6 +1558,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
 
     private func beginDrag(_ selected: LassoSelection) {
+        textModel?.isSelectionToolbarVisible = false
         let area = selected.bounds.insetBy(dx: -48, dy: -48)
         let format = UIGraphicsImageRendererFormat()
         format.scale = min(surface.contentScaleFactor * scaleX, 1440 / max(area.width, area.height))
@@ -1642,7 +1665,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             && !overlapsForeground()
             && (topLayer == nil || (topLayer!.id == (stroke.layerID ?? layers.first?.id) && abs(topLayer!.opacity - 1.0) < 0.001))
 
-        if canIncrementalComposite && pendingInk.count < 96 {
+        lastBoardPreview = nil
+        if canIncrementalComposite && !content.ranked && pendingInk.count < 96 {
             let area = damage(stroke.points[...], width: stroke.baseWidth)
             pendingInk.append((stroke, area))
             appendingInk = true
