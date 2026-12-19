@@ -118,6 +118,25 @@ struct EditorView: View {
 
 // MARK: - Unified Workspace View (observes activeViewModel & activeAudio live)
 
+private struct SelectionAnchor<Content: View>: View {
+    let model: EditorViewModel
+    @ViewBuilder let content: (CGRect) -> Content
+    @State private var anchor: CGRect?
+
+    var body: some View {
+        ZStack {
+            if let anchor { content(anchor) }
+            TimelineView(.animation(minimumInterval: 1.0/24)) { tick in
+                Color.clear.frame(width: 1,height: 1).allowsHitTesting(false)
+                    .onChange(of: tick.date) { _ in
+                        let next = model.selectionCanvas?.toolbarRect
+                        if next != anchor { anchor = next }
+                    }
+            }
+        }
+    }
+}
+
 private struct EditorWorkspaceView: View {
     @ObservedObject var activeViewModel: EditorViewModel
     @ObservedObject var activeAudio: AudioService
@@ -263,14 +282,13 @@ private struct EditorWorkspaceView: View {
                 .padding(.bottom, 14)
                 if activeViewModel.selection != nil && activeViewModel.isSelectionToolbarVisible {
                     GeometryReader { geo in
-                        TimelineView(.animation(minimumInterval: 1.0 / 30)) { _ in
-                            if let frame = activeViewModel.selectionCanvas?.toolbarRect {
+                        SelectionAnchor(model: activeViewModel) { frame in
                                 let origin = geo.frame(in: .global).origin
                                 let x = frame.midX - origin.x
                                 let top = frame.minY - origin.y
                                 let bottom = frame.maxY - origin.y
                                 let half = min(activeViewModel.selection?.isEmpty == true ? 80 : 239, geo.size.width / 2)
-                                let y = imageSelected && top > 112 ? top - 50 : (bottom + 158 < geo.size.height ? bottom + 130 : top - 50)
+                                let y = (imageSelected || singleText) && top > 112 ? top - 50 : (bottom + 158 < geo.size.height ? bottom + 130 : top - 50)
                                 selectionBar
                                     #if targetEnvironment(simulator)
                                     .onAppear {
@@ -282,7 +300,6 @@ private struct EditorWorkspaceView: View {
                                     .frame(width: max(1, half * 2 - 8))
                                     .position(x: min(max(half, x), geo.size.width - half),
                                               y: min(max(40, y), geo.size.height - 38))
-                            }
                         }
                     }
                 }
@@ -455,7 +472,7 @@ private struct EditorWorkspaceView: View {
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
-                .liquidGlass(cornerRadius: 999, interactive: true)
+                .liquidGlass(cornerRadius: 999, interactive: false)
                 .padding(.leading, 12)
                 .padding(.bottom, 14)
                 .onTapGesture {
@@ -535,7 +552,7 @@ private struct EditorWorkspaceView: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 5)
-        .liquidGlass(cornerRadius: 999, interactive: true)
+        .liquidGlass(cornerRadius: 999, interactive: false)
     }
 
     private func rightNavCapsule(compactExport: Bool) -> some View {
@@ -711,7 +728,7 @@ private struct EditorWorkspaceView: View {
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 5)
-        .liquidGlass(cornerRadius: 999, interactive: true)
+        .liquidGlass(cornerRadius: 999, interactive: false)
     }
 
     // MARK: - Floating Notability Audio Bar (Recording & Note Replay Playback)
@@ -802,7 +819,7 @@ private struct EditorWorkspaceView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 6)
-        .liquidGlass(cornerRadius: 999, interactive: true)
+        .liquidGlass(cornerRadius: 999, interactive: false)
         .transition(.opacity.combined(with: .move(edge: .top)))
     }
 
@@ -826,7 +843,7 @@ private struct EditorWorkspaceView: View {
             .foregroundStyle(.primary)
             .padding(.horizontal, 12)
             .padding(.vertical, 5)
-            .liquidGlass(cornerRadius: 999, interactive: true)
+            .liquidGlass(cornerRadius: 999, interactive: false)
         }
         .buttonStyle(.plain)
         .transition(.opacity.combined(with: .move(edge: .top)))
@@ -1029,7 +1046,7 @@ private struct EditorWorkspaceView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 3)
-        .liquidGlass(cornerRadius: 22, interactive: true)
+        .liquidGlass(cornerRadius: 22, interactive: false)
         .animation(.easeOut(duration: 0.20), value: tool)
         .animation(.easeOut(duration: 0.20), value: showColorRow)
     }
@@ -1346,7 +1363,7 @@ private struct EditorWorkspaceView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 12)
-        .liquidGlass(cornerRadius: 999, interactive: true)
+        .liquidGlass(cornerRadius: 999, interactive: false)
     }
 
     private func convertWriting() {
@@ -1371,9 +1388,23 @@ private struct EditorWorkspaceView: View {
         return selection.count == 1 && !selection.imageIDs.isEmpty
     }
 
+    private var singleText: Bool {
+        guard let selection = activeViewModel.selection else { return false }
+        return selection.count == 1 && !selection.textIDs.isEmpty
+    }
+
+    @ViewBuilder private var stepButtons: some View {
+        Button { activeViewModel.reorderSelection(.up) } label: {
+            Image(systemName: "arrow.up").frame(width: 44,height: 44).contentShape(Rectangle())
+        }.accessibilityLabel("上移一层")
+        Button { activeViewModel.reorderSelection(.down) } label: {
+            Image(systemName: "arrow.down").frame(width: 44,height: 44).contentShape(Rectangle())
+        }.accessibilityLabel("下移一层")
+    }
+
     @ViewBuilder private var layerTargets: some View {
-        Button("上移一层") { activeViewModel.shiftSelectedObjects(up: true) }
-        Button("下移一层") { activeViewModel.shiftSelectedObjects(up: false) }
+        Button(imageSelected ? "置于本层图片顶层" : "置于本层顶层") { activeViewModel.reorderSelection(.front) }
+        Button(imageSelected ? "置于本层图片底层" : "置于本层底层") { activeViewModel.reorderSelection(.back) }
         Menu("移到图层") {
             Button("新建上层并移入") { activeViewModel.moveSelectedObjects() }
             Divider()
@@ -1398,20 +1429,45 @@ private struct EditorWorkspaceView: View {
             }.buttonStyle(SelectionActionStyle())
                 .foregroundStyle(.primary).padding(.horizontal, 6)
                 .liquidGlass(cornerRadius: 22, interactive: false)
+        } else if singleText {
+            HStack(spacing: 0) {
+                Button { activeViewModel.selectionCanvas?.editSelectedText() } label: {
+                    Image(systemName:"pencil").frame(width:44,height:44)
+                }.accessibilityLabel("编辑文本")
+                Button { showingLassoColorPopover.toggle() } label: {
+                    Image(systemName:"paintpalette").frame(width:44,height:44)
+                }.popover(isPresented: $showingLassoColorPopover) {
+                    HStack {
+                        ForEach(["#1C1C1E","#0A5CFF","#FF3B30","#15803D","#AF52DE"],id: \.self) { hex in
+                            Button {
+                                showingLassoColorPopover = false
+                                activeViewModel.recolorSelection(hex: hex)
+                            } label: { Circle().fill(Color(hex: hex)).frame(width:32,height:32) }
+                        }
+                    }.padding()
+                }.accessibilityLabel("文字颜色")
+                stepButtons
+                Button { activeViewModel.deleteSelection() } label: {
+                    Image(systemName:"trash").foregroundStyle(.red).frame(width:44,height:44)
+                }.accessibilityLabel("删除")
+                Menu { editButtons; Divider(); layerTargets } label: {
+                    Image(systemName:"ellipsis.circle").frame(width:44,height:44)
+                }
+            }.buttonStyle(.plain).padding(.horizontal,6).liquidGlass(cornerRadius: 18)
         } else if imageSelected {
             HStack(spacing: 0) {
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 0) { editButtons }.fixedSize().buttonStyle(SelectionActionStyle())
                     Menu("编辑") { editButtons }.frame(width: 54, height: 44)
                 }
+                stepButtons
                 Menu {
                     Button("适合页面") { activeViewModel.editSelectedImage(.fit) }
                     Button("水平翻转") { activeViewModel.editSelectedImage(.flipX) }
                     Button("垂直翻转") { activeViewModel.editSelectedImage(.flipY) }
                     Divider()
                     layerTargets
-                    Button("置于本层图片顶层") { activeViewModel.editSelectedImage(.front) }
-                    Button("置于本层图片底层") { activeViewModel.editSelectedImage(.back) }
+
                 } label: {
                     Image(systemName: "ellipsis.circle").frame(width: 44,height: 44)
                 }.accessibilityLabel("图片格式")
@@ -1494,7 +1550,10 @@ private struct EditorWorkspaceView: View {
                 HStack(spacing: 0) { editButtons }.fixedSize().buttonStyle(SelectionActionStyle())
                 Menu("编辑") { editButtons }.frame(width: 54,height: 44)
             }
-            Button("转换") { activeViewModel.isSelectionToolbarVisible = false; convertWriting() }.buttonStyle(SelectionActionStyle())
+            stepButtons
+            if activeViewModel.selection?.strokeIDs.isEmpty == false {
+                Button("转换") { activeViewModel.isSelectionToolbarVisible = false; convertWriting() }.buttonStyle(SelectionActionStyle())
+            }
             Menu {
                 layerTargets
                 Button("放大") { activeViewModel.scaleSelection(factor: 1.18) }
@@ -1536,7 +1595,7 @@ private struct EditorWorkspaceView: View {
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
-                    .liquidGlass(cornerRadius: 999, interactive: true)
+                    .liquidGlass(cornerRadius: 999, interactive: false)
                 }
                 .buttonStyle(.plain)
 
@@ -1548,7 +1607,7 @@ private struct EditorWorkspaceView: View {
                     Image(systemName: "xmark")
                         .font(.caption.weight(.bold))
                         .frame(width: 30, height: 30)
-                        .liquidGlass(cornerRadius: 999, interactive: true)
+                        .liquidGlass(cornerRadius: 999, interactive: false)
                 }
                 .buttonStyle(.plain)
             }

@@ -708,21 +708,43 @@ final class EditorViewModel: ObservableObject {
         selectObjects(in: items, page: destination, showTools: false)
     }
 
-    func shiftSelectedObjects(up: Bool) {
-        guard let sel = selection else { return }
-        let c = ink.content(for: sel.pageIndex)
-        var ids = c.strokes.filter { sel.strokeIDs.contains($0.id) }.map { $0.layerID }
-        ids += c.images.filter { sel.imageIDs.contains($0.id) }.map { $0.layerID }
-        ids += c.texts.filter { sel.textIDs.contains($0.id) }.map { $0.layerID }
-        ids += c.tapes.filter { sel.tapeIDs.contains($0.id) }.map { $0.layerID }
-        let positions = ids.map { id in ink.layers.firstIndex { $0.id == id } ?? 0 }
-        guard let edge = up ? positions.max() : positions.min() else { return }
-        let index = edge + (up ? 1 : -1)
-        if ink.layers.indices.contains(index) {
-            moveSelectedObjects(to: ink.layers[index])
-        } else {
-            moveSelectedObjects(atBottom: !up)
+    enum StackMove { case front, up, down, back }
+
+    func reorderSelection(_ action: StackMove) {
+        guard let sel = selection, !sel.isEmpty else { return }
+        let page = sel.pageIndex
+        var content = ink.content(for: page)
+        let original = content
+        func reorder<T: Identifiable>(_ rows: inout [T], _ ids: Set<UUID>, _ layer: KeyPath<T,UUID?>) where T.ID == UUID {
+            guard !ids.isEmpty else { return }
+            let groups = Dictionary(grouping: rows.indices) { ink.layer(for: rows[$0][keyPath:layer])?.id }
+            for (owner, slots) in groups where ink.isEditable(layerID: owner) && slots.count > 1 {
+                var elements = slots.map { rows[$0] }
+                switch action {
+                case .front, .back:
+                    let chosen = elements.filter { ids.contains($0.id) }
+                    let other = elements.filter { !ids.contains($0.id) }
+                    elements = action == .front ? other + chosen : chosen + other
+                case .up:
+                    for i in (1..<elements.count).reversed() where ids.contains(elements[i-1].id) && !ids.contains(elements[i].id) {
+                        elements.swapAt(i-1,i)
+                    }
+                case .down:
+                    for i in 1..<elements.count where ids.contains(elements[i].id) && !ids.contains(elements[i-1].id) {
+                        elements.swapAt(i-1,i)
+                    }
+                }
+                for (i, element) in zip(slots,elements) { rows[i] = element }
+            }
         }
+        reorder(&content.images,sel.imageIDs,\.layerID)
+        reorder(&content.texts,sel.textIDs,\.layerID)
+        reorder(&content.strokes,sel.strokeIDs,\.layerID)
+        reorder(&content.tapes,sel.tapeIDs,\.layerID)
+        guard content != original else { return }
+        mutateContent(page: page) { $0 = content }
+        isSelectionToolbarVisible = true
+        trace.add("stack",String(describing: action),page)
     }
 
     // Legacy objects without an explicit owner belong to the original bottom layer.
@@ -743,7 +765,7 @@ final class EditorViewModel: ObservableObject {
         ink = data
     }
 
-    func moveSelectedObjects(to destination: InkLayer? = nil, atBottom: Bool = false) {
+    func moveSelectedObjects(to destination: InkLayer? = nil) {
         guard let sel = selection, !sel.isEmpty else { return }
         let layer = destination ?? InkLayer(name: "图层 \(ink.layers.count + 1)")
         guard layer.visible, !layer.locked else { errorMessage = "请先显示并解锁目标图层"; return }
@@ -767,12 +789,7 @@ final class EditorViewModel: ObservableObject {
         guard content != original else { isSelectionToolbarVisible = false; return }
         snapshotForUndo()
         ink.setContent(content,for: sel.pageIndex)
-        if destination == nil {
-            if atBottom {
-                preserveBottomLayer()
-                ink.layers.insert(layer, at: 0)
-            } else { ink.layers.append(layer) }
-        }
+        if destination == nil { ink.layers.append(layer) }
         inkVersion += 1
         isSelectionToolbarVisible = false
         trace.add("moveSelectionToLayer",layer.name,sel.pageIndex)
@@ -959,10 +976,11 @@ final class EditorViewModel: ObservableObject {
 
     // MARK: Text annotations
 
-    func textTap(page: Int, point: CGPoint) {
+    func textTap(page: Int, point: CGPoint, target: UUID? = nil) {
         let texts = ink.texts(for: page)
         if let hit = texts.last(where: { text in
-            StrokeRenderer.actualTextRect(text).insetBy(dx: -8, dy: -6).contains(point)
+            if let target { return text.id == target }
+            return StrokeRenderer.actualTextRect(text).insetBy(dx: -8, dy: -6).contains(point)
         }) {
             guard ink.isEditable(layerID: hit.layerID) else { return }
             editingText = hit

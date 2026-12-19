@@ -72,13 +72,34 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             }
             if !positionNavigationLayer() { requestInkDisplay() }
         } else { invalidateCache() }
+        if isNavigatingWhiteboard {
+            if let editor = inlineText {
+                let ratio = scaleX / max(0.001,editorLayoutScale)
+                editor.layer.position = viewPoint(fromPage: textOrigin)
+                editor.transform = CGAffineTransform(rotationAngle: textAngle).scaledBy(x: ratio,y: ratio)
+            }
+            return
+        }
         if selection != nil { updateOutline() }
         if let editor = inlineText { positionText(editor) }
     }
 
     var isNavigatingWhiteboard: Bool = false {
         didSet {
+            guard oldValue != isNavigatingWhiteboard else { return }
+            editorControls.forEach { $0.isHidden = isNavigatingWhiteboard }
+            textBackdrop?.isHidden = isNavigatingWhiteboard
+            if isNavigatingWhiteboard {
+                if let touch = activeTouch, touch.type == .direct, lockedTool == .lasso {
+                    touchesCancelled([touch],with:nil)
+                    if let selection { adoptSelection(selection) }
+                }
+                for part in [outline, selectionFrame, knobs, rotationIcon] as [CALayer] { part.isHidden = true }
+            }
             if !isNavigatingWhiteboard && oldValue {
+                outline.isHidden = false
+                updateOutline()
+                if let editor = inlineText { positionText(editor) }
                 invalidateCache()
             } else {
                 requestInkDisplay()
@@ -499,6 +520,28 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private var textAngle: CGFloat = 0
     private var editorControls: [UIView] = []
 
+    private let fontReadout = UIBarButtonItem(title: "",style: .plain,target: nil,action: nil)
+    private var textActions: UIStackView?
+    private var textBackdrop: UIVisualEffectView?
+
+    private func commitTextAction(_ action: Int) {
+        guard let editor = inlineText, let model = textModel, !editor.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        let existing = model.editingText?.id
+        guard editor.resignFirstResponder() else { return }
+        let page = model.ink.content(for: pageIndex)
+        guard let id = existing ?? page.texts.last?.id else { return }
+        model.selectObjects(in: page,page: pageIndex,id: id)
+        switch action {
+        case 0: model.duplicateSelection()
+        case 1: model.copyInk(cut: true)
+        case 2: model.copyInk()
+        case 3: model.reorderSelection(.up)
+        case 4: model.reorderSelection(.down)
+        case 5: model.deleteSelection()
+        default: break
+        }
+    }
+
     private func installTextTools(_ editor: UITextView) {
         let bar = UIToolbar()
         bar.sizeToFit()
@@ -513,15 +556,37 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         bar.items = [
             palette,
             UIBarButtonItem(title: "A−", style: .plain, target: self, action: #selector(smallerType)),
+            fontReadout,
             UIBarButtonItem(title: "A+", style: .plain, target: self, action: #selector(largerType)),
             UIBarButtonItem(image: UIImage(systemName: "bold"), style: .plain, target: self, action: #selector(boldType)),
             UIBarButtonItem(barButtonSystemItem: .flexibleSpace, target: nil, action: nil),
             UIBarButtonItem(title: "完成", style: .done, target: self, action: #selector(closeType))
         ]
         editor.inputAccessoryView = bar
+        let actions = UIStackView()
+        actions.axis = .horizontal
+        actions.distribution = .fillEqually
+        let names = ["复制","剪切","拷贝","上移一层","下移一层","删除","更多"]
+        for (i,symbol) in ["plus.square.on.square","scissors","doc.on.doc","arrow.up","arrow.down","trash","ellipsis.circle"].enumerated() {
+            let button = UIButton(type: .system)
+            button.setImage(UIImage(systemName:symbol),for: .normal)
+            button.accessibilityLabel = names[i]
+            button.tintColor = i == 5 ? .systemRed : .label
+            button.addAction(UIAction { [weak self] _ in self?.commitTextAction(i) }, for: .touchUpInside)
+            actions.addArrangedSubview(button)
+        }
+        let material: UIVisualEffectView
+        if #available(iOS 26.0, *) { material = UIVisualEffectView(effect: UIGlassEffect(style: .regular)) }
+        else { material = UIVisualEffectView(effect: UIBlurEffect(style: .systemMaterial)) }
+        material.layer.cornerRadius = 18
+        material.clipsToBounds = true
+        material.contentView.addSubview(actions)
+        addSubview(material)
+        textActions = actions
+        textBackdrop = material
         editor.layer.borderWidth = 0.7 / zoomRenderScale
         editor.layer.borderColor = selectionTint.cgColor
-        for (index, symbol) in ["arrow.up.and.down.and.arrow.left.and.right","arrow.left.and.right","arrow.clockwise"].enumerated() {
+        for (index, symbol) in ["line.3.horizontal","arrow.left.and.right","arrow.clockwise"].enumerated() {
             let control = UIButton(type: .system)
             control.setImage(UIImage(systemName: symbol), for: .normal)
             control.backgroundColor = .secondarySystemBackground
@@ -558,7 +623,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             textWidth = max(40, textWidth + (delta.x*cos(textAngle)+delta.y*sin(textAngle))/scaleX)
         default:
             let p = pagePoint(from: pan.location(in: self))
-            textAngle = atan2(p.y-textOrigin.y,p.x-textOrigin.x) + atan2(20 / zoomRenderScale, textWidth * scaleX)
+            textAngle = atan2(p.y-textOrigin.y,p.x-textOrigin.x) - .pi/2
         }
         positionText(editor)
     }
@@ -577,9 +642,16 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         } else { positionText(editor) }
     }
 
-    private func beginText(at point: CGPoint) {
+    func editSelectedText() {
+        guard let model = textModel, let id = model.selection?.textIDs.first,
+              let text = content.texts.first(where: { $0.id == id }) else { return }
+        model.clearSelection()
+        beginText(at: CGPoint(x: text.x,y: text.y), target: id)
+    }
+
+    private func beginText(at point: CGPoint, target: UUID? = nil) {
         guard let model = textModel, inlineText == nil else { return }
-        model.textTap(page: pageIndex, point: point)
+        model.textTap(page: pageIndex, point: point, target: target)
         guard model.showTextEditor else { return }
         let existing = model.editingText
         textOrigin = existing.map { CGPoint(x: $0.x, y: $0.y) } ?? point
@@ -609,12 +681,17 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }
     }
 
+    private var editorLayoutScale: CGFloat = 1
     private func positionText(_ editor: UITextView) {
+        guard !isNavigatingWhiteboard else { return }
+        editorLayoutScale = scaleX
         let settings = settingsProvider()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
         let density = max(1,zoomRenderScale)
+        let readout = String(Int(settings.width(for: .text).rounded()))
+        if fontReadout.title != readout { fontReadout.title = readout }
         let size = settings.width(for: .text) * scaleX * density
         let font = settings.textBold ? UIFont.boldSystemFont(ofSize: size) : UIFont.systemFont(ofSize: size)
         if editor.font != font { editor.font = font }
@@ -629,12 +706,25 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         editor.transform = CGAffineTransform(rotationAngle: textAngle).scaledBy(x: 1/density,y: 1/density)
         if editor.contentOffset != .zero { editor.setContentOffset(.zero, animated: false) }
         let unit = 1 / zoomRenderScale
+        if let panel = textBackdrop {
+            let area = window.map { convert($0.bounds,from:$0).intersection(bounds) } ?? bounds
+            let w = min(308,max(1,area.width/unit-12))
+            panel.bounds = CGRect(x:0,y:0,width:w,height:44)
+            panel.transform = CGAffineTransform(scaleX:unit,y:unit)
+            let center = editor.convert(CGPoint(x:width/2,y:0),to:self)
+            let y = center.y-68*unit
+            panel.center = CGPoint(x:min(area.maxX-w*unit/2,max(area.minX+w*unit/2,center.x)),
+                                   y:y > area.minY+90*unit ? y : editor.frame.maxY+32*unit)
+            textActions?.frame = panel.bounds
+            textActions?.isUserInteractionEnabled = !editor.text.isEmpty
+            textActions?.alpha = editor.text.isEmpty ? 0.45 : 1
+        }
         for control in editorControls {
-            let x = control.tag == 0 ? 0 : (control.tag == 1 ? width * 0.5 : width)
+            let x = control.tag == 0 ? width * 0.5 : (control.tag == 1 ? width : 0)
             control.bounds = CGRect(x: 0, y: 0, width: 30, height: 30)
             control.layer.cornerRadius = 15
             control.transform = CGAffineTransform(scaleX: unit, y: unit)
-            let p = editor.convert(CGPoint(x: x, y: -20 * unit * density), to: self)
+            let p = editor.convert(CGPoint(x: x, y: control.tag == 2 ? editor.bounds.height + 20*unit*density : -20 * unit * density), to: self)
             control.center = CGPoint(x: min(bounds.maxX-16*unit,max(16*unit,p.x)),
                                      y: min(bounds.maxY-16*unit,max(16*unit,p.y)))
         }
@@ -657,6 +747,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         textView.removeFromSuperview()
         editorControls.forEach { $0.removeFromSuperview() }
         editorControls.removeAll()
+        textBackdrop?.removeFromSuperview()
+        textBackdrop = nil
+        textActions = nil
     }
 
     override func willMove(toWindow newWindow: UIWindow?) {
@@ -1311,7 +1404,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
 
     var toolbarRect: CGRect? {
-        guard window != nil, selection != nil, !isMovingSelection, !lassoPolygon.isEmpty else { return nil }
+        guard !isNavigatingWhiteboard, window != nil, selection != nil, !isMovingSelection, !lassoPolygon.isEmpty else { return nil }
         return convert(selectionFrame.path?.boundingBoxOfPath ?? selectionBox, to: nil)
     }
 
@@ -2074,7 +2167,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             if let eraseGrid, eraseGrid.changed { content.strokes = eraseGrid.finalStrokes() }
             onEraseEnded?(pageIndex, content)
         }
-        if isMovingSelection {
+        if isMovingSelection || activeShapeVertexIndex != nil {
             onSelectionDragActiveChanged?(false)
         }
         cacheExcludingSelection = false
