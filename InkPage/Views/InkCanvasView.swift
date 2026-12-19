@@ -640,6 +640,14 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         invalidateCache()
     }
 
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        // A tap on Paste must be delivered only to the button. Its action
+        // replaces the selection before the enclosing canvas tap could run.
+        if gestureRecognizer is UITapGestureRecognizer, let button = pasteButton,
+           button.frame.contains(gestureRecognizer.location(in: self)) { return false }
+        return super.gestureRecognizerShouldBegin(gestureRecognizer)
+    }
+
     @objc private func handleTap(_ gesture: UITapGestureRecognizer) {
         guard inlineText == nil, let model = textModel else { return }
         resolveTap(at: gesture.location(in: self), pencil: gesture === readingTap, model: model)
@@ -2072,6 +2080,21 @@ extension InkCanvasView {
         editor.editSelectedImage(.flipX)
         check(editor.ink.images(for: 0).last?.mirroredX == true, "mirror selected image")
         editor.undo()
+        editor.selectObjects(in: PageContent(images: editor.ink.images(for: 0)), page: 0)
+        editor.copyInk()
+        editor.clearSelection()
+        objectCanvas.syncTextEditor(editor)
+        let blank = CGPoint(x: 280, y: 260)
+        objectCanvas.resolveTap(at: blank, pencil: false, model: editor)
+        let pasteShown = objectCanvas.pasteButton != nil
+        objectCanvas.resolveTap(at: blank, pencil: false, model: editor)
+        check(pasteShown && objectCanvas.pasteButton == nil, "second blank tap dismisses paste")
+        objectCanvas.resolveTap(at: blank, pencil: false, model: editor)
+        objectCanvas.pasteButton?.sendActions(for: .touchUpInside)
+        let pasted = editor.ink.images(for: 0).last
+        check(pasted?.x == blank.x && pasted?.y == blank.y && editor.selection?.imageIDs.first == pasted?.id &&
+              !editor.isSelectionToolbarVisible, "paste selects new image at tap with toolbar dismissed")
+        if editor.ink.images(for: 0).count == 2 { editor.undo() }
         editor.selectObjects(in: PageContent(images: editor.ink.images(for: 0)), page: 0)
         editor.duplicateSelection()
         check(editor.selection?.imageIDs.count == 1 && !editor.isSelectionToolbarVisible,

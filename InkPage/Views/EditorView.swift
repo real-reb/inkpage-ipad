@@ -215,6 +215,13 @@ private struct EditorWorkspaceView: View {
                                 let half = min(239, geo.size.width / 2)
                                 let y = imageSelected && top > 112 ? top - 50 : (bottom + 158 < geo.size.height ? bottom + 130 : top - 50)
                                 selectionBar
+                                    #if targetEnvironment(simulator)
+                                    .onAppear {
+                                        if CommandLine.arguments.contains("-InkPageLassoPreview") {
+                                            Self.signalPreview("lasso")
+                                        }
+                                    }
+                                    #endif
                                     .frame(width: max(1, half * 2 - 8))
                                     .position(x: min(max(half, x), geo.size.width - half),
                                               y: min(max(40, y), geo.size.height - 38))
@@ -236,6 +243,11 @@ private struct EditorWorkspaceView: View {
                     .transition(.move(edge: .trailing))
             }
         }
+        #if targetEnvironment(simulator)
+        .onAppear {
+            if CommandLine.arguments.contains("-InkPageSearchPreview") { showingSearch = true }
+        }
+        #endif
         .environment(\.glassSurfaceOpacity, settings.glassOpacity)
         .animation(.easeOut(duration: 0.24), value: showingThumbnails)
         .animation(.easeOut(duration: 0.20), value: activeViewModel.isSelectionToolbarVisible)
@@ -324,6 +336,13 @@ private struct EditorWorkspaceView: View {
             // Safe checkpoint already persisted per stroke.
         }
     }
+
+    #if targetEnvironment(simulator)
+    static func signalPreview(_ name: String) {
+        let folder = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        try? Data("ready".utf8).write(to: folder.appendingPathComponent(name + "-ready"), options: .atomic)
+    }
+    #endif
 
     // MARK: - Note Pane (Single or Split Half)
 
@@ -1942,6 +1961,12 @@ private struct SearchPreview: View {
             guard !Task.isCancelled, !area.isEmpty else { return }
             let preview = await viewModel.searchPreview(page: hit.page, region: area)
             if !Task.isCancelled { image = preview }
+            #if targetEnvironment(simulator)
+            if !Task.isCancelled, preview != nil, CommandLine.arguments.contains("-InkPageSearchPreview") {
+                viewModel.showSearchHit(hit)
+                EditorWorkspaceView.signalPreview("search")
+            }
+            #endif
         }
     }
 }
@@ -2035,7 +2060,15 @@ struct SearchView: View {
             }.scrollDismissesKeyboard(.immediately)
         }
         .background(Color(uiColor: .secondarySystemBackground))
-        .onAppear { searchFocused = true }
+        .onAppear {
+            #if targetEnvironment(simulator)
+            if CommandLine.arguments.contains("-InkPageSearchPreview") {
+                query = "Markable"
+                return
+            }
+            #endif
+            searchFocused = true
+        }
         .onDisappear {
             searchTask?.cancel()
             viewModel.clearSearchHighlights()

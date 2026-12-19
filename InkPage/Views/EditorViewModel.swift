@@ -500,13 +500,16 @@ final class EditorViewModel: ObservableObject {
         // 拷贝 = region screenshot including background + ink, always,
         // even when the lasso contains no editable items.
         var pasteItems: [[String: Any]] = []
-        if let full = store.renderPageImage(item: item, ink: ink, page: sel.pageIndex, scale: 2),
-           let cg = full.cgImage {
-            let crop = CGRect(x: sel.bounds.minX * 2, y: sel.bounds.minY * 2,
-                              width: sel.bounds.width * 2, height: sel.bounds.height * 2)
-                .intersection(CGRect(x: 0, y: 0, width: cg.width, height: cg.height))
-            if crop.width > 4, crop.height > 4, let cropped = cg.cropping(to: crop) {
-                pasteItems.append(["public.png": UIImage(cgImage: cropped)])
+        // The whiteboard's world origin can be negative. Rasterize only the
+        // selected area in world coordinates, never crop a scaled whole-board image.
+        let sheet = CGRect(origin: .zero, size: pageSize(sel.pageIndex))
+        let region = item.isWhiteboard ? sel.bounds : sheet.intersection(sel.bounds)
+        if !region.isEmpty, !region.isInfinite {
+            let scale = min(2, 2560 / max(1, region.width, region.height))
+            if let image = Self.renderRegion(url: store.pdfURL(for: item), source: ink, page: sel.pageIndex,
+                                              region: region, scale: scale, board: item.isWhiteboard,
+                                              sheet: item.isWhiteboard ? nil : sheet) {
+                pasteItems.append(["public.png": image])
             }
         }
         if !items.isEmpty {
@@ -1125,8 +1128,8 @@ final class EditorViewModel: ObservableObject {
 
     // Search runs independently of PDFView. Open a worker-local Core Graphics
     // document so page drawing never goes through a live PDFKit view or its delegates.
-    private static func renderSearchPage(url: URL, source: DocumentInkData, page: Int,
-                                         region: CGRect, scale: CGFloat, board: Bool) -> UIImage? {
+    private static func renderRegion(url: URL, source: DocumentInkData, page: Int,
+                                         region: CGRect, scale: CGFloat, board: Bool, sheet: CGRect? = nil) -> UIImage? {
         guard region.width > 0, region.height > 0, scale > 0 else { return nil }
         let document = board ? nil : CGPDFDocument(url as CFURL)
         let pdfPage = document?.page(at: page + 1)
@@ -1141,16 +1144,17 @@ final class EditorViewModel: ObservableObject {
             cg.fill(CGRect(origin: .zero, size: size))
             cg.scaleBy(x: scale, y: scale)
             cg.translateBy(x: -region.minX, y: -region.minY)
+            let pageRect = sheet ?? region
             if let pdfPage {
                 cg.saveGState()
-                cg.translateBy(x: 0, y: region.height)
+                cg.translateBy(x: 0, y: pageRect.height)
                 cg.scaleBy(x: 1, y: -1)
-                cg.concatenate(pdfPage.getDrawingTransform(.cropBox, rect: region, rotate: 0, preserveAspectRatio: true))
+                cg.concatenate(pdfPage.getDrawingTransform(.cropBox, rect: pageRect, rotate: 0, preserveAspectRatio: true))
                 cg.drawPDFPage(pdfPage)
                 cg.restoreGState()
             }
             StrokeRenderer.drawPage(template: source.template, content: source.content(for: page),
-                                    layers: source.layers, in: region, cullRect: region, context: cg)
+                                    layers: source.layers, in: pageRect, cullRect: region, context: cg)
         }
     }
 
@@ -1161,7 +1165,7 @@ final class EditorViewModel: ObservableObject {
         return await Task.detached(priority: .utility) { () -> (UIImage, CGRect)? in
             let rect = board ? DocumentStore.whiteboardWorldRect(ink: source) : CGRect(origin: .zero, size: size)
             let scale = min(2, 2200 / max(1, rect.width, rect.height))
-            let image = Self.renderSearchPage(url: url, source: source, page: page, region: rect, scale: scale, board: board)
+            let image = Self.renderRegion(url: url, source: source, page: page, region: rect, scale: scale, board: board)
             return image.map { ($0, rect) }
         }.value
     }
@@ -1184,7 +1188,7 @@ final class EditorViewModel: ObservableObject {
         let image: UIImage? = await withCheckedContinuation { continuation in
             thumbnailQueue.async {
                 let image = autoreleasepool {
-                    Self.renderSearchPage(url: url, source: source, page: page, region: region,
+                    Self.renderRegion(url: url, source: source, page: page, region: region,
                                           scale: 480 / max(1, region.width, region.height), board: board)
                 }
                 continuation.resume(returning: image)

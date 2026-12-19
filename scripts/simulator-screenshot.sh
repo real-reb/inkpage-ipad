@@ -95,12 +95,28 @@ PY
   xcrun simctl spawn "$DEVICE_ID" log show --last 2m --style compact --predicate 'process == "InkPage" AND (messageType == error OR messageType == fault)' | tail -30
 fi
 xcrun simctl terminate "$DEVICE_ID" com.lou.inkpage 2>/dev/null
-xcrun simctl launch "$DEVICE_ID" com.lou.inkpage -InkPageDemo -InkPageLassoPreview
-sleep 6
 SHOT="$TARGET_BUILD_DIR/$WRAPPER_NAME/demo-screenshot.png"
-xcrun simctl io "$DEVICE_ID" screenshot "$SHOT"
-cp "$SHOT" "$SRCROOT/build/lasso-preview.png"
-xcrun simctl terminate "$DEVICE_ID" com.lou.inkpage 2>/dev/null
+for mode in Lasso Search; do
+  name=$(echo "$mode" | tr '[:upper:]' '[:lower:]')
+  ready="$VERIFY_DIR/Documents/$name-ready"
+  if [ -n "$VERIFY_DIR" ]; then rm -f "$ready"; fi
+  xcrun simctl launch "$DEVICE_ID" com.lou.inkpage -InkPageDemo "-InkPage${mode}Preview"
+  for attempt in $(seq 1 45); do
+    [ -s "$ready" ] && break
+    sleep 1
+  done
+  # Let the keyboard and navigation animations settle after SwiftUI's onAppear.
+  sleep 2
+  xcrun simctl io "$DEVICE_ID" screenshot "$SRCROOT/build/$name-preview.png"
+  if [ -s "$ready" ]; then
+    echo "InkPage: $mode UI appeared"
+    cp "$ready" "$SRCROOT/build/$name-ready"
+  else
+    echo "InkPage: $mode UI timed out"
+  fi
+  if [ "$mode" = Lasso ]; then cp "$SRCROOT/build/$name-preview.png" "$SHOT"; fi
+  xcrun simctl terminate "$DEVICE_ID" com.lou.inkpage 2>/dev/null
+done
 
 for mode in List Home; do
   xcrun simctl launch "$DEVICE_ID" com.lou.inkpage "-InkPage${mode}Check"

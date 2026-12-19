@@ -81,6 +81,8 @@ jobs:
             build/ink-check.png
             build/zoom-check.png
             build/search-check.png
+            build/lasso-preview.png
+            build/search-preview.png
           retention-days: 30
 
 

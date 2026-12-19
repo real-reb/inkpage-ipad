@@ -25,3 +25,9 @@ grep -q '^PASS tap dismisses empty lasso' "$report"
 grep -q '^PASS finger hit selects image' "$report"
 grep -q '^PASS mirror selected image' "$report"
 grep -q '^PASS demo query returns text bounds' "$report"
+grep -q '^PASS second blank tap dismisses paste' "$report"
+grep -q '^PASS paste selects new image at tap with toolbar dismissed' "$report"
+for name in lasso search; do
+  test -s "build/$name-preview.png"
+  test -s "build/$name-ready"
+done
