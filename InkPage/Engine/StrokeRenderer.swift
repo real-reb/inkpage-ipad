@@ -9,8 +9,10 @@ enum StrokeRenderer {
         let source: InkStroke
         let path: CGPath
         let color: CGColor
+        let deposits: [CGPath]
 
-        init(_ source: InkStroke, path: CGPath, color: CGColor) {
+        init(_ source: InkStroke, path: CGPath, color: CGColor, deposits: [CGPath] = []) {
+            self.deposits = deposits
             self.source = source
             self.path = path
             self.color = color
@@ -21,6 +23,23 @@ enum StrokeRenderer {
             context.beginPath()
             context.addPath(path)
             context.fillPath()
+            StrokeRenderer.drawGraphite(source, outline: path, deposits: deposits, context: context)
+        }
+    }
+
+    static func drawGraphite(_ stroke: InkStroke, outline: CGPath, deposits: [CGPath], context: CGContext) {
+        guard !deposits.isEmpty else { return }
+        context.saveGState()
+        defer { context.restoreGState() }
+        context.addPath(outline)
+        context.clip()
+        context.setLineCap(.round)
+        context.setLineJoin(.round)
+        context.setLineWidth(stroke.baseWidth * 2.35)
+        context.setStrokeColor(inkColor(stroke, alpha: 0.44).cgColor)
+        for path in deposits where !path.isEmpty {
+            context.addPath(path)
+            context.strokePath()
         }
     }
 
@@ -39,7 +58,7 @@ enum StrokeRenderer {
     }
 
     /// Draw order: template, then per layer (bottom to top):
-    /// highlighter (under ink) -> images -> ink -> text -> tape.
+    /// images -> highlighter -> ink -> text -> tape.
     /// Optional `cullRect` skips off-screen items on huge infinite whiteboards.
     static func drawPage(template: PageTemplate, content: PageContent,
                          layers: [InkLayer] = [],
@@ -66,15 +85,15 @@ enum StrokeRenderer {
                     || (id != nil && !effectiveLayers.contains { $0.id == id }
                         && layer.id == effectiveLayers.first?.id)
             }
-            for stroke in strokes
-            where stroke.tool == .highlighter {
-                if let visibleRect, !InkGeometry.strokeBounds(stroke).intersects(visibleRect) { continue }
-                draw(stroke, context: context, includeGrain: includeGrain)
-            }
             for image in content.images where inLayer(image.layerID) {
                 let imgRect = rotatedBounds(CGRect(x: image.x, y: image.y, width: image.width, height: image.height), image.rotation)
                 if let visibleRect, !imgRect.intersects(visibleRect) { continue }
                 drawImage(image, context: context)
+            }
+            for stroke in strokes
+            where stroke.tool == .highlighter {
+                if let visibleRect, !InkGeometry.strokeBounds(stroke).intersects(visibleRect) { continue }
+                draw(stroke, context: context, includeGrain: includeGrain)
             }
             for stroke in strokes
             where stroke.tool != .highlighter {
@@ -97,15 +116,21 @@ enum StrokeRenderer {
         }
     }
 
-    private static let imageCache = NSCache<NSString, UIImage>()
+    private static let imageCache: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.totalCostLimit = 64 * 1024 * 1024
+        return cache
+    }()
 
     static func uiImage(for annotation: ImageAnnotation) -> UIImage? {
         let key = annotation.id.uuidString as NSString
         if let cached = imageCache.object(forKey: key) { return cached }
         guard let data = Data(base64Encoded: annotation.imageBase64),
               let image = UIImage(data: data) else { return nil }
-        imageCache.setObject(image, forKey: key)
-        return image
+        let decoded = image.preparingForDisplay() ?? image
+        let bytes = decoded.cgImage.map { $0.bytesPerRow * $0.height } ?? data.count
+        imageCache.setObject(decoded, forKey: key, cost: bytes)
+        return decoded
     }
 
     static func drawImage(_ annotation: ImageAnnotation, context: CGContext) {
@@ -202,8 +227,8 @@ enum StrokeRenderer {
 
     static func freeze(_ stroke: InkStroke, stream: InkStream) {
         let path = stream.path(stroke, predictions: [], finished: true, clip: .infinite)
-        let ribbon = Ribbon(stroke, path: path, color: stream.color(stroke))
-        ribbons.setObject(ribbon, forKey: stroke.id as NSUUID, cost: 1024 + stroke.points.count * 320)
+        let ribbon = Ribbon(stroke, path: path, color: stream.color(stroke), deposits: stream.deposits)
+        ribbons.setObject(ribbon, forKey: stroke.id as NSUUID, cost: 1024 + stroke.points.count * (stroke.inkVersion == 4 ? 1280 : 320))
     }
 
     static func draw(_ stroke: InkStroke, context: CGContext, includeGrain: Bool = true, cacheGeometry: Bool = true) {
@@ -215,14 +240,14 @@ enum StrokeRenderer {
             return
         }
 
-        if stroke.points.count == 1, let ratio = stroke.landingWidthRatio {
+        if stroke.points.count == 1, let ratio = stroke.landingWidthRatio ?? (stroke.inkVersion == 4 ? 1.0 : nil) {
             let center = stroke.points[0].cgPoint
             let radius = stroke.baseWidth * ratio * 0.5
             context.setFillColor(InkStream().color(stroke))
             context.fillEllipse(in: CGRect(x: center.x-radius, y: center.y-radius, width: radius*2, height: radius*2))
             return
         }
-        if (stroke.inkVersion == 2 || stroke.inkVersion == 3), stroke.points.count > 1 {
+        if (stroke.inkVersion == 2 || stroke.inkVersion == 3 || stroke.inkVersion == 4), stroke.points.count > 1 {
             if cacheGeometry, let cached = ribbons.object(forKey: stroke.id as NSUUID),
                cached.source == stroke {
                 cached.fill(in: context)
@@ -230,11 +255,11 @@ enum StrokeRenderer {
             }
             let stream = InkStream()
             let path = stream.path(stroke, predictions: [], finished: true, clip: .infinite)
-            let ribbon = Ribbon(stroke, path: path, color: stream.color(stroke))
+            let ribbon = Ribbon(stroke, path: path, color: stream.color(stroke), deposits: stream.deposits)
             ribbon.fill(in: context)
             if cacheGeometry {
                 ribbons.setObject(ribbon, forKey: stroke.id as NSUUID,
-                                  cost: 1024 + stroke.points.count * 320)
+                                  cost: 1024 + stroke.points.count * (stroke.inkVersion == 4 ? 1280 : 320))
             }
             return
         }
@@ -402,18 +427,19 @@ enum StrokeRenderer {
     static func inkColor(_ stroke: InkStroke, alpha: CGFloat) -> UIColor {
         let color = UIColor(hex: stroke.colorHex)
         guard stroke.tool == .pencil else { return color.withAlphaComponent(alpha) }
-        let key = stroke.colorHex as NSString
+        let graphite = stroke.inkVersion == 4
+        let key = (stroke.colorHex + (graphite ? "-4" : "")) as NSString
         if let tile = graphiteTiles.object(forKey: key) { return tile.withAlphaComponent(alpha) }
         let format = UIGraphicsImageRendererFormat()
         format.scale = 3
         let tile = UIGraphicsImageRenderer(size: CGSize(width: 32, height: 32), format: format).image { renderer in
             let cg = renderer.cgContext
             var rng = SplitMix64(seed: 0xAB739)
-            cg.setFillColor(color.withAlphaComponent(0.58).cgColor)
+            cg.setFillColor(color.withAlphaComponent(graphite ? 0.15 : 0.58).cgColor)
             cg.fill(CGRect(x: 0, y: 0, width: 32, height: 32))
-            for _ in 0..<2400 {
+            for _ in 0..<(graphite ? 4100 : 2400) {
                 let x = rng.nextDouble() * 32, y = rng.nextDouble() * 32
-                let size = 0.18 + rng.nextDouble() * 0.64
+                let size = graphite ? 0.12 + rng.nextDouble() * 0.39 : 0.18 + rng.nextDouble() * 0.64
                 cg.setFillColor(color.withAlphaComponent(0.55 + rng.nextDouble() * 0.45).cgColor)
                 cg.fillEllipse(in: CGRect(x: x, y: y, width: size * 1.35, height: size))
             }

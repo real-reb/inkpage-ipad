@@ -285,21 +285,20 @@ struct WhiteboardCanvasView: UIViewRepresentable {
 
         @objc private func handleActivateTap(_ gesture: UITapGestureRecognizer) {
             onActivate?()
-            guard let viewModel, let canvas, let sel = viewModel.selection, !sel.isEmpty else { return }
-            let loc = gesture.location(in: canvas)
-            let pagePt = canvas.pagePoint(from: loc)
-            if canvas.hitTestsActiveSelection(pagePt) {
-                viewModel.revealSelectionToolbar()
-            } else {
-                viewModel.clearSelection()
+            // The canvas owns object taps. Only dismiss here for taps outside any page.
+            var target = gesture.view?.hitTest(gesture.location(in: gesture.view), with: nil)
+            while let view = target {
+                if view is InkCanvasView { return }
+                target = view.superview
             }
+            if viewModel?.selection != nil { viewModel?.clearSelection() }
         }
 
         @objc private func handlePan(_ gesture: UIPanGestureRecognizer) {
             guard let canvas else { return }
-            onActivate?()
             switch gesture.state {
             case .began:
+                onActivate?()
                 coast?.invalidate()
                 coast = nil
                 gesture.setTranslation(.zero, in: canvas)
@@ -321,9 +320,9 @@ struct WhiteboardCanvasView: UIViewRepresentable {
 
         @objc private func handlePinch(_ gesture: UIPinchGestureRecognizer) {
             guard let canvas else { return }
-            onActivate?()
             switch gesture.state {
             case .began:
+                onActivate?()
                 coast?.invalidate()
                 coast = nil
                 pinchStartZoom = canvas.whiteboardZoom
@@ -372,6 +371,13 @@ struct WhiteboardCanvasView: UIViewRepresentable {
                 y: canvas.bounds.height / 2 - worldRect.midY * targetZoom
             )
             viewModel?.reportZoomChanged(percentage: Int(round(targetZoom * 100)), interactive: true)
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            guard gestureRecognizer === panGesture, let canvas else { return true }
+            if touch.view is UIControl { return false }
+            let point = canvas.pagePoint(from: touch.location(in: canvas))
+            return !canvas.hitTestsActiveSelection(point)
         }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,

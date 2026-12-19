@@ -66,6 +66,7 @@ if [ -s "$VERIFY_DIR/Documents/ink-check.txt" ]; then
   cp "$VERIFY_DIR/Documents/ink-check.txt" "$SRCROOT/build/ink-check.txt"
   cp "$VERIFY_DIR/Documents/ink-check.png" "$SRCROOT/build/ink-check.png"
   cp "$VERIFY_DIR/Documents/zoom-check.png" "$SRCROOT/build/zoom-check.png"
+  cp "$VERIFY_DIR/Documents/search-check.png" "$SRCROOT/build/search-check.png"
   cat "$SRCROOT/build/ink-check.txt"
 fi
 xcrun simctl terminate "$DEVICE_ID" com.lou.inkpage 2>/dev/null

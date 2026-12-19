@@ -523,7 +523,7 @@ private struct EditorWorkspaceView: View {
                     Label(activeViewModel.item.isWhiteboard ? "白板背景网格" : "纸张模板",
                           systemImage: "square.grid.3x3")
                 }
-                Button { showingSearch = true } label: {
+                Button { showingSearch.toggle() } label: {
                     Label("搜索文本与手写内容", systemImage: "magnifyingglass")
                 }
                 Button {
@@ -652,7 +652,7 @@ private struct EditorWorkspaceView: View {
                         .frame(width: 360, height: 430)
                 }
 
-                Button { showingSearch = true } label: {
+                Button { showingSearch.toggle() } label: {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 17))
                         .frame(width: 32, height: 34)
@@ -708,14 +708,15 @@ private struct EditorWorkspaceView: View {
                     .pickerStyle(.segmented)
                     .frame(width: 280)
 
-                    Divider().frame(height: 20)
+                    if settings.shapeKind.supportsCornerStyle {
+                        Divider().frame(height: 20)
 
-                    // Sharp vs Rounded corners free choice button for Rectangle & Triangle
-                    HStack(spacing: 4) {
-                        cornerStyleButton(title: "方角", systemImage: "square", rounded: false)
-                        cornerStyleButton(title: "圆角", systemImage: "app", rounded: true)
+                        // Sharp vs Rounded corners free choice button for Rectangle & Triangle
+                        HStack(spacing: 4) {
+                            cornerStyleButton(title: "方角", systemImage: "square", rounded: false)
+                            cornerStyleButton(title: "圆角", systemImage: "app", rounded: true)
+                        }
                     }
-                    .opacity(settings.shapeKind.supportsCornerStyle ? 1.0 : 0.45)
                 }
             }
 
@@ -1129,10 +1130,10 @@ private struct EditorWorkspaceView: View {
             .accessibilityLabel("更多选区操作")
             .popover(isPresented: $showingSelectionMore, arrowEdge: .top) {
                 VStack(spacing: 4) {
-                    Button("放大") { activeViewModel.scaleSelection(factor: 1.18) }
-                    Button("缩小") { activeViewModel.scaleSelection(factor: 0.85) }
-                    Button("组合") { activeViewModel.groupSelection(true) }
-                    Button("取消组合") { activeViewModel.groupSelection(false) }
+                    Button("放大") { showingSelectionMore = false; activeViewModel.scaleSelection(factor: 1.18) }
+                    Button("缩小") { showingSelectionMore = false; activeViewModel.scaleSelection(factor: 0.85) }
+                    Button("组合") { showingSelectionMore = false; activeViewModel.groupSelection(true) }
+                    Button("取消组合") { showingSelectionMore = false; activeViewModel.groupSelection(false) }
                 }
                 .buttonStyle(.bordered)
                 .padding(12)
@@ -1158,7 +1159,7 @@ private struct EditorWorkspaceView: View {
     private var thumbnailSidebar: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                Button { showingSearch = true } label: {
+                Button { showingSearch.toggle() } label: {
                     HStack(spacing: 6) {
                         Image(systemName: "magnifyingglass")
                             .foregroundStyle(.secondary)
@@ -1861,18 +1862,37 @@ private struct SearchPreview: View {
     let viewModel: EditorViewModel
     let hit: EditorViewModel.SearchHit
     @State private var image: UIImage?
+    private var region: CGRect {
+        guard viewModel.item.isWhiteboard else { return CGRect(origin: .zero, size: viewModel.pageSize(hit.page)) }
+        guard let focus = hit.rects.first else { return viewModel.whiteboardViewportRect }
+        let width = max(280, focus.width * 1.55, focus.height * 2.4)
+        return CGRect(x: focus.midX - width/2, y: focus.midY - width/3, width: width, height: width*2/3)
+    }
+
     var body: some View {
-        Group {
+        let area = region
+        let scale = min(236 / max(1, area.width), 200 / max(1, area.height))
+        ZStack(alignment: .topLeading) {
+            Color.white
             if let image {
-                Image(uiImage: image).resizable().scaledToFit()
-                    .frame(maxWidth: .infinity, maxHeight: 160)
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-            } else { Color.clear.frame(height: 60) }
+                Image(uiImage: image).resizable()
+                ForEach(hit.rects.indices, id: \.self) { index in
+                    let rect = hit.rects[index]
+                    RoundedRectangle(cornerRadius: 2)
+                        .fill(Color.red.opacity(0.22))
+                        .overlay(RoundedRectangle(cornerRadius: 2).stroke(Color.red, lineWidth: 1))
+                        .frame(width: max(5, rect.width * scale), height: max(4, rect.height * scale))
+                        .offset(x: (rect.minX-area.minX)*scale, y: (rect.minY-area.minY)*scale)
+                }
+            } else { ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity) }
         }
+        .frame(width: area.width * scale, height: area.height * scale)
+        .clipShape(RoundedRectangle(cornerRadius: 6))
+        .shadow(color: .black.opacity(0.14), radius: 3, y: 1)
+        .frame(maxWidth: .infinity).padding(.vertical, 6)
         .task(id: hit.id) {
-            try? await Task.sleep(nanoseconds: 100_000_000)
-            guard !Task.isCancelled else { return }
-            let preview = await viewModel.searchPreview(page: hit.page)
+            guard !Task.isCancelled, !area.isEmpty else { return }
+            let preview = await viewModel.searchPreview(page: hit.page, region: area)
             if !Task.isCancelled { image = preview }
         }
     }
@@ -1883,17 +1903,30 @@ struct SearchView: View {
     @Binding var showing: Bool
     @State private var query = ""
     @State private var hits: [EditorViewModel.SearchHit] = []
+    @FocusState private var searchFocused: Bool
     @State private var searchingOCR = false
     @State private var searched = false
 
     var body: some View {
-        NavigationStack {
-            VStack(spacing: 0) {
+        VStack(spacing: 0) {
+                HStack {
+                    Text("搜索").font(.headline)
+                    Text("\(hits.count) 项").foregroundStyle(.secondary)
+                    Spacer()
+                    if !viewModel.searchHighlights.isEmpty {
+                        Button("清除高亮") { viewModel.clearSearchHighlights() }
+                    }
+                    Button {
+                        searchTask?.cancel()
+                        viewModel.clearSearchHighlights()
+                        showing = false
+                    } label: {
+                        Image(systemName: "xmark.circle.fill").frame(width: 44, height: 44)
+                    }.accessibilityLabel("关闭搜索")
+                }.padding(.horizontal)
                 HStack(spacing: 8) {
-                    TextField(viewModel.item.isWhiteboard
-                              ? "搜索白板上的手写与文本框内容，点按结果定位区域"
-                              : "搜索 PDF 文本、文本框和手写内容",
-                              text: $query)
+                    TextField("搜索文字与手写内容", text: $query)
+                        .focused($searchFocused)
                         .textFieldStyle(.roundedBorder)
                         .onChange(of: query) { _ in runSearch() }
                         .submitLabel(.search)
@@ -1912,6 +1945,7 @@ struct SearchView: View {
 
                 List(hits) { hit in
                     Button {
+                        searchFocused = false
                         viewModel.showSearchHit(hit)
                     } label: {
                         VStack(alignment: .leading, spacing: 3) {
@@ -1927,9 +1961,7 @@ struct SearchView: View {
                                         .foregroundStyle(.secondary)
                                 }
                             }
-                            if !viewModel.item.isWhiteboard {
-                                SearchPreview(viewModel: viewModel, hit: hit)
-                            }
+                            SearchPreview(viewModel: viewModel, hit: hit)
                             Text(hit.snippet)
                                 .font(.subheadline)
                                 .foregroundStyle(.primary)
@@ -1946,25 +1978,17 @@ struct SearchView: View {
                 }
                 Spacer()
             }
-            .onDisappear { searchTask?.cancel() }
-            .navigationTitle("搜索与定位")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { showing = false }
-                }
-                if !viewModel.searchHighlights.isEmpty {
-                    ToolbarItem(placement: .primaryAction) {
-                        Button("清除高亮") { viewModel.clearSearchHighlights() }
-                    }
-                }
+            .onAppear { searchFocused = true }
+            .onDisappear {
+                searchTask?.cancel()
+                viewModel.clearSearchHighlights()
             }
-        }
     }
     @State private var searchTask: Task<Void, Never>?
     private func runSearch() {
         let keyword = query.trimmingCharacters(in: .whitespaces)
         searchTask?.cancel()
+        viewModel.clearSearchHighlights()
         hits = []
         searched = false
         searchingOCR = false
@@ -1991,6 +2015,7 @@ struct SearchView: View {
             }
             let pdf = await viewModel.pdfMatches(keyword)
             guard !Task.isCancelled, generation == viewModel.searchGeneration else { return }
+            // Keep one PDF thumbnail per matching page with all locations marked.
             hits += pdf
             let mlKitHits = await viewModel.searchHandwritingMLKit(keyword)
             guard !Task.isCancelled, generation == viewModel.searchGeneration else { return }
@@ -2004,9 +2029,8 @@ struct SearchView: View {
                 }
                 if viewModel.ink.strokes(for: page).isEmpty && viewModel.ink.images(for: page).isEmpty { continue }
                 var ocrHits: [EditorViewModel.SearchHit] = []
-                guard let (image, worldRect) = await MainActor.run(body: {
-                    viewModel.renderRegionForOCR(page: page)
-                }), let cgImage = image.cgImage else { continue }
+                guard let (image, worldRect) = await viewModel.renderRegionForOCR(page: page), let cgImage = image.cgImage else { continue }
+                guard !Task.isCancelled, generation == viewModel.searchGeneration else { return }
                 let observations = await Self.recognizeObservations(in: cgImage)
                 guard !Task.isCancelled, generation == viewModel.searchGeneration else { return }
                 for observation in observations {

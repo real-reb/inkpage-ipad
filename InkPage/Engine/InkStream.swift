@@ -7,7 +7,27 @@ final class InkStream {
         var width: Double?
         var length = 0.0
     }
-    private var prefix: [(CGRect, CGPath)] = []
+    private var prefix: [(CGRect, CGPath, [CGPath])] = []
+    private(set) var deposits: [CGPath] = []
+
+    // Accumulate overlapping graphite passes as the nib presses into the paper.
+    // Bands use the same smoothed samples as the outline, clipped at draw time.
+    private static func graphite(_ stroke: InkStroke, points: [InkPoint]) -> [CGPath] {
+        guard stroke.inkVersion == 4, stroke.tool == .pencil, points.count > 1 else { return [] }
+        return [0.055, 0.115, 0.19, 0.28, 0.40].map { threshold -> CGPath in
+            let path = CGMutablePath()
+            var drawing = false
+            for i in 1..<points.count {
+                let a = points[i-1], b = points[i]
+                if (a.pressure + b.pressure) * 0.5 >= threshold {
+                    if !drawing { path.move(to: a.cgPoint) }
+                    path.addLine(to: b.cgPoint)
+                    drawing = true
+                } else { drawing = false }
+            }
+            return path
+        }
+    }
     private var cursor = 0
     private var state = State()
     private let strideSize = 40
@@ -16,7 +36,11 @@ final class InkStream {
         let alpha: CGFloat
         switch stroke.tool {
         case .highlighter: alpha = stroke.highlighterOpacity ?? 0.38
-        case .pencil: alpha = 0.72
+        case .pencil:
+            if stroke.inkVersion == 4 {
+                let force = BrushMath.normalizedPressure(stroke.points.first?.pressure ?? 0)
+                alpha = stroke.points.count == 1 ? 0.28 + 0.72 * force : 0.32
+            } else { alpha = 0.72 }
         case .ballpoint: alpha = 0.96
         default: alpha = 1
         }
@@ -26,27 +50,37 @@ final class InkStream {
     func path(_ stroke: InkStroke, predictions: [InkPoint], finished: Bool, clip: CGRect) -> CGPath {
         let real = stroke.points
         let result = CGMutablePath()
+        deposits = []
+        let bands = stroke.inkVersion == 4 ? (0..<5).map { _ in CGMutablePath() } : []
+        func merge(_ paths: [CGPath]) {
+            for (band, path) in zip(bands, paths) where !path.isEmpty { band.addPath(path) }
+        }
         guard real.count + predictions.count > 1 else { return result }
         // Leave room for the two spline neighbours and the lift profile.
         while real.count > cursor + strideSize + 16 {
             let end = cursor + strideSize
+            var grain = [CGPath]()
             let segment = Self.build(stroke, from: cursor, to: end, predictions: [],
-                                     finished: false, state: &state)
-            prefix.append((segment.boundingBoxOfPath, segment))
+                                     finished: false, state: &state, grain: &grain)
+            prefix.append((segment.boundingBoxOfPath, segment, grain))
             cursor = end
         }
-        for (box, segment) in prefix where box.intersects(clip) {
+        for (box, segment, grain) in prefix where box.intersects(clip) {
+            merge(grain)
             result.addPath(segment)
         }
+        var grain = [CGPath]()
         var scratch = state
         let end = real.count + predictions.count - 1
         result.addPath(Self.build(stroke, from: cursor, to: end, predictions: predictions,
-                                  finished: finished, state: &scratch))
+                                  finished: finished, state: &scratch, grain: &grain))
+        merge(grain)
+        deposits = bands
         return result
     }
 
     private static func build(_ stroke: InkStroke, from start: Int, to end: Int,
-                              predictions: [InkPoint], finished: Bool, state: inout State) -> CGPath {
+                              predictions: [InkPoint], finished: Bool, state: inout State, grain: inout [CGPath]) -> CGPath {
         let real = stroke.points
         func sample(_ index: Int) -> InkPoint {
             let i = max(0, min(index, real.count + predictions.count - 1))
@@ -91,6 +125,7 @@ final class InkStream {
             path.addEllipse(in: CGRect(x:p.x-w/2, y:p.y-w/2, width:w, height:w))
             return path
         }
+        grain = graphite(stroke, points: points)
         if !variable {
             path.addLines(between: points.map(\.cgPoint))
             let w = stroke.baseWidth

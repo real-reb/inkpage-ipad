@@ -80,6 +80,7 @@ jobs:
             build/ink-check.txt
             build/ink-check.png
             build/zoom-check.png
+            build/search-check.png
           retention-days: 30
 
 

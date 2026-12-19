@@ -21,8 +21,8 @@ final class EditorViewModel: ObservableObject {
             visionPages.removeAll(keepingCapacity: true)
         }
     }
-    private let searchThumbnails: NSCache<NSNumber, UIImage> = {
-        let cache = NSCache<NSNumber, UIImage>()
+    private let searchThumbnails: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
         cache.totalCostLimit = 12 * 1024 * 1024
         return cache
     }()
@@ -115,8 +115,14 @@ final class EditorViewModel: ObservableObject {
 
     // MARK: Zoom indicator
 
+    private var zoomBadgeUpdate: TimeInterval = 0
+    private var latestZoom = 100
     func reportZoomChanged(percentage: Int, interactive: Bool) {
         let clamped = max(10, min(999, percentage))
+        latestZoom = clamped
+        let now = ProcessInfo.processInfo.systemUptime
+        if interactive && isShowingZoomBadge && now - zoomBadgeUpdate < 0.06 { return }
+        zoomBadgeUpdate = now
         if zoomPercentage != clamped {
             trace.add("zoom", String(clamped), currentPage)
             zoomPercentage = clamped
@@ -130,7 +136,7 @@ final class EditorViewModel: ObservableObject {
         zoomHideWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self] in
             withAnimation(.easeOut(duration: 0.28)) {
-                self?.isShowingZoomBadge = false
+                if let self { self.zoomPercentage = self.latestZoom; self.isShowingZoomBadge = false }
             }
         }
         zoomHideWorkItem = work
@@ -482,6 +488,7 @@ final class EditorViewModel: ObservableObject {
     private static let clipType = "com.lou.inkpage.selection"
 
     func copyInk(cut: Bool = false) {
+        isSelectionToolbarVisible = false
         let finishTrace = traceMutation()
         defer { finishTrace() }
         guard let sel = selection else { return }
@@ -514,7 +521,41 @@ final class EditorViewModel: ObservableObject {
         if cut && !items.isEmpty { deleteSelection() }
     }
 
+    // A direct object tap expands to its editable group. Clipboard items already
+    // contain the exact set to select, even when the destination layer changes.
+    func selectObjects(in items: PageContent, page: Int, id: UUID? = nil,
+                       group: UUID? = nil, showTools: Bool = true) {
+        func matches(_ itemID: UUID, _ groupID: UUID?, _ layer: UUID?) -> Bool {
+            id == nil || ((id == itemID || (group != nil && group == groupID)) && ink.isEditable(layerID: layer))
+        }
+        var target = LassoSelection(pageIndex: page, bounds: .null)
+        for stroke in items.strokes where matches(stroke.id, stroke.groupID, stroke.layerID) {
+            target.strokeIDs.insert(stroke.id)
+            target.bounds = target.bounds.union(InkGeometry.strokeBounds(stroke))
+        }
+        for image in items.images where matches(image.id, image.groupID, image.layerID) {
+            target.imageIDs.insert(image.id)
+            let rect = CGRect(x: image.x, y: image.y, width: image.width, height: image.height)
+            target.bounds = target.bounds.union(StrokeRenderer.rotatedBounds(rect, image.rotation))
+        }
+        for text in items.texts where matches(text.id, text.groupID, text.layerID) {
+            target.textIDs.insert(text.id)
+            target.bounds = target.bounds.union(StrokeRenderer.actualTextRect(text))
+        }
+        for tape in items.tapes where matches(tape.id, tape.groupID, tape.layerID) {
+            target.tapeIDs.insert(tape.id)
+            target.bounds = target.bounds.union(InkGeometry.bounds(of: tape.points.map(\.cgPoint))
+                .insetBy(dx: -tape.width/2, dy: -tape.width/2))
+        }
+        guard !target.isEmpty, !target.bounds.isNull else { return }
+        if settings.selectedTool != .lasso { settings.selectedTool = .lasso }
+        selection = target
+        if selectionCanvas?.pageIndex == page { selectionCanvas?.adoptSelection(target) }
+        isSelectionToolbarVisible = showTools
+    }
+
     func pasteInk(at point: CGPoint? = nil, page: Int? = nil) {
+        isSelectionToolbarVisible = false
         let finishTrace = traceMutation()
         defer { finishTrace() }
         guard ink.isEditable(layerID: ink.activeLayer.id) else { return }
@@ -526,14 +567,14 @@ final class EditorViewModel: ObservableObject {
                 let origin = point ?? CGPoint(x: 80, y: 80)
                 let width = min(360.0, image.size.width / 2)
                 let height = width * image.size.height / max(image.size.width, 1)
-                mutateContent(page: page ?? currentPage) { content in
-                    var annotation = ImageAnnotation(
+                let destination = page ?? currentPage
+                var annotation = ImageAnnotation(
                         imageBase64: jpeg.base64EncodedString(),
                         x: origin.x, y: origin.y, width: width, height: height,
                         layerID: ink.activeLayer.id)
-                    annotation.id = UUID()
-                    content.images.append(annotation)
-                }
+                annotation.id = UUID()
+                mutateContent(page: destination) { $0.images.append(annotation) }
+                selectObjects(in: PageContent(images: [annotation]), page: destination, showTools: false)
             }
             return
         }
@@ -543,16 +584,18 @@ final class EditorViewModel: ObservableObject {
         items.transformAll(by: CGAffineTransform(translationX: target.x-clip.origin.x,
                                                   y: target.y-clip.origin.y), scale: 1, angle: 0)
         items.renewIDs(layer: layer)
-        mutateContent(page: page ?? selection?.pageIndex ?? currentPage) { content in
+        let destination = page ?? selection?.pageIndex ?? currentPage
+        mutateContent(page: destination) { content in
             content.strokes += items.strokes
             content.images += items.images
             content.texts += items.texts
             content.tapes += items.tapes
         }
-        clearSelection()
+        selectObjects(in: items, page: destination, showTools: false)
     }
 
     func groupSelection(_ grouped: Bool) {
+        isSelectionToolbarVisible = false
         let finishTrace = traceMutation()
         defer { finishTrace() }
         guard let sel = selection else { return }
@@ -562,6 +605,11 @@ final class EditorViewModel: ObservableObject {
             for i in content.texts.indices where sel.textIDs.contains(content.texts[i].id) { content.texts[i].groupID = id }
             for i in content.images.indices where sel.imageIDs.contains(content.images[i].id) { content.images[i].groupID = id }
             for i in content.tapes.indices where sel.tapeIDs.contains(content.tapes[i].id) { content.tapes[i].groupID = id }
+        }
+        if let id, let anchor = sel.strokeIDs.first ?? sel.imageIDs.first ?? sel.textIDs.first ?? sel.tapeIDs.first {
+            selectObjects(in: ink.content(for: sel.pageIndex), page: sel.pageIndex, id: anchor, group: id, showTools: false)
+        } else {
+            selectionCanvas?.adoptSelection(sel)
         }
     }
 
@@ -575,6 +623,7 @@ final class EditorViewModel: ObservableObject {
     }
 
     func duplicateSelection() {
+        isSelectionToolbarVisible = false
         let finishTrace = traceMutation()
         defer { finishTrace() }
         guard let sel = selection else { return }
@@ -599,7 +648,7 @@ final class EditorViewModel: ObservableObject {
                 imageIDs: Set(duplicated.images.map(\.id)),
                 tapeIDs: Set(duplicated.tapes.map(\.id)),
                 bounds: sel.bounds.offsetBy(dx: 18, dy: 18))
-            isSelectionToolbarVisible = true
+            isSelectionToolbarVisible = false
             selectionCanvas?.adoptSelection(selection)
         } else {
             clearSelection()
@@ -607,6 +656,7 @@ final class EditorViewModel: ObservableObject {
     }
 
     func recolorSelection(hex: String) {
+        isSelectionToolbarVisible = false
         let finishTrace = traceMutation()
         defer { finishTrace() }
         guard let selection else { return }
@@ -625,6 +675,7 @@ final class EditorViewModel: ObservableObject {
 
     /// Scales selection around its bounds center while keeping the lasso selection active.
     func scaleSelection(factor: Double) {
+        isSelectionToolbarVisible = false
         let finishTrace = traceMutation()
         defer { finishTrace() }
         guard var currentSelection = selection, factor > 0, abs(factor - 1) > 0.01 else { return }
@@ -780,6 +831,7 @@ final class EditorViewModel: ObservableObject {
     // MARK: Image insert
 
     func insertImage(_ image: UIImage) {
+        guard ink.isEditable(layerID: ink.activeLayer.id) else { errorMessage = "请先选择可编辑图层"; return }
         let finishTrace = traceMutation()
         defer { finishTrace() }
         let maxDimension: CGFloat = 1600
@@ -828,6 +880,7 @@ final class EditorViewModel: ObservableObject {
         mutateContent(page: currentPage) { content in
             content.images.append(annotation)
         }
+        selectObjects(in: PageContent(images: [annotation]), page: currentPage)
     }
 
     // MARK: Layers
@@ -930,7 +983,10 @@ final class EditorViewModel: ObservableObject {
     }
 
     func clearSearchHighlights() {
+        guard !searchHighlights.isEmpty else { return }
         searchHighlights = [:]
+        requestedFocusPage = nil
+        requestedFocusRect = nil
         inkVersion += 1
     }
 
@@ -987,6 +1043,11 @@ final class EditorViewModel: ObservableObject {
                     x: rect.minX - pageBounds.minX,
                     y: pageBounds.height - (rect.maxY - pageBounds.minY),
                     width: rect.width, height: rect.height)
+                    if pdfHits.last?.page == index {
+                        let last = pdfHits.count - 1
+                        pdfHits[last].rects.append(highlight)
+                        continue
+                    }
                     pdfHits.append(SearchHit(page: index,
                                  snippet: selection.string ?? query,
                                  source: "PDF 文本",
@@ -1026,19 +1087,23 @@ final class EditorViewModel: ObservableObject {
     }
 
     /// Renders either a PDF page or the infinite whiteboard's stroke world bounds for Vision OCR fallback.
-    func renderRegionForOCR(page: Int) -> (UIImage, CGRect)? {
-        if item.isWhiteboard {
-            let worldRect = DocumentStore.whiteboardWorldRect(ink: ink, padding: 40)
-            guard let img = store.renderWhiteboardImage(ink: ink, maxDimension: 2200, includeBackground: true) else {
-                return nil
+    @MainActor func renderRegionForOCR(page: Int) async -> (UIImage, CGRect)? {
+        let source = ink, note = item, renderer = store
+        let size = pageSize(page)
+        return await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                let rect: CGRect
+                let image: UIImage?
+                if note.isWhiteboard {
+                    rect = DocumentStore.whiteboardWorldRect(ink: source, padding: 56)
+                    image = renderer.renderWhiteboardImage(ink: source, maxDimension: 2200, includeBackground: true)
+                } else {
+                    rect = CGRect(origin: .zero, size: size)
+                    image = renderer.renderPageImage(item: note, ink: source, page: page,
+                        scale: min(2, 2200 / max(size.width, size.height, 1)))
+                }
+                continuation.resume(returning: image.map { ($0, rect) })
             }
-            return (img, worldRect)
-        } else {
-            let size = pageSize(page)
-            guard let img = store.renderPageImage(item: item, ink: ink, page: page, scale: 2) else {
-                return nil
-            }
-            return (img, CGRect(origin: .zero, size: size))
         }
     }
 
@@ -1048,21 +1113,41 @@ final class EditorViewModel: ObservableObject {
     }
 
     @MainActor func searchPreview(page: Int) async -> UIImage? {
-        let key = NSNumber(value: page)
+        let area = item.isWhiteboard ? DocumentStore.whiteboardWorldRect(ink: ink) : CGRect(origin: .zero, size: pageSize(page))
+        return await searchPreview(page: page, region: area)
+    }
+
+    @MainActor func searchPreview(page: Int, region: CGRect) async -> UIImage? {
+        let key = "\(page)-\(region)" as NSString
         if let cached = searchThumbnails.object(forKey: key) { return cached }
         let version = searchGeneration
         let source = ink, note = item, renderer = store
         let image: UIImage? = await withCheckedContinuation { continuation in
             thumbnailQueue.async {
                 let result = autoreleasepool {
-                    renderer.pageThumbnail(for: note, page: page, ink: source)
+                    () -> UIImage? in
+                    let scale = 480 / max(1, region.width, region.height)
+                    if !note.isWhiteboard {
+                        return renderer.renderPageImage(item: note, ink: source, page: page, scale: scale)
+                    }
+                    let format = UIGraphicsImageRendererFormat()
+                    format.scale = scale
+                    format.opaque = true
+                    return UIGraphicsImageRenderer(size: region.size, format: format).image { output in
+                        let cg = output.cgContext
+                        cg.translateBy(x: -region.minX, y: -region.minY)
+                        cg.setFillColor(UIColor.white.cgColor)
+                        cg.fill(region)
+                        StrokeRenderer.drawPage(template: source.template, content: source.content(for: page),
+                            layers: source.layers, in: region, cullRect: region, context: cg)
+                    }
                 }
                 continuation.resume(returning: result)
             }
         }
         guard version == searchGeneration else { return nil }
         if let image {
-            searchThumbnails.setObject(image, forKey: key, cost: Int(image.size.width * image.size.height * 4))
+            searchThumbnails.setObject(image, forKey: key, cost: Int(image.size.width * image.size.height * image.scale * image.scale * 4))
         }
         return image
     }

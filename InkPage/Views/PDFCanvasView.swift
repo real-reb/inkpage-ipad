@@ -119,19 +119,13 @@ struct PDFCanvasView: UIViewRepresentable {
 
         @objc func handleContainerTap(_ gesture: UITapGestureRecognizer) {
             onActivate?()
-            // Finger tap while a lasso selection is active: tap inside evokes toolbar, tap outside cancels!
-            guard let viewModel, let sel = viewModel.selection, !sel.isEmpty else { return }
-            if let canvas = canvases[sel.pageIndex] {
-                let locInCanvas = gesture.location(in: canvas)
-                let pagePt = canvas.pagePoint(from: locInCanvas)
-                if canvas.bounds.contains(locInCanvas) && canvas.hitTestsActiveSelection(pagePt) {
-                    viewModel.revealSelectionToolbar()
-                } else {
-                    viewModel.clearSelection()
-                }
-            } else {
-                viewModel.clearSelection()
+            // The canvas owns object taps. Only dismiss here for taps outside any page.
+            var target = gesture.view?.hitTest(gesture.location(in: gesture.view), with: nil)
+            while let view = target {
+                if view is InkCanvasView { return }
+                target = view.superview
             }
+            if viewModel?.selection != nil { viewModel?.clearSelection() }
         }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
