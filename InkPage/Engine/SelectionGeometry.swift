@@ -55,6 +55,7 @@ extension PageContent {
             texts[i].y = p.y
             texts[i].width *= scale
             texts[i].fontSize *= scale
+            if let height = texts[i].minimumHeight { texts[i].minimumHeight = height*scale }
             texts[i].rotation = (texts[i].rotation ?? 0) + angle
         }
         for i in images.indices where selection?.imageIDs.contains(images[i].id) != false {

@@ -181,11 +181,26 @@ enum StrokeRenderer {
             .offsetBy(dx: rect.minX, dy: rect.minY)
     }
 
+    static func annotationFont(size: CGFloat, bold: Bool, italic: Bool) -> UIFont {
+        let font = bold ? UIFont.boldSystemFont(ofSize:size) : UIFont.systemFont(ofSize:size)
+        guard italic, let descriptor = font.fontDescriptor.withSymbolicTraits(font.fontDescriptor.symbolicTraits.union(.traitItalic)) else { return font }
+        return UIFont(descriptor:descriptor,size:size)
+    }
+
     static func textAttributes(_ annotation: TextAnnotation) -> [NSAttributedString.Key: Any] {
-        let font = annotation.bold
-            ? UIFont.boldSystemFont(ofSize: annotation.fontSize)
-            : UIFont.systemFont(ofSize: annotation.fontSize)
-        return [.font: font, .foregroundColor: UIColor(hex: annotation.colorHex)]
+        let font = annotationFont(size:annotation.fontSize,bold:annotation.bold,italic:annotation.italic == true)
+        return [.font:font,.foregroundColor:UIColor(hex:annotation.colorHex),
+                .underlineStyle:annotation.underline == true ? NSUnderlineStyle.single.rawValue : 0]
+    }
+
+    static func styledText(_ annotation: TextAnnotation, scale: CGFloat = 1) -> NSAttributedString {
+        var copy = annotation
+        copy.fontSize *= scale
+        let value = NSMutableAttributedString(string:copy.text,attributes:textAttributes(copy))
+        for run in copy.runs ?? [] where run.start >= 0 && run.start <= value.length && run.count > 0 && run.count <= value.length-run.start {
+            value.setAttributes(run.attributes(copy.fontSize),range:NSRange(location:run.start,length:run.count))
+        }
+        return value
     }
 
     private static let textSizeCache: NSCache<NSString, NSValue> = {
@@ -195,14 +210,14 @@ enum StrokeRenderer {
     }()
 
     private static func measuredTextSize(_ annotation: TextAnnotation) -> CGSize {
-        let key = "\(annotation.text.hashValue)-\(Int(annotation.width * 2))-\(Int(annotation.fontSize * 4))-\(annotation.bold ? 1 : 0)" as NSString
+        let key = "\(annotation.runs?.hashValue ?? 0)-\(annotation.text.hashValue)-\(Int(annotation.width * 2))-\(Int(annotation.fontSize * 4))-\(annotation.bold ? 1 : 0)-\(annotation.italic == true)" as NSString
         if let cached = textSizeCache.object(forKey: key) {
             return cached.cgSizeValue
         }
-        let rect = (annotation.text as NSString).boundingRect(
+        let rect = styledText(annotation).boundingRect(
             with: CGSize(width: annotation.width, height: .greatestFiniteMagnitude),
             options: [.usesLineFragmentOrigin, .usesFontLeading],
-            attributes: textAttributes(annotation), context: nil)
+            context: nil)
         let size = rect.size
         textSizeCache.setObject(NSValue(cgSize: size), forKey: key)
         return size
@@ -210,15 +225,15 @@ enum StrokeRenderer {
 
     static func textHeight(_ annotation: TextAnnotation) -> Double {
         let size = measuredTextSize(annotation)
-        return max(annotation.fontSize * 1.3, ceil(size.height))
+        return max(annotation.minimumHeight ?? 0,annotation.fontSize * 1.3, ceil(size.height))
     }
 
     /// Tight actual rendered bounding rectangle of `TextAnnotation`, avoiding the overly wide
     /// default container width so lasso selection and search highlight fit the real characters.
     static func actualTextRect(_ annotation: TextAnnotation) -> CGRect {
         let measured = measuredTextSize(annotation)
-        let w = min(annotation.width, max(annotation.fontSize, ceil(measured.width) + 4))
-        let h = max(annotation.fontSize * 1.3, ceil(measured.height) + 2)
+        let w = annotation.paper != nil ? annotation.width : min(annotation.width, max(annotation.fontSize, ceil(measured.width) + 4))
+        let h = max(annotation.minimumHeight ?? 0,annotation.fontSize * 1.3, ceil(measured.height) + 2)
         return rotatedBounds(CGRect(x: annotation.x, y: annotation.y, width: w, height: h), annotation.rotation)
     }
 
@@ -229,9 +244,9 @@ enum StrokeRenderer {
         UIGraphicsPushContext(context)
         let rect = CGRect(x: annotation.x, y: annotation.y,
                           width: annotation.width, height: textHeight(annotation) + 4)
-        (annotation.text as NSString).draw(with: rect,
+        annotation.paper?.draw(rect,in:context)
+        styledText(annotation).draw(with: rect,
                                            options: [.usesLineFragmentOrigin, .usesFontLeading],
-                                           attributes: textAttributes(annotation),
                                            context: nil)
         UIGraphicsPopContext()
     }
@@ -491,6 +506,43 @@ enum StrokeRenderer {
 
     static func inkColor(_ stroke: InkStroke, alpha: CGFloat) -> UIColor {
         let color = UIColor(hex: stroke.colorHex)
+        if stroke.tool == .inkFeather && stroke.inkVersion == 6 {
+            let grain = BrushMath.clamp(stroke.flowFeatherGrain ?? 0.44,0,1)
+            let density = BrushMath.clamp(stroke.flowInkDensity ?? 0.89,0,1)
+            let key = "feather6-\(stroke.colorHex)-\(grain)-\(density)" as NSString
+            if let cached = graphiteTiles.object(forKey:key) { return cached.withAlphaComponent(alpha) }
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 5
+            format.opaque = false
+            let tile = UIGraphicsImageRenderer(size:CGSize(width:96,height:96),format:format).image { render in
+                let c = render.cgContext
+                c.setFillColor(color.withAlphaComponent(0.55+0.45*density).cgColor)
+                c.fill(CGRect(x:0,y:0,width:96,height:96))
+                // Lift pigment inside the tile only. Paper and lower layers stay untouched.
+                c.setBlendMode(.destinationOut)
+                c.setLineCap(.round)
+                var rng = SplitMix64(seed:0xB1989)
+                for _ in 0..<Int(220*grain) {
+                    let x = rng.nextDouble()*96, y = rng.nextDouble()*96
+                    let theta = rng.nextDouble() * Double.pi
+                    let length = 1.4 + 6*rng.nextDouble()
+                    let dx = length*cos(theta), dy = length*sin(theta)
+                    c.setStrokeColor(UIColor.black.withAlphaComponent(0.26+0.61*rng.nextDouble()).cgColor)
+                    c.setLineWidth(0.10 + 0.19*rng.nextDouble())
+                    c.move(to:CGPoint(x:x,y:y))
+                    c.addLine(to:CGPoint(x:x+dx*0.54+0.16,y:y+dy*0.54))
+                    c.addLine(to:CGPoint(x:x+dx,y:y+dy))
+                    c.strokePath()
+                }
+                c.setFillColor(UIColor.black.withAlphaComponent(0.22).cgColor)
+                for _ in 0..<Int(1900*grain) {
+                    c.fillEllipse(in:CGRect(x:rng.nextDouble()*96,y:rng.nextDouble()*96,width:0.26,height:0.16))
+                }
+            }
+            let paint = UIColor(patternImage:tile)
+            graphiteTiles.setObject(paint,forKey:key)
+            return paint.withAlphaComponent(alpha)
+        }
         guard stroke.tool == .pencil else { return color.withAlphaComponent(alpha) }
         let graphite = stroke.inkVersion == 4
         let key = (stroke.colorHex + (graphite ? "-4" : "")) as NSString

@@ -265,6 +265,11 @@ struct TextAnnotation: Codable, Identifiable, Equatable {
     var fontSize: Double = 18
     var colorHex: String = "#1C1C1E"
     var bold: Bool = false
+    var italic: Bool? = nil
+    var underline: Bool? = nil
+    var runs: [BoxRun]? = nil
+    var paper: BoxPaper? = nil
+    var minimumHeight: Double? = nil
     var layerID: UUID?
 }
 
@@ -522,10 +527,10 @@ struct ToolSettings: Codable, Equatable {
     var aeroChisel: Double = 0.30          // 0...0.70
     var aeroAutoSmooth: Double = 0.25      // 0...1
     // FlowBezier: 墨羽笔 (InkFeather)
-    var featherFlex: Double = 0.78         // 0...1
-    var featherInkDensity: Double = 0.65   // 0...1
-    var featherTiltShade: Double = 0.68    // 0...1
-    var featherGrain: Double = 0.35        // 0...1
+    var featherFlex: Double = 0.84         // 0...1
+    var featherInkDensity: Double = 0.89   // 0...1
+    var featherTiltShade: Double = 0.24    // 0...1
+    var featherGrain: Double = 0.44        // 0...1
 
     static let sharedKey = "inkpage.toolSettings.v1"
 
@@ -598,10 +603,16 @@ struct ToolSettings: Codable, Equatable {
         aeroTaper = try c.decodeIfPresent(Double.self, forKey: .aeroTaper) ?? 0.70
         aeroChisel = try c.decodeIfPresent(Double.self, forKey: .aeroChisel) ?? 0.30
         aeroAutoSmooth = try c.decodeIfPresent(Double.self, forKey: .aeroAutoSmooth) ?? 0.25
-        featherFlex = try c.decodeIfPresent(Double.self, forKey: .featherFlex) ?? 0.78
-        featherInkDensity = try c.decodeIfPresent(Double.self, forKey: .featherInkDensity) ?? 0.65
-        featherTiltShade = try c.decodeIfPresent(Double.self, forKey: .featherTiltShade) ?? 0.68
-        featherGrain = try c.decodeIfPresent(Double.self, forKey: .featherGrain) ?? 0.35
+        featherFlex = try c.decodeIfPresent(Double.self, forKey: .featherFlex) ?? 0.84
+        featherInkDensity = try c.decodeIfPresent(Double.self, forKey: .featherInkDensity) ?? 0.89
+        featherTiltShade = try c.decodeIfPresent(Double.self, forKey: .featherTiltShade) ?? 0.24
+        featherGrain = try c.decodeIfPresent(Double.self, forKey: .featherGrain) ?? 0.44
+        if featherFlex == 0.78 && featherInkDensity == 0.65 && featherTiltShade == 0.68 && featherGrain == 0.35 {
+            featherFlex = 0.84
+            featherInkDensity = 0.89
+            featherTiltShade = 0.24
+            featherGrain = 0.44
+        }
     }
 
     static func normalizeOrder(_ order: [ToolKind]) -> [ToolKind] {
@@ -730,10 +741,10 @@ struct ToolSettings: Codable, Equatable {
             aeroChisel = 0.30
             aeroAutoSmooth = 0.25
         case .inkFeather:
-            featherFlex = 0.78
-            featherInkDensity = 0.65
-            featherTiltShade = 0.68
-            featherGrain = 0.35
+            featherFlex = 0.84
+            featherInkDensity = 0.89
+            featherTiltShade = 0.24
+            featherGrain = 0.44
         case .pencil:
             stabilization = 0.22
             pressureSensitivity = 0.55

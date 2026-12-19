@@ -97,6 +97,9 @@ final class InkStream {
                 alpha = stroke.points.count == 1 ? 0.28 + 0.72 * force : 0.32
             } else { alpha = 0.72 }
         case .inkFeather:
+            if stroke.inkVersion == 6 {
+                return StrokeRenderer.inkColor(stroke,alpha:1).cgColor
+            }
             let density = BrushMath.clamp(stroke.flowInkDensity ?? 0.65, 0, 1)
             let tiltShade = BrushMath.clamp(stroke.flowTiltShade ?? 0.68, 0, 1)
             let sampleAlt = stroke.points.isEmpty
@@ -122,7 +125,7 @@ final class InkStream {
         let real = stroke.points
         let result = CGMutablePath()
         deposits = []
-        let bandCount = stroke.inkVersion == 4 ? 5 : (stroke.tool == .inkFeather ? 4 : 0)
+        let bandCount = stroke.inkVersion == 4 ? 5 : (stroke.tool == .inkFeather && stroke.inkVersion != 6 ? 4 : 0)
         let bands = (0..<bandCount).map { _ in CGMutablePath() }
         func merge(_ paths: [CGPath]) {
             for (band, path) in zip(bands, paths) where !path.isEmpty { band.addPath(path) }
@@ -267,6 +270,10 @@ final class InkStream {
                     w = FlowBezier.baseWidth(w0: stroke.baseWidth, pressure: p.pressure,
                                              velocity: v, flex: flex, lambdaV: 0.10, highDynamic: true)
                         * FlowBezier.featherTiltGain(altitude: p.altitude, tiltShade: tiltShade)
+                    if stroke.inkVersion == 6 {
+                        let down = (sin(direction) + 1) * 0.5
+                        w *= 0.55 + 0.43*down
+                    }
                 default:
                     // Upgraded Fountain Pen (FlowBezier engine)
                     let flex = stroke.flowFlex ?? stroke.pressureSensitivity
@@ -322,7 +329,7 @@ final class InkStream {
             }
             widths.append(max(0.2,w))
         }
-        if stroke.tool == .inkFeather {
+        if stroke.tool == .inkFeather && stroke.inkVersion != 6 {
             grain = featherDeposits(stroke, points: points, widths: widths)
         }
         // A reversal swaps the ribbon edges. Join two round caps in one fill.

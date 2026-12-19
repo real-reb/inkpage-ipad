@@ -149,6 +149,7 @@ private struct EditorWorkspaceView: View {
     let onCloseSplit: () -> Void
 
     @Environment(\.dismiss) private var dismiss
+    @State private var showingBoxDefaults = false
     @State private var showingGlobalSettings = false
     @State private var showingBrushPopover = false
     @State private var showingWidthFinePopover = false
@@ -930,6 +931,7 @@ private struct EditorWorkspaceView: View {
                         Divider().frame(height: 22)
                         if tool == .text {
                             fontSizeSlider
+                            Button { showingBoxDefaults = true } label: { Image(systemName:"gearshape").frame(width:36,height:36) }.popover(isPresented:$showingBoxDefaults) { BoxDefaults().frame(width:360,height:420) }
                             Toggle("粗体", isOn: Binding(
                                 get: { settings.textBold },
                                 set: { activeViewModel.settings.textBold = $0 }
@@ -1453,7 +1455,7 @@ private struct EditorWorkspaceView: View {
                 Menu { editButtons; Divider(); layerTargets } label: {
                     Image(systemName:"ellipsis.circle").frame(width:44,height:44)
                 }
-            }.buttonStyle(.plain).padding(.horizontal,6).liquidGlass(cornerRadius: 18)
+            }.buttonStyle(SelectionIconStyle()).padding(.horizontal,6).liquidGlass(cornerRadius: 18)
         } else if imageSelected {
             HStack(spacing: 0) {
                 ViewThatFits(in: .horizontal) {
@@ -1471,7 +1473,7 @@ private struct EditorWorkspaceView: View {
                 } label: {
                     Image(systemName: "ellipsis.circle").frame(width: 44,height: 44)
                 }.accessibilityLabel("图片格式")
-            }.foregroundStyle(.primary).padding(.horizontal, 6)
+            }.buttonStyle(SelectionIconStyle()).foregroundStyle(.primary).padding(.horizontal, 6)
                 .liquidGlass(cornerRadius: 22, interactive: false)
         } else { lassoBar }
     }
@@ -1564,10 +1566,27 @@ private struct EditorWorkspaceView: View {
                 Image(systemName: "chevron.right").frame(width: 44,height: 44).contentShape(Rectangle())
             }.accessibilityLabel("更多选区操作")
         }
+        .buttonStyle(SelectionIconStyle())
         .foregroundStyle(.primary)
         .padding(.horizontal, 5)
         .frame(height: 44)
         .liquidGlass(cornerRadius: 22, interactive: false)
+    }
+
+    private struct SelectionIconStyle: ButtonStyle {
+        func makeBody(configuration: Configuration) -> some View {
+            configuration.label.contentShape(Rectangle())
+                .background {
+                    if #available(iOS 26.0, *) {
+                        Color.clear.glassEffect(.regular.interactive(), in: Capsule())
+                            .opacity(configuration.isPressed ? 1 : 0)
+                    } else {
+                        Capsule().fill(Color.primary.opacity(configuration.isPressed ? 0.12 : 0))
+                    }
+                }
+                .scaleEffect(configuration.isPressed ? 1.08 : 1)
+                .animation(.spring(response: 0.22,dampingFraction: 0.78),value: configuration.isPressed)
+        }
     }
 
     private struct SelectionActionStyle: ButtonStyle {
@@ -1575,7 +1594,14 @@ private struct EditorWorkspaceView: View {
             configuration.label.font(.system(size: 15))
                 .frame(width: 57, height: 44)
                 .contentShape(Rectangle())
-                .background(Color.primary.opacity(configuration.isPressed ? 0.1 : 0))
+                .background {
+                    if #available(iOS 26.0, *) {
+                        Color.clear.glassEffect(.regular.interactive(),in: Capsule())
+                            .opacity(configuration.isPressed ? 1 : 0)
+                    } else { Capsule().fill(Color.primary.opacity(configuration.isPressed ? 0.1 : 0)) }
+                }
+                .scaleEffect(configuration.isPressed ? 1.06 : 1)
+                .animation(.spring(response: 0.22,dampingFraction: 0.78),value: configuration.isPressed)
         }
     }
 
@@ -2180,6 +2206,39 @@ struct NotabilityBrushPopover: View {
 
 // MARK: - Full Preferences & Toolbar Ordering/Hiding Sheet
 
+private struct BoxDefaults: View {
+    @AppStorage("box.draw") private var draw = false
+    @AppStorage("box.noSpell") private var noSpell = false
+    @AppStorage("box.face") private var face = ""
+    @AppStorage("box.pattern") private var pattern = "空白"
+    @AppStorage("box.fill") private var fill = ""
+    @AppStorage("box.spacing") private var spacing = 22.0
+    var body: some View {
+        Form {
+            Section("键入") {
+                Toggle("用 Apple Pencil 拖画文本框",isOn:$draw)
+                Toggle("拼写检查",isOn:Binding(get:{ !noSpell },set:{ noSpell = !$0 }))
+                Picker("默认字体",selection:$face) {
+                    Text("系统字体").tag("")
+                    ForEach(["Georgia","HelveticaNeue","CourierNewPSMT","PingFangSC-Regular"],id:\.self) { Text($0).tag($0) }
+                }
+            }
+            Section("文本框底纸") {
+                Picker("纸张",selection:$pattern) {
+                    ForEach(["空白","横线","方格"],id:\.self) { Text($0).tag($0) }
+                }
+                Picker("底色",selection:$fill) {
+                    Text("透明").tag("")
+                    Text("白色").tag("#FFFFFF")
+                    Text("浅黄").tag("#FFF4BD")
+                    Text("浅蓝").tag("#DBEDFF")
+                }
+                Stepper("间距 \(Int(spacing)) pt",value:$spacing,in:8...60,step:1)
+            }
+        }.navigationTitle("键入与文本框")
+    }
+}
+
 struct EditorSettingsSheet: View {
     @Binding var settings: ToolSettings
     @Environment(\.dismiss) private var dismiss
@@ -2215,6 +2274,9 @@ struct EditorSettingsSheet: View {
                     }
                     switch pane {
                     case .editor:
+                        Section("文档默认设置") {
+                            NavigationLink("键入与文本框") { BoxDefaults() }
+                        }
                         Section("手写和绘画") {
                             Toggle("手掌防误触", isOn: $settings.palmRejection)
                             Toggle("允许手指书写", isOn: $settings.fingerDrawing)

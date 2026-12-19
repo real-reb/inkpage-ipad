@@ -870,7 +870,10 @@ final class EditorViewModel: ObservableObject {
             }
             content.texts = content.texts.map { text in
                 guard selection.textIDs.contains(text.id) else { return text }
-                var copy = text; copy.colorHex = hex; return copy
+                var copy = text
+                copy.colorHex = hex
+                copy.runs = text.runs?.map { run in var updated = run; updated.color = hex; return updated }
+                return copy
             }
         }
     }
@@ -937,6 +940,7 @@ final class EditorViewModel: ObservableObject {
                 copy.y = scaled(text.y, center: centerY)
                 copy.width = text.width * factor
                 copy.fontSize = text.fontSize * factor
+                copy.minimumHeight = text.minimumHeight.map { $0*factor }
                 return copy
             }
             content.images = content.images.map { image in
@@ -976,9 +980,9 @@ final class EditorViewModel: ObservableObject {
 
     // MARK: Text annotations
 
-    func textTap(page: Int, point: CGPoint, target: UUID? = nil) {
+    func textTap(page: Int, point: CGPoint, target: UUID? = nil, create: Bool = false) {
         let texts = ink.texts(for: page)
-        if let hit = texts.last(where: { text in
+        if !create, let hit = texts.last(where: { text in
             if let target { return text.id == target }
             return StrokeRenderer.actualTextRect(text).insetBy(dx: -8, dy: -6).contains(point)
         }) {
@@ -993,7 +997,7 @@ final class EditorViewModel: ObservableObject {
         showTextEditor = true
     }
 
-    func saveText(_ text: String, origin: CGPoint? = nil, width: Double? = nil, rotation: Double? = nil) {
+    func saveText(_ text: String, origin: CGPoint? = nil, width: Double? = nil, rotation: Double? = nil, runs: [BoxRun], paper: BoxPaper?, minimumHeight: Double) {
         let finishTrace = traceMutation()
         defer { finishTrace() }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1009,6 +1013,9 @@ final class EditorViewModel: ObservableObject {
                     content.texts[index].fontSize = settings.width(for: .text)
                     content.texts[index].colorHex = settings.colorHex(for: .text)
                     content.texts[index].bold = settings.textBold
+                    content.texts[index].runs = runs
+                    content.texts[index].paper = paper
+                    content.texts[index].minimumHeight = minimumHeight
                 }
             }
         } else if let point = pendingTextPoint, !trimmed.isEmpty {
@@ -1018,7 +1025,7 @@ final class EditorViewModel: ObservableObject {
                 width: width ?? 320,
                 fontSize: settings.width(for: .text),
                 colorHex: settings.colorHex(for: .text),
-                bold: settings.textBold,
+                bold: settings.textBold, runs:runs, paper:paper, minimumHeight:minimumHeight,
                 layerID: ink.activeLayer.id)
             mutateContent(page: editingTextPage) { content in
                 content.texts.append(annotation)

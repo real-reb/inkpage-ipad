@@ -214,6 +214,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         hover.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.pencil.rawValue)]
         addGestureRecognizer(hover)
         addGestureRecognizer(readingTap)
+        let hold = UILongPressGestureRecognizer(target:self,action:#selector(holdText(_:)))
+        hold.allowedTouchTypes = [NSNumber(value:UITouch.TouchType.direct.rawValue)]
+        hold.cancelsTouchesInView = false
+        addGestureRecognizer(hold)
         let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
         tap.cancelsTouchesInView = false
         tap.delaysTouchesEnded = false
@@ -520,6 +524,15 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private var textAngle: CGFloat = 0
     private var editorControls: [UIView] = []
 
+    private var boxHeight: CGFloat = 0
+    private var drawOrigin: CGPoint?
+    private let boxGuide = CAShapeLayer()
+    @objc private func italicType() { (inlineText as? BoxEditor)?.toggle(.traitItalic) }
+    @objc private func underlineType() {
+        (inlineText as? BoxEditor)?.apply { attrs in
+            attrs[.underlineStyle] = ((attrs[.underlineStyle] as? Int ?? 0) == 0) ? 1 : 0
+        }
+    }
     private let fontReadout = UIBarButtonItem(title: "",style: .plain,target: nil,action: nil)
     private var textActions: UIStackView?
     private var textBackdrop: UIVisualEffectView?
@@ -549,16 +562,19 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         palette.menu = UIMenu(children: [("黑色","#1C1C1E"),("蓝色","#0A5CFF"),("红色","#FF3B30"),("绿色","#15803D"),("紫色","#AF52DE")].map { pair in
             let icon = UIImage(systemName: "circle.fill")?.withTintColor(UIColor(hex: pair.1), renderingMode: .alwaysOriginal)
             return UIAction(title: pair.0, image: icon) { [weak self] _ in
-                self?.textModel?.settings.setColorHex(pair.1, for: .text)
-                if let self, let editor = self.inlineText { self.positionText(editor) }
+                (self?.inlineText as? BoxEditor)?.apply { $0[.foregroundColor] = UIColor(hex:pair.1) }
             }
         })
+        let format = UIBarButtonItem(title:"格式",style:.plain,target:nil,action:nil)
+        format.menu = (editor as? BoxEditor)?.tools()
         bar.items = [
-            palette,
+            format, palette,
             UIBarButtonItem(title: "A−", style: .plain, target: self, action: #selector(smallerType)),
             fontReadout,
             UIBarButtonItem(title: "A+", style: .plain, target: self, action: #selector(largerType)),
             UIBarButtonItem(image: UIImage(systemName: "bold"), style: .plain, target: self, action: #selector(boldType)),
+            UIBarButtonItem(image: UIImage(systemName: "italic"), style: .plain, target: self, action: #selector(italicType)),
+            UIBarButtonItem(image: UIImage(systemName: "underline"), style: .plain, target: self, action: #selector(underlineType)),
             UIBarButtonItem(barButtonSystemItem: .flexibleSpace, target: nil, action: nil),
             UIBarButtonItem(title: "完成", style: .done, target: self, action: #selector(closeType))
         ]
@@ -569,7 +585,12 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let names = ["复制","剪切","拷贝","上移一层","下移一层","删除","更多"]
         for (i,symbol) in ["plus.square.on.square","scissors","doc.on.doc","arrow.up","arrow.down","trash","ellipsis.circle"].enumerated() {
             let button = UIButton(type: .system)
-            button.setImage(UIImage(systemName:symbol),for: .normal)
+            if #available(iOS 26.0, *) {
+                var config = UIButton.Configuration.glass()
+                config.contentInsets = .zero
+                config.image = UIImage(systemName:symbol)
+                button.configuration = config
+            } else { button.setImage(UIImage(systemName:symbol),for: .normal) }
             button.accessibilityLabel = names[i]
             button.tintColor = i == 5 ? .systemRed : .label
             button.addAction(UIAction { [weak self] _ in self?.commitTextAction(i) }, for: .touchUpInside)
@@ -601,14 +622,12 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     @objc private func smallerType() { changeSize(-1) }
     @objc private func largerType() { changeSize(1) }
     @objc private func closeType() { inlineText?.resignFirstResponder() }
-    @objc private func boldType() {
-        textModel?.settings.textBold.toggle()
-        if let editor = inlineText { positionText(editor) }
-    }
+    @objc private func boldType() { (inlineText as? BoxEditor)?.toggle(.traitBold) }
     private func changeSize(_ delta: Double) {
-        let size = settingsProvider().width(for: .text) + delta
-        textModel?.settings.setWidth(size, for: .text)
-        if let editor = inlineText { positionText(editor) }
+        guard let editor = inlineText as? BoxEditor else { return }
+        editor.fontChange { font in
+            font.withSize(min(144,max(6,font.pointSize/editor.unitScale+delta))*editor.unitScale)
+        }
     }
 
     @objc private func adjustText(_ pan: UIPanGestureRecognizer) {
@@ -649,26 +668,40 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         beginText(at: CGPoint(x: text.x,y: text.y), target: id)
     }
 
-    private func beginText(at point: CGPoint, target: UUID? = nil) {
+    @objc private func holdText(_ gesture: UILongPressGestureRecognizer) {
+        guard gesture.state == .began, settingsProvider().selectedTool == .text, inlineText == nil else { return }
+        let p = pagePoint(from:gesture.location(in:self))
+        beginText(at:p,box:CGRect(origin:p,size:CGSize(width:180,height:30)))
+    }
+
+    private func beginText(at point: CGPoint, target: UUID? = nil, box: CGRect? = nil) {
         guard let model = textModel, inlineText == nil else { return }
-        model.textTap(page: pageIndex, point: point, target: target)
+        model.textTap(page: pageIndex, point: point, target: target, create: box != nil)
         guard model.showTextEditor else { return }
         let existing = model.editingText
         textOrigin = existing.map { CGPoint(x: $0.x, y: $0.y) } ?? point
-        textWidth = existing?.width ?? 320
+        textWidth = existing?.width ?? box?.width ?? 180
+        boxHeight = existing?.minimumHeight ?? box?.height ?? 0
         textAngle = existing?.rotation ?? 0
-        if let existing {
-            model.settings.setWidth(existing.fontSize, for: .text)
-            model.settings.textBold = existing.bold
-            model.settings.setColorHex(existing.colorHex, for: .text)
+        let editor = BoxEditor()
+        editor.paper = existing?.paper ?? BoxPaper.current
+        editor.spellCheckingType = UserDefaults.standard.bool(forKey:"box.noSpell") ? .no : .yes
+        editor.refresh = { [weak self,weak editor] in
+            if let self, let editor { self.positionText(editor) }
         }
-        let editor = UITextView()
         editor.backgroundColor = .clear
         editor.textContainerInset = .zero
         editor.textContainer.lineFragmentPadding = 0
         editor.isScrollEnabled = false
         editor.contentInsetAdjustmentBehavior = .never
-        editor.text = existing?.text ?? ""
+        if let existing {
+            editor.attributedText = StrokeRenderer.styledText(existing)
+        } else {
+            let size = model.settings.width(for:.text)
+            let face = UserDefaults.standard.string(forKey:"box.face") ?? ""
+            let font = UIFont(name:face,size:size) ?? StrokeRenderer.annotationFont(size:size,bold:model.settings.textBold,italic:false)
+            editor.typingAttributes = [.font:font,.foregroundColor:UIColor(hex:model.settings.colorHex(for:.text))]
+        }
         editor.delegate = self
         inlineText = editor
         addSubview(editor)
@@ -685,23 +718,20 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private func positionText(_ editor: UITextView) {
         guard !isNavigatingWhiteboard else { return }
         editorLayoutScale = scaleX
-        let settings = settingsProvider()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
         let density = max(1,zoomRenderScale)
-        let readout = String(Int(settings.width(for: .text).rounded()))
+        guard let box = editor as? BoxEditor else { return }
+        box.resize(to:scaleX*density)
+        let font = box.currentFont
+        let readout = String(Int((font.pointSize/box.unitScale).rounded()))
         if fontReadout.title != readout { fontReadout.title = readout }
-        let size = settings.width(for: .text) * scaleX * density
-        let font = settings.textBold ? UIFont.boldSystemFont(ofSize: size) : UIFont.systemFont(ofSize: size)
-        if editor.font != font { editor.font = font }
-        let color = UIColor(hex: settings.colorHex(for: .text))
-        if editor.textColor != color { editor.textColor = color }
         let width = max(1, textWidth * scaleX * density)
         let height = editor.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
         editor.layer.anchorPoint = .zero
         editor.layer.borderWidth = 0.7 * density / zoomRenderScale
-        editor.bounds = CGRect(x: 0,y: 0,width: width,height: max(font.lineHeight + 3, height))
+        editor.bounds = CGRect(x: 0,y: 0,width: width,height: max(boxHeight*box.unitScale,font.lineHeight + 3, height))
         editor.layer.position = viewPoint(fromPage: textOrigin)
         editor.transform = CGAffineTransform(rotationAngle: textAngle).scaledBy(x: 1/density,y: 1/density)
         if editor.contentOffset != .zero { editor.setContentOffset(.zero, animated: false) }
@@ -739,7 +769,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         defer { CATransaction.commit() }
         inlineText = nil
         if let model = textModel {
-            model.saveText(textView.text, origin: textOrigin, width: textWidth, rotation: textAngle)
+            let box = textView as? BoxEditor
+            let base = model.settings.width(for:.text) * (box?.unitScale ?? 1)
+            let runs = BoxRun.capture(textView.textStorage,base:base)
+            model.saveText(textView.text, origin:textOrigin,width:textWidth,rotation:textAngle,runs:runs,paper:box?.paper,minimumHeight:boxHeight)
             content = model.ink.content(for: pageIndex)
         }
         invalidateCache()
@@ -988,7 +1021,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             beginText(at: point)
             return
         }
-        guard !pencil else { return }
+        guard !pencil || settingsProvider().selectedTool == .lasso else { return }
         let hasInk = UIPasteboard.general.contains(pasteboardTypes: ["com.lou.inkpage.selection"])
         guard hasInk || UIPasteboard.general.hasImages || UIPasteboard.general.hasStrings else { return }
         let button = UIButton(type: .system)
@@ -1844,7 +1877,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             updateOutline()
             return
         case .text:
-            break
+            if touch.type == .pencil && UserDefaults.standard.bool(forKey:"box.draw") { drawOrigin = point }
+            return
         case .shape:
             shapeStart = point
             shapeCurrent = point
@@ -1982,7 +2016,19 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 appendLaserPoint(pagePoint(from: sample.location(in: self)))
             }
             return
-        case .text, .hand:
+        case .text:
+            if let origin = drawOrigin {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                if boxGuide.superlayer == nil { layer.addSublayer(boxGuide) }
+                boxGuide.path = CGPath(rect:viewRect(fromPage: InkGeometry.bounds(of:[origin,point])),transform:nil)
+                boxGuide.strokeColor = selectionTint.cgColor
+                boxGuide.fillColor = nil
+                boxGuide.lineWidth = 1/zoomRenderScale
+                CATransaction.commit()
+            }
+            return
+        case .hand:
             break
         default:
             let start = max(0, livePoints.count - 20)
@@ -2071,21 +2117,23 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 }
             } else if isPendingOutsideLasso {
                 clearSelection()
-                if active.type == .pencil, let model = textModel {
-                    resolveTap(at: viewLoc, pencil: true, model: model)
-                }
             } else if isDrawingLasso {
                 if settings.rectangularLasso { updateRectangle(to: point) }
-                if lassoMaxViewTravel >= 3 { finishLasso() }
+                if lassoMaxViewTravel * zoomRenderScale >= 4 { finishLasso() }
                 else {
                     lassoPolygon = []
                     if active.type == .pencil, let model = textModel {
-                        resolveTap(at: viewLoc, pencil: true, model: model)
+                        resolveTap(at: lassoTouchStartView, pencil: true, model: model)
                     }
                 }
             }
         case .text:
-            break // Tap recognizers resolve existing objects before creating text.
+            if let origin = drawOrigin {
+                let box = InkGeometry.bounds(of:[origin,point])
+                if box.width*scaleX*zoomRenderScale > 20 && box.height*scaleX*zoomRenderScale > 8 {
+                    beginText(at:box.origin,box:box)
+                }
+            }
         case .shape:
             renderShapePreviewLayer(stroke: nil)
             if let start = shapeStart {
@@ -2186,6 +2234,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
 
     private func resetTouchState() {
+        drawOrigin = nil
+        boxGuide.removeFromSuperlayer()
         snapTimer?.invalidate()
         snapTimer = nil
         snapAnchor = nil
@@ -2243,6 +2293,27 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         lassoPolygon = InkGeometry.closedPolygon(lassoPolygon)
 
         let loopBounds = InkGeometry.bounds(of: lassoPolygon)
+        // Measure across the longest direction as well, so diagonal slivers cancel too.
+        let screenScale = max(0.001, scaleX * zoomRenderScale)
+        let start = lassoPolygon[0]
+        var axis = CGPoint.zero
+        var length: CGFloat = 0
+        for point in lassoPolygon {
+            let dx = point.x-start.x, dy = point.y-start.y
+            let d = hypot(dx,dy)
+            if d > length { length = d; axis = CGPoint(x:dx/d,y:dy/d) }
+        }
+        var low: CGFloat = 0, high: CGFloat = 0
+        for point in lassoPolygon {
+            let offset = (point.y-start.y)*axis.x - (point.x-start.x)*axis.y
+            low = min(low,offset)
+            high = max(high,offset)
+        }
+        guard min(loopBounds.width,loopBounds.height,high-low)*screenScale >= 5,
+              loopBounds.width*loopBounds.height*screenScale*screenScale >= 100 else {
+            clearSelection()
+            return
+        }
         var hits: [DiagnosticHit] = []
         var result = LassoSelection(pageIndex: pageIndex)
         var boxes: [CGRect] = []
@@ -2497,9 +2568,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 stroke.landingWidthRatio = min(landingRatio ?? actual, actual)
             }
         } else if tool == .inkFeather {
-            stroke.inkVersion = 5
+            stroke.inkVersion = 6
             stroke.flowFlex = settings.featherFlex
-            stroke.flowTaper = 0.55
+            stroke.flowTaper = 0.42
             stroke.flowInkDensity = settings.featherInkDensity
             stroke.flowTiltShade = settings.featherTiltShade
             stroke.flowFeatherGrain = settings.featherGrain
