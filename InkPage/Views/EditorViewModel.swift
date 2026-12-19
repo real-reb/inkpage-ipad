@@ -518,6 +518,19 @@ final class EditorViewModel: ObservableObject {
         scheduleSave()
     }
 
+    func updateShapePoints(page: Int, strokeID: UUID, newPoints: [InkPoint]) {
+        let finishTrace = traceMutation()
+        defer { finishTrace() }
+        mutateContent(page: page) { content in
+            guard let idx = content.strokes.firstIndex(where: { $0.id == strokeID }) else { return }
+            content.strokes[idx].points = newPoints
+            if var sel = selection, sel.pageIndex == page, sel.strokeIDs.contains(strokeID) {
+                sel.bounds = InkGeometry.strokeBounds(content.strokes[idx])
+                selection = sel
+            }
+        }
+    }
+
     func moveSelection(page: Int, selection moved: LassoSelection, dx: Double, dy: Double) {
         let finishTrace = traceMutation()
         defer { finishTrace() }

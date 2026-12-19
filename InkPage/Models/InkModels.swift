@@ -102,7 +102,7 @@ enum ToolKind: String, Codable, CaseIterable, Identifiable {
 
     var defaultWidth: Double {
         switch self {
-        case .fountainPen: return 2.2
+        case .fountainPen: return 2.0         // Notability-matched default pen width
         case .aeroPen: return 1.28            // 0.45 mm
         case .inkFeather: return 2.27         // 0.80 mm
         case .ballpoint: return 1.8
@@ -138,6 +138,15 @@ enum EraserMode: String, Codable, CaseIterable, Identifiable {
     case partial  // 局部擦除
     var id: String { rawValue }
     var title: String { self == .whole ? "整笔" : "局部" }
+}
+
+/// GoodNotes-style Laser Pointer modes: Dot (point follows touch) or Trail (temporary glowing stroke that fades after ~1s).
+enum LaserPointerMode: String, Codable, CaseIterable, Identifiable {
+    case dot      // 点模式
+    case trail    // 轨迹模式
+    var id: String { rawValue }
+    var title: String { self == .dot ? "点" : "轨迹" }
+    var systemImage: String { self == .dot ? "smallcircle.filled.circle" : "scribble" }
 }
 
 /// Notability-style 4 stroke styles: uniform solid, variable calligraphic, dashed, dotted.
@@ -483,15 +492,16 @@ struct ToolSettings: Codable, Equatable {
     var widthPresets: [String: [Double]] = [:]
     var activeWidthSlot: [String: Int] = [:]
     var lineStyles: [String: StrokeLineStyle] = [:]
-    var stabilization: Double = 0.35       // 0...1, One Euro smoothing strength
-    var pressureSensitivity: Double = 0.55 // 0...1
+    var stabilization: Double = 0.22       // 0...1, Notability-matched crisp responsiveness
+    var pressureSensitivity: Double = 0.48 // 0...1, Notability-matched natural flex
     var followsPencil = false
     var highlighterOpacity = 0.38
     var rectangularLasso = false
-    var tipSharpness: Double = 0.32
-    var velocityThinning: Bool = false
+    var tipSharpness: Double = 0.38
+    var velocityThinning: Bool = true
     var eraserMode: EraserMode = .partial
     var eraserHighlighterOnly: Bool = false
+    var laserMode: LaserPointerMode = .trail
     var fingerDrawing: Bool = false        // default: finger scrolls, pencil draws
     var palmRejection: Bool = true         // optional palm / accidental zoom rejection
     var twoFingerUndoEnabled: Bool = true  // Notability 2-finger tap undo / 3-finger tap redo
@@ -539,7 +549,7 @@ struct ToolSettings: Codable, Equatable {
         case selectedTool, colors, widths, widthPresets, activeWidthSlot, lineStyles
         case stabilization, pressureSensitivity
         case highlighterOpacity, followsPencil, rectangularLasso, tipSharpness, velocityThinning, eraserMode
-        case eraserHighlighterOnly, fingerDrawing, palmRejection, twoFingerUndoEnabled
+        case eraserHighlighterOnly, laserMode, fingerDrawing, palmRejection, twoFingerUndoEnabled
         case shapeKind, shapeRoundedCorners, shapeSnapEnabled
         case textBold, favorites, tiltShading, minWidthFactor, recentColors
         case glassOpacity, toolbarOrder, hiddenTools
@@ -555,15 +565,16 @@ struct ToolSettings: Codable, Equatable {
         widthPresets = try c.decodeIfPresent([String: [Double]].self, forKey: .widthPresets) ?? [:]
         activeWidthSlot = try c.decodeIfPresent([String: Int].self, forKey: .activeWidthSlot) ?? [:]
         lineStyles = try c.decodeIfPresent([String: StrokeLineStyle].self, forKey: .lineStyles) ?? [:]
-        stabilization = try c.decodeIfPresent(Double.self, forKey: .stabilization) ?? 0.35
-        pressureSensitivity = try c.decodeIfPresent(Double.self, forKey: .pressureSensitivity) ?? 0.55
+        stabilization = try c.decodeIfPresent(Double.self, forKey: .stabilization) ?? 0.22
+        pressureSensitivity = try c.decodeIfPresent(Double.self, forKey: .pressureSensitivity) ?? 0.48
         followsPencil = try c.decodeIfPresent(Bool.self, forKey: .followsPencil) ?? false
         highlighterOpacity = try c.decodeIfPresent(Double.self, forKey: .highlighterOpacity) ?? 0.38
         rectangularLasso = try c.decodeIfPresent(Bool.self, forKey: .rectangularLasso) ?? false
-        tipSharpness = try c.decodeIfPresent(Double.self, forKey: .tipSharpness) ?? 0.6
+        tipSharpness = try c.decodeIfPresent(Double.self, forKey: .tipSharpness) ?? 0.38
         velocityThinning = try c.decodeIfPresent(Bool.self, forKey: .velocityThinning) ?? true
         eraserMode = try c.decodeIfPresent(EraserMode.self, forKey: .eraserMode) ?? .partial
         eraserHighlighterOnly = try c.decodeIfPresent(Bool.self, forKey: .eraserHighlighterOnly) ?? false
+        laserMode = try c.decodeIfPresent(LaserPointerMode.self, forKey: .laserMode) ?? .trail
         fingerDrawing = try c.decodeIfPresent(Bool.self, forKey: .fingerDrawing) ?? false
         palmRejection = try c.decodeIfPresent(Bool.self, forKey: .palmRejection) ?? true
         twoFingerUndoEnabled = try c.decodeIfPresent(Bool.self, forKey: .twoFingerUndoEnabled) ?? true
@@ -697,6 +708,41 @@ struct ToolSettings: Codable, Equatable {
 
     mutating func setLineStyle(_ style: StrokeLineStyle, for tool: ToolKind) {
         lineStyles[tool.rawValue] = tool == .ballpoint && style == .variable ? .uniform : style
+    }
+
+    /// One-tap restore to calibrated defaults (Notability-matched for Fountain Pen; FlowBezier defaults for Aero/InkFeather).
+    mutating func resetDefaults(for tool: ToolKind) {
+        widths[tool.rawValue] = tool.defaultWidth
+        widthPresets[tool.rawValue] = Self.defaultWidthPresets(for: tool)
+        activeWidthSlot[tool.rawValue] = 1
+        lineStyles.removeValue(forKey: tool.rawValue)
+        switch tool {
+        case .fountainPen:
+            stabilization = 0.22
+            pressureSensitivity = 0.48
+            tipSharpness = 0.38
+            velocityThinning = true
+            followsPencil = false
+            minWidthFactor = 0.25
+        case .aeroPen:
+            aeroFlex = 0.55
+            aeroTaper = 0.70
+            aeroChisel = 0.30
+            aeroAutoSmooth = 0.25
+        case .inkFeather:
+            featherFlex = 0.78
+            featherInkDensity = 0.65
+            featherTiltShade = 0.68
+            featherGrain = 0.35
+        case .pencil:
+            stabilization = 0.22
+            pressureSensitivity = 0.55
+            tiltShading = true
+        case .highlighter:
+            highlighterOpacity = 0.38
+        default:
+            stabilization = 0.22
+        }
     }
 }
 

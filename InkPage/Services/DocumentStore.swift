@@ -87,6 +87,38 @@ final class DocumentStore: ObservableObject {
         saveIndex()
     }
 
+    /// Moves a folder (and all nested subfolders & items) into `parent` (or promotes to top-level when `parent == nil`).
+    @discardableResult
+    func reparentFolder(_ source: String, into parent: String?) -> String? {
+        let leaf = source.components(separatedBy: "/").last ?? source
+        let targetPath: String
+        if let parent, !parent.isEmpty {
+            // Prevent dropping a folder into itself or one of its descendants
+            if source == parent || parent.hasPrefix(source + "/") { return nil }
+            targetPath = "\(parent)/\(leaf)"
+        } else {
+            targetPath = leaf
+        }
+        guard targetPath != source else { return source }
+        renameFolder(from: source, to: targetPath)
+        return targetPath
+    }
+
+    /// Reorders `source` folder (along with its subtree) to appear before `target` in `folders`.
+    func reorderFolder(_ source: String, before target: String) {
+        guard source != target else { return }
+        let subtree = folders.filter { $0 == source || $0.hasPrefix(source + "/") }
+        guard !subtree.isEmpty else { return }
+        var remaining = folders.filter { !($0 == source || $0.hasPrefix(source + "/")) }
+        if let destIdx = remaining.firstIndex(of: target) {
+            remaining.insert(contentsOf: subtree, at: destIdx)
+        } else {
+            remaining.append(contentsOf: subtree)
+        }
+        folders = remaining
+        saveFolders()
+    }
+
     func move(_ item: LibraryItem, to folder: String) {
         var copy = item
         copy.folder = folder

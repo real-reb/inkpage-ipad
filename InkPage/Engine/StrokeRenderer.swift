@@ -188,21 +188,35 @@ enum StrokeRenderer {
         return [.font: font, .foregroundColor: UIColor(hex: annotation.colorHex)]
     }
 
-    static func textHeight(_ annotation: TextAnnotation) -> Double {
+    private static let textSizeCache: NSCache<NSString, NSValue> = {
+        let cache = NSCache<NSString, NSValue>()
+        cache.countLimit = 1024
+        return cache
+    }()
+
+    private static func measuredTextSize(_ annotation: TextAnnotation) -> CGSize {
+        let key = "\(annotation.text.hashValue)-\(Int(annotation.width * 2))-\(Int(annotation.fontSize * 4))-\(annotation.bold ? 1 : 0)" as NSString
+        if let cached = textSizeCache.object(forKey: key) {
+            return cached.cgSizeValue
+        }
         let rect = (annotation.text as NSString).boundingRect(
             with: CGSize(width: annotation.width, height: .greatestFiniteMagnitude),
             options: [.usesLineFragmentOrigin, .usesFontLeading],
             attributes: textAttributes(annotation), context: nil)
-        return max(annotation.fontSize * 1.3, ceil(rect.height))
+        let size = rect.size
+        textSizeCache.setObject(NSValue(cgSize: size), forKey: key)
+        return size
+    }
+
+    static func textHeight(_ annotation: TextAnnotation) -> Double {
+        let size = measuredTextSize(annotation)
+        return max(annotation.fontSize * 1.3, ceil(size.height))
     }
 
     /// Tight actual rendered bounding rectangle of `TextAnnotation`, avoiding the overly wide
     /// default container width so lasso selection and search highlight fit the real characters.
     static func actualTextRect(_ annotation: TextAnnotation) -> CGRect {
-        let measured = (annotation.text as NSString).boundingRect(
-            with: CGSize(width: annotation.width, height: .greatestFiniteMagnitude),
-            options: [.usesLineFragmentOrigin, .usesFontLeading],
-            attributes: textAttributes(annotation), context: nil)
+        let measured = measuredTextSize(annotation)
         let w = min(annotation.width, max(annotation.fontSize, ceil(measured.width) + 4))
         let h = max(annotation.fontSize * 1.3, ceil(measured.height) + 2)
         return rotatedBounds(CGRect(x: annotation.x, y: annotation.y, width: w, height: h), annotation.rotation)
@@ -374,6 +388,50 @@ enum StrokeRenderer {
         context.restoreGState()
     }
 
+    private final class CachedShapePath {
+        let source: InkStroke
+        let path: CGPath
+        init(_ source: InkStroke, path: CGPath) {
+            self.source = source
+            self.path = path
+        }
+    }
+
+    private static let shapePaths: NSCache<NSUUID, CachedShapePath> = {
+        let cache = NSCache<NSUUID, CachedShapePath>()
+        cache.countLimit = 2048
+        return cache
+    }()
+
+    /// Builds a reusable `CGPath` for any shape stroke (used by both cached rendering and 120fps GPU preview).
+    static func shapeCGPath(for stroke: InkStroke) -> CGPath {
+        if let cached = shapePaths.object(forKey: stroke.id as NSUUID), cached.source == stroke {
+            return cached.path
+        }
+        let pts = stroke.points.map(\.cgPoint)
+        let path = CGMutablePath()
+        guard !pts.isEmpty else { return path }
+        if pts.count == 5,
+           hypot(pts[1].x - pts[3].x, pts[1].y - pts[3].y) < 0.01 {
+            path.move(to: pts[0])
+            path.addLine(to: pts[1])
+            path.move(to: pts[2])
+            path.addLine(to: pts[1])
+            path.addLine(to: pts[4])
+        } else {
+            let isClosed = pts.count >= 4
+                && hypot(pts.first!.x - pts.last!.x, pts.first!.y - pts.last!.y) < 0.5
+            path.move(to: pts[0])
+            let endIndex = isClosed ? (pts.count - 1) : pts.count
+            for i in 1..<endIndex {
+                path.addLine(to: pts[i])
+            }
+            if isClosed { path.closeSubpath() }
+        }
+        shapePaths.setObject(CachedShapePath(stroke, path: path), forKey: stroke.id as NSUUID)
+        return path
+    }
+
     private static func drawShape(_ stroke: InkStroke, context: CGContext) {
         let pts = stroke.points.map(\.cgPoint)
         guard !pts.isEmpty else { return }
@@ -408,21 +466,6 @@ enum StrokeRenderer {
             return
         }
 
-        // Arrow pattern: [start, tip, leftWing, tip, rightWing]
-        if pts.count == 5,
-           hypot(pts[1].x - pts[3].x, pts[1].y - pts[3].y) < 0.01 {
-            context.setLineJoin(.round)
-            context.beginPath()
-            context.move(to: pts[0])
-            context.addLine(to: pts[1])
-            context.move(to: pts[2])
-            context.addLine(to: pts[1])
-            context.addLine(to: pts[4])
-            context.strokePath()
-            context.restoreGState()
-            return
-        }
-
         let isClosed = pts.count >= 4
             && hypot(pts.first!.x - pts.last!.x, pts.first!.y - pts.last!.y) < 0.5
         let rounded = stroke.shapeRoundedCorners ?? false
@@ -434,14 +477,7 @@ enum StrokeRenderer {
         }
 
         context.beginPath()
-        context.move(to: pts[0])
-        let endIndex = isClosed ? (pts.count - 1) : pts.count
-        for i in 1..<endIndex {
-            context.addLine(to: pts[i])
-        }
-        if isClosed {
-            context.closePath()
-        }
+        context.addPath(shapeCGPath(for: stroke))
         context.strokePath()
         context.restoreGState()
     }

@@ -226,9 +226,194 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             icon?.draw(in: CGRect(x: 8, y: 9, width: 16, height: 14))
         }.cgImage
         layer.addSublayer(cursor)
+        // Dedicated 120fps GPU overlays for live shape drag/vertex edit & GoodNotes laser pointer (zero full-view redraws!)
+        shapePreviewLayer.fillColor = nil
+        shapePreviewLayer.lineCap = .round
+        shapePreviewLayer.lineJoin = .round
+        layer.addSublayer(shapePreviewLayer)
+        for laserLayer in [laserGlowLayer, laserCoreLayer, laserDotLayer] {
+            laserLayer.fillColor = nil
+            laserLayer.lineCap = .round
+            laserLayer.lineJoin = .round
+            layer.addSublayer(laserLayer)
+        }
         outline.strokeColor = UIColor.systemBlue.cgColor
         outline.lineJoin = .round
         outline.lineCap = .round
+    }
+
+    private let shapePreviewLayer = CAShapeLayer()
+    private let laserGlowLayer = CAShapeLayer()
+    private let laserCoreLayer = CAShapeLayer()
+    private let laserDotLayer = CAShapeLayer()
+    private var activeShapeVertexIndex: Int?
+    private var editingShapeBase: InkStroke?
+    private var editingShapePoints: [InkPoint] = []
+
+    /// Returns the selected shape stroke when selection is a single shape (enables Notability-style vertex handles).
+    private var selectedSingleShape: InkStroke? {
+        guard let sel = selection,
+              sel.strokeIDs.count == 1,
+              sel.textIDs.isEmpty, sel.imageIDs.isEmpty, sel.tapeIDs.isEmpty,
+              let id = sel.strokeIDs.first,
+              let stroke = content.strokes.first(where: { $0.id == id }),
+              (stroke.tool == .shape || stroke.shapeKind != nil),
+              stroke.points.count >= 2 else { return nil }
+        return stroke
+    }
+
+    /// Returns vertex handle locations in page coordinates matching the 4 Notability reference designs:
+    /// Line/Arrow -> 2 endpoints; Triangle -> 3 corners; Rectangle -> 4 corners; Ellipse -> 4 cardinal handles; Polygon -> vertices.
+    private func shapeHandlePoints(for shape: InkStroke) -> [CGPoint] {
+        let pts = shape.points.map(\.cgPoint)
+        guard pts.count >= 2 else { return [] }
+        switch shape.shapeKind {
+        case .line:
+            return [pts.first!, pts.last!]
+        case .arrow:
+            if pts.count >= 2 { return [pts[0], pts[1]] }
+            return [pts.first!, pts.last!]
+        case .triangle:
+            if pts.count >= 3 {
+                // If rounded triangle (> 4 pts), use bounding corners or 3 sampled extrema
+                if pts.count <= 4 { return Array(pts.prefix(3)) }
+                let box = InkGeometry.bounds(of: pts)
+                return [CGPoint(x: box.midX, y: box.minY),
+                        CGPoint(x: box.maxX, y: box.maxY),
+                        CGPoint(x: box.minX, y: box.maxY)]
+            }
+            return pts
+        case .ellipse:
+            let box = InkGeometry.bounds(of: pts)
+            return [CGPoint(x: box.midX, y: box.minY),
+                    CGPoint(x: box.maxX, y: box.midY),
+                    CGPoint(x: box.midX, y: box.maxY),
+                    CGPoint(x: box.minX, y: box.midY)]
+        case .rectangle:
+            if pts.count == 5 { return Array(pts.prefix(4)) }
+            let box = InkGeometry.bounds(of: pts)
+            return [CGPoint(x: box.minX, y: box.minY),
+                    CGPoint(x: box.maxX, y: box.minY),
+                    CGPoint(x: box.maxX, y: box.maxY),
+                    CGPoint(x: box.minX, y: box.maxY)]
+        case .pentagon, .hexagon:
+            let isClosed = pts.count >= 4 && hypot(pts.first!.x - pts.last!.x, pts.first!.y - pts.last!.y) < 0.5
+            return isClosed ? Array(pts.dropLast()) : pts
+        case nil:
+            let box = InkGeometry.bounds(of: pts)
+            return [CGPoint(x: box.minX, y: box.minY),
+                    CGPoint(x: box.maxX, y: box.minY),
+                    CGPoint(x: box.maxX, y: box.maxY),
+                    CGPoint(x: box.minX, y: box.maxY)]
+        }
+    }
+
+    private func hitShapeVertexIndex(at pagePt: CGPoint) -> Int? {
+        guard let shape = selectedSingleShape else { return nil }
+        let viewPt = viewPoint(fromPage: pagePt)
+        let handles = shapeHandlePoints(for: shape)
+        for (i, hp) in handles.enumerated() {
+            let vp = viewPoint(fromPage: hp)
+            if hypot(vp.x - viewPt.x, vp.y - viewPt.y) * zoomRenderScale < 24 {
+                return i
+            }
+        }
+        return nil
+    }
+
+    private func updatedShapePoints(base: InkStroke, vertexIndex: Int, to newPt: CGPoint) -> [InkPoint] {
+        let templateP = base.points.first ?? InkPoint(x: 0, y: 0, pressure: 0.6, altitude: 1, azimuth: 0, time: 0)
+        func makePts(_ coords: [CGPoint]) -> [InkPoint] {
+            coords.map { InkPoint(x: $0.x, y: $0.y, pressure: templateP.pressure, altitude: templateP.altitude, azimuth: templateP.azimuth, time: 0) }
+        }
+        let rounded = base.shapeRoundedCorners ?? false
+        let handles = shapeHandlePoints(for: base)
+        guard handles.indices.contains(vertexIndex) else { return base.points }
+        switch base.shapeKind {
+        case .line:
+            let a = vertexIndex == 0 ? newPt : handles[0]
+            let b = vertexIndex == 1 ? newPt : handles[1]
+            return makePts([a, b])
+        case .arrow:
+            let a = vertexIndex == 0 ? newPt : handles[0]
+            let b = vertexIndex == 1 ? newPt : handles[1]
+            return makePts(InkGeometry.shapePoints(kind: .arrow, from: a, to: b))
+        case .triangle:
+            var verts = handles
+            verts[vertexIndex] = newPt
+            if rounded {
+                let box = InkGeometry.bounds(of: verts)
+                return makePts(InkGeometry.shapePoints(kind: .triangle, from: CGPoint(x: box.minX, y: box.minY), to: CGPoint(x: box.maxX, y: box.maxY), roundedCorners: true))
+            }
+            return makePts(verts + [verts[0]])
+        case .rectangle:
+            // Anchor opposite corner so dragging any corner smoothly resizes the rectangle!
+            let opposite = handles[(vertexIndex + 2) % 4]
+            return makePts(InkGeometry.shapePoints(kind: .rectangle, from: opposite, to: newPt, roundedCorners: rounded))
+        case .ellipse:
+            var box = InkGeometry.bounds(of: base.points.map(\.cgPoint))
+            switch vertexIndex {
+            case 0: // top
+                let bottom = box.maxY
+                box = CGRect(x: box.minX, y: min(newPt.y, bottom - 4), width: box.width, height: max(4, bottom - newPt.y))
+            case 1: // right
+                let left = box.minX
+                box = CGRect(x: left, y: box.minY, width: max(4, newPt.x - left), height: box.height)
+            case 2: // bottom
+                let top = box.minY
+                box = CGRect(x: box.minX, y: top, width: box.width, height: max(4, newPt.y - top))
+            case 3: // left
+                let right = box.maxX
+                box = CGRect(x: min(newPt.x, right - 4), y: box.minY, width: max(4, right - newPt.x), height: box.height)
+            default: break
+            }
+            return makePts(InkGeometry.shapePoints(kind: .ellipse, from: CGPoint(x: box.minX, y: box.minY), to: CGPoint(x: box.maxX, y: box.maxY)))
+        case .pentagon, .hexagon:
+            var verts = handles
+            verts[vertexIndex] = newPt
+            return makePts(verts + [verts[0]])
+        case nil:
+            return base.points
+        }
+    }
+
+    private func renderShapePreviewLayer(stroke: InkStroke?) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        guard let stroke, !stroke.points.isEmpty else {
+            shapePreviewLayer.path = nil
+            return
+        }
+        let path = CGMutablePath()
+        let viewPts = stroke.points.map { viewPoint(fromPage: $0.cgPoint) }
+        if viewPts.count == 5,
+           hypot(stroke.points[1].x - stroke.points[3].x, stroke.points[1].y - stroke.points[3].y) < 0.01 {
+            path.move(to: viewPts[0]); path.addLine(to: viewPts[1])
+            path.move(to: viewPts[2]); path.addLine(to: viewPts[1]); path.addLine(to: viewPts[4])
+        } else {
+            let isClosed = viewPts.count >= 4
+                && hypot(stroke.points.first!.x - stroke.points.last!.x, stroke.points.first!.y - stroke.points.last!.y) < 0.5
+            path.move(to: viewPts[0])
+            let endIndex = isClosed ? (viewPts.count - 1) : viewPts.count
+            for i in 1..<endIndex { path.addLine(to: viewPts[i]) }
+            if isClosed { path.closeSubpath() }
+        }
+        shapePreviewLayer.path = path
+        shapePreviewLayer.strokeColor = UIColor(hex: stroke.colorHex).cgColor
+        shapePreviewLayer.lineWidth = CGFloat(stroke.baseWidth) * scaleX
+        let rounded = stroke.shapeRoundedCorners ?? false
+        shapePreviewLayer.lineJoin = rounded ? .round : .miter
+        if let style = stroke.lineStyle {
+            let w = CGFloat(stroke.baseWidth) * scaleX
+            switch style {
+            case .dashed: shapePreviewLayer.lineDashPattern = [NSNumber(value: Double(max(5, w * 3.0))), NSNumber(value: Double(max(3.5, w * 2.2)))]
+            case .dotted: shapePreviewLayer.lineDashPattern = [0.01, NSNumber(value: Double(max(3.5, w * 2.2)))]
+            case .uniform, .variable: shapePreviewLayer.lineDashPattern = nil
+            }
+        } else {
+            shapePreviewLayer.lineDashPattern = nil
+        }
     }
 
     private let selectionFrame = CAShapeLayer()
@@ -299,7 +484,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
     @objc private func readingPencilTap(_ tap: UITapGestureRecognizer) {
         let tool = settingsProvider().selectedTool
-        guard !tool.isDrawingTool, tool != .eraser, tool != .shape else { return }
+        guard !tool.isDrawingTool, tool != .eraser, tool != .laserPointer else { return }
         if tool == .lasso { return } // Resolved at lift, after lasso state settles.
         if tool == .hand, let tape = tape(at: pagePoint(from: tap.location(in: self))) {
             onTapeToggle?(pageIndex, tape.id)
@@ -561,7 +746,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
 
     func setZoomRenderScale(_ scale: CGFloat) {
-        let next = max(0.01,scale)
+        let next = max(0.01, scale)
+        if cachedImage != nil && abs(next - zoomRenderScale) / max(zoomRenderScale, 0.1) < 0.05 {
+            return
+        }
         if abs(next - zoomRenderScale) > 0.001 {
             outline.removeAnimation(forKey: "march")
             zoomRenderScale = next
@@ -687,6 +875,15 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             return CGRect(x: 0, y: 0, width: $0.width, height: $0.height).contains(local)
         }) {
             model.selectObjects(in: content, page: pageIndex, id: image.id, group: image.groupID)
+            return
+        }
+        // Tap any shape (with finger or non-brush Apple Pencil) to enter Notability-style vertex editing!
+        let shapeHitRadius = max(12.0 / Double(max(scaleX, 0.2)), 10.0)
+        if let shape = content.strokes.last(where: {
+            guard isEditable($0.layerID), ($0.tool == .shape || $0.shapeKind != nil) else { return false }
+            return BrushMath.strokeHit($0, center: point, radius: shapeHitRadius)
+        }) {
+            model.selectObjects(in: content, page: pageIndex, id: shape.id, group: shape.groupID)
             return
         }
         if model.selection != nil || selection != nil {
@@ -927,18 +1124,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             }
         }
 
-        if let start = shapeStart, let current = shapeCurrent {
-            let points = InkGeometry.shapePoints(
-                kind: settings.shapeKind,
-                from: start, to: current,
-                roundedCorners: settings.shapeRoundedCorners
-            )
-            let stroke = makeShapeStroke(points: points,
-                                         kind: settings.shapeKind,
-                                         rounded: settings.shapeRoundedCorners,
-                                         settings: settings)
-            StrokeRenderer.draw(stroke, context: context, includeGrain: true, cacheGeometry: false)
-        }
+        // Live shape preview is now rendered at 120fps on GPU `shapePreviewLayer` (zero CPU redraws!).
 
         if tapePoints.count > 1 {
             let tape = TapeAnnotation(
@@ -969,82 +1155,142 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             context.restoreGState()
         }
 
-        if !laserTrail.isEmpty {
-            drawLaserTrail(in: context, colorHex: settings.colorHex(for: .laserPointer))
-        }
+        // Laser pointer is rendered at 120fps on dedicated GPU CAShapeLayers (laserGlowLayer/laserCoreLayer/laserDotLayer).
     }
 
-    // MARK: - Notability Laser Pointer (transient glowing dot + fading trail, zero saved ink)
+    // MARK: - GoodNotes-style Laser Pointer (120fps GPU CAShapeLayers: Dot & Trail modes, zero saved ink)
 
     private var laserTrail: [(point: CGPoint, time: CFTimeInterval)] = []
     private var laserLink: CADisplayLink?
-    private let laserFadeDuration: CFTimeInterval = 0.75
+    private let laserHoldDuration: CFTimeInterval = 0.35
+    private let laserFadeDuration: CFTimeInterval = 1.05
 
     private func appendLaserPoint(_ pagePt: CGPoint) {
+        let settings = settingsProvider()
         let now = CACurrentMediaTime()
+        if settings.laserMode == .dot {
+            laserTrail = [(pagePt, now)]
+            updateLaserLayers(colorHex: settings.colorHex(for: .laserPointer), mode: .dot)
+            return
+        }
+        if let last = laserTrail.last {
+            let vp1 = viewPoint(fromPage: last.point)
+            let vp2 = viewPoint(fromPage: pagePt)
+            if hypot(vp2.x - vp1.x, vp2.y - vp1.y) < 1.2 {
+                laserTrail[laserTrail.count - 1].time = now
+                updateLaserLayers(colorHex: settings.colorHex(for: .laserPointer), mode: .trail)
+                return
+            }
+        }
         laserTrail.append((pagePt, now))
-        if laserTrail.count > 180 { laserTrail.removeFirst(laserTrail.count - 180) }
+        if laserTrail.count > 220 { laserTrail.removeFirst(laserTrail.count - 220) }
         if laserLink == nil {
             let link = CADisplayLink(target: self, selector: #selector(tickLaserFade))
             link.add(to: .main, forMode: .common)
             laserLink = link
         }
-        requestInkDisplay()
+        updateLaserLayers(colorHex: settings.colorHex(for: .laserPointer), mode: .trail)
+    }
+
+    private func endLaserTouch() {
+        let settings = settingsProvider()
+        if settings.laserMode == .dot {
+            laserTrail.removeAll()
+            laserLink?.invalidate()
+            laserLink = nil
+            updateLaserLayers(colorHex: settings.colorHex(for: .laserPointer), mode: .dot)
+        }
     }
 
     @objc private func tickLaserFade() {
-        let cutoff = CACurrentMediaTime() - laserFadeDuration
+        let now = CACurrentMediaTime()
+        let totalLife = laserHoldDuration + laserFadeDuration
+        let cutoff = now - totalLife
         laserTrail.removeAll { $0.time < cutoff }
         if laserTrail.isEmpty && activeTouch == nil {
             laserLink?.invalidate()
             laserLink = nil
         }
-        requestInkDisplay()
+        let settings = settingsProvider()
+        updateLaserLayers(colorHex: settings.colorHex(for: .laserPointer), mode: settings.laserMode)
     }
 
-    private func drawLaserTrail(in context: CGContext, colorHex: String) {
+    private func updateLaserLayers(colorHex: String, mode: LaserPointerMode) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+
+        guard let head = laserTrail.last else {
+            laserGlowLayer.path = nil
+            laserCoreLayer.path = nil
+            laserDotLayer.path = nil
+            return
+        }
+
         let now = CACurrentMediaTime()
         let baseColor = UIColor(hex: colorHex)
-        context.saveGState()
-        context.setLineCap(.round)
-        context.setLineJoin(.round)
-        if laserTrail.count >= 2 {
-            for i in 1..<laserTrail.count {
-                let age = now - laserTrail[i].time
-                let life = max(0, min(1, 1 - age / laserFadeDuration))
-                if life <= 0.01 { continue }
-                let a = viewPoint(fromPage: laserTrail[i - 1].point)
-                let b = viewPoint(fromPage: laserTrail[i].point)
-                // Outer glow
-                context.setStrokeColor(baseColor.withAlphaComponent(CGFloat(life) * 0.32).cgColor)
-                context.setLineWidth(CGFloat(6 + 6 * life))
-                context.beginPath()
-                context.move(to: a)
-                context.addLine(to: b)
-                context.strokePath()
-                // Bright inner core
-                context.setStrokeColor(UIColor.white.withAlphaComponent(CGFloat(life) * 0.85).cgColor)
-                context.setLineWidth(CGFloat(2 + 2 * life))
-                context.beginPath()
-                context.move(to: a)
-                context.addLine(to: b)
-                context.strokePath()
+        let invZoom = 1.0 / max(zoomRenderScale, 0.5)
+
+        if mode == .trail && laserTrail.count >= 2 {
+            let newestAge = now - head.time
+            let fadeAlpha: Float
+            if newestAge <= laserHoldDuration {
+                fadeAlpha = 1.0
+            } else {
+                fadeAlpha = Float(max(0, min(1, 1.0 - (newestAge - laserHoldDuration) / laserFadeDuration)))
             }
-        }
-        if let head = laserTrail.last {
-            let age = now - head.time
-            let life = max(0, min(1, 1 - age / laserFadeDuration))
-            if life > 0.02 {
-                let p = viewPoint(fromPage: head.point)
-                let haloR: CGFloat = 11
-                context.setFillColor(baseColor.withAlphaComponent(CGFloat(life) * 0.35).cgColor)
-                context.fillEllipse(in: CGRect(x: p.x - haloR, y: p.y - haloR, width: haloR * 2, height: haloR * 2))
-                let coreR: CGFloat = 4.5
-                context.setFillColor(UIColor.white.withAlphaComponent(CGFloat(life)).cgColor)
-                context.fillEllipse(in: CGRect(x: p.x - coreR, y: p.y - coreR, width: coreR * 2, height: coreR * 2))
+            let path = CGMutablePath()
+            let first = viewPoint(fromPage: laserTrail[0].point)
+            path.move(to: first)
+            var prev = first
+            for item in laserTrail.dropFirst() {
+                let next = viewPoint(fromPage: item.point)
+                let mid = CGPoint(x: (prev.x + next.x) * 0.5, y: (prev.y + next.y) * 0.5)
+                path.addQuadCurve(to: mid, control: prev)
+                prev = next
             }
+            path.addLine(to: prev)
+
+            laserGlowLayer.path = path
+            laserGlowLayer.strokeColor = baseColor.withAlphaComponent(0.38).cgColor
+            laserGlowLayer.lineWidth = 10.0 * invZoom
+            laserGlowLayer.opacity = fadeAlpha
+
+            laserCoreLayer.path = path
+            laserCoreLayer.strokeColor = UIColor.white.withAlphaComponent(0.92).cgColor
+            laserCoreLayer.lineWidth = 3.2 * invZoom
+            laserCoreLayer.opacity = fadeAlpha
+        } else {
+            laserGlowLayer.path = nil
+            laserCoreLayer.path = nil
         }
-        context.restoreGState()
+
+        // Bright GoodNotes laser head dot (in Dot mode or while actively touching in Trail mode)
+        let showHead = (mode == .dot) || (activeTouch != nil)
+        if showHead {
+            let p = viewPoint(fromPage: head.point)
+            let haloR: CGFloat = (mode == .dot ? 12.0 : 9.5) * invZoom
+            let coreR: CGFloat = (mode == .dot ? 5.2 : 4.2) * invZoom
+            let haloPath = CGPath(ellipseIn: CGRect(x: p.x - haloR, y: p.y - haloR, width: haloR * 2, height: haloR * 2), transform: nil)
+            let corePath = CGPath(ellipseIn: CGRect(x: p.x - coreR, y: p.y - coreR, width: coreR * 2, height: coreR * 2), transform: nil)
+            laserDotLayer.path = haloPath
+            laserDotLayer.fillColor = baseColor.withAlphaComponent(0.36).cgColor
+            laserDotLayer.strokeColor = baseColor.withAlphaComponent(0.85).cgColor
+            laserDotLayer.lineWidth = 1.6 * invZoom
+            laserDotLayer.opacity = 1.0
+            // Reuse laserCoreLayer in dot mode for crisp bright center dot
+            if mode == .dot {
+                laserCoreLayer.path = corePath
+                laserCoreLayer.fillColor = UIColor.white.cgColor
+                laserCoreLayer.strokeColor = nil
+                laserCoreLayer.opacity = 1.0
+            } else {
+                laserCoreLayer.fillColor = nil
+            }
+        } else {
+            laserDotLayer.path = nil
+            laserCoreLayer.fillColor = nil
+        }
     }
 
     private func drawAudioHighlight(until date: Date, context: CGContext) {
@@ -1078,7 +1324,25 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         rotationIcon.isHidden = !visible
         if visible && !isMovingSelection {
             let box = selectionBox
-            let r = 5 / zoomRenderScale
+            let r = 5.5 / zoomRenderScale
+            if let shape = selectedSingleShape {
+                // Notability-style clean vertex handles directly on the shape (no outer rectangular box!)
+                selectionFrame.isHidden = true
+                outline.path = nil
+                outline.removeAllAnimations()
+                let dots = CGMutablePath()
+                let handles = shapeHandlePoints(for: shape).map { viewPoint(fromPage: $0) }
+                for p in handles {
+                    dots.addEllipse(in: CGRect(x: p.x - r, y: p.y - r, width: 2 * r, height: 2 * r))
+                }
+                knobs.path = dots
+                knobs.strokeColor = UIColor.white.cgColor
+                knobs.lineWidth = 1.4 / zoomRenderScale
+                let shapeBox = viewRect(fromPage: InkGeometry.strokeBounds(shape))
+                rotationIcon.bounds = CGRect(x: 0, y: 0, width: 6 * r, height: 6 * r)
+                rotationIcon.position = rotationPoint(shapeBox)
+                return
+            }
             selectionFrame.path = CGPath(rect: box, transform: nil)
             selectionFrame.lineWidth = 0.8 / zoomRenderScale
             let dots = CGMutablePath()
@@ -1086,6 +1350,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 dots.addEllipse(in: CGRect(x:p.x-r, y:p.y-r, width:2*r, height:2*r))
             }
             knobs.path = dots
+            knobs.strokeColor = nil
             rotationIcon.bounds = CGRect(x:0,y:0,width:6*r,height:6*r)
             rotationIcon.position = rotationPoint(box)
         }
@@ -1258,10 +1523,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             return true
         case .direct:
             if settings.fingerDrawing || settings.selectedTool == .text { return true }
-            // Allow finger tap/drag inside an active lasso selection to evoke toolbar or move elements!
-            if settings.selectedTool == .lasso, selection != nil {
+            // Allow finger drag on any active selection (shape vertex handles, rotation, move) regardless of tool!
+            if selection != nil {
                 let pt = pagePoint(from: touch.location(in: self))
-                if hitTestsActiveSelection(pt) { return true }
+                if hitShapeVertexIndex(at: pt) != nil || hitTestsActiveSelection(pt) { return true }
             }
             return false
         default:
@@ -1370,9 +1635,52 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let settings = settingsProvider()
         guard activeTouch == nil else { return }
 
+        // Intercept touches on an active selection's vertex handle / rotation handle / body
+        // even when the current tool is .hand, .shape, or .text (Notability-style direct object editing).
+        let touchCandidate = touches.first(where: { accepts($0, settings: settings) })
+        if let touch = touchCandidate, selection != nil {
+            let pt = pagePoint(from: touch.location(in: self))
+            let isNonBrush = touch.type == .direct || !settings.selectedTool.isDrawingTool
+            if isNonBrush {
+                if let vIdx = hitShapeVertexIndex(at: pt), let shape = selectedSingleShape {
+                    activeTouch = touch
+                    lockedTool = .lasso
+                    activeShapeVertexIndex = vIdx
+                    editingShapeBase = shape
+                    editingShapePoints = shape.points
+                    cacheExcludingSelection = true
+                    onSelectionDragActiveChanged?(true)
+                    invalidateCache()
+                    renderShapePreviewLayer(stroke: shape)
+                    return
+                }
+                if settings.selectedTool != .lasso && hitTestsActiveSelection(pt) {
+                    activeTouch = touch
+                    lockedTool = .lasso
+                    let viewLoc = touch.location(in: self)
+                    lassoTouchStartView = viewLoc
+                    lassoMaxViewTravel = 0
+                    handle = controlHit(pt)
+                    let box = InkGeometry.bounds(of: lassoPolygon)
+                    transformCenter = CGPoint(x: box.midX, y: box.midY)
+                    if handle == .resize {
+                        transformCenter = CGPoint(x: pt.x < box.midX ? box.maxX : box.minX,
+                                                  y: pt.y < box.midY ? box.maxY : box.minY)
+                    }
+                    isMovingSelection = true
+                    isPendingOutsideLasso = false
+                    isDrawingLasso = false
+                    moveStart = pt
+                    moveOffset = .zero
+                    updateOutline()
+                    return
+                }
+            }
+        }
+
         if settings.selectedTool == .hand { return }
 
-        guard let touch = touches.first(where: { accepts($0, settings: settings) }) else { return }
+        guard let touch = touchCandidate else { return }
         cursor.path = nil
         refreshViewport()
         activeTouch = touch
@@ -1446,6 +1754,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         case .shape:
             shapeStart = point
             shapeCurrent = point
+            let previewPts = InkGeometry.shapePoints(kind: settings.shapeKind, from: point, to: point, roundedCorners: settings.shapeRoundedCorners)
+            renderShapePreviewLayer(stroke: makeShapeStroke(points: previewPts, kind: settings.shapeKind, rounded: settings.shapeRoundedCorners, settings: settings))
+            return
         case .tape:
             if let tape = tape(at: point), tapePoints.isEmpty {
                 onTapeToggle?(pageIndex, tape.id)
@@ -1493,6 +1804,23 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             }
             return
         case .lasso:
+            if let vIdx = activeShapeVertexIndex, var base = editingShapeBase {
+                let updated = updatedShapePoints(base: base, vertexIndex: vIdx, to: point)
+                editingShapePoints = updated
+                base.points = updated
+                renderShapePreviewLayer(stroke: base)
+                // Update vertex knobs live at 120fps
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                let r = 5.5 / zoomRenderScale
+                let dots = CGMutablePath()
+                for p in shapeHandlePoints(for: base).map({ viewPoint(fromPage: $0) }) {
+                    dots.addEllipse(in: CGRect(x: p.x - r, y: p.y - r, width: 2 * r, height: 2 * r))
+                }
+                knobs.path = dots
+                CATransaction.commit()
+                return
+            }
             let viewLoc = active.location(in: self)
             let viewDist = hypot(viewLoc.x - lassoTouchStartView.x,
                                  viewLoc.y - lassoTouchStartView.y)
@@ -1536,6 +1864,16 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             return
         case .shape:
             shapeCurrent = point
+            if let start = shapeStart {
+                let previewPts = InkGeometry.shapePoints(
+                    kind: settings.shapeKind,
+                    from: start, to: point,
+                    roundedCorners: settings.shapeRoundedCorners
+                )
+                let previewStroke = makeShapeStroke(points: previewPts, kind: settings.shapeKind, rounded: settings.shapeRoundedCorners, settings: settings)
+                renderShapePreviewLayer(stroke: previewStroke)
+            }
+            return
         case .tape:
             if let last = tapePoints.last,
                hypot(point.x - last.x, point.y - last.y) > 3 {
@@ -1586,6 +1924,25 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             if let eraseGrid, eraseGrid.changed { content.strokes = eraseGrid.finalStrokes() }
             onEraseEnded?(pageIndex, content)
         case .lasso:
+            if activeShapeVertexIndex != nil, let base = editingShapeBase {
+                onSelectionDragActiveChanged?(false)
+                cacheExcludingSelection = false
+                renderShapePreviewLayer(stroke: nil)
+                textModel?.updateShapePoints(page: pageIndex, strokeID: base.id, newPoints: editingShapePoints)
+                if let idx = content.strokes.firstIndex(where: { $0.id == base.id }) {
+                    content.strokes[idx].points = editingShapePoints
+                    let newBox = InkGeometry.strokeBounds(content.strokes[idx])
+                    selection?.bounds = newBox
+                    lassoPolygon = controls(newBox)
+                }
+                activeShapeVertexIndex = nil
+                editingShapeBase = nil
+                editingShapePoints = []
+                invalidateCache()
+                updateOutline()
+                finishTouchSession()
+                return
+            }
             let viewLoc = active.location(in: self)
             lassoMaxViewTravel = max(
                 lassoMaxViewTravel,
@@ -1636,6 +1993,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         case .text:
             break // Tap recognizers resolve existing objects before creating text.
         case .shape:
+            renderShapePreviewLayer(stroke: nil)
             if let start = shapeStart {
                 let points = InkGeometry.shapePoints(
                     kind: settings.shapeKind,
@@ -1668,6 +2026,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             }
         case .laserPointer:
             appendLaserPoint(point)
+            endLaserTouch()
         case .hand:
             break
         default:
@@ -1765,6 +2124,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         moveOffset = .zero
         shapeStart = nil
         shapeCurrent = nil
+        renderShapePreviewLayer(stroke: nil)
+        activeShapeVertexIndex = nil
+        editingShapeBase = nil
+        editingShapePoints = []
         tapePoints = []
         if wasLasso { updateOutline() }
         else if !wasInk { requestInkDisplay() }

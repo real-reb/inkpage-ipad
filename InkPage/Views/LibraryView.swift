@@ -36,6 +36,9 @@ struct LibraryView: View {
     @State private var expandedFolders: Set<String> = []
     @State private var showingNewFolder = false
     @State private var newFolderName = ""
+    @State private var newFolderParent: String?
+    @State private var dropTargetFolder: String?
+    @State private var dropOnRoot = false
     @State private var renameFolderTarget: String?
     @State private var renameFolderText = ""
     @State private var deleteFolderTarget: String?
@@ -185,44 +188,49 @@ struct LibraryView: View {
                     renameTarget = nil
                 }
             }
-            .alert("新建主题", isPresented: $showingNewFolder) {
-                TextField("主题名称，如 电机学/电机学II", text: $newFolderName)
-                Button("取消", role: .cancel) { newFolderName = "" }
+            .alert("新建文件夹", isPresented: $showingNewFolder) {
+                TextField("文件夹名称，如 电机学", text: $newFolderName)
+                Button("取消", role: .cancel) {
+                    newFolderName = ""
+                    newFolderParent = nil
+                }
                 Button("创建") {
-                    let cleaned = newFolderName
+                    let leaf = newFolderName
+                        .replacingOccurrences(of: "/", with: " ")
                         .trimmingCharacters(in: .whitespacesAndNewlines)
-                        .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-                    if !cleaned.isEmpty {
-                        store.addFolder(cleaned)
-                        let parts = cleaned.components(separatedBy: "/")
-                        if parts.count > 1 {
-                            var prefix = ""
-                            for part in parts.dropLast() {
-                                prefix = prefix.isEmpty ? part : "\(prefix)/\(part)"
-                                expandedFolders.insert(prefix)
-                            }
+                    if !leaf.isEmpty {
+                        let fullPath = newFolderParent.map { "\($0)/\(leaf)" } ?? leaf
+                        store.addFolder(fullPath)
+                        if let parent = newFolderParent {
+                            expandedFolders.insert(parent)
                         }
-                        selectedFolder = cleaned
+                        selectedFolder = fullPath
+                        isHome = false
                     }
                     newFolderName = ""
+                    newFolderParent = nil
                 }
             } message: {
-                Text("用 / 可以建子主题，例如 电机学/电机学II")
+                Text("创建后可直接拖拽文件夹排序，拖到其他文件夹上自动归入子文件夹，拖到「文件夹」标题处可恢复为主文件夹。")
             }
-            .alert("重命名主题", isPresented: Binding(
+            .alert("重命名文件夹", isPresented: Binding(
                 get: { renameFolderTarget != nil },
                 set: { if !$0 { renameFolderTarget = nil } }
             )) {
-                TextField("主题名称", text: $renameFolderText)
+                TextField("文件夹名称", text: $renameFolderText)
                 Button("取消", role: .cancel) { renameFolderTarget = nil }
                 Button("保存") {
                     if let old = renameFolderTarget {
-                        let cleaned = renameFolderText
+                        let leaf = renameFolderText
+                            .replacingOccurrences(of: "/", with: " ")
                             .trimmingCharacters(in: .whitespacesAndNewlines)
-                            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-                        if !cleaned.isEmpty {
-                            store.renameFolder(from: old, to: cleaned)
-                            if selectedFolder == old { selectedFolder = cleaned }
+                        if !leaf.isEmpty {
+                            let parts = old.components(separatedBy: "/")
+                            let newPath = parts.count > 1
+                                ? (parts.dropLast().joined(separator: "/") + "/" + leaf)
+                                : leaf
+                            store.renameFolder(from: old, to: newPath)
+                            if selectedFolder == old { selectedFolder = newPath }
                         }
                     }
                     renameFolderTarget = nil
@@ -352,7 +360,33 @@ struct LibraryView: View {
                             .contentShape(Rectangle())
                     }.buttonStyle(.plain)
                     folderRow(title: "笔记", path: nil, color: .gray, indent: 0, count: store.items.count, expandable: false)
-                    Text("文件夹").font(.subheadline.bold()).foregroundStyle(.secondary).padding(12)
+                    HStack {
+                        Text("文件夹")
+                            .font(.subheadline.bold())
+                            .foregroundStyle(dropOnRoot ? Color(red: 0, green: 0.45, blue: 0.48) : .secondary)
+                        Spacer()
+                        if dropOnRoot {
+                            Text("松开设为顶层")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(Color(red: 0, green: 0.45, blue: 0.48))
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(dropOnRoot ? Color(red: 0, green: 0.45, blue: 0.48).opacity(0.14) : Color.clear)
+                    )
+                    .dropDestination(for: String.self) { items, _ in
+                        guard let raw = items.first, raw.hasPrefix("folder:") else { return false }
+                        let dragged = String(raw.dropFirst("folder:".count))
+                        if let moved = store.reparentFolder(dragged, into: nil) {
+                            if selectedFolder == dragged { selectedFolder = moved }
+                        }
+                        return true
+                    } isTargeted: { targeted in
+                        dropOnRoot = targeted
+                    }
                     ForEach(Array(tree.enumerated()), id: \.element) { i,path in
                         let parts = path.components(separatedBy: "/")
                         folderRow(title: parts.last ?? path, path: path,
@@ -423,7 +457,14 @@ struct LibraryView: View {
         .padding(.trailing, 10)
         .frame(minHeight: 46)
         .background {
-            if selected {
+            if let path, dropTargetFolder == path {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(Color(red: 0, green: 0.45, blue: 0.48).opacity(0.16))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(Color(red: 0, green: 0.45, blue: 0.48), lineWidth: 1.6)
+                    }
+            } else if selected {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .fill(Color(uiColor: .systemBackground).opacity(0.82))
                     .overlay {
@@ -433,6 +474,22 @@ struct LibraryView: View {
             }
         }
         .contentShape(Rectangle())
+        .draggable(path.map { "folder:\($0)" } ?? "")
+        .dropDestination(for: String.self) { items, _ in
+            guard let targetPath = path,
+                  let raw = items.first, raw.hasPrefix("folder:") else { return false }
+            let dragged = String(raw.dropFirst("folder:".count))
+            guard dragged != targetPath else { return false }
+            // Drop folder onto another folder -> auto-nest as subfolder!
+            if let moved = store.reparentFolder(dragged, into: targetPath) {
+                expandedFolders.insert(targetPath)
+                if selectedFolder == dragged { selectedFolder = moved }
+            }
+            return true
+        } isTargeted: { targeted in
+            guard let path else { return }
+            dropTargetFolder = targeted ? path : (dropTargetFolder == path ? nil : dropTargetFolder)
+        }
         .onTapGesture {
             isHome = false
             selectedFolder = path
@@ -443,21 +500,38 @@ struct LibraryView: View {
         .contextMenu {
             if let path {
                 Button {
-                    newFolderName = "\(path)/"
+                    newFolderParent = path
+                    newFolderName = ""
                     showingNewFolder = true
                 } label: {
-                    Label("新建子主题", systemImage: "folder.badge.plus")
+                    Label("新建子文件夹", systemImage: "folder.badge.plus")
+                }
+                if path.contains("/") {
+                    Button {
+                        if let moved = store.reparentFolder(path, into: nil) {
+                            if selectedFolder == path { selectedFolder = moved }
+                        }
+                    } label: {
+                        Label("移出为主文件夹", systemImage: "arrow.up.left.square")
+                    }
+                }
+                if let idx = topLevelFolders.firstIndex(of: path), idx > 0 {
+                    Button {
+                        store.reorderFolder(path, before: topLevelFolders[0])
+                    } label: {
+                        Label("置顶文件夹", systemImage: "arrow.up.to.line")
+                    }
                 }
                 Button {
                     renameFolderTarget = path
-                    renameFolderText = path
+                    renameFolderText = path.components(separatedBy: "/").last ?? path
                 } label: {
-                    Label("重命名主题", systemImage: "pencil")
+                    Label("重命名", systemImage: "pencil")
                 }
                 Button(role: .destructive) {
                     deleteFolderTarget = path
                 } label: {
-                    Label("删除主题", systemImage: "trash")
+                    Label("删除", systemImage: "trash")
                 }
             }
         }
@@ -784,10 +858,11 @@ struct LibraryView: View {
             }
             Divider()
             Button {
-                newFolderName = selectedFolder.map { "\($0)/" } ?? ""
+                newFolderParent = nil
+                newFolderName = ""
                 showingNewFolder = true
             } label: {
-                Label("新建主题", systemImage: "folder.badge.plus")
+                Label("新建文件夹", systemImage: "folder.badge.plus")
             }
         } label: {
             Label("新建", systemImage: "plus")

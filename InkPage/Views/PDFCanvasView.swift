@@ -225,7 +225,8 @@ struct PDFCanvasView: UIViewRepresentable {
                 self.captureBaselineScaleIfNeeded(pdfView)
                 let base = max(self.baselineScaleFactor, 0.1)
                 let pct = max(10, min(999, Int(round((pdfView.scaleFactor / base) * 100))))
-                if !self.isProgrammaticZoom {
+                if !self.isProgrammaticZoom && pct != self.lastReportedZoomPct {
+                    self.lastReportedZoomPct = pct
                     let isPinching = Self.findScrollView(in: pdfView)?.isZooming ?? true
                     self.viewModel?.reportZoomChanged(percentage: pct, interactive: isPinching || abs(pct - 100) > 1)
                 }
@@ -233,13 +234,22 @@ struct PDFCanvasView: UIViewRepresentable {
             }
         }
 
+        private var lastReportedZoomPct: Int = 100
+
         private func scheduleZoomSharpnessRefresh() {
             zoomSettleWorkItem?.cancel()
             let item = DispatchWorkItem { [weak self] in
-                self?.updateCanvasZoomScales()
+                guard let self, let pdfView = self.pdfView else { return }
+                if let sv = Self.findScrollView(in: pdfView),
+                   sv.isZooming || sv.isDragging || sv.isDecelerating {
+                    // Defer rasterization while user is still actively pinching/scrolling!
+                    self.scheduleZoomSharpnessRefresh()
+                    return
+                }
+                self.updateCanvasZoomScales()
             }
             zoomSettleWorkItem = item
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: item)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.24, execute: item)
         }
 
         private func updateCanvasZoomScales() {

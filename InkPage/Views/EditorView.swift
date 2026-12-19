@@ -847,9 +847,32 @@ private struct EditorWorkspaceView: View {
                     colorPalette
                     if tool == .laserPointer {
                         Divider().frame(height: 22)
-                        Text("演示激光 · 不留笔迹")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                        HStack(spacing: 4) {
+                            ForEach(LaserPointerMode.allCases) { mode in
+                                let selected = settings.laserMode == mode
+                                Button {
+                                    activeViewModel.settings.laserMode = mode
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: mode.systemImage)
+                                            .font(.caption.weight(.semibold))
+                                        Text(mode.title)
+                                            .font(.caption.weight(.semibold))
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(
+                                        Capsule()
+                                            .fill(selected ? Color(red: 0, green: 0.45, blue: 0.48).opacity(0.18) : Color.secondary.opacity(0.10))
+                                    )
+                                    .overlay(
+                                        Capsule()
+                                            .strokeBorder(selected ? Color(red: 0, green: 0.45, blue: 0.48) : Color.clear, lineWidth: 1.4)
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
                     } else {
                         Divider().frame(height: 22)
                         if tool == .text {
@@ -1852,11 +1875,22 @@ struct NotabilityBrushPopover: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            // 1) 样式 (Stroke Style — 4 Notability wave cards)
+            // 1) 样式 (Stroke Style — 4 Notability wave cards) + One-tap Reset Default
             VStack(alignment: .leading, spacing: 10) {
-                Text("样式")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.primary)
+                HStack {
+                    Text("样式")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                    Spacer()
+                    Button {
+                        viewModel.settings.resetDefaults(for: tool)
+                    } label: {
+                        Label("恢复默认", systemImage: "arrow.counterclockwise")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(tealAccent)
+                    }
+                    .buttonStyle(.plain)
+                }
 
                 HStack(spacing: 10) {
                     ForEach(ToolSettings.availableStyles(for: tool)) { style in
@@ -2100,7 +2134,7 @@ struct EditorSettingsSheet: View {
                 }
 
                 Section {
-                    ForEach(Array(viewModel.settings.normalizedToolbarOrder.enumerated()), id: \.element) { index, kind in
+                    ForEach(viewModel.settings.normalizedToolbarOrder, id: \.self) { kind in
                         let isVisible = !viewModel.settings.hiddenTools.contains(kind)
                         let visibleCount = viewModel.settings.visibleOrderedTools.count
                         HStack(spacing: 12) {
@@ -2110,26 +2144,6 @@ struct EditorSettingsSheet: View {
                             Text(kind.title)
                                 .foregroundStyle(isVisible ? .primary : .secondary)
                             Spacer()
-                            Button {
-                                viewModel.moveToolbarTool(kind, up: true)
-                            } label: {
-                                Image(systemName: "arrow.up")
-                                    .font(.caption.weight(.semibold))
-                                    .frame(width: 28, height: 28)
-                            }
-                            .buttonStyle(.bordered)
-                            .disabled(index == 0)
-
-                            Button {
-                                viewModel.moveToolbarTool(kind, up: false)
-                            } label: {
-                                Image(systemName: "arrow.down")
-                                    .font(.caption.weight(.semibold))
-                                    .frame(width: 28, height: 28)
-                            }
-                            .buttonStyle(.bordered)
-                            .disabled(index == viewModel.settings.normalizedToolbarOrder.count - 1)
-
                             Toggle("", isOn: Binding(
                                 get: { isVisible },
                                 set: { viewModel.setToolbarToolVisible(kind, visible: $0) }
@@ -2137,6 +2151,7 @@ struct EditorSettingsSheet: View {
                             .labelsHidden()
                             .disabled(isVisible && visibleCount <= 1)
                         }
+                        .deleteDisabled(true)
                     }
                     .onMove { source, destination in
                         viewModel.moveToolbarTools(from: source, to: destination)
@@ -2148,7 +2163,7 @@ struct EditorSettingsSheet: View {
                 } header: {
                     Text("工具栏工具排序与隐藏")
                 } footer: {
-                    Text("可自由上下调整工具顺序，或隐藏不常用的工具（至少保留 1 个显示工具）。")
+                    Text("按住右侧拖拽手柄 ≡ 即可快速调整工具顺序，或通过开关隐藏不常用工具（至少保留 1 个显示工具）。")
                 }
 
                 Section("书写手感总览") {
@@ -2170,6 +2185,7 @@ struct EditorSettingsSheet: View {
                     ))
                 }
             }
+            .environment(\.editMode, .constant(.active))
             .navigationTitle("设置与工具栏自定义")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -2980,14 +2996,15 @@ struct ExportOptionsView: View {
                 Toggle(isOn: $includeBackground) { Label("包含背景文件", systemImage: "square.grid.3x3") }
                 Toggle(isOn: $includeNotes) { Label("包含手写与批注", systemImage: "pencil.tip") }
                 Toggle(isOn: $includeTape) { Label("包含胶带", systemImage: "rectangle.fill") }
-                Toggle(isOn: $includeAudio) { Label("包含录音", systemImage: "mic") }
-                    .disabled(audioCount == 0)
-                if includeAudio {
-                    Picker("录音格式", selection: $audioAsMP3) {
-                        Text("MP3").tag(true)
-                        Text("M4A").tag(false)
+                if audioCount > 0 {
+                    Toggle(isOn: $includeAudio) { Label("包含录音", systemImage: "mic") }
+                    if includeAudio {
+                        Picker("录音格式", selection: $audioAsMP3) {
+                            Text("MP3").tag(true)
+                            Text("M4A").tag(false)
+                        }
+                        Text("文档与录音将打包为 ZIP").font(.footnote).foregroundStyle(.secondary)
                     }
-                    Text("文档与录音将打包为 ZIP").font(.footnote).foregroundStyle(.secondary)
                 }
                 if !viewModel.item.isWhiteboard && viewModel.pageCount > 1 {
                     Button {
