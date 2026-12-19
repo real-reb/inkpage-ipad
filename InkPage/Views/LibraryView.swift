@@ -601,6 +601,12 @@ struct LibraryView: View {
                 if isSelecting {
                     batchSelectionBar
                 } else {
+                    if isListMode && !home && !visibleItems.isEmpty {
+                        Button("选择") {
+                            selectedItemIDs.removeAll()
+                            isSelecting = true
+                        }.buttonStyle(.bordered)
+                    }
                     // Functional Gesture & Feature Guide Button (was dead bell Image!)
                     Button {
                         showingTips = true
@@ -829,9 +835,9 @@ struct LibraryView: View {
             Button {
                 if !selectedItemIDs.insert(item.id).inserted { selectedItemIDs.remove(item.id) }
             } label: {
-                label().overlay(alignment:.topLeading) {
+                label().contentShape(Rectangle()).overlay(alignment:.topLeading) {
                     Image(systemName:selectedItemIDs.contains(item.id) ? "checkmark.circle.fill" : "circle")
-                        .font(.title2).foregroundStyle(.teal).background(.white,in:Circle()).padding(6)
+                        .font(.title2).foregroundStyle(.teal).background(.white,in:Circle()).padding(6).allowsHitTesting(false)
                 }
             }.buttonStyle(.plain)
         } else {
@@ -854,8 +860,8 @@ struct LibraryView: View {
                             Spacer()
                             Text(item.modifiedAt.formatted(.dateTime.year().month().day()))
                                 .font(.subheadline).foregroundStyle(.secondary)
-                        }.padding(.vertical,8).contentShape(Rectangle())
-                        .overlay(alignment: .bottom) { Divider().padding(.leading,86) }
+                        }.padding(.vertical,8).frame(maxWidth:.infinity).contentShape(Rectangle())
+
                     }
                 }
             }.padding(.horizontal,26)

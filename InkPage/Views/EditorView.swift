@@ -177,6 +177,7 @@ private struct EditorWorkspaceView: View {
     @State private var exportPayload: ExportActivityPayload?
     @State private var confirmingClearPage = false
     @State private var confirmingDeletePage = false
+    @State private var overview = false
     @State private var showingThumbnails = false
     @State private var showingAudio = false
     @State private var showingSearch = false
@@ -1132,8 +1133,7 @@ private struct EditorWorkspaceView: View {
     // MARK: - Notability Color Swatches + Palette Button
 
     private var colorPalette: some View {
-        let hexes = ["#1C1C1E", "#0A5CFF", "#FF3B30", "#34C759",
-                     "#FF9500", "#AF52DE", "#FFD60A"]
+        let hexes = settings.swatches
         return HStack(spacing: 7) {
             ForEach(hexes, id: \.self) { hex in
                 let selected = settings.colorHex(for: tool).uppercased() == hex
@@ -1153,6 +1153,11 @@ private struct EditorWorkspaceView: View {
                                         lineWidth: selected ? 2 : 0.8)
                                 .padding(selected ? -2 : 0)
                         )
+                }
+                .contextMenu {
+                    Button("删除颜色",role:.destructive) {
+                        activeViewModel.settings.removeSwatch(hex,for:tool)
+                    }.disabled(hexes.count == 1)
                 }
                 .accessibilityLabel("颜色 \(hex)")
             }
@@ -1625,6 +1630,20 @@ private struct EditorWorkspaceView: View {
     private var thumbnailSidebar: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
+                if !activeViewModel.item.isWhiteboard {
+                    Button { overview = true } label: {
+                        Image(systemName:"arrow.up.left.and.arrow.down.right").frame(width:34,height:40)
+                    }.accessibilityLabel("全屏预览页面")
+                    .fullScreenCover(isPresented:$overview) {
+                        PageOverview(model:activeViewModel, jump:{ page in
+                            overview = false
+                            showingThumbnails = false
+                            activeViewModel.goToPage(page)
+                        }, actions:{ page,marked in
+                            AnyView(Group { pageManagerMenuItems(for:page,isBookmarked:marked) })
+                        })
+                    }
+                }
                 Button { showingSearch.toggle() } label: {
                     HStack(spacing: 6) {
                         Image(systemName: "magnifyingglass")
@@ -2989,6 +3008,7 @@ struct LayersPanel: View {
 
 struct PalettePanel: View {
     @ObservedObject var viewModel: EditorViewModel
+    @State private var pendingHex: String?
     @State private var hexText = ""
 
     private let palette: [String] = [
@@ -3038,7 +3058,10 @@ struct PalettePanel: View {
             HStack(spacing: 12) {
                 ColorPicker("自定义颜色", selection: Binding(
                     get: { Color(hex: viewModel.settings.colorHex(for: tool)) },
-                    set: { pick($0.hexString) }
+                    set: { color in
+                        pendingHex = color.hexString
+                        viewModel.settings.setColorHex(color.hexString,for:tool)
+                    }
                 ))
                 .font(.subheadline)
             }
@@ -3063,6 +3086,9 @@ struct PalettePanel: View {
             Spacer(minLength: 0)
         }
         .padding(18)
+        .onDisappear {
+            if let pendingHex { pick(pendingHex) }
+        }
     }
 
     private func colorDot(_ hex: String, size: CGFloat) -> some View {
@@ -3080,11 +3106,133 @@ struct PalettePanel: View {
     }
 
     private func pick(_ hex: String) {
-        viewModel.settings.setColorHex(hex, for: tool)
+        pendingHex = nil
+        viewModel.settings.addSwatch(hex, for: tool)
         var recent = viewModel.settings.recentColors
         recent.removeAll { $0.uppercased() == hex.uppercased() }
         recent.insert(hex.uppercased(), at: 0)
         viewModel.settings.recentColors = Array(recent.prefix(12))
+    }
+}
+
+private struct PageOverview: View {
+    @ObservedObject var model: EditorViewModel
+    let jump: (Int)->Void
+    let actions: (Int,Bool)->AnyView
+    @Environment(\.dismiss) private var dismiss
+    @State private var markedOnly = false
+    @State private var selecting = false
+    @State private var chosen = Set<Int>()
+    @State private var query = ""
+    @State private var matches = Set<Int>()
+    @State private var busy = false
+
+    private var pages: [Int] {
+        let bookmarks = Set(model.ink.bookmarks.map(\.page))
+        return (0..<model.pageCount).filter { page in
+            (!markedOnly || bookmarks.contains(page)) && (query.isEmpty || matches.contains(page))
+        }
+    }
+
+    var body: some View {
+        VStack(spacing:12) {
+            HStack {
+                Button { dismiss() } label: {
+                    Image(systemName:"arrow.down.right.and.arrow.up.left").frame(width:44,height:44)
+                }.accessibilityLabel("返回侧栏").liquidGlass(cornerRadius:22)
+                Spacer()
+                Button(selecting ? "完成" : "选择") {
+                    selecting.toggle()
+                    chosen.removeAll()
+                }.padding(.horizontal,16).frame(height:44).liquidGlass(cornerRadius:22)
+            }.overlay(Text(selecting ? "已选 \(chosen.count) 页" : "页面").font(.headline))
+            HStack {
+                Menu {
+                    Button("所有页面") { markedOnly = false }
+                    Button("书签页面") { markedOnly = true }
+                } label: {
+                    HStack { Text(markedOnly ? "书签页面" : "所有页面"); Image(systemName:"chevron.down") }
+                }.font(.headline)
+                Spacer()
+                if busy { ProgressView() }
+                HStack {
+                    Image(systemName:"magnifyingglass")
+                    TextField("搜索页码或内容",text:$query)
+                    if !query.isEmpty { Button { query = "" } label: { Image(systemName:"xmark.circle.fill") } }
+                }.foregroundStyle(.secondary).padding(12).frame(maxWidth:280)
+                    .background(Color(uiColor:.systemBackground),in:Capsule())
+            }
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVGrid(columns:[GridItem(.adaptive(minimum:170),spacing:22)],spacing:22) {
+                        ForEach(pages,id:\.self) { page in
+                            tile(page).id(page)
+                        }
+                    }.padding(.horizontal,20).padding(.vertical,4)
+                    if pages.isEmpty && !busy { Text("没有匹配页面").foregroundStyle(.secondary) }
+                }.onAppear { proxy.scrollTo(model.currentPage,anchor:.center) }
+            }
+            if selecting {
+                HStack(spacing:28) {
+                    Button("全选") { chosen.formUnion(pages) }
+                    Button("取消全选") { chosen.removeAll() }
+                    Button("添加书签") {
+                        for p in chosen.sorted() where !model.ink.bookmarks.contains(where:{$0.page == p}) {
+                            model.toggleBookmark(page:p)
+                        }
+                    }.disabled(chosen.isEmpty)
+                }.padding(12)
+            }
+        }.padding(.horizontal,16).padding(.top,8)
+        .background(Color(uiColor:.systemGroupedBackground)).tint(.primary)
+        .task(id:query) {
+            let term = query.trimmingCharacters(in:.whitespacesAndNewlines)
+            busy = !term.isEmpty
+            matches = Set((0..<model.pageCount).filter { String($0+1) == term })
+            guard !term.isEmpty else { matches = Set(0..<model.pageCount); return }
+            try? await Task.sleep(nanoseconds:250_000_000)
+            guard !Task.isCancelled else { return }
+            matches.formUnion(model.searchText(term).map(\.page))
+            let pdf = await model.pdfMatches(term)
+            guard !Task.isCancelled else { return }
+            matches.formUnion(pdf.map(\.page))
+            let ink = await model.searchHandwritingMLKit(term)
+            guard !Task.isCancelled else { return }
+            matches.formUnion(ink.map(\.page))
+            busy = false
+        }
+    }
+
+    private func tile(_ page:Int) -> some View {
+        let marked = model.ink.bookmarks.contains { $0.page == page }
+        let selected = selecting ? chosen.contains(page) : model.currentPage == page
+        return VStack(spacing:5) {
+            Button {
+                if selecting {
+                    if !chosen.insert(page).inserted { chosen.remove(page) }
+                } else { jump(page) }
+            } label: {
+                PagePreview(model:model,page:page)
+                    .frame(maxWidth:.infinity).background(Color.white)
+                    .clipShape(RoundedRectangle(cornerRadius:6))
+                    .overlay(RoundedRectangle(cornerRadius:6).strokeBorder(selected ? Color.teal : Color.secondary.opacity(0.45),lineWidth:selected ? 3 : 1))
+            }.buttonStyle(.plain)
+            .overlay(alignment:.topTrailing) {
+                Button { model.toggleBookmark(page:page) } label: {
+                    Image(systemName:marked ? "bookmark.fill" : "bookmark").font(.title2).foregroundStyle(marked ? Color.teal : Color.black).frame(width:40,height:36)
+                }
+            }
+            .overlay(alignment:.bottomLeading) {
+                if !selecting {
+                    Menu { actions(page,marked) } label: {
+                        Image(systemName:"ellipsis.circle").font(.title2).foregroundStyle(.black).background(.white,in:Circle()).frame(width:40,height:40)
+                    }
+                } else if selected {
+                    Image(systemName:"checkmark.circle.fill").font(.title).foregroundStyle(.teal).padding(6).allowsHitTesting(false)
+                }
+            }
+            Text(String(page+1)).font(.caption).foregroundStyle(.secondary)
+        }
     }
 }
 

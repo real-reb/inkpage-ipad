@@ -525,6 +525,23 @@ struct ToolSettings: Codable, Equatable {
     var favorites: [FavoritePreset?] = [nil, nil, nil]
     var tiltShading: Bool = true           // pencil tilt shading
     var minWidthFactor: Double = 0.25      // lightest-pressure width ratio
+    static let initialSwatches = ["#1C1C1E","#0A5CFF","#FF3B30","#34C759","#FF9500","#AF52DE"]
+    var swatches = ToolSettings.initialSwatches
+    mutating func addSwatch(_ value: String, for tool: ToolKind) {
+        let hex = value.uppercased()
+        if !swatches.contains(hex) {
+            if swatches.count >= 6 { swatches.removeLast() }
+            swatches.append(hex)
+        }
+        setColorHex(hex,for:tool)
+    }
+    mutating func removeSwatch(_ value: String, for tool: ToolKind) {
+        guard swatches.count > 1, let index = swatches.firstIndex(of:value) else { return }
+        swatches.remove(at:index)
+        if colorHex(for:tool).uppercased() == value {
+            setColorHex(swatches[min(index,swatches.count-1)],for:tool)
+        }
+    }
     var recentColors: [String] = []
     var glassOpacity: Double = 0.34        // toolbar & navbar glass opacity (lower = more transparent)
     var toolbarOrder: [ToolKind] = ToolKind.allCases
@@ -564,7 +581,7 @@ struct ToolSettings: Codable, Equatable {
         case highlighterOpacity, followsPencil, rectangularLasso, tipSharpness, velocityThinning, eraserMode
         case excludedKinds, eraserHighlighterOnly, laserMode, fingerDrawing, palmRejection, twoFingerUndoEnabled
         case shapeKind, shapeRoundedCorners, shapeSnapEnabled
-        case textBold, favorites, tiltShading, minWidthFactor, recentColors
+        case textBold, favorites, tiltShading, minWidthFactor, recentColors, swatches
         case glassOpacity, toolbarOrder, hiddenTools
         case aeroFlex, aeroTaper, aeroChisel, aeroAutoSmooth
         case featherFlex, featherInkDensity, featherTiltShade, featherGrain
@@ -600,6 +617,9 @@ struct ToolSettings: Codable, Equatable {
         favorites = decodedFavorites.isEmpty ? [nil, nil, nil] : decodedFavorites
         tiltShading = try c.decodeIfPresent(Bool.self, forKey: .tiltShading) ?? true
         minWidthFactor = try c.decodeIfPresent(Double.self, forKey: .minWidthFactor) ?? 0.25
+        if let saved = try c.decodeIfPresent([String].self, forKey:.swatches), !saved.isEmpty {
+            swatches = Array(saved.prefix(6))
+        }
         recentColors = try c.decodeIfPresent([String].self, forKey: .recentColors) ?? []
         glassOpacity = try c.decodeIfPresent(Double.self, forKey: .glassOpacity) ?? 0.34
         let rawOrder = try c.decodeIfPresent([ToolKind].self, forKey: .toolbarOrder) ?? ToolKind.allCases
