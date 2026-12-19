@@ -31,4 +31,12 @@ if [ -d "$BUNDLE" ]; then
 else
   echo "Markable: WARNING ML Kit resource bundle not found; handwriting model may fail at runtime."
 fi
+
+# Unpack pre-seeded offline Chinese handwriting model (MLKitModelSeed) committed in Vendor/
+SEED_ZIP="$SRCROOT/Vendor/MLKitModelSeed.zip"
+SEED_DEST="$TARGET_BUILD_DIR/$WRAPPER_NAME/MLKitModelSeed"
+if [ -f "$SEED_ZIP" ] && [ ! -d "$SEED_DEST" ]; then
+  unzip -o -q "$SEED_ZIP" -d "$TARGET_BUILD_DIR/$WRAPPER_NAME/"
+  echo "Markable: MLKitModelSeed unpacked into app ($(du -sh "$SEED_DEST" | cut -f1))."
+fi
 exit 0
