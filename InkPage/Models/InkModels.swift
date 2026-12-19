@@ -6,6 +6,8 @@ import SwiftUI
 
 enum ToolKind: String, Codable, CaseIterable, Identifiable {
     case fountainPen   // 钢笔
+    case aeroPen       // 流锋钢笔 (FlowBezier)
+    case inkFeather    // 墨羽笔 (FlowBezier 双模态)
     case ballpoint     // 圆珠笔
     case pencil        // 铅笔
     case highlighter   // 荧光笔
@@ -22,6 +24,8 @@ enum ToolKind: String, Codable, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .fountainPen: return "钢笔"
+        case .aeroPen: return "流锋钢笔"
+        case .inkFeather: return "墨羽笔"
         case .ballpoint: return "圆珠笔"
         case .pencil: return "铅笔"
         case .highlighter: return "荧光笔"
@@ -38,6 +42,8 @@ enum ToolKind: String, Codable, CaseIterable, Identifiable {
     var systemImage: String {
         switch self {
         case .fountainPen: return "scribble.variable"
+        case .aeroPen: return "pencil.and.outline"
+        case .inkFeather: return "paintbrush.pointed"
         case .ballpoint: return "pencil.tip"
         case .pencil: return "pencil"
         case .highlighter: return "highlighter"
@@ -53,7 +59,7 @@ enum ToolKind: String, Codable, CaseIterable, Identifiable {
 
     var isDrawingTool: Bool {
         switch self {
-        case .fountainPen, .ballpoint, .pencil, .highlighter: return true
+        case .fountainPen, .aeroPen, .inkFeather, .ballpoint, .pencil, .highlighter: return true
         default: return false
         }
     }
@@ -61,7 +67,7 @@ enum ToolKind: String, Codable, CaseIterable, Identifiable {
     /// Tools that genuinely support color selection (excludes eraser, lasso, hand).
     var usesColor: Bool {
         switch self {
-        case .fountainPen, .ballpoint, .pencil, .highlighter, .shape, .tape, .text, .laserPointer:
+        case .fountainPen, .aeroPen, .inkFeather, .ballpoint, .pencil, .highlighter, .shape, .tape, .text, .laserPointer:
             return true
         case .eraser, .lasso, .hand:
             return false
@@ -81,6 +87,8 @@ enum ToolKind: String, Codable, CaseIterable, Identifiable {
     var widthRange: ClosedRange<Double> {
         switch self {
         case .fountainPen: return 0.5...8
+        case .aeroPen: return 0.42...8.5      // 0.15...3.0 mm (1 mm ≈ 2.835 pt)
+        case .inkFeather: return 0.85...17.0  // 0.30...6.0 mm
         case .ballpoint: return 0.5...6
         case .pencil: return 1...12
         case .highlighter: return 4...40
@@ -95,6 +103,8 @@ enum ToolKind: String, Codable, CaseIterable, Identifiable {
     var defaultWidth: Double {
         switch self {
         case .fountainPen: return 2.2
+        case .aeroPen: return 1.28            // 0.45 mm
+        case .inkFeather: return 2.27         // 0.80 mm
         case .ballpoint: return 1.8
         case .pencil: return 3.0
         case .highlighter: return 14
@@ -109,6 +119,8 @@ enum ToolKind: String, Codable, CaseIterable, Identifiable {
     var defaultColorHex: String {
         switch self {
         case .fountainPen: return "#1C1C1E"
+        case .aeroPen: return "#1C1C1E"
+        case .inkFeather: return "#1C1C1E"
         case .ballpoint: return "#0A5CFF"
         case .pencil: return "#3A3A3C"
         case .highlighter: return "#FFD60A"
@@ -224,6 +236,13 @@ struct InkStroke: Codable, Identifiable, Equatable {
     var inkVersion: Int? = nil
     var restedAtLift: Bool? = nil
     var landingWidthRatio: Double? = nil
+    // FlowBezier engine parameters (optional for backward compatibility)
+    var flowFlex: Double? = nil
+    var flowTaper: Double? = nil
+    var flowChisel: Double? = nil
+    var flowInkDensity: Double? = nil
+    var flowTiltShade: Double? = nil
+    var flowFeatherGrain: Double? = nil
 }
 
 struct TextAnnotation: Codable, Identifiable, Equatable {
@@ -487,6 +506,16 @@ struct ToolSettings: Codable, Equatable {
     var glassOpacity: Double = 0.34        // toolbar & navbar glass opacity (lower = more transparent)
     var toolbarOrder: [ToolKind] = ToolKind.allCases
     var hiddenTools: Set<ToolKind> = []
+    // FlowBezier: 流锋钢笔 (Aero Fountain Pen)
+    var aeroFlex: Double = 0.55            // 0...1
+    var aeroTaper: Double = 0.70           // 0...1
+    var aeroChisel: Double = 0.30          // 0...0.70
+    var aeroAutoSmooth: Double = 0.25      // 0...1
+    // FlowBezier: 墨羽笔 (InkFeather)
+    var featherFlex: Double = 0.78         // 0...1
+    var featherInkDensity: Double = 0.65   // 0...1
+    var featherTiltShade: Double = 0.68    // 0...1
+    var featherGrain: Double = 0.35        // 0...1
 
     static let sharedKey = "inkpage.toolSettings.v1"
 
@@ -514,6 +543,8 @@ struct ToolSettings: Codable, Equatable {
         case shapeKind, shapeRoundedCorners, shapeSnapEnabled
         case textBold, favorites, tiltShading, minWidthFactor, recentColors
         case glassOpacity, toolbarOrder, hiddenTools
+        case aeroFlex, aeroTaper, aeroChisel, aeroAutoSmooth
+        case featherFlex, featherInkDensity, featherTiltShade, featherGrain
     }
 
     init(from decoder: Decoder) throws {
@@ -552,6 +583,14 @@ struct ToolSettings: Codable, Equatable {
         if visibleOrderedTools.isEmpty {
             hiddenTools.removeAll()
         }
+        aeroFlex = try c.decodeIfPresent(Double.self, forKey: .aeroFlex) ?? 0.55
+        aeroTaper = try c.decodeIfPresent(Double.self, forKey: .aeroTaper) ?? 0.70
+        aeroChisel = try c.decodeIfPresent(Double.self, forKey: .aeroChisel) ?? 0.30
+        aeroAutoSmooth = try c.decodeIfPresent(Double.self, forKey: .aeroAutoSmooth) ?? 0.25
+        featherFlex = try c.decodeIfPresent(Double.self, forKey: .featherFlex) ?? 0.78
+        featherInkDensity = try c.decodeIfPresent(Double.self, forKey: .featherInkDensity) ?? 0.65
+        featherTiltShade = try c.decodeIfPresent(Double.self, forKey: .featherTiltShade) ?? 0.68
+        featherGrain = try c.decodeIfPresent(Double.self, forKey: .featherGrain) ?? 0.35
     }
 
     static func normalizeOrder(_ order: [ToolKind]) -> [ToolKind] {
@@ -601,6 +640,8 @@ struct ToolSettings: Codable, Equatable {
     static func defaultWidthPresets(for tool: ToolKind) -> [Double] {
         switch tool {
         case .fountainPen: return [1.5, 2.5, 4.2]
+        case .aeroPen: return [0.85, 1.28, 2.55]       // 0.30 / 0.45 / 0.90 mm
+        case .inkFeather: return [1.42, 2.27, 4.25]    // 0.50 / 0.80 / 1.50 mm
         case .ballpoint: return [1.2, 2.0, 3.4]
         case .pencil: return [2.0, 3.4, 6.0]
         case .highlighter: return [10, 16, 26]
@@ -649,7 +690,7 @@ struct ToolSettings: Codable, Equatable {
     func lineStyle(for tool: ToolKind) -> StrokeLineStyle {
         if let saved = lineStyles[tool.rawValue], tool != .ballpoint || saved != .variable { return saved }
         switch tool {
-        case .fountainPen, .pencil: return .variable
+        case .fountainPen, .aeroPen, .inkFeather, .pencil: return .variable
         default: return .uniform
         }
     }

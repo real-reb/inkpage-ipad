@@ -118,20 +118,20 @@ for mode in Lasso Search; do
   xcrun simctl terminate "$DEVICE_ID" com.lou.inkpage 2>/dev/null
 done
 
-for mode in List Home; do
-  xcrun simctl launch "$DEVICE_ID" com.lou.inkpage "-InkPage${mode}Check"
-  sleep 25
-  xcrun simctl io "$DEVICE_ID" screenshot "$SRCROOT/build/library-$mode.png"
-  xcrun simctl terminate "$DEVICE_ID" com.lou.inkpage 2>/dev/null
-done
-
 # Download the Chinese handwriting model inside the simulator (CI has
 # network), then harvest it into the app bundle as a seed so end users
 # never need to download it (no VPN needed).
 echo "InkPage: downloading handwriting model in simulator..."
 xcrun simctl launch "$DEVICE_ID" com.lou.inkpage -InkPageDownloadModel >/dev/null 2>&1
-sleep 30
 CONTAINER=$(xcrun simctl get_app_container "$DEVICE_ID" com.lou.inkpage data 2>/dev/null)
+MODEL_DIR="$CONTAINER/Library/Application Support/com.google.mlkit.vision.digitalinkrecognition"
+for attempt in $(seq 1 20); do
+  if [ -d "$MODEL_DIR" ] && [ -n "$(find "$MODEL_DIR" -type f -size +200k 2>/dev/null | head -1)" ]; then
+    sleep 2
+    break
+  fi
+  sleep 1
+done
 echo "InkPage: sim container $CONTAINER"
 if [ -n "$CONTAINER" ]; then
   find "$CONTAINER" -type f -size +200k 2>/dev/null | head -40 | while read -r f; do
@@ -140,7 +140,6 @@ if [ -n "$CONTAINER" ]; then
   SEED="$TARGET_BUILD_DIR/$WRAPPER_NAME/MLKitModelSeed"
   mkdir -p "$SEED"
   # Copy ML Kit model storage (paths containing mlkit/model/handwriting).
-  MODEL_DIR="$CONTAINER/Library/Application Support/com.google.mlkit.vision.digitalinkrecognition"
   if [ -d "$MODEL_DIR" ]; then
     mkdir -p "$SEED/Library/Application Support"
     cp -R "$MODEL_DIR" "$SEED/Library/Application Support/"

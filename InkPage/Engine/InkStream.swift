@@ -6,6 +6,7 @@ final class InkStream {
     private struct State {
         var width: Double?
         var length = 0.0
+        var nibDamper = FlowBezierNibDamper(defaultDegrees: 35.0)
     }
     private var prefix: [(CGRect, CGPath, [CGPath])] = []
     private(set) var deposits: [CGPath] = []
@@ -28,6 +29,60 @@ final class InkStream {
             return path
         }
     }
+
+    /// InkFeather procedural vector density bands & edge feather-grain texture.
+    /// Pure vector paths clipped to the stroke ribbon: zero extra file size, deterministic across zoom/export.
+    private static func featherDeposits(_ stroke: InkStroke, points: [InkPoint], widths: [Double]) -> [CGPath] {
+        guard stroke.tool == .inkFeather, points.count > 1 else { return [] }
+        let density = BrushMath.clamp(stroke.flowInkDensity ?? 0.65, 0, 1)
+        let grainStrength = BrushMath.clamp(stroke.flowFeatherGrain ?? 0.35, 0, 1)
+        let tiltThreshold = 55.0 * .pi / 180.0
+        // 3 tonal ink-density bands for upright pressure richness (skipped if density == 0)
+        var bands: [CGPath] = [0.10, 0.22, 0.36].map { threshold -> CGPath in
+            guard density > 0.05 else { return CGMutablePath() }
+            let path = CGMutablePath()
+            var drawing = false
+            for i in 1..<points.count {
+                let a = points[i - 1], b = points[i]
+                let avgAlt = (a.altitude + b.altitude) * 0.5
+                let avgP = (a.pressure + b.pressure) * 0.5
+                if avgAlt >= tiltThreshold && avgP >= threshold {
+                    if !drawing { path.move(to: a.cgPoint) }
+                    path.addLine(to: b.cgPoint)
+                    drawing = true
+                } else {
+                    drawing = false
+                }
+            }
+            return path
+        }
+        // 4th path: deterministic dry-brush / side-tilt paper grain micro-flecks
+        let grainPath = CGMutablePath()
+        if grainStrength > 0.04 {
+            let uuidBytes = withUnsafeBytes(of: stroke.id.uuid) { Array($0) }
+            let seed = uuidBytes.prefix(8).reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
+            var rng = SplitMix64(seed: seed ^ UInt64(points.count))
+            for i in 1..<points.count {
+                let a = points[i - 1], b = points[i]
+                let dt = max(0.001, b.time - a.time)
+                let speed = hypot(b.x - a.x, b.y - a.y) / dt
+                let isTilted = b.altitude < tiltThreshold
+                let fastDrive = BrushMath.smoothstep(240, 950, speed)
+                let prob = grainStrength * (isTilted ? 0.55 : 0.38 * fastDrive)
+                guard prob > 0.05, rng.nextDouble() < prob else { continue }
+                let w = i < widths.count ? widths[i] : stroke.baseWidth
+                let angle = atan2(b.y - a.y, b.x - a.x)
+                let nx = -sin(angle), ny = cos(angle)
+                let offset = (rng.nextDouble() - 0.5) * w * 0.82
+                let r = max(0.35, w * (0.08 + 0.14 * rng.nextDouble()))
+                let cx = b.x + nx * offset
+                let cy = b.y + ny * offset
+                grainPath.addEllipse(in: CGRect(x: cx - r, y: cy - r, width: r * 2, height: r * 2))
+            }
+        }
+        bands.append(grainPath)
+        return bands
+    }
     private var cursor = 0
     private var state = State()
     private let strideSize = 40
@@ -41,6 +96,22 @@ final class InkStream {
                 let force = BrushMath.normalizedPressure(stroke.points.first?.pressure ?? 0)
                 alpha = stroke.points.count == 1 ? 0.28 + 0.72 * force : 0.32
             } else { alpha = 0.72 }
+        case .inkFeather:
+            let density = BrushMath.clamp(stroke.flowInkDensity ?? 0.65, 0, 1)
+            let tiltShade = BrushMath.clamp(stroke.flowTiltShade ?? 0.68, 0, 1)
+            let sampleAlt = stroke.points.isEmpty
+                ? (Double.pi / 2)
+                : stroke.points.reduce(0.0) { $0 + $1.altitude } / Double(stroke.points.count)
+            let sampleP = stroke.points.first?.pressure ?? 0.25
+            let base = FlowBezier.featherAlpha(pressure: sampleP, altitude: sampleAlt,
+                                               inkDensity: density, tiltShade: tiltShade)
+            // When ink density bands are active in upright mode, lower base fill slightly so bands build depth
+            let tiltThreshold = 55.0 * .pi / 180.0
+            if sampleAlt >= tiltThreshold && density > 0.05 && stroke.points.count > 1 {
+                alpha = CGFloat(max(0.28, base * (1.0 - 0.35 * density)))
+            } else {
+                alpha = CGFloat(base)
+            }
         case .ballpoint: alpha = 0.96
         default: alpha = 1
         }
@@ -51,7 +122,8 @@ final class InkStream {
         let real = stroke.points
         let result = CGMutablePath()
         deposits = []
-        let bands = stroke.inkVersion == 4 ? (0..<5).map { _ in CGMutablePath() } : []
+        let bandCount = stroke.inkVersion == 4 ? 5 : (stroke.tool == .inkFeather ? 4 : 0)
+        let bands = (0..<bandCount).map { _ in CGMutablePath() }
         func merge(_ paths: [CGPath]) {
             for (band, path) in zip(bands, paths) where !path.isEmpty { band.addPath(path) }
         }
@@ -152,11 +224,13 @@ final class InkStream {
             if travel >= max(2.5, stroke.baseWidth*1.6) || last.time-prior.time >= 0.04 { break }
         }
         let speed = travel / max(0.004, last.time-prior.time)
+        let pressureDrop = max(0, prior.pressure - last.pressure)
         let motion = BrushMath.smoothstep(20, 320, speed)
-        let release = max(BrushMath.smoothstep(0.015, 0.15, prior.pressure-last.pressure), motion)
+        let release = max(BrushMath.smoothstep(0.015, 0.15, pressureDrop), motion)
+        let isFlowBezier = stroke.inkVersion == 5 || stroke.tool == .aeroPen || stroke.tool == .inkFeather
         let pen = stroke.tool == .fountainPen
         let endChunk = end == real.count + predictions.count - 1
-        let lift = pen && endChunk && stroke.restedAtLift != true
+        let lift = (pen || isFlowBezier) && endChunk && stroke.restedAtLift != true
         let desired = max(2, stroke.baseWidth * (1.25 + release * 2.2))
         let taper = min(desired, min(state.length * 0.36, state.length - phase))
         let short = BrushMath.smoothstep(1.2, max(4, stroke.baseWidth*2), state.length)
@@ -167,12 +241,44 @@ final class InkStream {
         let taperAmount = rounded ? min(0.32, amount * 0.38) : amount
         let live = rounded ? 0.90 : 0.55 * motion
         let strength = lift ? short * taperAmount * (finished ? 1 : live) : 0
+        let flowTaperParam = stroke.flowTaper ?? (stroke.tool == .aeroPen ? 0.70 : (stroke.tool == .inkFeather ? 0.55 : sharp))
         for (i,p) in points.enumerated() {
             let a = points[max(0,i-1)]
             let b = i == points.count-1 ? sample(end+1) : points[i+1]
             let v = hypot(b.x-a.x, b.y-a.y) / max(0.001, b.time-a.time)
             let direction = atan2(b.y-a.y, b.x-a.x)
-            var w = BrushMath.width(for: stroke, point: p, direction: direction, velocity: v)
+            var w: Double
+            if isFlowBezier {
+                let dampedNib = state.nibDamper.update(
+                    azimuth: p.azimuth,
+                    altitude: p.altitude,
+                    followRoll: stroke.tool == .aeroPen || stroke.followsPencil == true
+                )
+                switch stroke.tool {
+                case .aeroPen:
+                    let flex = stroke.flowFlex ?? 0.55
+                    let chisel = stroke.flowChisel ?? 0.30
+                    w = FlowBezier.baseWidth(w0: stroke.baseWidth, pressure: p.pressure,
+                                             velocity: v, flex: flex, lambdaV: 0.14)
+                        * FlowBezier.chiselFactor(direction: direction, nibAngle: dampedNib, chisel: chisel)
+                case .inkFeather:
+                    let flex = stroke.flowFlex ?? 0.78
+                    let tiltShade = stroke.flowTiltShade ?? 0.68
+                    w = FlowBezier.baseWidth(w0: stroke.baseWidth, pressure: p.pressure,
+                                             velocity: v, flex: flex, lambdaV: 0.10, highDynamic: true)
+                        * FlowBezier.featherTiltGain(altitude: p.altitude, tiltShade: tiltShade)
+                default:
+                    // Upgraded Fountain Pen (FlowBezier engine)
+                    let flex = stroke.flowFlex ?? stroke.pressureSensitivity
+                    let chisel = stroke.flowChisel ?? (stroke.followsPencil == true ? 0.28 : 0.12)
+                    w = FlowBezier.baseWidth(w0: stroke.baseWidth, pressure: p.pressure,
+                                             velocity: v, flex: flex,
+                                             lambdaV: stroke.velocityThinning ? 0.14 : 0.05)
+                        * FlowBezier.chiselFactor(direction: direction, nibAngle: dampedNib, chisel: chisel)
+                }
+            } else {
+                w = BrushMath.width(for: stroke, point: p, direction: direction, velocity: v)
+            }
             if rounded && lengths[i] == 0, let ratio = stroke.landingWidthRatio {
                 w = stroke.baseWidth * ratio
             }
@@ -182,7 +288,26 @@ final class InkStream {
                 w = old + (w-old)*factor
             }
             state.width = w
-            if stroke.tool == .fountainPen {
+            if isFlowBezier {
+                let light = 1 - BrushMath.smoothstep(0.03, 0.35, p.pressure)
+                let entry = 1 - BrushMath.smoothstep(0, max(1, stroke.baseWidth * 1.4), lengths[i])
+                w *= 1 - 0.28 * flowTaperParam * light * entry
+                if lift && taper > 0.1 {
+                    let distFromEnd = state.length - lengths[i]
+                    if distFromEnd < taper {
+                        let fracRemaining = distFromEnd / taper
+                        let liveFactor = finished ? 1.0 : 0.88
+                        let mult = FlowBezier.smartTaperMultiplier(
+                            fractionRemaining: fracRemaining,
+                            liftSpeed: speed,
+                            pressureDrop: pressureDrop,
+                            taper: flowTaperParam * short * liveFactor,
+                            restedAtLift: stroke.restedAtLift == true
+                        )
+                        w *= mult
+                    }
+                }
+            } else if stroke.tool == .fountainPen {
                 let light = 1 - BrushMath.smoothstep(0.03, 0.35, p.pressure)
                 let entry = 1 - BrushMath.smoothstep(0, max(1,stroke.baseWidth*1.5), lengths[i])
                 w *= 1 - 0.35 * sharp * light * entry
@@ -196,6 +321,9 @@ final class InkStream {
                 w = BrushMath.lerp(stroke.baseWidth * ratio, w, mix)
             }
             widths.append(max(0.2,w))
+        }
+        if stroke.tool == .inkFeather {
+            grain = featherDeposits(stroke, points: points, widths: widths)
         }
         // A reversal swaps the ribbon edges. Join two round caps in one fill.
         func appendRun(_ first: Int, _ last: Int) {

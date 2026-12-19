@@ -1890,34 +1890,95 @@ struct NotabilityBrushPopover: View {
 
             Divider()
 
-            // 2) 防抖 (Stabilization slider + level text + wave circle badge)
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text("防抖")
-                        .font(.subheadline.weight(.semibold))
-                    Spacer()
-                    Text(stabilizationLabel)
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                }
-
-                HStack(spacing: 12) {
-                    Slider(
-                        value: Binding(
-                            get: { viewModel.settings.stabilization },
-                            set: { viewModel.settings.stabilization = $0 }
-                        ),
-                        in: 0...1
-                    )
-                    .tint(tealAccent)
-
-                    ZStack {
-                        Circle()
-                            .fill(Color.secondary.opacity(0.12))
-                            .frame(width: 32, height: 32)
-                        Image(systemName: "scribble.variable")
-                            .font(.system(size: 15, weight: .semibold))
+            // 2) FlowBezier dedicated brush parameter cards for Aero Pen & InkFeather,
+            // or standard 防抖 slider for other tools.
+            if tool == .aeroPen {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Label("流锋钢笔 · FlowBezier", systemImage: "pencil.and.outline")
+                            .font(.subheadline.weight(.semibold))
+                        Spacer()
+                        Text(String(format: "%.2f mm", viewModel.settings.width(for: .aeroPen) / 2.83465))
+                            .font(.caption.monospacedDigit())
                             .foregroundStyle(.secondary)
+                    }
+                    compactSlider(title: "压感弹性 Flex", value: Binding(
+                        get: { viewModel.settings.aeroFlex },
+                        set: { viewModel.settings.aeroFlex = $0 }
+                    ))
+                    compactSlider(title: "动态出锋 Taper", value: Binding(
+                        get: { viewModel.settings.aeroTaper },
+                        set: { viewModel.settings.aeroTaper = $0 }
+                    ))
+                    compactSlider(title: "微扁截面 Chisel", value: Binding(
+                        get: { viewModel.settings.aeroChisel },
+                        set: { viewModel.settings.aeroChisel = $0 }
+                    ), range: 0...0.70)
+                    compactSlider(title: "自适应平滑 Auto-Smooth", value: Binding(
+                        get: { viewModel.settings.aeroAutoSmooth },
+                        set: { viewModel.settings.aeroAutoSmooth = $0 }
+                    ))
+                }
+            } else if tool == .inkFeather {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Label("墨羽笔 · 双模态矢量", systemImage: "paintbrush.pointed")
+                            .font(.subheadline.weight(.semibold))
+                        Spacer()
+                        Text(String(format: "%.2f mm", viewModel.settings.width(for: .inkFeather) / 2.83465))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    Text("立锋 ≥55° 柔韧秀丽笔 · 侧锋 <55° 扫底墨影")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    compactSlider(title: "压感弹性 Flex", value: Binding(
+                        get: { viewModel.settings.featherFlex },
+                        set: { viewModel.settings.featherFlex = $0 }
+                    ))
+                    compactSlider(title: "墨韵浓淡 Ink Density", value: Binding(
+                        get: { viewModel.settings.featherInkDensity },
+                        set: { viewModel.settings.featherInkDensity = $0 }
+                    ))
+                    compactSlider(title: "侧锋倾角 Tilt Shade", value: Binding(
+                        get: { viewModel.settings.featherTiltShade },
+                        set: { viewModel.settings.featherTiltShade = $0 }
+                    ))
+                    compactSlider(title: "飞白纹理 Feather Grain", value: Binding(
+                        get: { viewModel.settings.featherGrain },
+                        set: { viewModel.settings.featherGrain = $0 }
+                    ))
+                }
+            } else {
+                // 2) 防抖 (Stabilization slider + level text + wave circle badge)
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("防抖")
+                            .font(.subheadline.weight(.semibold))
+                        Spacer()
+                        Text(stabilizationLabel)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    HStack(spacing: 12) {
+                        Slider(
+                            value: Binding(
+                                get: { viewModel.settings.stabilization },
+                                set: { viewModel.settings.stabilization = $0 }
+                            ),
+                            in: 0...1
+                        )
+                        .tint(tealAccent)
+
+                        ZStack {
+                            Circle()
+                                .fill(Color.secondary.opacity(0.12))
+                                .frame(width: 32, height: 32)
+                            Image(systemName: "scribble.variable")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 }
             }
@@ -1966,16 +2027,17 @@ struct NotabilityBrushPopover: View {
         .frame(width: 320)
     }
 
-    private func compactSlider(title: String, value: Binding<Double>) -> some View {
+    private func compactSlider(title: String, value: Binding<Double>,
+                               range: ClosedRange<Double> = 0...1) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack {
                 Text(title).font(.caption)
                 Spacer()
-                Text("\(Int(value.wrappedValue * 100))%")
+                Text("\(Int(round(value.wrappedValue * 100)))%")
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
             }
-            Slider(value: value, in: 0...1)
+            Slider(value: value, in: range)
                 .tint(tealAccent)
         }
     }

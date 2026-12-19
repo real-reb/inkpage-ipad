@@ -51,6 +51,19 @@ enum BrushMath {
         let p = shapedPressure(point.pressure, sensitivity: stroke.pressureSensitivity)
         switch stroke.tool {
         case .fountainPen:
+            if stroke.inkVersion == 5 {
+                let flex = stroke.flowFlex ?? stroke.pressureSensitivity
+                let base = FlowBezier.baseWidth(
+                    w0: stroke.baseWidth,
+                    pressure: point.pressure,
+                    velocity: velocity,
+                    flex: flex,
+                    lambdaV: stroke.velocityThinning ? 0.14 : 0.05
+                )
+                let nibAngle = (stroke.nibAngleDegrees ?? 35.0) * .pi / 180.0
+                let chisel = stroke.flowChisel ?? (stroke.followsPencil == true ? 0.28 : 0.12)
+                return base * FlowBezier.chiselFactor(direction: direction, nibAngle: nibAngle, chisel: chisel)
+            }
             let nibFactor: Double
             if let angle = stroke.nibAngleDegrees {
                 nibFactor = 0.30 + 0.70 * abs(sin(direction - angle * .pi / 180))
@@ -65,6 +78,31 @@ enum BrushMath {
             }
             let minFactor = stroke.minWidthFactor ?? 0.25
             return stroke.baseWidth * (minFactor + (1.6 - minFactor) * p) * nibFactor * velocityFactor
+        case .aeroPen:
+            let flex = stroke.flowFlex ?? 0.55
+            let chisel = stroke.flowChisel ?? 0.30
+            let nibAngle = (stroke.nibAngleDegrees ?? 35.0) * .pi / 180.0
+            let base = FlowBezier.baseWidth(
+                w0: stroke.baseWidth,
+                pressure: point.pressure,
+                velocity: velocity,
+                flex: flex,
+                lambdaV: 0.14
+            )
+            return base * FlowBezier.chiselFactor(direction: direction, nibAngle: nibAngle, chisel: chisel)
+        case .inkFeather:
+            let flex = stroke.flowFlex ?? 0.78
+            let tiltShade = stroke.flowTiltShade ?? 0.68
+            let base = FlowBezier.baseWidth(
+                w0: stroke.baseWidth,
+                pressure: point.pressure,
+                velocity: velocity,
+                flex: flex,
+                lambdaV: 0.10,
+                highDynamic: true
+            )
+            let tiltGain = FlowBezier.featherTiltGain(altitude: point.altitude, tiltShade: tiltShade)
+            return base * tiltGain
         case .ballpoint:
             return stroke.baseWidth * (0.92 + 0.08 * p)
         case .pencil:
@@ -78,16 +116,16 @@ enum BrushMath {
         }
     }
 
-    /// Conservative maximum rendered half-width of a stroke so eraser hit-testing
-    /// never leaves slivers on pressure-bloomed fountain pen or tilted pencil strokes.
+    /// Rendered half-width of a stroke used for whole-stroke eraser hit-testing.
+    /// Tightly matched to visual stroke edges so eraser never exceeds its preview ring.
     static func effectiveHalfWidth(for stroke: InkStroke) -> Double {
         switch stroke.tool {
-        case .fountainPen:
-            return stroke.baseWidth * 0.9
-        case .pencil:
-            return stroke.baseWidth * 1.15
-        default:
+        case .fountainPen, .aeroPen:
             return stroke.baseWidth * 0.55
+        case .pencil, .inkFeather:
+            return stroke.baseWidth * 0.65
+        default:
+            return stroke.baseWidth * 0.5
         }
     }
 
@@ -95,6 +133,13 @@ enum BrushMath {
         switch stroke.tool {
         case .pencil:
             return 0.62 + 0.38 * normalizedPressure(point.pressure)
+        case .inkFeather:
+            return FlowBezier.featherAlpha(
+                pressure: point.pressure,
+                altitude: point.altitude,
+                inkDensity: stroke.flowInkDensity ?? 0.65,
+                tiltShade: stroke.flowTiltShade ?? 0.68
+            )
         case .highlighter:
             return stroke.highlighterOpacity ?? 0.38
         case .ballpoint:
@@ -372,6 +417,178 @@ extension BrushMath {
             current = next
         }
         return current
+    }
+}
+
+// MARK: - FlowBezier Vector Ink Engine
+
+/// Velocity-adaptive dual-track filter (FlowBezier Module 1):
+/// Slow/precise writing lowers α to kill tremor; fast writing drives α -> 0.96 for zero-lag Notability feel.
+struct FlowBezierFilter {
+    private var prevX: Double?
+    private var prevY: Double?
+    private var prevTime: Double?
+
+    mutating func reset() {
+        prevX = nil
+        prevY = nil
+        prevTime = nil
+    }
+
+    mutating func filter(x: Double, y: Double, timestamp: Double, autoSmooth: Double) -> (Double, Double) {
+        let s = BrushMath.clamp(autoSmooth, 0, 1)
+        guard let px = prevX, let py = prevY, let pt = prevTime else {
+            prevX = x
+            prevY = y
+            prevTime = timestamp
+            return (x, y)
+        }
+        if s < 0.02 {
+            prevX = x
+            prevY = y
+            prevTime = timestamp
+            return (x, y)
+        }
+        let dt = max(timestamp - pt, 1.0 / 480.0)
+        let speed = hypot(x - px, y - py) / dt // pt/s
+        // α_min(s): 0.92 at s=0 down to 0.16 at s=1; velocity term β·s·v snaps α -> 0.96 on fast strokes.
+        let alphaMin = BrushMath.lerp(0.92, 0.16, s)
+        let beta = 0.00145
+        let alpha = BrushMath.clamp(alphaMin + beta * s * speed, 0.16, 0.96)
+        let fx = alpha * x + (1.0 - alpha) * px
+        let fy = alpha * y + (1.0 - alpha) * py
+        prevX = fx
+        prevY = fy
+        prevTime = timestamp
+        return (fx, fy)
+    }
+
+    mutating func clampTo(x: Double, y: Double) {
+        prevX = x
+        prevY = y
+    }
+}
+
+/// Angular-velocity damped nib angle (FlowBezier Module 3):
+/// Ignores unintentional wrist micro-wobble within ±6° while smoothly following deliberate barrel rotation.
+struct FlowBezierNibDamper {
+    private(set) var angle: Double
+    private var lastAzimuth: Double?
+
+    init(defaultDegrees: Double = 35.0) {
+        self.angle = defaultDegrees * .pi / 180.0
+    }
+
+    mutating func update(azimuth: Double, altitude: Double, followRoll: Bool) -> Double {
+        guard followRoll else { return angle }
+        // Near-vertical pencil has noisy azimuth; hold steady angle.
+        guard altitude < 1.38 else { return angle }
+        guard let prev = lastAzimuth else {
+            lastAzimuth = azimuth
+            return angle
+        }
+        var delta = azimuth - prev
+        while delta > .pi { delta -= 2 * .pi }
+        while delta < -.pi { delta += 2 * .pi }
+        lastAzimuth = azimuth
+        let deadzoneRad = 6.0 * .pi / 180.0
+        let mag = abs(delta)
+        if mag > deadzoneRad {
+            let effective = (delta > 0 ? 1.0 : -1.0) * (mag - deadzoneRad)
+            let gammaRoll = 0.28
+            angle += gammaRoll * effective
+        }
+        return angle
+    }
+}
+
+enum FlowBezier {
+    /// Module 2: Pressure-velocity soft-saturation width model using tanh.
+    /// W_base(P, v) = W0 * [(1 - 0.55*fp) + 1.35*fp * tanh(k*P)/tanh(k)] * (1 - lambda_v * v_hat)
+    static func baseWidth(w0: Double, pressure: Double, velocity: Double,
+                          flex: Double, lambdaV: Double = 0.14,
+                          highDynamic: Bool = false) -> Double {
+        let fp = BrushMath.clamp(flex, 0, 1)
+        let pNorm = BrushMath.normalizedPressure(pressure)
+        let k = BrushMath.lerp(1.4, 2.8, fp)
+        let tanhNorm = tanh(k * pNorm) / max(0.001, tanh(k))
+        let pressureGain: Double
+        if highDynamic {
+            // InkFeather upright mode: up to ~4x-5x expressive dynamic range
+            pressureGain = (1.0 - 0.68 * fp) + 2.35 * fp * tanhNorm
+        } else {
+            // Aero Fountain Pen & upgraded Fountain Pen: crisp ~2.5x natural flex
+            pressureGain = (1.0 - 0.55 * fp) + 1.35 * fp * tanhNorm
+        }
+        let vHat = BrushMath.clamp(velocity / 1400.0, 0, 1)
+        let velocityFactor = max(0.65, 1.0 - lambdaV * vHat)
+        return max(0.2, w0 * pressureGain * velocityFactor)
+    }
+
+    /// Module 3: Elliptical nib projection.
+    /// W_flat(theta) = sqrt(sin^2(theta - alpha_nib) + (1 - f_chisel)^2 * cos^2(theta - alpha_nib))
+    static func chiselFactor(direction: Double, nibAngle: Double, chisel: Double) -> Double {
+        let f = BrushMath.clamp(chisel, 0, 0.70)
+        guard f > 0.005 else { return 1.0 }
+        let diff = direction - nibAngle
+        let s = sin(diff)
+        let c = cos(diff)
+        let minor = 1.0 - f
+        return sqrt(s * s + minor * minor * c * c)
+    }
+
+    /// Module 4: Smart Velocity Taper.
+    /// Fast flicks produce crisp r^beta tapers; slow rests degrade smoothly to a rounded cap (no "rat tail").
+    static func smartTaperMultiplier(fractionRemaining r: Double,
+                                     liftSpeed: Double,
+                                     pressureDrop: Double,
+                                     taper: Double,
+                                     restedAtLift: Bool) -> Double {
+        let t = BrushMath.clamp(taper, 0, 1)
+        guard t > 0.01, !restedAtLift else { return 1.0 }
+        let u = BrushMath.clamp(r, 0, 1) // 1 at taper start -> 0 at very tip
+        let speedDrive = BrushMath.smoothstep(45.0, 360.0, liftSpeed)
+        let releaseDrive = BrushMath.smoothstep(0.02, 0.18, pressureDrop)
+        let flickIntensity = max(speedDrive, releaseDrive * 0.85)
+        guard flickIntensity > 0.05 else { return 1.0 }
+        // Fast flick: higher exponent -> sharper crisp tip; gentle lift: softer rounding
+        let beta = BrushMath.lerp(0.55, 1.55, t * flickIntensity)
+        let minTipRatio = BrushMath.lerp(0.88, 0.12, t * flickIntensity)
+        return BrushMath.lerp(minTipRatio, 1.0, pow(u, beta))
+    }
+
+    /// InkFeather dual-mode tilt gain:
+    /// Upright (phi >= 55 deg): 1.0x; Tilted (phi < 55 deg): smoothly expands up to (1 + 1.5 * cos(phi)) scaled by tiltShade.
+    static func featherTiltGain(altitude: Double, tiltShade: Double) -> Double {
+        let ts = BrushMath.clamp(tiltShade, 0, 1)
+        let threshold = 55.0 * .pi / 180.0
+        guard altitude < threshold, ts > 0.01 else { return 1.0 }
+        let tiltBlend = BrushMath.smoothstep(threshold, 20.0 * .pi / 180.0, altitude)
+        let cosPhi = cos(BrushMath.clamp(altitude, 0.15, .pi / 2))
+        return 1.0 + 1.5 * cosPhi * tiltBlend * ts
+    }
+
+    /// InkFeather dual-mode opacity:
+    /// Upright (phi >= 55 deg): pressure-driven ink density alpha in [0.35, 0.95] (or 1.0 when inkDensity == 0).
+    /// Tilted (phi < 55 deg): drops smoothly into [0.20, 0.45] shading wash.
+    static func featherAlpha(pressure: Double, altitude: Double,
+                             inkDensity: Double, tiltShade: Double) -> Double {
+        let density = BrushMath.clamp(inkDensity, 0, 1)
+        let ts = BrushMath.clamp(tiltShade, 0, 1)
+        let pNorm = BrushMath.normalizedPressure(pressure)
+        let uprightAlpha = BrushMath.lerp(1.0, 0.35 + 0.60 * pNorm, density)
+        let threshold = 55.0 * .pi / 180.0
+        guard altitude < threshold, ts > 0.01 else { return uprightAlpha }
+        let tiltBlend = BrushMath.smoothstep(threshold, 22.0 * .pi / 180.0, altitude)
+        let sideAlpha = BrushMath.lerp(0.45, 0.20, tiltBlend * ts)
+        return BrushMath.lerp(uprightAlpha, sideAlpha, tiltBlend * ts)
+    }
+
+    /// Corner-preserving lightweight cubic/Schneider-style point smoothing on lift.
+    static func refineOnLift(_ points: [InkPoint], autoSmooth: Double) -> [InkPoint] {
+        let s = BrushMath.clamp(autoSmooth, 0, 1)
+        guard s >= 0.08, points.count >= 4 else { return points }
+        return BrushMath.smoothPoints(points, stabilization: s * 0.65)
     }
 }
 

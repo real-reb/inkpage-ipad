@@ -33,6 +33,29 @@ enum StrokeRenderer {
         defer { context.restoreGState() }
         context.addPath(outline)
         context.clip()
+        if stroke.tool == .inkFeather {
+            let density = BrushMath.clamp(stroke.flowInkDensity ?? 0.65, 0, 1)
+            context.setLineCap(.round)
+            context.setLineJoin(.round)
+            context.setLineWidth(stroke.baseWidth * 2.2)
+            // First 3 bands: pressure-driven ink density layers
+            let bandAlpha = CGFloat(0.18 * density)
+            if bandAlpha > 0.01 {
+                context.setStrokeColor(inkColor(stroke, alpha: bandAlpha).cgColor)
+                for path in deposits.prefix(3) where !path.isEmpty {
+                    context.addPath(path)
+                    context.strokePath()
+                }
+            }
+            // Last path: subtle dry-brush / paper grain micro-flecks (lightly lifts edge pigment)
+            if deposits.count >= 4, !deposits[3].isEmpty {
+                context.setBlendMode(.destinationOut)
+                context.setFillColor(UIColor.black.withAlphaComponent(0.32).cgColor)
+                context.addPath(deposits[3])
+                context.fillPath()
+            }
+            return
+        }
         context.setLineCap(.round)
         context.setLineJoin(.round)
         context.setLineWidth(stroke.baseWidth * 2.35)
@@ -247,7 +270,7 @@ enum StrokeRenderer {
             context.fillEllipse(in: CGRect(x: center.x-radius, y: center.y-radius, width: radius*2, height: radius*2))
             return
         }
-        if (stroke.inkVersion == 2 || stroke.inkVersion == 3 || stroke.inkVersion == 4), stroke.points.count > 1 {
+        if (stroke.inkVersion == 2 || stroke.inkVersion == 3 || stroke.inkVersion == 4 || stroke.inkVersion == 5 || stroke.tool == .aeroPen || stroke.tool == .inkFeather), stroke.points.count > 1 {
             if cacheGeometry, let cached = ribbons.object(forKey: stroke.id as NSUUID),
                cached.source == stroke {
                 cached.fill(in: context)
@@ -575,10 +598,11 @@ enum EraserEngine {
     }
 
     /// Exact analytical segment-vs-circle clipping: splits any segment crossed by the
-    /// eraser circle cleanly at the circle boundary, handles long shape edges and fast
-    /// strokes accurately, and preserves untouched 1-point dots outside the eraser.
+    /// eraser circle cleanly at the visual preview circle boundary, handles long shape
+    /// edges and fast strokes accurately, and preserves untouched 1-point dots outside.
     private static func clipStroke(_ stroke: InkStroke, center: CGPoint, radius: Double) -> [InkStroke] {
-        let reach = radius + BrushMath.effectiveHalfWidth(for: stroke)
+        // Partial erase cuts strictly at the preview circle radius (WYSIWYG), never inflating by stroke width.
+        let reach = radius
 
         // Quick bounding-box reject for performance.
         let bounds = InkGeometry.strokeBounds(stroke).insetBy(dx: -radius - 2, dy: -radius - 2)
@@ -587,7 +611,8 @@ enum EraserEngine {
         // Single-point dot stroke.
         if stroke.points.count == 1 {
             let p = stroke.points[0]
-            return hypot(p.x - Double(center.x), p.y - Double(center.y)) <= reach ? [] : [stroke]
+            let dotReach = radius + min(stroke.baseWidth * 0.35, 1.5)
+            return hypot(p.x - Double(center.x), p.y - Double(center.y)) <= dotReach ? [] : [stroke]
         }
 
         // Normalize 5-point double-back arrow into 2 independent polylines before clipping

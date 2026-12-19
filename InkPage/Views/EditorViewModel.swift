@@ -1351,7 +1351,7 @@ final class EditorViewModel: ObservableObject {
     func conversionStrokes() -> [InkStroke] {
         guard let selection else { return [] }
         return ink.content(for: selection.pageIndex).strokes.filter {
-            selection.strokeIDs.contains($0.id) && [.fountainPen, .ballpoint, .pencil].contains($0.tool)
+            selection.strokeIDs.contains($0.id) && [.fountainPen, .aeroPen, .inkFeather, .ballpoint, .pencil].contains($0.tool)
                 && $0.shapeKind == nil && !$0.points.isEmpty && ink.isEditable(layerID: $0.layerID)
         }
     }

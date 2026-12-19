@@ -160,6 +160,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private var filterX = OneEuroFilter()
     private var filterY = OneEuroFilter()
     private var filterPressure = OneEuroFilter()
+    private var flowFilter = FlowBezierFilter()
     private var eraserCenter: CGPoint?
     private var previousEraserPoint: CGPoint?
     private var eraseGrid: EraseGrid?
@@ -954,7 +955,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         context.restoreGState()
         updateOutline()
 
-        if let center = eraserCenter, currentTool == .eraser {
+        if let center = eraserCenter, (currentTool == .eraser || isErasing) {
             let radius = CGFloat(settings.width(for: .eraser) / 2) * scaleX
             let viewCenter = viewPoint(fromPage: center)
             context.saveGState()
@@ -962,7 +963,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             context.setFillColor(UIColor.systemGray.withAlphaComponent(0.10).cgColor)
             context.setLineWidth(1.2)
             let rect = CGRect(x: viewCenter.x - radius, y: viewCenter.y - radius,
-                              width: radius * 2, height: radius * 2)
+                              width: radius * 2, height: radius * 2).insetBy(dx: 0.6, dy: 0.6)
             context.fillEllipse(in: rect)
             context.strokeEllipse(in: rect)
             context.restoreGState()
@@ -1393,7 +1394,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
         strokeStartTime = touch.timestamp
         lastMoveTime = touch.timestamp
-        filterX.reset(); filterY.reset(); filterPressure.reset()
+        filterX.reset(); filterY.reset(); filterPressure.reset(); flowFilter.reset()
         livePoints = []
         inkStream = InkStream()
         predictions = []
@@ -1682,7 +1683,19 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     InkDiagnostics.shared.record("lift samples=\(livePoints.count) preview_delta_pt=\(shift) held=\(stroke.restedAtLift == true)")
                 }
                 if stroke.points.count > 1 && stroke.shapeKind == nil && stroke.tool != .shape {
-                    if settings.stabilization >= 0.08 {
+                    if stroke.tool == .aeroPen {
+                        if settings.aeroAutoSmooth >= 0.08 {
+                            stroke.points = FlowBezier.refineOnLift(stroke.points, autoSmooth: settings.aeroAutoSmooth)
+                        } else {
+                            StrokeRenderer.freeze(stroke, stream: inkStream)
+                        }
+                    } else if stroke.tool == .inkFeather {
+                        if settings.stabilization >= 0.12 {
+                            stroke.points = FlowBezier.refineOnLift(stroke.points, autoSmooth: min(settings.stabilization, 0.45))
+                        } else {
+                            StrokeRenderer.freeze(stroke, stream: inkStream)
+                        }
+                    } else if settings.stabilization >= 0.08 {
                         stroke.points = BrushMath.smoothPoints(stroke.points, stabilization: settings.stabilization)
                     } else {
                         StrokeRenderer.freeze(stroke, stream: inkStream)
@@ -1924,24 +1937,47 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         var x = Double(location.x)
         var y = Double(location.y)
         if filtered {
-            let stabilization = BrushMath.clamp(settings.stabilization, 0, 1)
-            if stabilization >= 0.02 {
-                let params = OneEuroFilter.parameters(stabilization: stabilization)
-                x = filterX.filter(x, timestamp: touch.timestamp,
-                                   minCutoff: params.minCutoff, beta: params.beta)
-                y = filterY.filter(y, timestamp: touch.timestamp,
-                                   minCutoff: params.minCutoff, beta: params.beta)
-                // Scale max positional lag allowance smoothly with stabilization (1pt at low -> 23pt at max)
-                // so high stabilization actually smooths hand tremor instead of clamping back to raw jitter.
-                if touch.type == .pencil {
+            let activeTool = lockedTool ?? settings.selectedTool
+            if activeTool == .aeroPen || activeTool == .inkFeather || activeTool == .fountainPen {
+                let smoothStrength: Double
+                switch activeTool {
+                case .aeroPen: smoothStrength = settings.aeroAutoSmooth
+                case .inkFeather: smoothStrength = min(settings.stabilization, 0.40)
+                default: smoothStrength = settings.stabilization
+                }
+                let (fx, fy) = flowFilter.filter(x: x, y: y, timestamp: touch.timestamp, autoSmooth: smoothStrength)
+                x = fx
+                y = fy
+                if touch.type == .pencil && smoothStrength >= 0.02 {
                     let dx = x - location.x, dy = y - location.y
                     let distance = hypot(dx, dy) * scaleX * zoomRenderScale
-                    let allowance = 1.0 + 22.0 * stabilization * stabilization
+                    let allowance = 1.5 + 18.0 * smoothStrength * smoothStrength
                     if distance > allowance {
                         x = location.x + dx * allowance / distance
                         y = location.y + dy * allowance / distance
-                        filterX.clampValue(x)
-                        filterY.clampValue(y)
+                        flowFilter.clampTo(x: x, y: y)
+                    }
+                }
+            } else {
+                let stabilization = BrushMath.clamp(settings.stabilization, 0, 1)
+                if stabilization >= 0.02 {
+                    let params = OneEuroFilter.parameters(stabilization: stabilization)
+                    x = filterX.filter(x, timestamp: touch.timestamp,
+                                       minCutoff: params.minCutoff, beta: params.beta)
+                    y = filterY.filter(y, timestamp: touch.timestamp,
+                                       minCutoff: params.minCutoff, beta: params.beta)
+                    // Scale max positional lag allowance smoothly with stabilization (1pt at low -> 23pt at max)
+                    // so high stabilization actually smooths hand tremor instead of clamping back to raw jitter.
+                    if touch.type == .pencil {
+                        let dx = x - location.x, dy = y - location.y
+                        let distance = hypot(dx, dy) * scaleX * zoomRenderScale
+                        let allowance = 1.0 + 22.0 * stabilization * stabilization
+                        if distance > allowance {
+                            x = location.x + dx * allowance / distance
+                            y = location.y + dy * allowance / distance
+                            filterX.clampValue(x)
+                            filterY.clampValue(y)
+                        }
                     }
                 }
             }
@@ -1975,9 +2011,33 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             inkVersion: tool == .pencil ? 4 : 2, landingWidthRatio: landingRatio
         )
         if tool == .fountainPen, stroke.lineStyle == .variable, let first = points.first {
-            stroke.inkVersion = 3
-            let actual = BrushMath.entryWidth(stroke,first) / stroke.baseWidth
+            stroke.inkVersion = 5
+            stroke.flowFlex = settings.pressureSensitivity
+            stroke.flowTaper = settings.tipSharpness
+            stroke.flowChisel = settings.followsPencil ? 0.28 : 0.12
+            let actual = BrushMath.entryWidth(stroke, first) / stroke.baseWidth
             stroke.landingWidthRatio = min(landingRatio ?? actual, actual)
+        } else if tool == .aeroPen {
+            stroke.inkVersion = 5
+            stroke.nibAngleDegrees = 35.0
+            stroke.flowFlex = settings.aeroFlex
+            stroke.flowTaper = settings.aeroTaper
+            stroke.flowChisel = settings.aeroChisel
+            if let first = points.first {
+                let actual = BrushMath.entryWidth(stroke, first) / stroke.baseWidth
+                stroke.landingWidthRatio = min(landingRatio ?? actual, actual)
+            }
+        } else if tool == .inkFeather {
+            stroke.inkVersion = 5
+            stroke.flowFlex = settings.featherFlex
+            stroke.flowTaper = 0.55
+            stroke.flowInkDensity = settings.featherInkDensity
+            stroke.flowTiltShade = settings.featherTiltShade
+            stroke.flowFeatherGrain = settings.featherGrain
+            if let first = points.first {
+                let actual = BrushMath.entryWidth(stroke, first) / stroke.baseWidth
+                stroke.landingWidthRatio = min(landingRatio ?? actual, actual)
+            }
         }
         return stroke
     }
