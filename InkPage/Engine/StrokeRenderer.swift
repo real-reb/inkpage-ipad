@@ -139,9 +139,9 @@ enum StrokeRenderer {
                           width: annotation.width, height: annotation.height)
         context.saveGState()
         rotate(annotation.rotation, origin: rect.origin, context: context)
-        context.translateBy(x: 0, y: rect.minY * 2 + rect.height)
-        context.scaleBy(x: 1, y: -1)
-        context.draw(cgImage, in: rect)
+        context.translateBy(x: rect.midX, y: rect.midY)
+        context.scaleBy(x: annotation.mirroredX == true ? -1 : 1, y: annotation.mirroredY == true ? 1 : -1)
+        context.draw(cgImage, in: CGRect(x: -rect.width/2, y: -rect.height/2, width: rect.width, height: rect.height))
         context.restoreGState()
     }
 

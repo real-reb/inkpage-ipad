@@ -46,9 +46,31 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private var navigationImage: UIImage?
     private var navigationWorld = CGRect.null
     private var navigationZoom: CGFloat = 1
+    private let navigationLayer = CALayer()
+
+    // Move the padded bitmap in Core Animation. Re-enter draw(_:) only when
+    // more world coverage, live ink or a fresh overlay is needed.
+    private func positionNavigationLayer() -> Bool {
+        guard isNavigatingWhiteboard, !hasActiveTouch, searchHighlightRects.isEmpty,
+              highlightUntil == nil, let image = navigationImage?.cgImage,
+              navigationWorld.contains(visibleWorldRect), scaleX <= navigationZoom * 1.65 else { return false }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if navigationLayer.contents == nil { navigationLayer.contents = image }
+        navigationLayer.frame = viewRect(fromPage: navigationWorld)
+        CATransaction.commit()
+        return true
+    }
+
     private func cameraChanged() {
         pasteButton?.removeFromSuperview()
-        if isNavigatingWhiteboard { requestInkDisplay() } else { invalidateCache() }
+        if isNavigatingWhiteboard {
+            if let screen = window?.screen {
+                InkDiagnostics.shared.viewportChanged(screen: screen, board: true, zoom: scaleX)
+            }
+            if !positionNavigationLayer() { requestInkDisplay() }
+        } else { invalidateCache() }
+        if selection != nil { updateOutline() }
         if let editor = inlineText { positionText(editor) }
     }
 
@@ -182,6 +204,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         surface.backgroundColor = .clear
         surface.contentMode = .redraw
         addSubview(surface)
+        surface.clipsToBounds = true
+        surface.layer.addSublayer(navigationLayer)
         layer.addSublayer(dragLayer)
         layer.addSublayer(outline)
         for part in [selectionFrame, knobs, rotationIcon] { layer.addSublayer(part) }
@@ -273,6 +297,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     @objc private func readingPencilTap(_ tap: UITapGestureRecognizer) {
         let tool = settingsProvider().selectedTool
         guard !tool.isDrawingTool, tool != .eraser, tool != .shape else { return }
+        if tool == .lasso { return } // Resolved at lift, after lasso state settles.
         if tool == .hand, let tape = tape(at: pagePoint(from: tap.location(in: self))) {
             onTapeToggle?(pageIndex, tape.id)
         } else {
@@ -289,7 +314,16 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private func installTextTools(_ editor: UITextView) {
         let bar = UIToolbar()
         bar.sizeToFit()
+        let palette = UIBarButtonItem(image: UIImage(systemName: "paintpalette"), style: .plain, target: nil, action: nil)
+        palette.menu = UIMenu(children: [("黑色","#1C1C1E"),("蓝色","#0A5CFF"),("红色","#FF3B30"),("绿色","#15803D"),("紫色","#AF52DE")].map { pair in
+            let icon = UIImage(systemName: "circle.fill")?.withTintColor(UIColor(hex: pair.1), renderingMode: .alwaysOriginal)
+            return UIAction(title: pair.0, image: icon) { [weak self] _ in
+                self?.textModel?.settings.setColorHex(pair.1, for: .text)
+                if let self, let editor = self.inlineText { self.positionText(editor) }
+            }
+        })
         bar.items = [
+            palette,
             UIBarButtonItem(title: "A−", style: .plain, target: self, action: #selector(smallerType)),
             UIBarButtonItem(title: "A+", style: .plain, target: self, action: #selector(largerType)),
             UIBarButtonItem(image: UIImage(systemName: "bold"), style: .plain, target: self, action: #selector(boldType)),
@@ -597,6 +631,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     func adoptSelection(_ newSelection: LassoSelection?) {
         selection = newSelection
         if let newSelection {
+            rectangleOutline = true
             lassoPolygon = controls(newSelection.bounds)
         } else {
             lassoPolygon = []
@@ -607,10 +642,13 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
     @objc private func handleTap(_ gesture: UITapGestureRecognizer) {
         guard inlineText == nil, let model = textModel else { return }
-        if let button = pasteButton, button.frame.contains(gesture.location(in: self)) { return }
-        let point = pagePoint(from: gesture.location(in: self))
+        resolveTap(at: gesture.location(in: self), pencil: gesture === readingTap, model: model)
+    }
+
+    private func resolveTap(at anchor: CGPoint, pencil: Bool, model: EditorViewModel) {
+        let point = pagePoint(from: anchor)
         if let button = pasteButton {
-            if !button.frame.contains(gesture.location(in: self)) { button.removeFromSuperview() }
+            if !button.frame.contains(anchor) { button.removeFromSuperview() }
             return
         }
         if hitTestsActiveSelection(point) {
@@ -641,11 +679,12 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             model.clearSelection()
             return
         }
+        guard CACurrentMediaTime() - dismissedTextAt > 0.32 else { return }
         if settingsProvider().selectedTool == .text {
             beginText(at: point)
             return
         }
-        guard gesture !== readingTap else { return }
+        guard !pencil else { return }
         let hasInk = UIPasteboard.general.contains(pasteboardTypes: ["com.lou.inkpage.selection"])
         guard hasInk || UIPasteboard.general.hasImages else { return }
         let button = UIButton(type: .system)
@@ -657,7 +696,6 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         button.configuration = config
         button.bounds = CGRect(x: 0, y: 0, width: 86, height: 44)
         button.transform = CGAffineTransform(scaleX: 1/zoomRenderScale, y: 1/zoomRenderScale)
-        let anchor = gesture.location(in: self)
         let visible = window.map { convert($0.bounds, from: $0).intersection(bounds) } ?? bounds
         let x = min(visible.maxX-46/zoomRenderScale, max(visible.minX+46/zoomRenderScale, anchor.x))
         let y = anchor.y - 60/zoomRenderScale < visible.minY ? anchor.y + 36/zoomRenderScale : anchor.y - 36/zoomRenderScale
@@ -670,6 +708,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
     private weak var pasteButton: UIButton?
     private var pasteTargetPoint: CGPoint = .zero
+    private var dismissedTextAt: TimeInterval = 0
     @objc private func pasteFromMenu() {
         pasteButton?.removeFromSuperview()
         textModel?.pasteInk(at: pasteTargetPoint, page: pageIndex)
@@ -699,8 +738,17 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         invalidateCache()
     }
 
+    private func clearNavigationLayer() {
+        guard navigationLayer.contents != nil else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        navigationLayer.contents = nil
+        CATransaction.commit()
+    }
+
     private func invalidateCache() {
         navigationImage = nil
+        clearNavigationLayer()
         pendingInk = []
         cachedImage = nil
         requestInkDisplay()
@@ -759,16 +807,19 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }
 
         let targetScale = computeTargetBackingScale()
-        if isInfiniteWhiteboard && isNavigatingWhiteboard && !isErasing {
+        if hasActiveTouch { clearNavigationLayer() }
+        if isInfiniteWhiteboard && isNavigatingWhiteboard && !hasActiveTouch {
             let world = visibleWorldRect
             if navigationImage == nil || !navigationWorld.contains(world) || scaleX > navigationZoom * 1.65 {
                 let margin = min(360, max(bounds.width, bounds.height) * 0.26)
                 navigationWorld = world.insetBy(dx: -margin / scaleX, dy: -margin / scaleY)
                 navigationZoom = scaleX
+                clearNavigationLayer()
                 navigationImage = renderCache(scale: min(1.25, targetScale), margin: margin)
             }
-            navigationImage?.draw(in: CGRect(origin: viewPoint(fromPage: navigationWorld.origin),
-                size: CGSize(width: navigationWorld.width * scaleX, height: navigationWorld.height * scaleY)))
+            if positionNavigationLayer() { return }
+            clearNavigationLayer()
+            navigationImage?.draw(in: viewRect(fromPage: navigationWorld))
         } else if isErasing {
             var visible = content
             if cacheExcludingSelection, let selection {
@@ -832,9 +883,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         for highlightRect in searchHighlightRects {
             let path = UIBezierPath(
                 roundedRect: highlightRect.insetBy(dx: -4, dy: -3), cornerRadius: 5)
-            UIColor.systemYellow.withAlphaComponent(0.42).setFill()
+            UIColor.systemRed.withAlphaComponent(0.20).setFill()
             path.fill()
-            UIColor.systemOrange.withAlphaComponent(0.85).setStroke()
+            UIColor.systemRed.withAlphaComponent(0.85).setStroke()
             path.lineWidth = 1.6 / max(scaleX, 0.25)
             path.stroke()
         }
@@ -1142,6 +1193,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         onPaneActivated?()
         if let editor = inlineText {
+            dismissedTextAt = CACurrentMediaTime()
             editor.resignFirstResponder()
             return
         }
@@ -1384,11 +1436,19 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     }
                 }
             } else if isPendingOutsideLasso {
-                // Single tap OUTSIDE selection -> cancel lasso selection!
                 clearSelection()
+                if active.type == .pencil, let model = textModel {
+                    resolveTap(at: viewLoc, pencil: true, model: model)
+                }
             } else if isDrawingLasso {
                 if settings.rectangularLasso { updateRectangle(to: point) }
-                if lassoMaxViewTravel >= 3 { finishLasso() } else { lassoPolygon = [] }
+                if lassoMaxViewTravel >= 3 { finishLasso() }
+                else {
+                    lassoPolygon = []
+                    if active.type == .pencil, let model = textModel {
+                        resolveTap(at: viewLoc, pencil: true, model: model)
+                    }
+                }
             }
         case .text:
             break // Tap recognizers resolve existing objects before creating text.
@@ -1956,17 +2016,23 @@ extension InkCanvasView {
         var pencil = canvas.makeStroke(points: line.points, tool: .pencil, settings: settings)
         pencil.baseWidth = 8
         pencil.colorHex = "#000000"
+        func renderedDensity(_ page: PageContent) -> Int {
+            var pixels = [UInt8](repeating: 255, count: 512 * 16 * 4)
+            pixels.withUnsafeMutableBytes { bytes in
+                guard let cg = CGContext(data: bytes.baseAddress, width: 512, height: 16,
+                    bitsPerComponent: 8, bytesPerRow: 2048, space: CGColorSpaceCreateDeviceRGB(),
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return }
+                cg.translateBy(x: -64, y: -142)
+                StrokeRenderer.drawPage(template: .none, content: page,
+                                        in: CGRect(x: 64,y: 142,width: 512,height: 16), context: cg)
+            }
+            return pixels.reduce(0) { $0 + 255 - Int($1) }
+        }
         func pencilDensity(_ pressure: Double) -> Int {
             pencil.points = pencil.points.map { var point = $0; point.pressure = pressure; return point }
-            var gray = [UInt8](repeating: 255, count: 512 * 16)
-            gray.withUnsafeMutableBytes { bytes in
-                guard let cg = CGContext(data: bytes.baseAddress, width: 512, height: 16,
-                    bitsPerComponent: 8, bytesPerRow: 512, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0) else { return }
-                cg.translateBy(x: -64, y: -142)
-                StrokeRenderer.draw(pencil, context: cg, cacheGeometry: false)
-            }
-            return gray.reduce(0) { $0 + 255 - Int($1) }
+            return renderedDensity(PageContent(strokes: [pencil]))
         }
+        pencil.lineStyle = .uniform
         let lightGraphite = pencilDensity(0.025)
         let deepGraphite = pencilDensity(0.52)
         check(lightGraphite > 0 && deepGraphite > lightGraphite, "graphite pressure increases rendered density")
@@ -1979,6 +2045,8 @@ extension InkCanvasView {
             let before = board.navigationImage
             board.cameraOffset = CGPoint(x: 10, y: 8)
             board.whiteboardZoom = 1.05
+            check(board.navigationLayer.contents != nil && board.navigationLayer.frame.contains(board.bounds),
+                  "navigation uses compositor layer")
             board.paintInk(board.bounds)
             check(before != nil && before === board.navigationImage, "whiteboard pan and pinch reuse composite")
         }
@@ -2061,20 +2129,67 @@ extension InkCanvasView {
         let editor = EditorViewModel(item: notebook, store: testStore)
         verifyZoomAndTools(editor, line: line, output: dir, check: check)
         let preview = await editor.searchPreview(page: 0)
-        if let preview { try? preview.pngData()?.write(to: dir.appendingPathComponent("search-check.png")) }
+
         check((preview?.cgImage?.width ?? 0) > 100, "search page thumbnail rendered")
-        let hit = EditorViewModel.SearchHit(page: 0, snippet: "demo", source: "PDF", rects: [CGRect(x: 10, y: 10, width: 25, height: 15)])
+        let matches = editor.searchText("Markable")
+        let hit = matches.first ?? EditorViewModel.SearchHit(page: 0, snippet: "", source: "")
+        check(!hit.rects.isEmpty, "demo query returns text bounds")
         editor.showSearchHit(hit)
+        let area = CGRect(origin: .zero, size: editor.pageSize(0))
+        let result = SearchPageImage(image: preview, area: area, rects: hit.rects, selected: true).snapshot()
+        try? result?.pngData()?.write(to: dir.appendingPathComponent("search-check.png"))
+        check(result != nil, "SwiftUI search result with hit overlay")
         let didHighlight = editor.searchHighlights[0] == hit.rects
         editor.clearSearchHighlights()
         check(didHighlight && editor.searchHighlights.isEmpty, "search highlight and clear")
         let originalContent = editor.ink.content(for: 0)
+        let objectCanvas = InkCanvasView(frame: canvas.bounds)
+        objectCanvas.pageSize = canvas.bounds.size
+        objectCanvas.settingsProvider = { editor.settings }
+        objectCanvas.syncTextEditor(editor)
+        editor.settings.selectedTool = .lasso
+        objectCanvas.adoptSelection(LassoSelection(pageIndex: 0, bounds: CGRect(x: 0,y: 0,width: 50,height: 50)))
+        editor.selection = objectCanvas.selection
+        objectCanvas.resolveTap(at: CGPoint(x: 380,y: 200), pencil: false, model: editor)
+        objectCanvas.syncTextEditor(editor)
+        check(editor.selection == nil && objectCanvas.selection == nil, "tap dismisses empty lasso")
         pen.layerID = editor.ink.activeLayer.id
         var marker = line
         marker.layerID = editor.ink.activeLayer.id
         marker.id = UUID()
         marker.tool = .highlighter
         marker.highlighterOpacity = 0.33
+        let paper = UIGraphicsImageRenderer(size: CGSize(width: 32,height: 16)).image { output in
+            UIColor.white.setFill()
+            output.fill(CGRect(x: 0,y: 0,width: 32,height: 16))
+        }
+        let photo = ImageAnnotation(imageBase64: paper.pngData()?.base64EncodedString() ?? "",
+            x: 64, y: 142, width: 512, height: 16, layerID: marker.layerID)
+        let highlighted = PageContent(strokes: [marker], images: [photo])
+        check(renderedDensity(highlighted) > 0 && renderedDensity(PageContent(images: [photo])) == 0,
+              "highlighter visible above opaque photo")
+        objectCanvas.content = highlighted
+        objectCanvas.resolveTap(at: CGPoint(x: 100,y: 150), pencil: false, model: editor)
+        check(editor.selection?.imageIDs == Set([photo.id]), "finger hit selects image")
+        editor.clearSelection()
+        editor.insertImage(paper)
+        check(editor.selection?.imageIDs.count == 1 && editor.isSelectionToolbarVisible,
+              "import image enters object selection")
+        editor.editSelectedImage(.flipX)
+        check(editor.ink.images(for: 0).last?.mirroredX == true, "mirror selected image")
+        editor.undo()
+        editor.selectObjects(in: PageContent(images: editor.ink.images(for: 0)), page: 0)
+        editor.duplicateSelection()
+        check(editor.selection?.imageIDs.count == 1 && !editor.isSelectionToolbarVisible,
+              "duplicate selects new image and dismisses tools")
+        let copies = editor.ink.images(for: 0)
+        editor.selectObjects(in: PageContent(images: copies), page: 0)
+        editor.groupSelection(true)
+        check(editor.selection?.imageIDs.count == 2 && !editor.isSelectionToolbarVisible &&
+              editor.ink.images(for: 0).first?.groupID != nil, "group selects both photos with tools hidden")
+        editor.undo()
+        editor.undo()
+        editor.undo()
         editor.addStroke(page: 0,stroke: marker)
         editor.addStroke(page: 0,stroke: pen)
         editor.selection = LassoSelection(pageIndex: 0,strokeIDs: [pen.id,marker.id])

@@ -377,7 +377,14 @@ struct PDFCanvasView: UIViewRepresentable {
                 scroll?.panGestureRecognizer.addTarget(self,action: #selector(updateGlide(_:)))
                 viewportObservation = scroll?.observe(\.bounds, options: [.new]) { [weak self] scrollView, _ in
                     guard let self else { return }
-                    for canvas in self.canvases.values { canvas.refreshViewport(duringPinch: scrollView.isZooming) }
+                    if let screen = scrollView.window?.screen,
+                       scrollView.isDragging || scrollView.isDecelerating || scrollView.isZooming {
+                        InkDiagnostics.shared.viewportChanged(screen: screen, board: false,
+                                                             zoom: self.pdfView?.scaleFactor ?? 1)
+                    }
+                    for canvas in self.canvases.values where canvas.window != nil {
+                        canvas.refreshViewport(duringPinch: scrollView.isZooming)
+                    }
                 }
             }
             configuredScroll = scroll

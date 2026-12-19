@@ -21,7 +21,26 @@ final class InkDiagnostics: NSObject {
     private var sampleMax = 0.0
     func sampled(_ timestamp: Double) { sampleTime = timestamp }
 
+    // Use the same display-link frame budget for navigation and handwriting.
+    // A pen-down takes precedence over an unfinished scroll.
+    private var navigation: (board: Bool, zoom: CGFloat, last: Double, updates: Int)?
+    func viewportChanged(screen: UIScreen, board: Bool, zoom: CGFloat) {
+        if navigation == nil {
+            guard link == nil else { return }
+            start(screen: screen)
+        }
+        navigation = (board, zoom, CACurrentMediaTime(), (navigation?.updates ?? 0) + 1)
+    }
+
+    private func finishNavigation() {
+        guard let session = navigation else { return }
+        navigation = nil
+        finish(tool: .hand, count: session.updates, zoom: session.zoom, whiteboard: session.board)
+    }
+
     func start(screen: UIScreen) {
+        finishNavigation()
+        sampleTime = 0
         sampleMax = 0
         link?.invalidate()
         started = CACurrentMediaTime()
@@ -43,6 +62,7 @@ final class InkDiagnostics: NSObject {
 
     @objc private func tick() {
         let now = CACurrentMediaTime()
+        if let navigation, now - navigation.last > 0.12 { finishNavigation(); return }
         let gap = now - previous
         longest = max(longest, gap)
         if gap > 0.025 { slow += 1 }

@@ -233,6 +233,8 @@ struct TextAnnotation: Codable, Identifiable, Equatable {
 }
 
 struct ImageAnnotation: Codable, Identifiable, Equatable {
+    var mirroredX: Bool? = nil
+    var mirroredY: Bool? = nil
     var groupID: UUID? = nil
     var rotation: Double? = nil
     var id: UUID = UUID()

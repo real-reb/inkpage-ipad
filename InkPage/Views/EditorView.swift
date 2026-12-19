@@ -213,7 +213,7 @@ private struct EditorWorkspaceView: View {
                                 let top = frame.minY - origin.y
                                 let bottom = frame.maxY - origin.y
                                 let half = min(239, geo.size.width / 2)
-                                let y = bottom + 158 < geo.size.height ? bottom + 130 : top - 50
+                                let y = imageSelected && top > 112 ? top - 50 : (bottom + 158 < geo.size.height ? bottom + 130 : top - 50)
                                 selectionBar
                                     .frame(width: max(1, half * 2 - 8))
                                     .position(x: min(max(half, x), geo.size.width - half),
@@ -228,7 +228,7 @@ private struct EditorWorkspaceView: View {
                 Divider()
                 SearchView(viewModel: activeViewModel, showing: $showingSearch)
                     .id(activeViewModel.item.id)
-                    .frame(width: 290)
+                    .frame(width: 244)
                     .transition(.move(edge: .trailing))
             } else if showingThumbnails {
                 Divider()
@@ -1088,7 +1088,34 @@ private struct EditorWorkspaceView: View {
         Button("删除") { activeViewModel.deleteSelection() }
     }
 
-    private var selectionBar: some View {
+    private var imageSelected: Bool {
+        guard let selection = activeViewModel.selection else { return false }
+        return selection.count == 1 && !selection.imageIDs.isEmpty
+    }
+
+    @ViewBuilder private var selectionBar: some View {
+        if imageSelected {
+            HStack(spacing: 0) {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 0) { editButtons }.fixedSize().buttonStyle(SelectionActionStyle())
+                    Menu("编辑") { editButtons }.frame(width: 54, height: 44)
+                }
+                Menu {
+                    Button("适合页面") { activeViewModel.editSelectedImage(.fit) }
+                    Button("水平翻转") { activeViewModel.editSelectedImage(.flipX) }
+                    Button("垂直翻转") { activeViewModel.editSelectedImage(.flipY) }
+                    Divider()
+                    Button("置于本层图片顶层") { activeViewModel.editSelectedImage(.front) }
+                    Button("置于本层图片底层") { activeViewModel.editSelectedImage(.back) }
+                } label: {
+                    Image(systemName: "ellipsis.circle").frame(width: 44,height: 44)
+                }.accessibilityLabel("图片格式")
+            }.foregroundStyle(.primary).padding(.horizontal, 6)
+                .liquidGlass(cornerRadius: 22, interactive: false)
+        } else { lassoBar }
+    }
+
+    private var lassoBar: some View {
         HStack(spacing: 0) {
             Button("样式") { showingLassoColorPopover.toggle() }
             .buttonStyle(SelectionActionStyle())
@@ -1120,7 +1147,7 @@ private struct EditorWorkspaceView: View {
                 HStack(spacing: 0) { editButtons }.fixedSize().buttonStyle(SelectionActionStyle())
                 Menu("编辑") { editButtons }.frame(width: 54,height: 44)
             }
-            Button("转换") { convertWriting() }.buttonStyle(SelectionActionStyle())
+            Button("转换") { activeViewModel.isSelectionToolbarVisible = false; convertWriting() }.buttonStyle(SelectionActionStyle())
             Button { showingSelectionMore.toggle() } label: {
                 Image(systemName: "chevron.right")
                     .font(.system(size: 15, weight: .semibold))
@@ -1858,6 +1885,44 @@ struct AudioNotesView: View {
 
 // MARK: - Search (PDF text + TextBoxes + Handwriting OCR with region focus)
 
+struct SearchPageImage: View {
+    let image: UIImage?
+    let area: CGRect
+    let rects: [CGRect]
+    var selected = false
+    var body: some View {
+        let scale = min(208 / max(1, area.width), 288 / max(1, area.height))
+        ZStack(alignment: .topLeading) {
+            Color.white
+            if let image {
+                Image(uiImage: image).resizable()
+                ForEach(rects.indices, id: \.self) { index in
+                    let rect = rects[index]
+                    RoundedRectangle(cornerRadius: 2)
+                        .fill(Color.red.opacity(0.22))
+                        .overlay(RoundedRectangle(cornerRadius: 2).stroke(Color.red, lineWidth: 1))
+                        .frame(width: max(5, rect.width * scale), height: max(4, rect.height * scale))
+                        .offset(x: (rect.minX-area.minX)*scale, y: (rect.minY-area.minY)*scale)
+                }
+            } else { ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity) }
+        }
+        .frame(width: area.width * scale, height: area.height * scale)
+        .clipShape(RoundedRectangle(cornerRadius: 6))
+        .overlay(RoundedRectangle(cornerRadius: 6)
+            .strokeBorder(selected ? Color.teal : Color.gray.opacity(0.36), lineWidth: selected ? 2.5 : 1))
+        .shadow(color: .black.opacity(0.10), radius: 2, y: 1)
+        .frame(maxWidth: .infinity).padding(.vertical, 6)
+    }
+
+    #if targetEnvironment(simulator)
+    @MainActor func snapshot() -> UIImage? {
+        let renderer = ImageRenderer(content: self.frame(width: 268).padding(8).background(Color.white))
+        renderer.scale = 2
+        return renderer.uiImage
+    }
+    #endif
+}
+
 private struct SearchPreview: View {
     let viewModel: EditorViewModel
     let hit: EditorViewModel.SearchHit
@@ -1871,25 +1936,8 @@ private struct SearchPreview: View {
 
     var body: some View {
         let area = region
-        let scale = min(236 / max(1, area.width), 200 / max(1, area.height))
-        ZStack(alignment: .topLeading) {
-            Color.white
-            if let image {
-                Image(uiImage: image).resizable()
-                ForEach(hit.rects.indices, id: \.self) { index in
-                    let rect = hit.rects[index]
-                    RoundedRectangle(cornerRadius: 2)
-                        .fill(Color.red.opacity(0.22))
-                        .overlay(RoundedRectangle(cornerRadius: 2).stroke(Color.red, lineWidth: 1))
-                        .frame(width: max(5, rect.width * scale), height: max(4, rect.height * scale))
-                        .offset(x: (rect.minX-area.minX)*scale, y: (rect.minY-area.minY)*scale)
-                }
-            } else { ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity) }
-        }
-        .frame(width: area.width * scale, height: area.height * scale)
-        .clipShape(RoundedRectangle(cornerRadius: 6))
-        .shadow(color: .black.opacity(0.14), radius: 3, y: 1)
-        .frame(maxWidth: .infinity).padding(.vertical, 6)
+        SearchPageImage(image: image, area: area, rects: hit.rects,
+                        selected: !hit.rects.isEmpty && viewModel.searchHighlights[hit.page] == hit.rects)
         .task(id: hit.id) {
             guard !Task.isCancelled, !area.isEmpty else { return }
             let preview = await viewModel.searchPreview(page: hit.page, region: area)
@@ -1907,82 +1955,91 @@ struct SearchView: View {
     @State private var searchingOCR = false
     @State private var searched = false
 
+    @State private var scope = 0
+
+    private var results: [EditorViewModel.SearchHit] {
+        if viewModel.item.isWhiteboard || scope == 0 { return hits }
+        if scope == 1 { return hits.filter { $0.page == viewModel.currentPage } }
+        let bookmarked = Set(viewModel.ink.bookmarks.map(\.page))
+        return hits.filter { bookmarked.contains($0.page) }
+    }
+
+    private func close() {
+        searchFocused = false
+        searchTask?.cancel()
+        viewModel.clearSearchHighlights()
+        showing = false
+    }
+
     var body: some View {
+        let visible = results
         VStack(spacing: 0) {
-                HStack {
-                    Text("搜索").font(.headline)
-                    Text("\(hits.count) 项").foregroundStyle(.secondary)
-                    Spacer()
-                    if !viewModel.searchHighlights.isEmpty {
-                        Button("清除高亮") { viewModel.clearSearchHighlights() }
-                    }
-                    Button {
-                        searchTask?.cancel()
-                        viewModel.clearSearchHighlights()
-                        showing = false
-                    } label: {
-                        Image(systemName: "xmark.circle.fill").frame(width: 44, height: 44)
-                    }.accessibilityLabel("关闭搜索")
-                }.padding(.horizontal)
-                HStack(spacing: 8) {
-                    TextField("搜索文字与手写内容", text: $query)
-                        .focused($searchFocused)
-                        .textFieldStyle(.roundedBorder)
-                        .onChange(of: query) { _ in runSearch() }
-                        .submitLabel(.search)
+            HStack {
+                Text("搜索").font(.headline)
+                Spacer()
+                if !viewModel.searchHighlights.isEmpty {
+                    Button("清除高亮") { viewModel.clearSearchHighlights() }.font(.subheadline)
                 }
-                .padding()
-
-                if searchingOCR {
-                    HStack(spacing: 8) {
-                        ProgressView()
-                        Text("正在识别手写内容并定位区域…")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(.bottom, 8)
+                Button(action: close) {
+                    Image(systemName: "xmark").frame(width: 44, height: 44)
+                }.accessibilityLabel("关闭搜索")
+            }
+            .padding(.leading, 16)
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                TextField("搜索笔记", text: $query)
+                    .focused($searchFocused)
+                    .onChange(of: query) { _ in runSearch() }
+                    .submitLabel(.search)
+                if !query.isEmpty {
+                    Button { query = "" } label: {
+                        Image(systemName: "xmark.circle.fill").frame(width: 32,height: 40)
+                    }.accessibilityLabel("清空搜索")
                 }
-
-                List(hits) { hit in
-                    Button {
-                        searchFocused = false
-                        viewModel.showSearchHit(hit)
-                    } label: {
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack {
-                                Text(viewModel.item.isWhiteboard
-                                     ? "白板区域 · \(hit.source)"
-                                     : "第 \(hit.page + 1) 页 · \(hit.source)")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(Color(red: 0, green: 0.45, blue: 0.48))
-                                if let r = hit.rects.first, viewModel.item.isWhiteboard {
-                                    Text("(\(Int(r.midX)), \(Int(r.midY)))")
-                                        .font(.caption2.monospacedDigit())
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-                            SearchPreview(viewModel: viewModel, hit: hit)
-                            Text(hit.snippet)
-                                .font(.subheadline)
-                                .foregroundStyle(.primary)
-                                .lineLimit(2)
-                        }
-                    }
-                }
-                .listStyle(.plain)
-
-                if searched && hits.isEmpty && !searchingOCR {
-                    Text("没有找到相关内容")
-                        .foregroundStyle(.secondary)
-                        .padding()
+            }
+            .padding(.horizontal, 12).frame(height: 44)
+            .background(Color(uiColor: .systemBackground), in: Capsule())
+            .padding(.horizontal, 12)
+            HStack(spacing: 6) {
+                if !viewModel.item.isWhiteboard {
+                    Picker("范围", selection: $scope) {
+                        Text("所有页面").tag(0)
+                        Text("当前页面").tag(1)
+                        Text("书签页面").tag(2)
+                    }.pickerStyle(.menu).onChange(of: scope) { _ in viewModel.clearSearchHighlights() }
                 }
                 Spacer()
+                if searchingOCR { ProgressView().controlSize(.small) }
+                Text("\(visible.count) 结果").font(.caption).foregroundStyle(.secondary)
+            }.frame(height: 40).padding(.horizontal, 12)
+
+            if searched && visible.isEmpty && !searchingOCR {
+                Text("没有找到相关内容").foregroundStyle(.secondary).padding()
             }
-            .onAppear { searchFocused = true }
-            .onDisappear {
-                searchTask?.cancel()
-                viewModel.clearSearchHighlights()
-            }
+            ScrollView {
+                LazyVStack(spacing: 16) {
+                    ForEach(visible) { hit in
+                        Button {
+                            searchFocused = false
+                            viewModel.showSearchHit(hit)
+                        } label: {
+                            VStack(spacing: 2) {
+                                SearchPreview(viewModel: viewModel, hit: hit)
+                                Text(viewModel.item.isWhiteboard ? "白板 · \(hit.source)" : "第 \(hit.page + 1) 页 · \(hit.source)")
+                                    .font(.caption.weight(.medium))
+                                Text(hit.snippet).lineLimit(1).font(.caption2).foregroundStyle(.secondary)
+                            }.padding(.horizontal, 12).contentShape(Rectangle())
+                        }.buttonStyle(.plain)
+                    }
+                }
+            }.scrollDismissesKeyboard(.immediately)
+        }
+        .background(Color(uiColor: .secondarySystemBackground))
+        .onAppear { searchFocused = true }
+        .onDisappear {
+            searchTask?.cancel()
+            viewModel.clearSearchHighlights()
+        }
     }
     @State private var searchTask: Task<Void, Never>?
     private func runSearch() {

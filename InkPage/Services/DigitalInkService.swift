@@ -42,16 +42,18 @@ final class DigitalInkService {
     /// Group strokes into spatial text lines by vertical overlap AND horizontal
     /// proximity so distant clusters on an infinite whiteboard stay separate.
     static func lines(from strokes: [InkStroke]) -> [[InkStroke]] {
-        let sorted = strokes.sorted {
-            let a = InkGeometry.strokeBounds($0)
-            let b = InkGeometry.strokeBounds($1)
-            if abs(a.minY - b.minY) > 12 { return a.minY < b.minY }
+        // Sorting by a stable row key avoids a non-transitive "within 12pt" comparator.
+        let boxes = strokes.map { InkGeometry.strokeBounds($0) }
+        let sorted = strokes.indices.filter { !boxes[$0].isNull }.sorted {
+            let a = boxes[$0], b = boxes[$1]
+            let rowA = floor(a.minY / 12), rowB = floor(b.minY / 12)
+            if rowA != rowB { return rowA < rowB }
             return a.minX < b.minX
         }
-        var lines: [[InkStroke]] = []
+        var lines: [[Int]] = []
         var lineBounds: [CGRect] = []
         for stroke in sorted {
-            let bounds = InkGeometry.strokeBounds(stroke)
+            let bounds = boxes[stroke]
             if let index = lineBounds.firstIndex(where: { existing in
                 let overlapY = min(existing.maxY, bounds.maxY)
                     - max(existing.minY, bounds.minY)
@@ -68,9 +70,9 @@ final class DigitalInkService {
                 lineBounds.append(bounds)
             }
         }
-        return lines.map { $0.sorted {
-            InkGeometry.strokeBounds($0).minX < InkGeometry.strokeBounds($1).minX
-        } }
+        return lines.map { line in
+            line.sorted { boxes[$0].minX < boxes[$1].minX }.map { strokes[$0] }
+        }
     }
 
     static func lineBounds(_ line: [InkStroke]) -> CGRect {

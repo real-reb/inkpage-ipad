@@ -830,6 +830,39 @@ final class EditorViewModel: ObservableObject {
 
     // MARK: Image insert
 
+    enum ImageAction { case front, back, flipX, flipY, fit }
+    func editSelectedImage(_ action: ImageAction) {
+        guard let selection, selection.count == 1, let id = selection.imageIDs.first else { return }
+        let page = selection.pageIndex
+        let images = ink.images(for: page)
+        guard let index = images.firstIndex(where: { $0.id == id }),
+              ink.isEditable(layerID: images[index].layerID) else { return }
+        var image = images[index]
+        switch action {
+        case .flipX: image.mirroredX = !(image.mirroredX ?? false)
+        case .flipY: image.mirroredY = !(image.mirroredY ?? false)
+        case .fit:
+            let area = item.isWhiteboard ? whiteboardViewportRect : CGRect(origin: .zero, size: pageSize(page))
+            guard !area.isEmpty, image.width > 0, image.height > 0 else { return }
+            let factor = min(area.width/image.width, area.height/image.height) * 0.94
+            image.width *= factor
+            image.height *= factor
+            image.rotation = nil
+            image.x = area.midX - image.width/2
+            image.y = area.midY - image.height/2
+        case .front, .back: break
+        }
+        mutateContent(page: page) { content in
+            content.images.remove(at: index)
+            switch action {
+            case .front: content.images.append(image)
+            case .back: content.images.insert(image, at: 0)
+            default: content.images.insert(image, at: index)
+            }
+        }
+        selectObjects(in: PageContent(images: [image]), page: page, showTools: false)
+    }
+
     func insertImage(_ image: UIImage) {
         guard ink.isEditable(layerID: ink.activeLayer.id) else { errorMessage = "请先选择可编辑图层"; return }
         let finishTrace = traceMutation()
@@ -859,13 +892,13 @@ final class EditorViewModel: ObservableObject {
         let width: CGFloat
 
         if item.isWhiteboard {
-            width = min(max(whiteboardViewportRect.width * 0.36, 220), 420)
+            width = min(whiteboardViewportRect.width * 0.58, whiteboardViewportRect.height * 0.6 / max(aspect, 0.01))
             let height = width * aspect
             targetX = whiteboardViewportRect.midX - width / 2
             targetY = whiteboardViewportRect.midY - height / 2
         } else {
             let pSize = pageSize(currentPage)
-            width = min(pSize.width * 0.45, 320)
+            width = min(pSize.width * 0.58, pSize.height * 0.6 / max(aspect, 0.01))
             targetX = (pSize.width - width) / 2
             targetY = pSize.height * 0.22
         }
@@ -1066,11 +1099,15 @@ final class EditorViewModel: ObservableObject {
         for page in 0..<pageCount {
             guard !Task.isCancelled, generation == searchGeneration else { return [] }
             if recognizedPages[page] == nil {
-                let strokes = ink.strokes(for: page).filter { $0.tool != .highlighter && $0.tool != .shape }
+                let strokes = ink.strokes(for: page)
                 guard !strokes.isEmpty else { continue }
+                let lines = await Task.detached(priority: .utility) {
+                    DigitalInkService.lines(from: strokes.filter { $0.tool != .highlighter && $0.tool != .shape })
+                }.value
+                guard !Task.isCancelled, generation == searchGeneration else { return [] }
                 var rows: [SearchHit] = []
                 var complete = true
-                for line in DigitalInkService.lines(from: strokes) {
+                for line in lines {
                     let text = await DigitalInkService.shared.recognizeLine(line)
                     guard !Task.isCancelled, generation == searchGeneration else { return [] }
                     guard let text else { complete = false; continue }
