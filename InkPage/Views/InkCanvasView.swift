@@ -13,6 +13,8 @@ struct LassoSelection: Equatable {
     var bounds: CGRect = .zero
     var count: Int { strokeIDs.count + textIDs.count + imageIDs.count + tapeIDs.count }
     var isEmpty: Bool { count == 0 }
+    enum RegionAction: String, CaseIterable { case copy = "拷贝", paste = "粘贴" }
+    var regionActions: [RegionAction]? { isEmpty ? RegionAction.allCases : nil }
 }
 
 /// Per-page or infinite-whiteboard handwriting canvas.
@@ -63,7 +65,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
 
     private func cameraChanged() {
-        pasteButton?.removeFromSuperview()
+        dismissPaste()
         if isNavigatingWhiteboard {
             if let screen = window?.screen {
                 InkDiagnostics.shared.viewportChanged(screen: screen, board: true, zoom: scaleX)
@@ -656,7 +658,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private func resolveTap(at anchor: CGPoint, pencil: Bool, model: EditorViewModel) {
         let point = pagePoint(from: anchor)
         if let button = pasteButton {
-            if !button.frame.contains(anchor) { button.removeFromSuperview() }
+            if !button.frame.contains(anchor) { dismissPaste() }
             return
         }
         if hitTestsActiveSelection(point) {
@@ -714,11 +716,17 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         pasteButton = button
     }
 
+    private func dismissPaste() {
+        let button = pasteButton
+        pasteButton = nil
+        button?.removeFromSuperview()
+    }
+
     private weak var pasteButton: UIButton?
     private var pasteTargetPoint: CGPoint = .zero
     private var dismissedTextAt: TimeInterval = 0
     @objc private func pasteFromMenu() {
-        pasteButton?.removeFromSuperview()
+        dismissPaste()
         textModel?.pasteInk(at: pasteTargetPoint, page: pageIndex)
     }
 
@@ -2058,6 +2066,8 @@ extension InkCanvasView {
         editor.settings.selectedTool = .lasso
         objectCanvas.adoptSelection(LassoSelection(pageIndex: 0, bounds: CGRect(x: 0,y: 0,width: 50,height: 50)))
         editor.selection = objectCanvas.selection
+        check(editor.selection?.regionActions?.map { $0.rawValue } == ["拷贝", "粘贴"],
+              "empty lasso offers only copy and paste")
         objectCanvas.resolveTap(at: CGPoint(x: 380,y: 200), pencil: false, model: editor)
         objectCanvas.syncTextEditor(editor)
         check(editor.selection == nil && objectCanvas.selection == nil, "tap dismisses empty lasso")
@@ -2072,7 +2082,7 @@ extension InkCanvasView {
               "highlighter visible above opaque photo")
         objectCanvas.content = highlighted
         objectCanvas.resolveTap(at: CGPoint(x: 100,y: 150), pencil: false, model: editor)
-        check(editor.selection?.imageIDs == Set([photo.id]), "finger hit selects image")
+        check(editor.selection?.imageIDs == Set([photo.id]) && editor.selection?.regionActions == nil, "finger hit selects image")
         editor.clearSelection()
         editor.insertImage(paper)
         check(editor.selection?.imageIDs.count == 1 && editor.isSelectionToolbarVisible,

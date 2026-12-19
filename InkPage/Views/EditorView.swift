@@ -212,7 +212,7 @@ private struct EditorWorkspaceView: View {
                                 let x = frame.midX - origin.x
                                 let top = frame.minY - origin.y
                                 let bottom = frame.maxY - origin.y
-                                let half = min(239, geo.size.width / 2)
+                                let half = min(activeViewModel.selection?.isEmpty == true ? 80 : 239, geo.size.width / 2)
                                 let y = imageSelected && top > 112 ? top - 50 : (bottom + 158 < geo.size.height ? bottom + 130 : top - 50)
                                 selectionBar
                                     #if targetEnvironment(simulator)
@@ -1113,7 +1113,20 @@ private struct EditorWorkspaceView: View {
     }
 
     @ViewBuilder private var selectionBar: some View {
-        if imageSelected {
+        if let actions = activeViewModel.selection?.regionActions {
+            HStack(spacing: 0) {
+                ForEach(actions, id: \.self) { action in
+                    Button(action.rawValue) {
+                        switch action {
+                        case .copy: activeViewModel.copyInk()
+                        case .paste: activeViewModel.pasteInk()
+                        }
+                    }
+                }
+            }.buttonStyle(SelectionActionStyle())
+                .foregroundStyle(.primary).padding(.horizontal, 6)
+                .liquidGlass(cornerRadius: 22, interactive: false)
+        } else if imageSelected {
             HStack(spacing: 0) {
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 0) { editButtons }.fixedSize().buttonStyle(SelectionActionStyle())
@@ -2027,14 +2040,19 @@ struct SearchView: View {
             .padding(.horizontal, 12)
             HStack(spacing: 6) {
                 if !viewModel.item.isWhiteboard {
-                    Picker("范围", selection: $scope) {
-                        Text("所有页面").tag(0)
-                        Text("当前页面").tag(1)
-                        Text("书签页面").tag(2)
-                    }.pickerStyle(.menu).onChange(of: scope) { _ in viewModel.clearSearchHighlights() }
+                    Menu {
+                        Button("所有页面") { scope = 0 }
+                        Button("当前页面") { scope = 1 }
+                        Button("书签页面") { scope = 2 }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(scope == 0 ? "所有页面" : (scope == 1 ? "当前页面" : "书签页面")).lineLimit(1)
+                            Image(systemName: "chevron.down").font(.caption2)
+                        }.font(.subheadline.weight(.semibold)).fixedSize()
+                    }.fixedSize().onChange(of: scope) { _ in viewModel.clearSearchHighlights() }
                 }
                 Spacer()
-                if searchingOCR { ProgressView().controlSize(.small) }
+                if searchingOCR { ProgressView().controlSize(.small).frame(width: 16,height: 16) }
                 Text("\(visible.count) 结果").font(.caption).foregroundStyle(.secondary)
             }.frame(height: 40).padding(.horizontal, 12)
 
