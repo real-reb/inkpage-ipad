@@ -134,6 +134,26 @@ private struct EditorWorkspaceView: View {
     @State private var showingBrushPopover = false
     @State private var showingWidthFinePopover = false
     @State private var preparingDiagnostics = false
+    @State private var quickExporting = false
+
+    private func quickPDF() {
+        let model = activeViewModel
+        let item = model.item
+        let ink = model.ink
+        let pages = item.isWhiteboard ? [0] : Array(0..<model.pageCount)
+        guard !quickExporting, !pages.isEmpty else { return }
+        quickExporting = true
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        DispatchQueue.global(qos: .userInitiated).async {
+            let urls = model.exportInBackground(itemSnapshot: item, inkSnapshot: ink, options: DocumentStore.ExportOptions(pages: pages))
+            DispatchQueue.main.async {
+                quickExporting = false
+                model.trace.add("quickPDF",urls.isEmpty ? "failed" : "ok",model.currentPage)
+                if urls.isEmpty { model.errorMessage = "无法导出 PDF" }
+                else { exportPayload = ExportActivityPayload(urls: urls) }
+            }
+        }
+    }
     @State private var exportPayload: ExportActivityPayload?
     @State private var confirmingClearPage = false
     @State private var confirmingDeletePage = false
@@ -145,7 +165,6 @@ private struct EditorWorkspaceView: View {
     @State private var showingLayers = false
     @State private var showingPalette = false
     @State private var showingLassoColorPopover = false
-    @State private var showingSelectionMore = false
     @State private var showColorRow = true
     @State private var showingSplitPicker = false
     @State private var conversion: ConversionRequest?
@@ -298,7 +317,7 @@ private struct EditorWorkspaceView: View {
             splitPicker
         }
         .sheet(isPresented: $showingGlobalSettings) {
-            EditorSettingsSheet(viewModel: activeViewModel)
+            EditorSettingsSheet(settings: $activeViewModel.settings)
         }
         .sheet(isPresented: $showingExportOptions) {
             ExportOptionsView(viewModel: activeViewModel) { urls in
@@ -541,6 +560,23 @@ private struct EditorWorkspaceView: View {
 
             // 3) Page / Canvas menu
             Menu {
+                Section {
+                    Button(action: quickPDF) {
+                        Label(quickExporting ? "正在导出…" : "快速导出",systemImage: "square.and.arrow.up")
+                        Text("PDF，所有页面")
+                    }.disabled(quickExporting)
+                    Button { showingExportOptions = true } label: {
+                        Label("导出为…",systemImage: "square.and.arrow.up.on.square")
+                    }
+                }
+                Section {
+                    Button { showingGlobalSettings = true } label: { Label("笔记设置",systemImage: "gearshape") }
+                    Menu {
+                        Text(activeViewModel.item.title)
+                        Text("创建于 " + activeViewModel.item.createdAt.formatted())
+                    } label: { Label("笔记信息",systemImage: "info.circle") }
+                }
+                Divider()
                 if !activeViewModel.item.isWhiteboard {
                     Button { activeViewModel.addBlankPageAfterCurrent() } label: {
                         Label("添加页面（在后面）", systemImage: "doc.badge.plus")
@@ -1335,6 +1371,19 @@ private struct EditorWorkspaceView: View {
         return selection.count == 1 && !selection.imageIDs.isEmpty
     }
 
+    @ViewBuilder private var layerTargets: some View {
+        Button("上移一层") { activeViewModel.shiftSelectedObjects(up: true) }
+        Button("下移一层") { activeViewModel.shiftSelectedObjects(up: false) }
+        Menu("移到图层") {
+            Button("新建上层并移入") { activeViewModel.moveSelectedObjects() }
+            Divider()
+            ForEach(Array(activeViewModel.ink.layers.reversed())) { layer in
+                Button(layer.name) { activeViewModel.moveSelectedObjects(to: layer) }
+                    .disabled(!layer.visible || layer.locked)
+            }
+        }
+    }
+
     @ViewBuilder private var selectionBar: some View {
         if let actions = activeViewModel.selection?.regionActions {
             HStack(spacing: 0) {
@@ -1360,6 +1409,7 @@ private struct EditorWorkspaceView: View {
                     Button("水平翻转") { activeViewModel.editSelectedImage(.flipX) }
                     Button("垂直翻转") { activeViewModel.editSelectedImage(.flipY) }
                     Divider()
+                    layerTargets
                     Button("置于本层图片顶层") { activeViewModel.editSelectedImage(.front) }
                     Button("置于本层图片底层") { activeViewModel.editSelectedImage(.back) }
                 } label: {
@@ -1445,23 +1495,15 @@ private struct EditorWorkspaceView: View {
                 Menu("编辑") { editButtons }.frame(width: 54,height: 44)
             }
             Button("转换") { activeViewModel.isSelectionToolbarVisible = false; convertWriting() }.buttonStyle(SelectionActionStyle())
-            Button { showingSelectionMore.toggle() } label: {
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 15, weight: .semibold))
-                    .frame(width: 36, height: 36)
-                    .background(Color.primary.opacity(0.05), in: Circle())
-            }
-            .accessibilityLabel("更多选区操作")
-            .popover(isPresented: $showingSelectionMore, arrowEdge: .top) {
-                VStack(spacing: 4) {
-                    Button("放大") { showingSelectionMore = false; activeViewModel.scaleSelection(factor: 1.18) }
-                    Button("缩小") { showingSelectionMore = false; activeViewModel.scaleSelection(factor: 0.85) }
-                    Button("组合") { showingSelectionMore = false; activeViewModel.groupSelection(true) }
-                    Button("取消组合") { showingSelectionMore = false; activeViewModel.groupSelection(false) }
-                }
-                .buttonStyle(.bordered)
-                .padding(12)
-            }
+            Menu {
+                layerTargets
+                Button("放大") { activeViewModel.scaleSelection(factor: 1.18) }
+                Button("缩小") { activeViewModel.scaleSelection(factor: 0.85) }
+                Button("组合") { activeViewModel.groupSelection(true) }
+                Button("取消组合") { activeViewModel.groupSelection(false) }
+            } label: {
+                Image(systemName: "chevron.right").frame(width: 44,height: 44).contentShape(Rectangle())
+            }.accessibilityLabel("更多选区操作")
         }
         .foregroundStyle(.primary)
         .padding(.horizontal, 5)
@@ -2080,63 +2122,89 @@ struct NotabilityBrushPopover: View {
 // MARK: - Full Preferences & Toolbar Ordering/Hiding Sheet
 
 struct EditorSettingsSheet: View {
-    @ObservedObject var viewModel: EditorViewModel
+    @Binding var settings: ToolSettings
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    private enum Pane: String, CaseIterable {
+        case editor = "笔记编辑器", appearance = "外观", toolbar = "工具栏", about = "关于应用"
+    }
+    @State private var pane = Pane.editor
 
     var body: some View {
         NavigationStack {
-            Form {
-                Section {
-                    Toggle("Apple Pencil 手掌防误触", isOn: Binding(
-                        get: { viewModel.settings.palmRejection },
-                        set: { viewModel.settings.palmRejection = $0 }
-                    ))
-                    Toggle("双指轻点撤销 / 三指轻点重做", isOn: Binding(
-                        get: { viewModel.settings.twoFingerUndoEnabled },
-                        set: { viewModel.settings.twoFingerUndoEnabled = $0 }
-                    ))
-                    Toggle("允许手指书写", isOn: Binding(
-                        get: { viewModel.settings.fingerDrawing },
-                        set: { viewModel.settings.fingerDrawing = $0 }
-                    ))
-                    Toggle("画完停顿自动吸附规整形状", isOn: Binding(
-                        get: { viewModel.settings.shapeSnapEnabled },
-                        set: { viewModel.settings.shapeSnapEnabled = $0 }
-                    ))
-                } header: {
-                    Text("输入与防误触")
-                } footer: {
-                    Text("开启防误触后，Apple Pencil 快速连续书写不会误触发双击或手掌缩放；松开笔 0.5 秒后手指即可正常滚动与双指缩放。按住 Pencil Pro 挤压擦除时，只要笔尖未离开屏幕就会保持橡皮擦状态。")
-                }
-
-                Section {
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text("导航栏与工具栏不透明度")
-                            Spacer()
-                            Text("\(Int(viewModel.settings.glassOpacity * 100))%")
-                                .foregroundStyle(.secondary)
-                                .monospacedDigit()
+            HStack(spacing: 0) {
+                if sizeClass == .regular {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(Pane.allCases, id: \.self) { entry in
+                            Button { pane = entry } label: {
+                                Text(entry.rawValue).fontWeight(pane == entry ? .bold : .regular)
+                                    .padding(.horizontal,14)
+                                    .frame(maxWidth: .infinity,minHeight: 50,alignment: .leading)
+                                    .background(Color.primary.opacity(pane == entry ? 0.07 : 0),in: RoundedRectangle(cornerRadius: 10))
+                                    .contentShape(Rectangle())
+                            }.buttonStyle(.plain)
                         }
-                        Slider(
-                            value: Binding(
-                                get: { viewModel.settings.glassOpacity },
-                                set: { viewModel.settings.glassOpacity = $0 }
-                            ),
-                            in: 0.14...0.85
-                        )
-                        Text("向左调低可让顶部导航栏和工具栏更加通透清澈。")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    }
-                } header: {
-                    Text("界面外观")
+                        Spacer()
+                        Text(version).font(.caption).foregroundStyle(.secondary)
+                    }.padding(16).frame(width: 200)
                 }
+                Form {
+                    if sizeClass != .regular {
+                        Picker("设置分类", selection: $pane) {
+                            ForEach(Pane.allCases,id: \.self) { Text($0.rawValue).tag($0) }
+                        }
+                    }
+                    switch pane {
+                    case .editor:
+                        Section("手写和绘画") {
+                            Toggle("手掌防误触", isOn: $settings.palmRejection)
+                            Toggle("允许手指书写", isOn: $settings.fingerDrawing)
+                            Toggle("停笔识别形状", isOn: $settings.shapeSnapEnabled)
+                        }
+                        Section("手势") {
+                            Toggle("双指撤销，三指重做", isOn: $settings.twoFingerUndoEnabled)
+                        }
+                        Section("书写手感") {
+                            sliderRow(title: "防抖", value: $settings.stabilization)
+                            sliderRow(title: "压感灵敏度", value: $settings.pressureSensitivity)
+                            sliderRow(title: "笔锋锐度", value: $settings.tipSharpness)
+                            sliderRow(title: "轻压最细线宽比例", value: $settings.minWidthFactor)
+                        }
+                    case .appearance:
+                        Section("液态玻璃") {
+                            LabeledContent("导航栏与工具栏不透明度", value: "\(Int(settings.glassOpacity*100))%")
+                            Slider(value: $settings.glassOpacity, in: 0.14...0.85).accessibilityLabel("不透明度")
+                        }
+                    case .about:
+                        Section("Markable") { Text(version) }
+                    case .toolbar:
+                        toolbarRows
+                    }
+                }.environment(\.defaultMinListRowHeight, 48)
+            }
+            .background(Color(uiColor: .systemGroupedBackground))
+            .navigationTitle(pane.rawValue)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button { dismiss() } label: { Image(systemName: "xmark") }.accessibilityLabel("关闭设置")
+                }
+            }
+        }
+    }
 
+    private var version: String {
+        let info = Bundle.main.infoDictionary
+        let name = info?["CFBundleShortVersionString"] as? String ?? ""
+        let build = info?["CFBundleVersion"] as? String ?? ""
+        return "版本 \(name) · Build \(build)"
+    }
+
+    private var toolbarRows: some View {
                 Section {
-                    ForEach(viewModel.settings.normalizedToolbarOrder, id: \.self) { kind in
-                        let isVisible = !viewModel.settings.hiddenTools.contains(kind)
-                        let visibleCount = viewModel.settings.visibleOrderedTools.count
+                    ForEach(settings.normalizedToolbarOrder, id: \.self) { kind in
+                        let isVisible = !settings.hiddenTools.contains(kind)
+                        let visibleCount = settings.visibleOrderedTools.count
                         HStack(spacing: 12) {
                             Image(systemName: kind.systemImage)
                                 .frame(width: 24)
@@ -2146,7 +2214,14 @@ struct EditorSettingsSheet: View {
                             Spacer()
                             Toggle("", isOn: Binding(
                                 get: { isVisible },
-                                set: { viewModel.setToolbarToolVisible(kind, visible: $0) }
+                                set: { show in
+                                    var next = settings
+                                    if show { next.hiddenTools.remove(kind) }
+                                    else if visibleCount > 1 {
+                                        next.hiddenTools.insert(kind)
+                                        if next.selectedTool == kind, let first = next.visibleOrderedTools.first { next.selectedTool = first }
+                                    }
+                                    settings = next }
                             ))
                             .labelsHidden()
                             .disabled(isVisible && visibleCount <= 1)
@@ -2154,46 +2229,21 @@ struct EditorSettingsSheet: View {
                         .deleteDisabled(true)
                     }
                     .onMove { source, destination in
-                        viewModel.moveToolbarTools(from: source, to: destination)
+                        var order = settings.normalizedToolbarOrder
+                        order.move(fromOffsets: source, toOffset: destination)
+                        settings.toolbarOrder = order
                     }
 
                     Button("恢复默认工具顺序与显示") {
-                        viewModel.resetToolbarCustomization()
+                        settings.toolbarOrder = ToolKind.allCases
+                        settings.hiddenTools = []
                     }
                 } header: {
                     Text("工具栏工具排序与隐藏")
                 } footer: {
                     Text("按住右侧拖拽手柄 ≡ 即可快速调整工具顺序，或通过开关隐藏不常用工具（至少保留 1 个显示工具）。")
                 }
-
-                Section("书写手感总览") {
-                    sliderRow(title: "笔画防抖稳定器", value: Binding(
-                        get: { viewModel.settings.stabilization },
-                        set: { viewModel.settings.stabilization = $0 }
-                    ))
-                    sliderRow(title: "压感灵敏度", value: Binding(
-                        get: { viewModel.settings.pressureSensitivity },
-                        set: { viewModel.settings.pressureSensitivity = $0 }
-                    ))
-                    sliderRow(title: "起收笔尖锐度", value: Binding(
-                        get: { viewModel.settings.tipSharpness },
-                        set: { viewModel.settings.tipSharpness = $0 }
-                    ))
-                    sliderRow(title: "轻压最细线宽比例", value: Binding(
-                        get: { viewModel.settings.minWidthFactor },
-                        set: { viewModel.settings.minWidthFactor = $0 }
-                    ))
-                }
-            }
-            .environment(\.editMode, .constant(.active))
-            .navigationTitle("设置与工具栏自定义")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { dismiss() }
-                }
-            }
-        }
+        .environment(\.editMode, .constant(.active))
     }
 
     private func sliderRow(title: String, value: Binding<Double>) -> some View {
@@ -2748,9 +2798,11 @@ struct LayersPanel: View {
                     Button { viewModel.moveLayer(layer, up: true) } label: {
                         Label("上移一层", systemImage: "arrow.up")
                     }
+                    .disabled(viewModel.ink.layers.last?.id == layer.id)
                     Button { viewModel.moveLayer(layer, up: false) } label: {
                         Label("下移一层", systemImage: "arrow.down")
                     }
+                    .disabled(viewModel.ink.layers.first?.id == layer.id)
                     if viewModel.ink.layers.count > 1 {
                         Button(role: .destructive) {
                             deletingLayer = layer

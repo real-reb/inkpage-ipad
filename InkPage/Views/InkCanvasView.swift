@@ -860,7 +860,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         if let text = content.texts.last(where: {
             isEditable($0.layerID) && StrokeRenderer.actualTextRect($0).insetBy(dx: -8, dy: -6).contains(point)
         }) {
-            if text.groupID != nil {
+            if text.groupID != nil || settingsProvider().selectedTool == .lasso {
                 model.selectObjects(in: content, page: pageIndex, id: text.id, group: text.groupID)
             } else {
                 model.clearSelection()
@@ -897,13 +897,14 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }
         guard !pencil else { return }
         let hasInk = UIPasteboard.general.contains(pasteboardTypes: ["com.lou.inkpage.selection"])
-        guard hasInk || UIPasteboard.general.hasImages else { return }
+        guard hasInk || UIPasteboard.general.hasImages || UIPasteboard.general.hasStrings else { return }
         let button = UIButton(type: .system)
-        var config = UIButton.Configuration.filled()
+        var config: UIButton.Configuration
+        if #available(iOS 26.0, *) { config = .glass() }
+        else { config = .gray() }
         config.title = "粘贴"
         config.cornerStyle = .capsule
-        config.baseBackgroundColor = .label
-        config.baseForegroundColor = .systemBackground
+        config.baseForegroundColor = .label
         button.configuration = config
         button.bounds = CGRect(x: 0, y: 0, width: 86, height: 44)
         button.transform = CGAffineTransform(scaleX: 1/zoomRenderScale, y: 1/zoomRenderScale)
@@ -2251,6 +2252,18 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let coalesced = event?.coalescedTouches(for: touch) ?? [touch]
         for sample in coalesced {
             if let last = livePoints.last, sample.timestamp - strokeStartTime <= last.time { continue }
+            // A Pencil lift can report an airborne position well after the final contact.
+            // Keep earlier coalesced contact samples, never feed the airborne tip into the filter.
+            if touch.type == .pencil, !livePoints.isEmpty,
+               sample.phase == .ended || sample.phase == .cancelled ||
+               (touch.phase == .ended && (sample.timestamp >= touch.timestamp || sample.force <= 0)) {
+                if let last = livePoints.last {
+                    let p = pagePoint(from: sample.preciseLocation(in: self))
+                    let gap = hypot(p.x-last.x,p.y-last.y) * scaleX * zoomRenderScale
+                    InkDiagnostics.shared.record("lift ignored_pt=\(gap) force=\(sample.force) dt_ms=\((sample.timestamp-strokeStartTime-last.time)*1000)")
+                }
+                continue
+            }
             if let point = inkPoint(from: sample, settings: settings, filtered: true) {
                 if let last = livePoints.last,
                    hypot(point.x - last.x, point.y - last.y) * scaleX * zoomRenderScale < 0.15 {
@@ -2273,7 +2286,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let distance = hypot(dx,dy)
         let dot = dx*(b.x-a.x) + dy*(b.y-a.y)
         guard distance > 0.05, dot > 0.6 * distance * hypot(b.x-a.x,b.y-a.y) else { return }
-        let limit = min(12 / max(0.01, scaleX * zoomRenderScale), 2.2 * distance)
+        let limit = min((tip.pressure < 0.12 ? 2.0 : 6.0) / max(0.01, scaleX * zoomRenderScale), 1.5 * distance)
         for sample in predicted.prefix(3) {
             guard var p = inkPoint(from: sample, settings: settings, filtered: false),
                   p.time > tip.time, p.time-tip.time <= 0.012 else { break }
@@ -2293,7 +2306,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let location = pagePoint(from: touch.preciseLocation(in: self))
         var pressure: Double
         if touch.type == .pencil, touch.maximumPossibleForce > 0 {
-            pressure = touch.phase == .ended && touch.force == 0 ? (livePoints.last?.pressure ?? 0.12) : BrushMath.clamp(Double(touch.force / touch.maximumPossibleForce), 0.03, 1)
+            pressure = BrushMath.clamp(Double(touch.force / touch.maximumPossibleForce), 0.03, 1)
         } else {
             pressure = 0.5
         }

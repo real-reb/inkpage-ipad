@@ -658,15 +658,17 @@ final class EditorViewModel: ObservableObject {
         let finishTrace = traceMutation()
         defer { finishTrace() }
         guard ink.isEditable(layerID: ink.activeLayer.id) else { return }
+        let destination = page ?? selection?.pageIndex ?? currentPage
+        let fallback = item.isWhiteboard ? CGPoint(x: whiteboardViewportRect.midX,y: whiteboardViewportRect.midY) : CGPoint(x: 80,y: 80)
+        let target = point ?? selection?.bounds.origin ?? fallback
         guard let data = UIPasteboard.general.data(forPasteboardType: Self.clipType),
               let clip = try? JSONDecoder().decode(ClipboardInk.self, from: data) else {
             // Fall back to pasting a clipboard image as an image annotation.
             if let image = UIPasteboard.general.image,
                let jpeg = image.jpegData(compressionQuality: 0.85) {
-                let origin = point ?? CGPoint(x: 80, y: 80)
+                let origin = target
                 let width = min(360.0, image.size.width / 2)
                 let height = width * image.size.height / max(image.size.width, 1)
-                let destination = page ?? currentPage
                 var annotation = ImageAnnotation(
                         imageBase64: jpeg.base64EncodedString(),
                         x: origin.x, y: origin.y, width: width, height: height,
@@ -674,16 +676,29 @@ final class EditorViewModel: ObservableObject {
                 annotation.id = UUID()
                 mutateContent(page: destination) { $0.images.append(annotation) }
                 selectObjects(in: PageContent(images: [annotation]), page: destination, showTools: false)
+            } else if let text = UIPasteboard.general.string, !text.isEmpty {
+                let label = TextAnnotation(text: text,x: target.x,y: target.y,width: 320,
+                    fontSize: settings.width(for: .text),colorHex: settings.colorHex(for: .text),
+                    bold: settings.textBold,layerID: ink.activeLayer.id)
+                mutateContent(page: destination) { $0.texts.append(label) }
+                selectObjects(in: PageContent(texts: [label]),page: destination,showTools: false)
             }
             return
         }
-        let target = point ?? selection?.bounds.origin.applying(CGAffineTransform(translationX: 18, y: 18)) ?? clip.origin
         let layer = ink.activeLayer.id
         var items = clip.content
-        items.transformAll(by: CGAffineTransform(translationX: target.x-clip.origin.x,
-                                                  y: target.y-clip.origin.y), scale: 1, angle: 0)
+        var bounds = CGRect.null
+        for image in items.images {
+            let rect = CGRect(x: image.x,y: image.y,width: image.width,height: image.height)
+            bounds = bounds.union(StrokeRenderer.rotatedBounds(rect,image.rotation))
+        }
+        for text in items.texts { bounds = bounds.union(StrokeRenderer.actualTextRect(text)) }
+        for stroke in items.strokes { bounds = bounds.union(InkGeometry.strokeBounds(stroke)) }
+        for tape in items.tapes { bounds = bounds.union(InkGeometry.bounds(of: tape.points.map(\.cgPoint))) }
+        let origin = bounds.isNull ? clip.origin : bounds.origin
+        items.transformAll(by: CGAffineTransform(translationX: target.x-origin.x,
+                                                  y: target.y-origin.y), scale: 1, angle: 0)
         items.renewIDs(layer: layer)
-        let destination = page ?? selection?.pageIndex ?? currentPage
         mutateContent(page: destination) { content in
             content.strokes += items.strokes
             content.images += items.images
@@ -691,6 +706,77 @@ final class EditorViewModel: ObservableObject {
             content.tapes += items.tapes
         }
         selectObjects(in: items, page: destination, showTools: false)
+    }
+
+    func shiftSelectedObjects(up: Bool) {
+        guard let sel = selection else { return }
+        let c = ink.content(for: sel.pageIndex)
+        var ids = c.strokes.filter { sel.strokeIDs.contains($0.id) }.map { $0.layerID }
+        ids += c.images.filter { sel.imageIDs.contains($0.id) }.map { $0.layerID }
+        ids += c.texts.filter { sel.textIDs.contains($0.id) }.map { $0.layerID }
+        ids += c.tapes.filter { sel.tapeIDs.contains($0.id) }.map { $0.layerID }
+        let positions = ids.map { id in ink.layers.firstIndex { $0.id == id } ?? 0 }
+        guard let edge = up ? positions.max() : positions.min() else { return }
+        let index = edge + (up ? 1 : -1)
+        if ink.layers.indices.contains(index) {
+            moveSelectedObjects(to: ink.layers[index])
+        } else {
+            moveSelectedObjects(atBottom: !up)
+        }
+    }
+
+    // Legacy objects without an explicit owner belong to the original bottom layer.
+    private func preserveBottomLayer() {
+        guard let id = ink.layers.first?.id else { return }
+        func pin<T>(_ pages: inout [String:[T]], _ key: WritableKeyPath<T,UUID?>) {
+            for page in Array(pages.keys) {
+                guard var rows = pages[page], rows.contains(where: { $0[keyPath:key] == nil }) else { continue }
+                for i in rows.indices where rows[i][keyPath:key] == nil { rows[i][keyPath:key] = id }
+                pages[page] = rows
+            }
+        }
+        var data = ink
+        pin(&data.pages, \.layerID)
+        pin(&data.imagePages, \.layerID)
+        pin(&data.textPages, \.layerID)
+        pin(&data.tapePages, \.layerID)
+        ink = data
+    }
+
+    func moveSelectedObjects(to destination: InkLayer? = nil, atBottom: Bool = false) {
+        guard let sel = selection, !sel.isEmpty else { return }
+        let layer = destination ?? InkLayer(name: "图层 \(ink.layers.count + 1)")
+        guard layer.visible, !layer.locked else { errorMessage = "请先显示并解锁目标图层"; return }
+        var content = ink.content(for: sel.pageIndex)
+        func move(_ id: UUID?, selected: Bool) -> UUID? {
+            selected && ink.isEditable(layerID: id) ? layer.id : id
+        }
+        let original = content
+        for i in content.images.indices {
+            content.images[i].layerID = move(original.images[i].layerID, selected: sel.imageIDs.contains(original.images[i].id))
+        }
+        for i in content.texts.indices {
+            content.texts[i].layerID = move(original.texts[i].layerID, selected: sel.textIDs.contains(original.texts[i].id))
+        }
+        for i in content.strokes.indices {
+            content.strokes[i].layerID = move(original.strokes[i].layerID, selected: sel.strokeIDs.contains(original.strokes[i].id))
+        }
+        for i in content.tapes.indices {
+            content.tapes[i].layerID = move(original.tapes[i].layerID, selected: sel.tapeIDs.contains(original.tapes[i].id))
+        }
+        guard content != original else { isSelectionToolbarVisible = false; return }
+        snapshotForUndo()
+        ink.setContent(content,for: sel.pageIndex)
+        if destination == nil {
+            if atBottom {
+                preserveBottomLayer()
+                ink.layers.insert(layer, at: 0)
+            } else { ink.layers.append(layer) }
+        }
+        inkVersion += 1
+        isSelectionToolbarVisible = false
+        trace.add("moveSelectionToLayer",layer.name,sel.pageIndex)
+        scheduleSave()
     }
 
     func groupSelection(_ grouped: Bool) {
@@ -1104,6 +1190,7 @@ final class EditorViewModel: ObservableObject {
         let target = up ? index + 1 : index - 1
         guard ink.layers.indices.contains(target) else { return }
         snapshotForUndo()
+        if min(index,target) == 0 { preserveBottomLayer() }
         ink.layers.swapAt(index, target)
         inkVersion += 1
         scheduleSave()

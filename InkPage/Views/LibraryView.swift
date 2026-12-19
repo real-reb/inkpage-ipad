@@ -58,14 +58,52 @@ struct LibraryView: View {
         openQuickItem = true
     }
 
+    private enum NotesTab: String, CaseIterable { case all = "所有笔记", recent = "最近", stars = "收藏", loose = "未归档" }
+    @State private var tab = NotesTab.all
+    @AppStorage("library.starred") private var starred = ""
+    @AppStorage("library.recent") private var recent = ""
+    private func remember(_ item: LibraryItem) {
+        let key = item.id.uuidString
+        let rest = recent.components(separatedBy: ",").filter { !$0.isEmpty && $0 != key }
+        recent = ([key] + rest.prefix(19)).joined(separator: ",")
+    }
+    private var tabs: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 22) {
+                ForEach(NotesTab.allCases, id: \.self) { option in
+                    Button {
+                        tab = option
+                        selectedItemIDs.removeAll()
+                    } label: {
+                        Text(option.rawValue).font(.headline)
+                            .foregroundStyle(option == tab ? Color.primary : Color.secondary)
+                            .frame(minHeight: 44)
+                            .overlay(alignment: .bottom) {
+                                if tab == option { Capsule().fill(Color.teal).frame(height: 3) }
+                            }
+                    }.buttonStyle(.plain).accessibilityAddTraits(tab == option ? .isSelected : [])
+                }
+            }.padding(.horizontal,26)
+        }.padding(.bottom,12)
+    }
+
     private var visibleItems: [LibraryItem] {
+        let scope: NotesTab = selectedFolder == nil && !isHome ? tab : .all
+        let favorites = Set(starred.components(separatedBy: ","))
+        let history = recent.components(separatedBy: ",")
         let filtered = store.items.filter { item in
+            if scope == .loose && item.folder != "未分类" && !item.folder.isEmpty { return false }
+            if scope == .stars && !favorites.contains(item.id.uuidString) { return false }
             let inFolder = selectedFolder == nil
                 || item.folder == selectedFolder
                 || (!searchText.isEmpty && item.folder.hasPrefix((selectedFolder ?? "") + "/"))
             let matchesSearch = searchText.isEmpty
                 || item.title.localizedCaseInsensitiveContains(searchText)
             return inFolder && matchesSearch
+        }
+        if scope == .recent {
+            let byID = Dictionary(uniqueKeysWithValues: filtered.map { ($0.id.uuidString,$0) })
+            return history.compactMap { byID[$0] }
         }
         switch sortMode {
         case .modifiedDesc:
@@ -79,9 +117,11 @@ struct LibraryView: View {
 
     private var topLevelFolders: [String] {
         var seen: [String] = []
-        for folder in store.folders {
+        for folder in store.folders where folder != "未分类" && !folder.isEmpty {
             let top = folder.components(separatedBy: "/").first ?? folder
-            if !seen.contains(top) { seen.append(top) }
+            if top == "未分类" {
+                if !seen.contains(folder) { seen.append(folder) }
+            } else if !seen.contains(top) { seen.append(top) }
         }
         return seen
     }
@@ -132,7 +172,7 @@ struct LibraryView: View {
             }
             #endif
             .navigationDestination(isPresented: $openQuickItem) {
-                if let quickItem { EditorView(item: quickItem, store: store, startRecording: wantsRecording) }
+                if let quickItem { EditorView(item: quickItem, store: store, startRecording: wantsRecording).onAppear { remember(quickItem) } }
             }
             .fileImporter(isPresented: $showingImporter,
                           allowedContentTypes: [.pdf],
@@ -257,7 +297,7 @@ struct LibraryView: View {
                 }
                 Button("取消", role: .cancel) {}
             }
-            .confirmationDialog("删除这个主题？里面的笔记会移到未分类。",
+            .confirmationDialog("删除这个主题？里面的笔记会移到未归档。",
                                 isPresented: Binding(
                                     get: { deleteFolderTarget != nil },
                                     set: { if !$0 { deleteFolderTarget = nil } }
@@ -542,7 +582,7 @@ struct LibraryView: View {
     private var mainContent: some View {
         VStack(spacing: 0) {
             HStack(alignment: .center, spacing: 10) {
-                Text(home ? "" : selectedFolder?.components(separatedBy: "/").last ?? "全部笔记")
+                Text(home ? "" : selectedFolder?.components(separatedBy: "/").last ?? tab.rawValue)
                     .font(.system(size: 32, weight: .bold))
                     .lineLimit(1)
 
@@ -621,6 +661,7 @@ struct LibraryView: View {
             .padding(.top, 20)
             .padding(.bottom, 14)
 
+            if !home && !isHome && selectedFolder == nil && !isSelecting { tabs }
             if home {
                 ScrollView {
                     VStack(spacing: 20) {
@@ -631,7 +672,7 @@ struct LibraryView: View {
                         ScrollView(.horizontal, showsIndicators: false) {
                             LazyHStack(alignment: .top, spacing: 20) {
                                 ForEach(store.items.sorted { $0.modifiedAt > $1.modifiedAt }.prefix(20)) { item in
-                                    NavigationLink { EditorView(item: item, store: store) } label: {
+                                    NavigationLink { EditorView(item: item, store: store).onAppear { remember(item) } } label: {
                                         DocumentCard(item: item, selectionState: nil).frame(width: 202)
                                     }.buttonStyle(.plain).contextMenu { itemContextMenu(item) }
                                 }
@@ -704,8 +745,8 @@ struct LibraryView: View {
             .buttonStyle(.bordered)
 
             Menu {
-                ForEach(store.folders, id: \.self) { folder in
-                    Button(folder) {
+                ForEach(["未分类"] + store.folders.filter { $0 != "未分类" }, id: \.self) { folder in
+                    Button(folder == "未分类" ? "移到未归档" : folder) {
                         let targets = store.items.filter { selectedItemIDs.contains($0.id) }
                         for item in targets { store.move(item, to: folder) }
                         selectedItemIDs.removeAll()
@@ -754,7 +795,7 @@ struct LibraryView: View {
                         .buttonStyle(.plain)
                     } else {
                         NavigationLink {
-                            EditorView(item: item, store: store)
+                            EditorView(item: item, store: store).onAppear { remember(item) }
                         } label: {
                             DocumentCard(
                                 item: item,
@@ -778,7 +819,7 @@ struct LibraryView: View {
             LazyVStack(spacing: 0) {
                 folderLinks
                 ForEach(visibleItems) { item in
-                    NavigationLink { EditorView(item: item, store: store) } label: {
+                    NavigationLink { EditorView(item: item, store: store).onAppear { remember(item) } } label: {
                         HStack(spacing: 16) {
                             LibraryCover(item: item).frame(width: 70,height: 70)
                                 .clipShape(RoundedRectangle(cornerRadius: 9))
@@ -797,6 +838,13 @@ struct LibraryView: View {
 
     @ViewBuilder
     private func itemContextMenu(_ item: LibraryItem) -> some View {
+        let key = item.id.uuidString
+        let marked = starred.contains(key)
+        Button {
+            var ids = Set(starred.components(separatedBy: ",").filter { !$0.isEmpty })
+            if marked { ids.remove(key) } else { ids.insert(key) }
+            starred = ids.sorted().joined(separator: ",")
+        } label: { Label(marked ? "取消收藏" : "收藏", systemImage: marked ? "star.fill" : "star") }
         Button {
             renameTarget = item
             renameText = item.title
@@ -804,14 +852,14 @@ struct LibraryView: View {
             Label("重命名", systemImage: "pencil")
         }
         Menu {
-            ForEach(store.folders, id: \.self) { folder in
+            ForEach(["未分类"] + store.folders.filter { $0 != "未分类" }, id: \.self) { folder in
                 Button {
                     store.move(item, to: folder)
                 } label: {
                     if item.folder == folder {
-                        Label(folder, systemImage: "checkmark")
+                        Label(folder == "未分类" ? "未归档" : folder, systemImage: "checkmark")
                     } else {
-                        Text(folder)
+                        Text(folder == "未分类" ? "移到未归档" : folder)
                     }
                 }
             }
@@ -983,9 +1031,11 @@ private struct DocumentCard: View {
                     .foregroundStyle(.primary)
                 HStack(spacing: 6) {
                     Text(item.modifiedAt.formatted(.dateTime.year().month().day()))
-                    Text("·")
-                    Text(item.folder.components(separatedBy: "/").last ?? item.folder)
-                        .lineLimit(1)
+                    if item.folder != "未分类" && !item.folder.isEmpty {
+                        Text(item.folder.components(separatedBy: "/").last ?? item.folder)
+                            .lineLimit(1).padding(.horizontal,7).padding(.vertical,3)
+                            .background(Color.teal.opacity(0.12),in: Capsule())
+                    }
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -1008,108 +1058,11 @@ private struct DocumentCard: View {
 // MARK: - Home Screen Global Settings & Quick Tips
 
 private struct LibrarySettingsSheet: View {
-    @Environment(\.dismiss) private var dismiss
     @State private var settings: ToolSettings = ToolSettings.loadFromDefaults()
 
     var body: some View {
-        NavigationStack {
-            Form {
-                Section("输入与 Apple Pencil 防误触") {
-                    Toggle("Apple Pencil 手掌防误触", isOn: $settings.palmRejection)
-                    Toggle("双指轻点撤销 / 三指轻点重做", isOn: $settings.twoFingerUndoEnabled)
-                    Toggle("允许手指书写", isOn: $settings.fingerDrawing)
-                    Toggle("画完停顿自动吸附规整形状", isOn: $settings.shapeSnapEnabled)
-                }
-
-                Section("导航栏与工具栏外观") {
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text("导航栏与工具栏不透明度")
-                            Spacer()
-                            Text("\(Int(settings.glassOpacity * 100))%")
-                                .foregroundStyle(.secondary)
-                                .monospacedDigit()
-                        }
-                        Slider(value: $settings.glassOpacity, in: 0.14...0.85)
-                    }
-                }
-
-                Section("工具栏工具排序与隐藏") {
-                    ForEach(Array(settings.normalizedToolbarOrder.enumerated()), id: \.element) { index, kind in
-                        let isVisible = !settings.hiddenTools.contains(kind)
-                        let visibleCount = settings.visibleOrderedTools.count
-                        HStack(spacing: 12) {
-                            Image(systemName: kind.systemImage)
-                                .frame(width: 24)
-                                .foregroundStyle(isVisible ? Color(red: 0, green: 0.45, blue: 0.48) : .secondary)
-                            Text(kind.title)
-                                .foregroundStyle(isVisible ? .primary : .secondary)
-                            Spacer()
-                            Button {
-                                var order = settings.normalizedToolbarOrder
-                                guard index > 0 else { return }
-                                order.swapAt(index, index - 1)
-                                settings.toolbarOrder = order
-                            } label: {
-                                Image(systemName: "arrow.up")
-                                    .font(.caption.weight(.semibold))
-                                    .frame(width: 28, height: 28)
-                            }
-                            .buttonStyle(.bordered)
-                            .disabled(index == 0)
-
-                            Button {
-                                var order = settings.normalizedToolbarOrder
-                                guard index + 1 < order.count else { return }
-                                order.swapAt(index, index + 1)
-                                settings.toolbarOrder = order
-                            } label: {
-                                Image(systemName: "arrow.down")
-                                    .font(.caption.weight(.semibold))
-                                    .frame(width: 28, height: 28)
-                            }
-                            .buttonStyle(.bordered)
-                            .disabled(index == settings.normalizedToolbarOrder.count - 1)
-
-                            Toggle("", isOn: Binding(
-                                get: { isVisible },
-                                set: { show in
-                                    if show {
-                                        settings.hiddenTools.remove(kind)
-                                    } else if visibleCount > 1 {
-                                        settings.hiddenTools.insert(kind)
-                                        if settings.selectedTool == kind,
-                                           let first = settings.visibleOrderedTools.first {
-                                            settings.selectedTool = first
-                                        }
-                                    }
-                                }
-                            ))
-                            .labelsHidden()
-                            .disabled(isVisible && visibleCount <= 1)
-                        }
-                    }
-
-                    Button("恢复默认工具顺序与显示") {
-                        settings.toolbarOrder = ToolKind.allCases
-                        settings.hiddenTools = []
-                    }
-                }
-            }
-            .onChange(of: settings) { updated in
-                updated.saveToDefaults()
-            }
-            .navigationTitle("Markable 设置")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") {
-                        settings.saveToDefaults()
-                        dismiss()
-                    }
-                }
-            }
-        }
+        EditorSettingsSheet(settings: $settings)
+            .onChange(of: settings) { $0.saveToDefaults() }
     }
 }
 
