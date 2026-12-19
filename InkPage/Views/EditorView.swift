@@ -153,6 +153,7 @@ private struct EditorWorkspaceView: View {
     @State private var showingAddOutline = false
     @State private var newOutlineTitle = ""
     @State private var containerWidth: CGFloat = 1200
+    @State private var splitVertical: Bool = false
 
     private var settings: ToolSettings { activeViewModel.settings }
     private var tool: ToolKind { settings.selectedTool }
@@ -161,37 +162,74 @@ private struct EditorWorkspaceView: View {
     var body: some View {
         HStack(spacing: 0) {
             ZStack {
-                // Canvas area: single note or side-by-side split notes under ONE top bar.
-                HStack(spacing: 0) {
-                    notePane(
-                        viewModel: primaryViewModel,
-                        side: .primary,
-                        isSplit: isSplit,
-                        isActive: !isSplit || activeSide == .primary,
-                        onClosePane: nil
-                    )
-                    if let secondary = secondarySession {
-                        Rectangle()
-                            .fill(Color.secondary.opacity(0.28))
-                            .frame(width: 1.5)
-                            .ignoresSafeArea()
-                        notePane(
-                            viewModel: secondary.viewModel,
-                            side: .secondary,
-                            isSplit: true,
-                            isActive: activeSide == .secondary,
-                            onClosePane: onCloseSplit
-                        )
-                        .id(secondary.id)
+                // Canvas area: single note or side-by-side / top-bottom split notes under ONE top bar.
+                Group {
+                    if let secondary = secondarySession, splitVertical {
+                        VStack(spacing: 0) {
+                            notePane(
+                                viewModel: primaryViewModel,
+                                side: .primary,
+                                isSplit: true,
+                                isActive: activeSide == .primary,
+                                onClosePane: nil
+                            )
+                            Rectangle()
+                                .fill(Color.secondary.opacity(0.28))
+                                .frame(height: 1.5)
+                            notePane(
+                                viewModel: secondary.viewModel,
+                                side: .secondary,
+                                isSplit: true,
+                                isActive: activeSide == .secondary,
+                                onClosePane: onCloseSplit
+                            )
+                            .id(secondary.id)
+                        }
+                    } else {
+                        HStack(spacing: 0) {
+                            notePane(
+                                viewModel: primaryViewModel,
+                                side: .primary,
+                                isSplit: isSplit,
+                                isActive: !isSplit || activeSide == .primary,
+                                onClosePane: nil
+                            )
+                            if let secondary = secondarySession {
+                                Rectangle()
+                                    .fill(Color.secondary.opacity(0.28))
+                                    .frame(width: 1.5)
+                                    .ignoresSafeArea()
+                                notePane(
+                                    viewModel: secondary.viewModel,
+                                    side: .secondary,
+                                    isSplit: true,
+                                    isActive: activeSide == .secondary,
+                                    onClosePane: onCloseSplit
+                                )
+                                .id(secondary.id)
+                            }
+                        }
                     }
                 }
                 .ignoresSafeArea(edges: .bottom)
 
-                // Single unified top chrome, zoom indicator, lasso bar, and page pill.
+                // Single unified top chrome, floating audio bar, zoom indicator, gesture toast, and page pill.
                 VStack(spacing: 8) {
                     unifiedTopBar
+                    if activeAudio.isRecording || activeAudio.playingURL != nil {
+                        floatingAudioBar
+                    }
                     if activeViewModel.isShowingZoomBadge {
                         zoomBadge
+                    }
+                    if let toast = activeViewModel.gestureToast {
+                        Text(toast)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 6)
+                            .liquidGlass(cornerRadius: 999, interactive: false)
+                            .transition(.opacity.combined(with: .scale(scale: 0.92)))
                     }
                     Spacer()
                     if !activeViewModel.item.isWhiteboard {
@@ -542,8 +580,21 @@ private struct EditorWorkspaceView: View {
                     Label(activeViewModel.item.isWhiteboard ? "白板背景网格" : "纸张模板",
                           systemImage: "square.grid.3x3")
                 }
-                Button { showingSearch.toggle() } label: {
+                Button {
+                    withAnimation(.easeOut(duration: 0.22)) {
+                        showingThumbnails = false
+                        showingSearch.toggle()
+                    }
+                } label: {
                     Label("搜索文本与手写内容", systemImage: "magnifyingglass")
+                }
+                if activeViewModel.currentPageHasTapes {
+                    Button {
+                        activeViewModel.revealAllTapes(revealed: !activeViewModel.allCurrentTapesRevealed)
+                    } label: {
+                        Label(activeViewModel.allCurrentTapesRevealed ? "全部遮盖胶带" : "全部揭示胶带",
+                              systemImage: activeViewModel.allCurrentTapesRevealed ? "eye.slash" : "eye")
+                    }
                 }
                 Button {
                     let model = activeViewModel
@@ -590,10 +641,17 @@ private struct EditorWorkspaceView: View {
             // 5) Right sidebar (Pages / Bookmarks / Outline / Layers / Search)
             Button {
                 withAnimation(.easeOut(duration: 0.24)) {
-                    showingThumbnails.toggle()
+                    if showingSearch {
+                        showingSearch = false
+                        showingThumbnails = true
+                    } else {
+                        showingThumbnails.toggle()
+                    }
                 }
             } label: {
                 Image(systemName: "sidebar.right")
+                    .foregroundStyle(showingThumbnails && !showingSearch
+                                     ? Color(red: 0, green: 0.45, blue: 0.48) : Color.primary)
                     .frame(width: 34, height: 36)
             }
             .accessibilityLabel("侧栏")
@@ -618,6 +676,103 @@ private struct EditorWorkspaceView: View {
         .padding(.horizontal, 8)
         .padding(.vertical, 5)
         .liquidGlass(cornerRadius: 999, interactive: true)
+    }
+
+    // MARK: - Floating Notability Audio Bar (Recording & Note Replay Playback)
+
+    private var floatingAudioBar: some View {
+        HStack(spacing: 10) {
+            if activeAudio.isRecording {
+                Circle()
+                    .fill(Color.red)
+                    .frame(width: 9, height: 9)
+                Text(formatTime(activeAudio.recordingElapsed))
+                    .font(.caption.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(.red)
+                Text("正在录音")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Button {
+                    activeAudio.stopRecording()
+                } label: {
+                    Label("停止", systemImage: "stop.fill")
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(Color.red, in: Capsule())
+                        .foregroundStyle(.white)
+                }
+                .buttonStyle(.plain)
+            } else if activeAudio.playingURL != nil {
+                Button { activeAudio.togglePausePlayback() } label: {
+                    Image(systemName: activeAudio.isPaused ? "play.fill" : "pause.fill")
+                        .font(.system(size: 14, weight: .semibold))
+                        .frame(width: 28, height: 28)
+                }
+                .buttonStyle(.plain)
+
+                Button { activeAudio.skip(by: -10) } label: {
+                    Image(systemName: "gobackward.10")
+                        .font(.system(size: 14))
+                        .frame(width: 26, height: 28)
+                }
+                .buttonStyle(.plain)
+
+                Text(formatTime(activeAudio.playbackTime))
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .frame(width: 38, alignment: .trailing)
+
+                Slider(
+                    value: Binding(
+                        get: { activeAudio.playbackTime },
+                        set: { activeAudio.seek(to: $0) }
+                    ),
+                    in: 0...max(0.1, activeAudio.playbackDuration)
+                )
+                .tint(Color(red: 0, green: 0.45, blue: 0.48))
+                .frame(width: 150)
+
+                Text(formatTime(activeAudio.playbackDuration))
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .frame(width: 38, alignment: .leading)
+
+                Button { activeAudio.skip(by: 10) } label: {
+                    Image(systemName: "goforward.10")
+                        .font(.system(size: 14))
+                        .frame(width: 26, height: 28)
+                }
+                .buttonStyle(.plain)
+
+                Button { activeAudio.cyclePlaybackRate() } label: {
+                    Text(activeAudio.formattedPlaybackRate)
+                        .font(.caption2.monospacedDigit().weight(.semibold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color.secondary.opacity(0.15), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("切换播放倍速")
+
+                Button { activeAudio.stopPlayback() } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 16))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("关闭回放")
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 6)
+        .liquidGlass(cornerRadius: 999, interactive: true)
+        .transition(.opacity.combined(with: .move(edge: .top)))
+    }
+
+    private func formatTime(_ seconds: TimeInterval) -> String {
+        let total = max(0, Int(seconds))
+        return String(format: "%02d:%02d", total / 60, total % 60)
     }
 
     // MARK: - Zoom Percentage Indicator Below Toolbar
@@ -671,9 +826,15 @@ private struct EditorWorkspaceView: View {
                         .frame(width: 360, height: 430)
                 }
 
-                Button { showingSearch.toggle() } label: {
+                Button {
+                    withAnimation(.easeOut(duration: 0.22)) {
+                        if !showingSearch { showingThumbnails = false }
+                        showingSearch.toggle()
+                    }
+                } label: {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 17))
+                        .foregroundStyle(showingSearch ? Color(red: 0, green: 0.45, blue: 0.48) : Color.primary)
                         .frame(width: 32, height: 34)
                 }
                 .accessibilityLabel("搜索手写与文本")
@@ -684,53 +845,85 @@ private struct EditorWorkspaceView: View {
             if showColorRow && tool.usesColor {
                 HStack(spacing: 10) {
                     colorPalette
-                    Divider().frame(height: 22)
-                    if tool == .text {
-                        fontSizeSlider
-                        Toggle("粗体", isOn: Binding(
-                            get: { settings.textBold },
-                            set: { activeViewModel.settings.textBold = $0 }
-                        ))
-                        .toggleStyle(.button)
-                        .font(.caption.weight(.semibold))
-                    } else if tool == .highlighter {
-                        notabilityThicknessDots
-                        Slider(value: Binding(get: { settings.highlighterOpacity },
-                                              set: { activeViewModel.settings.highlighterOpacity = $0 }),
-                               in: 0.05...1, step: 0.01)
-                            .frame(width: 96).accessibilityLabel("荧光笔不透明度")
-                        Text(settings.highlighterOpacity, format: .percent.precision(.fractionLength(0)))
-                            .font(.caption.monospacedDigit()).frame(width: 40)
-                    } else if tool == .tape || tool == .shape {
-                        notabilityThicknessDots
+                    if tool == .laserPointer {
+                        Divider().frame(height: 22)
+                        Text("演示激光 · 不留笔迹")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     } else {
-                        notabilityThicknessDots
                         Divider().frame(height: 22)
-                        notabilityWaveStyleButton
-                        Divider().frame(height: 22)
-                        favoritesBar
+                        if tool == .text {
+                            fontSizeSlider
+                            Toggle("粗体", isOn: Binding(
+                                get: { settings.textBold },
+                                set: { activeViewModel.settings.textBold = $0 }
+                            ))
+                            .toggleStyle(.button)
+                            .font(.caption.weight(.semibold))
+                        } else if tool == .highlighter {
+                            notabilityThicknessDots
+                            Slider(value: Binding(get: { settings.highlighterOpacity },
+                                                  set: { activeViewModel.settings.highlighterOpacity = $0 }),
+                                   in: 0.05...1, step: 0.01)
+                                .frame(width: 96).accessibilityLabel("荧光笔不透明度")
+                            Text(settings.highlighterOpacity, format: .percent.precision(.fractionLength(0)))
+                                .font(.caption.monospacedDigit()).frame(width: 40)
+                        } else if tool == .tape {
+                            notabilityThicknessDots
+                            if activeViewModel.currentPageHasTapes {
+                                Divider().frame(height: 22)
+                                Button {
+                                    activeViewModel.revealAllTapes(revealed: !activeViewModel.allCurrentTapesRevealed)
+                                } label: {
+                                    Label(activeViewModel.allCurrentTapesRevealed ? "全部遮盖" : "全部揭示",
+                                          systemImage: activeViewModel.allCurrentTapesRevealed ? "eye.slash" : "eye")
+                                        .font(.caption.weight(.semibold))
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 5)
+                                        .background(Color.secondary.opacity(0.12), in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        } else if tool == .shape {
+                            notabilityThicknessDots
+                        } else {
+                            notabilityThicknessDots
+                            Divider().frame(height: 22)
+                            notabilityWaveStyleButton
+                            Divider().frame(height: 22)
+                            favoritesBar
+                        }
                     }
                 }
             }
 
-            // Row 3 (Shape tool): Shape kind + Sharp/Rounded corner selector
+            // Row 3 (Shape tool): 7 crisp icon buttons (no text truncation!) + Sharp/Rounded corner selector
             if showColorRow && tool == .shape {
-                HStack(spacing: 10) {
-                    Picker("形状", selection: Binding(
-                        get: { settings.shapeKind },
-                        set: { activeViewModel.settings.shapeKind = $0 }
-                    )) {
-                        ForEach(ShapeKind.allCases) { kind in
-                            Text(kind.title).tag(kind)
+                HStack(spacing: 6) {
+                    ForEach(ShapeKind.allCases) { kind in
+                        let selected = settings.shapeKind == kind
+                        Button {
+                            activeViewModel.settings.shapeKind = kind
+                        } label: {
+                            Image(systemName: kind.systemImage)
+                                .font(.system(size: 15, weight: .semibold))
+                                .frame(width: 32, height: 28)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .fill(selected ? Color(red: 0, green: 0.45, blue: 0.48).opacity(0.16) : Color.secondary.opacity(0.08))
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .strokeBorder(selected ? Color(red: 0, green: 0.45, blue: 0.48) : Color.clear, lineWidth: 1.3)
+                                )
+                                .foregroundStyle(selected ? Color(red: 0, green: 0.45, blue: 0.48) : .primary)
                         }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(kind.title)
                     }
-                    .pickerStyle(.segmented)
-                    .frame(width: 280)
 
                     if settings.shapeKind.supportsCornerStyle {
                         Divider().frame(height: 20)
-
-                        // Sharp vs Rounded corners free choice button for Rectangle & Triangle
                         HStack(spacing: 4) {
                             cornerStyleButton(title: "方角", systemImage: "square", rounded: false)
                             cornerStyleButton(title: "圆角", systemImage: "app", rounded: true)
@@ -830,15 +1023,15 @@ private struct EditorWorkspaceView: View {
                 .background {
                     if selected {
                         RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .fill(Color.white.opacity(0.88))
+                            .fill(Color(uiColor: .systemBackground).opacity(0.92))
                             .overlay {
                                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                                     .strokeBorder(Color(red: 0, green: 0.45, blue: 0.48), lineWidth: 1.8)
                             }
-                            .shadow(color: Color.black.opacity(0.16), radius: 4, y: 1)
+                            .shadow(color: Color.black.opacity(0.14), radius: 4, y: 1)
                     }
                 }
-                .foregroundStyle(selected ? Color(red: 0, green: 0.32, blue: 0.36) : Color.primary)
+                .foregroundStyle(selected ? Color(red: 0, green: 0.45, blue: 0.48) : Color.primary)
         }
         .accessibilityLabel(kind.title)
     }
@@ -870,14 +1063,21 @@ private struct EditorWorkspaceView: View {
                 }
                 .accessibilityLabel("颜色 \(hex)")
             }
+            let activeHex = settings.colorHex(for: tool).uppercased()
+            let isCustomColor = !hexes.contains(activeHex)
             Button { showingPalette = true } label: {
                 ZStack {
                     Circle()
-                        .fill(Color.secondary.opacity(0.16))
+                        .fill(isCustomColor ? Color(hex: activeHex) : Color.secondary.opacity(0.16))
                         .frame(width: 23, height: 23)
+                        .overlay(
+                            Circle()
+                                .stroke(isCustomColor ? Color(red: 0, green: 0.45, blue: 0.48) : Color.clear, lineWidth: 2)
+                                .padding(isCustomColor ? -2 : 0)
+                        )
                     Image(systemName: "plus")
                         .font(.system(size: 11, weight: .bold))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(isCustomColor ? .white : .secondary)
                 }
             }
             .accessibilityLabel("更多颜色")
@@ -1152,24 +1352,66 @@ private struct EditorWorkspaceView: View {
             Button("样式") { showingLassoColorPopover.toggle() }
             .buttonStyle(SelectionActionStyle())
             .popover(isPresented: $showingLassoColorPopover, arrowEdge: .top) {
-                HStack(spacing: 11) {
-                    ForEach(["#1C1C1E", "#0A5CFF", "#FF3B30", "#34C759",
-                             "#FF9500", "#AF52DE", "#00C7BE", "#7D4A21", "#FF375F"],
-                            id: \.self) { hex in
-                        Button {
-                            activeViewModel.recolorSelection(hex: hex)
-                            showingLassoColorPopover = false
-                        } label: {
-                            Circle()
-                                .fill(Color(hex: hex))
-                                .frame(width: 28, height: 28)
-                                .overlay(
-                                    Circle()
-                                        .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
-                                )
-                                .shadow(color: .black.opacity(0.10), radius: 2, y: 1)
+                VStack(spacing: 12) {
+                    // Horizontal row of pure color circles (no hex codes)
+                    HStack(spacing: 11) {
+                        ForEach(["#1C1C1E", "#0A5CFF", "#FF3B30", "#34C759",
+                                 "#FF9500", "#AF52DE", "#00C7BE", "#7D4A21", "#FF375F"],
+                                id: \.self) { hex in
+                            Button {
+                                activeViewModel.recolorSelection(hex: hex)
+                                showingLassoColorPopover = false
+                            } label: {
+                                Circle()
+                                    .fill(Color(hex: hex))
+                                    .frame(width: 28, height: 28)
+                                    .overlay(
+                                        Circle()
+                                            .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
+                                    )
+                                    .shadow(color: .black.opacity(0.10), radius: 2, y: 1)
+                            }
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
+                    }
+
+                    // Notability Lasso → Style: line style & stroke weight adjustments when strokes are selected
+                    if let sel = activeViewModel.selection, !sel.strokeIDs.isEmpty {
+                        Divider()
+                        HStack(spacing: 8) {
+                            ForEach(StrokeLineStyle.allCases) { style in
+                                Button {
+                                    activeViewModel.restyleSelection(lineStyle: style)
+                                } label: {
+                                    NotabilityWaveShapeView(style: style, color: .primary.opacity(0.85))
+                                        .frame(width: 52, height: 30)
+                                        .background(Capsule().fill(Color.secondary.opacity(0.12)))
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel(style.title)
+                            }
+                            Divider().frame(height: 22)
+                            Button {
+                                activeViewModel.adjustSelectionStrokeWidth(factor: 0.82)
+                            } label: {
+                                Image(systemName: "minus")
+                                    .font(.caption.weight(.bold))
+                                    .frame(width: 30, height: 30)
+                                    .background(Circle().fill(Color.secondary.opacity(0.12)))
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("变细")
+                            Button {
+                                activeViewModel.adjustSelectionStrokeWidth(factor: 1.22)
+                            } label: {
+                                Image(systemName: "plus")
+                                    .font(.caption.weight(.bold))
+                                    .frame(width: 30, height: 30)
+                                    .background(Circle().fill(Color.secondary.opacity(0.12)))
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("变粗")
+                        }
                     }
                 }
                 .padding(.horizontal, 16)
@@ -1271,7 +1513,7 @@ private struct EditorWorkspaceView: View {
             }
         }
         .frame(width: 260)
-        .liquidGlass()
+        .background(Color(uiColor: .secondarySystemGroupedBackground))
     }
 
     private var sidebarPagesTab: some View {
@@ -1295,25 +1537,51 @@ private struct EditorWorkspaceView: View {
                     .padding(.horizontal, 14)
                 } else {
                     ForEach(0..<activeViewModel.pageCount, id: \.self) { page in
-                        Button { activeViewModel.goToPage(page) } label: {
-                            VStack(spacing: 4) {
-                                PagePreview(model: activeViewModel,page: page).frame(width: 160)
-                                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(page == activeViewModel.currentPage ? Color.teal : Color.secondary.opacity(0.3),lineWidth: 2))
-                                HStack(spacing: 4) {
-                                    if activeViewModel.ink.bookmarks.contains(where: { $0.page == page }) {
-                                        Image(systemName: "bookmark.fill")
-                                            .font(.caption2)
-                                            .foregroundStyle(.orange)
-                                    }
-                                    Text("\(page + 1)")
+                        let isBookmarked = activeViewModel.ink.bookmarks.contains(where: { $0.page == page })
+                        VStack(spacing: 4) {
+                            ZStack(alignment: .topTrailing) {
+                                Button { activeViewModel.goToPage(page) } label: {
+                                    PagePreview(model: activeViewModel, page: page)
+                                        .frame(width: 168)
+                                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 6)
+                                                .stroke(page == activeViewModel.currentPage ? Color.teal : Color.secondary.opacity(0.3),
+                                                        lineWidth: page == activeViewModel.currentPage ? 2.4 : 1)
+                                        )
                                 }
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(page == activeViewModel.currentPage
-                                                 ? Color(red: 0, green: 0.45, blue: 0.48)
-                                                 : Color.secondary)
+                                .buttonStyle(.plain)
+
+                                // Notability-style per-page Page Manager menu
+                                Menu {
+                                    pageManagerMenuItems(for: page, isBookmarked: isBookmarked)
+                                } label: {
+                                    Image(systemName: "ellipsis")
+                                        .font(.system(size: 11, weight: .bold))
+                                        .foregroundStyle(.primary)
+                                        .frame(width: 26, height: 26)
+                                        .background(.ultraThinMaterial, in: Circle())
+                                        .shadow(color: .black.opacity(0.12), radius: 2, y: 1)
+                                }
+                                .padding(6)
                             }
+                            .contextMenu {
+                                pageManagerMenuItems(for: page, isBookmarked: isBookmarked)
+                            }
+
+                            HStack(spacing: 4) {
+                                if isBookmarked {
+                                    Image(systemName: "bookmark.fill")
+                                        .font(.caption2)
+                                        .foregroundStyle(.orange)
+                                }
+                                Text("\(page + 1)")
+                            }
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(page == activeViewModel.currentPage
+                                             ? Color(red: 0, green: 0.45, blue: 0.48)
+                                             : Color.secondary)
                         }
-                        .buttonStyle(.plain)
                     }
                     Button { activeViewModel.addBlankPageAfterCurrent() } label: {
                         Label("添加页", systemImage: "plus")
@@ -1324,6 +1592,38 @@ private struct EditorWorkspaceView: View {
             }
             .padding(.vertical, 14)
             .frame(maxWidth: .infinity)
+        }
+    }
+
+    @ViewBuilder
+    private func pageManagerMenuItems(for page: Int, isBookmarked: Bool) -> some View {
+        Button { activeViewModel.insertBlankPage(after: page) } label: {
+            Label("在后面添加空白页", systemImage: "doc.badge.plus")
+        }
+        Button { activeViewModel.duplicatePage(at: page) } label: {
+            Label("复制此页", systemImage: "doc.on.doc")
+        }
+        if page > 0 {
+            Button { activeViewModel.movePage(from: page, to: page - 1) } label: {
+                Label("上移一页", systemImage: "arrow.up")
+            }
+        }
+        if page + 1 < activeViewModel.pageCount {
+            Button { activeViewModel.movePage(from: page, to: page + 1) } label: {
+                Label("下移一页", systemImage: "arrow.down")
+            }
+        }
+        Button { activeViewModel.toggleBookmark(page: page) } label: {
+            Label(isBookmarked ? "移除书签" : "添加书签", systemImage: isBookmarked ? "bookmark.slash" : "bookmark")
+        }
+        Divider()
+        Button(role: .destructive) { activeViewModel.clearPage(at: page) } label: {
+            Label("清空此页批注", systemImage: "xmark.circle")
+        }
+        if activeViewModel.pageCount > 1 {
+            Button(role: .destructive) { activeViewModel.deletePage(at: page) } label: {
+                Label("删除此页", systemImage: "trash")
+            }
         }
     }
 
@@ -1406,13 +1706,26 @@ private struct EditorWorkspaceView: View {
         NavigationStack {
             List {
                 if isSplit {
-                    Section {
+                    Section("分屏排版") {
+                        Picker("分屏方向", selection: $splitVertical) {
+                            Label("左右分屏", systemImage: "rectangle.split.2x1").tag(false)
+                            Label("上下分屏", systemImage: "rectangle.split.1x2").tag(true)
+                        }
+                        .pickerStyle(.segmented)
                         Button(role: .destructive) {
                             showingSplitPicker = false
                             onCloseSplit()
                         } label: {
-                            Label("关闭右侧双开笔记", systemImage: "xmark.circle")
+                            Label("关闭双开笔记", systemImage: "xmark.circle")
                         }
+                    }
+                } else {
+                    Section("分屏方向") {
+                        Picker("分屏方向", selection: $splitVertical) {
+                            Label("左右分屏", systemImage: "rectangle.split.2x1").tag(false)
+                            Label("上下分屏", systemImage: "rectangle.split.1x2").tag(true)
+                        }
+                        .pickerStyle(.segmented)
                     }
                 }
                 Section("选择要在右侧打开的笔记或白板") {
@@ -1682,6 +1995,10 @@ struct EditorSettingsSheet: View {
                         get: { viewModel.settings.palmRejection },
                         set: { viewModel.settings.palmRejection = $0 }
                     ))
+                    Toggle("双指轻点撤销 / 三指轻点重做", isOn: Binding(
+                        get: { viewModel.settings.twoFingerUndoEnabled },
+                        set: { viewModel.settings.twoFingerUndoEnabled = $0 }
+                    ))
                     Toggle("允许手指书写", isOn: Binding(
                         get: { viewModel.settings.fingerDrawing },
                         set: { viewModel.settings.fingerDrawing = $0 }
@@ -1879,6 +2196,55 @@ struct AudioNotesView: View {
                     .foregroundStyle(.red)
                     .multilineTextAlignment(.center)
             }
+            if audio.playingURL != nil {
+                VStack(spacing: 8) {
+                    HStack(spacing: 12) {
+                        Button { audio.skip(by: -10) } label: {
+                            Image(systemName: "gobackward.10").font(.title3)
+                        }.buttonStyle(.plain)
+                        Button { audio.togglePausePlayback() } label: {
+                            Image(systemName: audio.isPaused ? "play.circle.fill" : "pause.circle.fill")
+                                .font(.title)
+                                .foregroundStyle(Color(red: 0, green: 0.45, blue: 0.48))
+                        }.buttonStyle(.plain)
+                        Button { audio.skip(by: 10) } label: {
+                            Image(systemName: "goforward.10").font(.title3)
+                        }.buttonStyle(.plain)
+                        Spacer()
+                        Menu {
+                            ForEach(AudioService.supportedRates, id: \.self) { rate in
+                                Button {
+                                    audio.setPlaybackRate(rate)
+                                } label: {
+                                    let label = rate == 1.0 ? "1.0x（正常）" : String(format: "%.2gx", rate)
+                                    if abs(audio.playbackRate - rate) < 0.05 {
+                                        Label(label, systemImage: "checkmark")
+                                    } else {
+                                        Text(label)
+                                    }
+                                }
+                            }
+                        } label: {
+                            Text("倍速 \(audio.formattedPlaybackRate)")
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(Color.secondary.opacity(0.14), in: Capsule())
+                        }
+                    }
+                    Slider(
+                        value: Binding(
+                            get: { audio.playbackTime },
+                            set: { audio.seek(to: $0) }
+                        ),
+                        in: 0...max(0.1, audio.playbackDuration)
+                    )
+                    .tint(Color(red: 0, green: 0.45, blue: 0.48))
+                }
+                .padding(10)
+                .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+            }
+
             List {
                 ForEach(audio.recordings) { recording in
                     HStack {
@@ -1894,8 +2260,8 @@ struct AudioNotesView: View {
                         Button {
                             audio.togglePlayback(recording)
                         } label: {
-                            Image(systemName: audio.playingURL == recording.url
-                                  ? "stop.circle.fill" : "play.circle.fill")
+                            Image(systemName: audio.playingURL == recording.url && !audio.isPaused
+                                  ? "pause.circle.fill" : "play.circle.fill")
                                 .font(.title2)
                         }
                         .buttonStyle(.plain)
@@ -2592,13 +2958,26 @@ struct ExportOptionsView: View {
                     Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
                 }.accessibilityLabel("清空选择")
             }.padding().background(Color(.systemBackground))
-            ScrollView {
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: 3), spacing: 18) {
-                    ForEach(0..<viewModel.pageCount, id: \.self) { page in
-                        exportThumbnailCard(page: page)
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: 3), spacing: 18) {
+                        ForEach(0..<viewModel.pageCount, id: \.self) { page in
+                            exportThumbnailCard(page: page)
+                                .id(page)
+                        }
+                    }.padding()
+                }
+                .scrollDismissesKeyboard(.interactively)
+                .background(Color(.systemGroupedBackground))
+                .onAppear {
+                    let target = viewModel.currentPage
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
+                        withAnimation(.easeOut(duration: 0.20)) {
+                            proxy.scrollTo(target, anchor: .center)
+                        }
                     }
-                }.padding()
-            }.scrollDismissesKeyboard(.interactively).background(Color(.systemGroupedBackground))
+                }
+            }
             HStack {
                 Button(allSelected ? "取消全部选定" : "全部选定") {
                     applySelection(allSelected ? [] : allPages)

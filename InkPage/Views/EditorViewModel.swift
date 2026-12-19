@@ -67,6 +67,8 @@ final class EditorViewModel: ObservableObject {
     @Published var zoomPercentage: Int = 100
     @Published var isShowingZoomBadge: Bool = false
     @Published var zoomResetToken: Int = 0
+    @Published var gestureToast: String?
+    private var gestureToastWorkItem: DispatchWorkItem?
 
     /// Current visible world rect of an infinite whiteboard, used when placing inserted images.
     var whiteboardViewportRect: CGRect = CGRect(x: -400, y: -300, width: 800, height: 600)
@@ -326,6 +328,34 @@ final class EditorViewModel: ObservableObject {
         persistInk()
     }
 
+    /// Notability 2-finger tap Undo with brief non-intrusive toast.
+    func performGestureUndo() {
+        guard settings.twoFingerUndoEnabled, canUndo else { return }
+        undo()
+        showGestureToast("已撤销")
+    }
+
+    /// Notability 3-finger tap Redo with brief non-intrusive toast.
+    func performGestureRedo() {
+        guard settings.twoFingerUndoEnabled, canRedo else { return }
+        redo()
+        showGestureToast("已重做")
+    }
+
+    func showGestureToast(_ message: String) {
+        gestureToastWorkItem?.cancel()
+        withAnimation(.easeOut(duration: 0.16)) {
+            gestureToast = message
+        }
+        let work = DispatchWorkItem { [weak self] in
+            withAnimation(.easeOut(duration: 0.25)) {
+                self?.gestureToast = nil
+            }
+        }
+        gestureToastWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.1, execute: work)
+    }
+
     // MARK: Pages
 
     func pageChanged(to index: Int) {
@@ -343,23 +373,31 @@ final class EditorViewModel: ObservableObject {
     }
 
     func addBlankPageAfterCurrent() {
+        insertBlankPage(after: currentPage)
+    }
+
+    func insertBlankPage(after index: Int) {
         let finishTrace = traceMutation()
         defer { finishTrace() }
         guard !item.isWhiteboard else { return }
-        guard let newDocument = store.insertBlankPage(in: item, after: currentPage) else {
+        guard let newDocument = store.insertBlankPage(in: item, after: index) else {
             errorMessage = store.errorMessage ?? "添加页面失败。"
             return
         }
-        ink.insertPage(at: currentPage + 1)
+        ink.insertPage(at: index + 1)
         document = newDocument
         pageCount = newDocument.pageCount
         undoStack.removeAll(); redoStack.removeAll(); updateUndoFlags()
         inkVersion += 1
         persistInk()
-        goToPage(currentPage + 1)
+        goToPage(index + 1)
     }
 
     func deleteCurrentPage() {
+        deletePage(at: currentPage)
+    }
+
+    func deletePage(at index: Int) {
         let finishTrace = traceMutation()
         defer { finishTrace() }
         guard !item.isWhiteboard else { return }
@@ -367,11 +405,12 @@ final class EditorViewModel: ObservableObject {
             errorMessage = "至少保留一页。"
             return
         }
-        guard let newDocument = store.deletePage(in: item, at: currentPage) else {
+        guard index >= 0, index < pageCount else { return }
+        guard let newDocument = store.deletePage(in: item, at: index) else {
             errorMessage = store.errorMessage ?? "删除页面失败。"
             return
         }
-        ink.removePage(at: currentPage)
+        ink.removePage(at: index)
         document = newDocument
         pageCount = newDocument.pageCount
         undoStack.removeAll(); redoStack.removeAll(); updateUndoFlags()
@@ -381,20 +420,64 @@ final class EditorViewModel: ObservableObject {
     }
 
     func duplicateCurrentPage() {
+        duplicatePage(at: currentPage)
+    }
+
+    func duplicatePage(at index: Int) {
         let finishTrace = traceMutation()
         defer { finishTrace() }
         guard !item.isWhiteboard else { return }
-        guard let newDocument = store.duplicatePage(in: item, at: currentPage) else {
+        guard index >= 0, index < pageCount else { return }
+        guard let newDocument = store.duplicatePage(in: item, at: index) else {
             errorMessage = store.errorMessage ?? "复制页面失败。"
             return
         }
-        ink.duplicatePage(from: currentPage, to: currentPage + 1)
+        ink.duplicatePage(from: index, to: index + 1)
         document = newDocument
         pageCount = newDocument.pageCount
         undoStack.removeAll(); redoStack.removeAll(); updateUndoFlags()
         inkVersion += 1
         persistInk()
-        goToPage(currentPage + 1)
+        goToPage(index + 1)
+    }
+
+    func movePage(from source: Int, to destination: Int) {
+        let finishTrace = traceMutation()
+        defer { finishTrace() }
+        guard !item.isWhiteboard,
+              source != destination,
+              source >= 0, source < pageCount,
+              destination >= 0, destination < pageCount else { return }
+        guard let newDocument = store.movePage(in: item, from: source, to: destination) else {
+            errorMessage = store.errorMessage ?? "移动页面失败。"
+            return
+        }
+        ink.movePage(from: source, to: destination)
+        document = newDocument
+        pageCount = newDocument.pageCount
+        undoStack.removeAll(); redoStack.removeAll(); updateUndoFlags()
+        inkVersion += 1
+        persistInk()
+        goToPage(destination)
+    }
+
+    func clearPage(at index: Int) {
+        let finishTrace = traceMutation()
+        defer { finishTrace() }
+        snapshotForUndo()
+        var content = ink.content(for: index)
+        content.strokes.removeAll { ink.isEditable(layerID: $0.layerID) }
+        content.texts.removeAll { ink.isEditable(layerID: $0.layerID) }
+        content.images.removeAll { ink.isEditable(layerID: $0.layerID) }
+        content.tapes.removeAll { ink.isEditable(layerID: $0.layerID) }
+        ink.setContent(content, for: index)
+        if selection?.pageIndex == index {
+            selection = nil
+            isSelectionToolbarVisible = false
+            selectionClearToken += 1
+        }
+        inkVersion += 1
+        persistInk()
     }
 
     // MARK: Lasso selection actions
@@ -676,6 +759,37 @@ final class EditorViewModel: ObservableObject {
         }
     }
 
+    /// Notability Lasso → Style: change selected strokes' line style (uniform / variable / dashed / dotted).
+    func restyleSelection(lineStyle: StrokeLineStyle) {
+        let finishTrace = traceMutation()
+        defer { finishTrace() }
+        guard let selection, !selection.strokeIDs.isEmpty else { return }
+        mutateContent(page: selection.pageIndex) { content in
+            content.strokes = content.strokes.map { stroke in
+                guard selection.strokeIDs.contains(stroke.id) else { return stroke }
+                var copy = stroke
+                copy.lineStyle = lineStyle
+                return copy
+            }
+        }
+    }
+
+    /// Notability Lasso → Style: adjust selected strokes' thickness without scaling geometry.
+    func adjustSelectionStrokeWidth(factor: Double) {
+        let finishTrace = traceMutation()
+        defer { finishTrace() }
+        guard let selection, !selection.strokeIDs.isEmpty, factor > 0 else { return }
+        mutateContent(page: selection.pageIndex) { content in
+            content.strokes = content.strokes.map { stroke in
+                guard selection.strokeIDs.contains(stroke.id) else { return stroke }
+                var copy = stroke
+                let range = stroke.tool.widthRange
+                copy.baseWidth = min(max(stroke.baseWidth * factor, range.lowerBound), range.upperBound)
+                return copy
+            }
+        }
+    }
+
     /// Scales selection around its bounds center while keeping the lasso selection active.
     func scaleSelection(factor: Double) {
         isSelectionToolbarVisible = false
@@ -827,6 +941,27 @@ final class EditorViewModel: ObservableObject {
         mutateContent(page: page) { content in
             if let index = content.tapes.firstIndex(where: { $0.id == tapeID }) {
                 content.tapes[index].revealed.toggle()
+            }
+        }
+    }
+
+    var currentPageHasTapes: Bool {
+        !ink.tapes(for: currentPage).isEmpty
+    }
+
+    var allCurrentTapesRevealed: Bool {
+        let tapes = ink.tapes(for: currentPage)
+        return !tapes.isEmpty && tapes.allSatisfy(\.revealed)
+    }
+
+    /// Notability Tape Active Recall: reveal or re-cover all tape strips on the current page.
+    func revealAllTapes(revealed: Bool) {
+        guard currentPageHasTapes else { return }
+        let finishTrace = traceMutation()
+        defer { finishTrace() }
+        mutateContent(page: currentPage) { content in
+            for idx in content.tapes.indices where ink.isEditable(layerID: content.tapes[idx].layerID) {
+                content.tapes[idx].revealed = revealed
             }
         }
     }
@@ -1442,13 +1577,17 @@ final class EditorViewModel: ObservableObject {
     // MARK: Bookmarks & outline
 
     func toggleBookmarkCurrentPage() {
+        toggleBookmark(page: currentPage)
+    }
+
+    func toggleBookmark(page: Int) {
         let finishTrace = traceMutation()
         defer { finishTrace() }
-        if let index = ink.bookmarks.firstIndex(where: { $0.page == currentPage }) {
+        if let index = ink.bookmarks.firstIndex(where: { $0.page == page }) {
             ink.bookmarks.remove(at: index)
         } else {
             ink.bookmarks.append(PageBookmark(
-                page: currentPage, title: "第 \(currentPage + 1) 页"))
+                page: page, title: "第 \(page + 1) 页"))
             ink.bookmarks.sort { $0.page < $1.page }
         }
         persistInk()

@@ -42,6 +42,32 @@ struct PDFCanvasView: UIViewRepresentable {
         pdfView.addGestureRecognizer(tapActivate)
         context.coordinator.activationTapRecognizer = tapActivate
 
+        let twoFingerUndo = UITapGestureRecognizer(
+            target: context.coordinator,
+            action: #selector(Coordinator.handleTwoFingerUndo)
+        )
+        twoFingerUndo.numberOfTouchesRequired = 2
+        twoFingerUndo.numberOfTapsRequired = 1
+        twoFingerUndo.cancelsTouchesInView = false
+        twoFingerUndo.delaysTouchesBegan = false
+        twoFingerUndo.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        twoFingerUndo.delegate = context.coordinator
+        pdfView.addGestureRecognizer(twoFingerUndo)
+        context.coordinator.twoFingerUndoRecognizer = twoFingerUndo
+
+        let threeFingerRedo = UITapGestureRecognizer(
+            target: context.coordinator,
+            action: #selector(Coordinator.handleThreeFingerRedo)
+        )
+        threeFingerRedo.numberOfTouchesRequired = 3
+        threeFingerRedo.numberOfTapsRequired = 1
+        threeFingerRedo.cancelsTouchesInView = false
+        threeFingerRedo.delaysTouchesBegan = false
+        threeFingerRedo.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        threeFingerRedo.delegate = context.coordinator
+        pdfView.addGestureRecognizer(threeFingerRedo)
+        context.coordinator.threeFingerRedoRecognizer = threeFingerRedo
+
         let pencilInteraction = UIPencilInteraction()
         pencilInteraction.delegate = context.coordinator
         pdfView.addInteraction(pencilInteraction)
@@ -95,6 +121,8 @@ struct PDFCanvasView: UIViewRepresentable {
         var onActivate: (() -> Void)?
         weak var pdfView: PDFView?
         weak var activationTapRecognizer: UITapGestureRecognizer?
+        weak var twoFingerUndoRecognizer: UITapGestureRecognizer?
+        weak var threeFingerRedoRecognizer: UITapGestureRecognizer?
         private var canvases: [Int: InkCanvasView] = [:]
         private var pageObserver: NSObjectProtocol?
         private var scaleObserver: NSObjectProtocol?
@@ -126,6 +154,18 @@ struct PDFCanvasView: UIViewRepresentable {
                 target = view.superview
             }
             if viewModel?.selection != nil { viewModel?.clearSelection() }
+        }
+
+        @objc func handleTwoFingerUndo() {
+            guard !InkCanvasView.isPencilRecentlyActive else { return }
+            onActivate?()
+            viewModel?.performGestureUndo()
+        }
+
+        @objc func handleThreeFingerRedo() {
+            guard !InkCanvasView.isPencilRecentlyActive else { return }
+            onActivate?()
+            viewModel?.performGestureRedo()
         }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,

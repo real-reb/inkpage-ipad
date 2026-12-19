@@ -1,9 +1,8 @@
 import AVFoundation
 import Foundation
 
-/// Notability-style audio notes: record while writing, play back later.
-/// Each recording file name carries its start time so playback can highlight
-/// strokes written up to the current playback moment (audio sync).
+/// Notability-style audio notes: record while writing, play back with Note Replay.
+/// Supports pause/resume, timeline scrubbing, ±10s skip, and Notability playback speeds (0.7x–2.0x).
 final class AudioService: NSObject, ObservableObject {
     struct Recording: Identifiable, Equatable {
         var id: String { url.path }
@@ -12,12 +11,30 @@ final class AudioService: NSObject, ObservableObject {
         var duration: TimeInterval
     }
 
+    static let supportedRates: [Float] = [0.7, 1.0, 1.25, 1.5, 2.0]
+
     @Published var recordings: [Recording] = []
     @Published var isRecording = false
     @Published var playingURL: URL?
+    @Published var isPaused = false
     @Published var playbackTime: TimeInterval = 0
+    @Published var playbackDuration: TimeInterval = 0
+    @Published var playbackRate: Float = 1.0
     @Published var recordingElapsed: TimeInterval = 0
     @Published var errorMessage: String?
+
+    var currentPlayingRecording: Recording? {
+        guard let playingURL else { return nil }
+        return recordings.first { $0.url == playingURL }
+    }
+
+    var formattedPlaybackRate: String {
+        if abs(playbackRate - 1.0) < 0.01 { return "1x" }
+        if abs(playbackRate - 2.0) < 0.01 { return "2x" }
+        if abs(playbackRate - 1.5) < 0.01 { return "1.5x" }
+        if abs(playbackRate - 0.7) < 0.01 { return "0.7x" }
+        return String(format: "%.2gx", playbackRate)
+    }
 
     private let folder: URL
     private var recorder: AVAudioRecorder?
@@ -133,7 +150,7 @@ final class AudioService: NSObject, ObservableObject {
                 self.isRecording = true
                 self.recordingTimer?.invalidate()
                 self.recordingTimer = Timer.scheduledTimer(
-                    withTimeInterval: 0.5, repeats: true
+                    withTimeInterval: 0.25, repeats: true
                 ) { [weak self] _ in
                     guard let self, let start = self.currentRecordingStart else { return }
                     self.recordingElapsed = Date().timeIntervalSince(start)
@@ -161,7 +178,7 @@ final class AudioService: NSObject, ObservableObject {
             stopRecording()
         }
         if playingURL == recording.url {
-            stopPlayback()
+            togglePausePlayback()
             return
         }
         do {
@@ -170,19 +187,68 @@ final class AudioService: NSObject, ObservableObject {
             try session.setActive(true)
             let newPlayer = try AVAudioPlayer(contentsOf: recording.url)
             newPlayer.delegate = self
+            newPlayer.enableRate = true
+            newPlayer.rate = playbackRate
             newPlayer.prepareToPlay()
             newPlayer.play()
             player = newPlayer
             playingURL = recording.url
+            isPaused = false
             playbackTime = 0
+            playbackDuration = max(newPlayer.duration, recording.duration, 0.1)
             errorMessage = nil
-            timer?.invalidate()
-            timer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
-                guard let self, let player = self.player else { return }
-                self.playbackTime = player.currentTime
-            }
+            startPlaybackTimer()
         } catch {
             errorMessage = "播放失败：\(error.localizedDescription)"
+        }
+    }
+
+    func togglePausePlayback() {
+        guard let player else { return }
+        if player.isPlaying {
+            player.pause()
+            isPaused = true
+        } else {
+            player.rate = playbackRate
+            player.play()
+            isPaused = false
+        }
+    }
+
+    func seek(to time: TimeInterval) {
+        guard let player else { return }
+        let clamped = min(max(0, time), max(0, player.duration))
+        player.currentTime = clamped
+        playbackTime = clamped
+    }
+
+    func skip(by delta: TimeInterval) {
+        seek(to: playbackTime + delta)
+    }
+
+    func setPlaybackRate(_ rate: Float) {
+        playbackRate = rate
+        if let player {
+            player.enableRate = true
+            player.rate = rate
+        }
+    }
+
+    func cyclePlaybackRate() {
+        let rates = Self.supportedRates
+        if let idx = rates.firstIndex(where: { abs($0 - playbackRate) < 0.05 }) {
+            setPlaybackRate(rates[(idx + 1) % rates.count])
+        } else {
+            setPlaybackRate(1.0)
+        }
+    }
+
+    private func startPlaybackTimer() {
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(withTimeInterval: 0.15, repeats: true) { [weak self] _ in
+            guard let self, let player = self.player else { return }
+            self.playbackTime = player.currentTime
+            self.isPaused = !player.isPlaying
         }
     }
 
@@ -190,12 +256,14 @@ final class AudioService: NSObject, ObservableObject {
         player?.stop()
         player = nil
         playingURL = nil
+        isPaused = false
         playbackTime = 0
+        playbackDuration = 0
         timer?.invalidate()
         timer = nil
     }
 
-    /// Date up to which strokes should glow during sync playback.
+    /// Date up to which strokes should glow during sync playback (Note Replay).
     func highlightDate() -> Date? {
         guard let playingURL,
               let recording = recordings.first(where: { $0.url == playingURL }) else {

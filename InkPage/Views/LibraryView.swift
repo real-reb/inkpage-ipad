@@ -194,9 +194,13 @@ struct LibraryView: View {
                         .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
                     if !cleaned.isEmpty {
                         store.addFolder(cleaned)
-                        if let parent = cleaned.components(separatedBy: "/").first,
-                           cleaned.contains("/") {
-                            expandedFolders.insert(parent)
+                        let parts = cleaned.components(separatedBy: "/")
+                        if parts.count > 1 {
+                            var prefix = ""
+                            for part in parts.dropLast() {
+                                prefix = prefix.isEmpty ? part : "\(prefix)/\(part)"
+                                expandedFolders.insert(prefix)
+                            }
                         }
                         selectedFolder = cleaned
                     }
@@ -284,7 +288,7 @@ struct LibraryView: View {
                         .font(.title3)
                         .foregroundStyle(.primary.opacity(0.75))
                         .frame(width: 36, height: 36)
-                        .background(Color.white.opacity(0.55), in: Circle())
+                        .background(Color(uiColor: .systemBackground).opacity(0.65), in: Circle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("全局设置")
@@ -324,7 +328,7 @@ struct LibraryView: View {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
-            .background(Color.white.opacity(0.9),
+            .background(Color(uiColor: .tertiarySystemBackground),
                         in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             .overlay {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -364,14 +368,14 @@ struct LibraryView: View {
         }
         .background {
             ZStack {
-                Color(red: 0.88, green: 0.93, blue: 0.94)
+                Color(uiColor: .secondarySystemGroupedBackground)
                 Circle()
-                    .fill(Color.teal.opacity(0.20))
+                    .fill(Color.teal.opacity(0.14))
                     .frame(width: 340, height: 340)
                     .blur(radius: 70)
                     .offset(x: -120, y: 420)
                 Circle()
-                    .fill(Color.blue.opacity(0.16))
+                    .fill(Color.blue.opacity(0.11))
                     .frame(width: 300, height: 300)
                     .blur(radius: 70)
                     .offset(x: 140, y: 520)
@@ -421,10 +425,10 @@ struct LibraryView: View {
         .background {
             if selected {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(Color.white.opacity(0.70))
+                    .fill(Color(uiColor: .systemBackground).opacity(0.82))
                     .overlay {
                         RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(Color.white.opacity(0.85), lineWidth: 1)
+                            .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
                     }
             }
         }
@@ -750,17 +754,17 @@ struct LibraryView: View {
     private var newMenu: some View {
         Menu {
             Button {
-                _ = store.createWhiteboard(template: .dotted,
-                                           folder: selectedFolder ?? "未分类")
+                openNew(store.createWhiteboard(template: .dotted,
+                                               folder: selectedFolder ?? "未分类"))
             } label: {
                 Label("无限白板", systemImage: "rectangle.dashed")
             }
             Menu {
                 ForEach(PageTemplate.allCases) { template in
                     Button {
-                        _ = store.createNotebook(
+                        openNew(store.createNotebook(
                             template: template,
-                            folder: selectedFolder ?? "未分类")
+                            folder: selectedFolder ?? "未分类"))
                     } label: {
                         Label("\(template.title)笔记", systemImage: "note.text")
                     }
@@ -888,7 +892,7 @@ private struct DocumentCard: View {
             // Fixed-ratio sizing base + .overlay + .clipped guarantees 100% identical
             // preview box dimensions for portrait A4, landscape slides, and whiteboards,
             // and completely prevents any image from overflowing the card boundary!
-            Color(red: 0.93, green: 0.95, blue: 0.96)
+            Color(uiColor: .tertiarySystemFill)
                 .aspectRatio(1.24, contentMode: .fit)
                 .overlay {
                     LibraryCover(item: item)
@@ -914,7 +918,7 @@ private struct DocumentCard: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 11)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color.white)
+            .background(Color(uiColor: .secondarySystemGroupedBackground))
         }
         .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         .overlay(
@@ -937,6 +941,7 @@ private struct LibrarySettingsSheet: View {
             Form {
                 Section("输入与 Apple Pencil 防误触") {
                     Toggle("Apple Pencil 手掌防误触", isOn: $settings.palmRejection)
+                    Toggle("双指轻点撤销 / 三指轻点重做", isOn: $settings.twoFingerUndoEnabled)
                     Toggle("允许手指书写", isOn: $settings.fingerDrawing)
                     Toggle("画完停顿自动吸附规整形状", isOn: $settings.shapeSnapEnabled)
                 }
@@ -1046,8 +1051,14 @@ private struct QuickTipsPopover: View {
                    detail: "点击星号保存常用笔刷；长按已收藏的笔刷可取消收藏或替换参数。")
             tipRow(icon: "rectangle.dashed", title: "无限白板与搜索定位",
                    detail: "白板可向四周无限延展，点击放大镜可按手写或文本搜索并自动聚焦到对应区域。")
-            tipRow(icon: "rectangle.split.2x1", title: "单导航栏双开",
-                   detail: "开启双开后共享顶部单一工具栏，点击或书写哪一侧即自动操作哪一侧。")
+            tipRow(icon: "hand.tap", title: "双指撤销与三指重做",
+                   detail: "在画布上双指轻点立即撤销，三指轻点立即重做（可在设置中开关）。")
+            tipRow(icon: "waveform", title: "录音回放与倍速控制",
+                   detail: "录音或回放时顶部自动悬浮控制条，支持进度拖动、±10 秒快进退与 0.7x–2x 倍速。")
+            tipRow(icon: "scope", title: "演示激光笔与胶带记忆",
+                   detail: "激光笔用于讲解指示不留墨迹；胶带支持单点揭示或一键全部揭示/遮盖。")
+            tipRow(icon: "rectangle.split.2x1", title: "单导航栏双开（左右/上下）",
+                   detail: "支持左右与上下分屏双开，点击或书写哪一侧即自动操作哪一侧。")
         }
         .padding(18)
     }

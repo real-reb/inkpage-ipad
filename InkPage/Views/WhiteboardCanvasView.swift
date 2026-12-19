@@ -186,6 +186,22 @@ struct WhiteboardCanvasView: UIViewRepresentable {
             tap.delegate = self
             canvas.addGestureRecognizer(tap)
 
+            let twoFingerUndo = UITapGestureRecognizer(target: self, action: #selector(handleTwoFingerUndo))
+            twoFingerUndo.numberOfTouchesRequired = 2
+            twoFingerUndo.cancelsTouchesInView = false
+            twoFingerUndo.delaysTouchesBegan = false
+            twoFingerUndo.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+            twoFingerUndo.delegate = self
+            canvas.addGestureRecognizer(twoFingerUndo)
+
+            let threeFingerRedo = UITapGestureRecognizer(target: self, action: #selector(handleThreeFingerRedo))
+            threeFingerRedo.numberOfTouchesRequired = 3
+            threeFingerRedo.cancelsTouchesInView = false
+            threeFingerRedo.delaysTouchesBegan = false
+            threeFingerRedo.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+            threeFingerRedo.delegate = self
+            canvas.addGestureRecognizer(threeFingerRedo)
+
             let pencilInteraction = UIPencilInteraction()
             pencilInteraction.delegate = self
             canvas.addInteraction(pencilInteraction)
@@ -292,6 +308,18 @@ struct WhiteboardCanvasView: UIViewRepresentable {
                 target = view.superview
             }
             if viewModel?.selection != nil { viewModel?.clearSelection() }
+        }
+
+        @objc private func handleTwoFingerUndo() {
+            guard !InkCanvasView.isPencilRecentlyActive else { return }
+            onActivate?()
+            viewModel?.performGestureUndo()
+        }
+
+        @objc private func handleThreeFingerRedo() {
+            guard !InkCanvasView.isPencilRecentlyActive else { return }
+            onActivate?()
+            viewModel?.performGestureRedo()
         }
 
         @objc private func handlePan(_ gesture: UIPanGestureRecognizer) {

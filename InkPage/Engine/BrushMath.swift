@@ -73,7 +73,7 @@ enum BrushMath {
             return stroke.baseWidth * (0.72 + 0.68 * normalizedPressure(point.pressure)) * (1 + 0.6 * tilt)
         case .highlighter:
             return stroke.baseWidth
-        case .eraser, .hand, .lasso, .text, .shape, .tape:
+        case .eraser, .hand, .lasso, .text, .shape, .tape, .laserPointer:
             return stroke.baseWidth
         }
     }
@@ -316,15 +316,62 @@ struct OneEuroFilter {
         return result
     }
 
+    mutating func clampValue(_ value: Double) {
+        previousValue = value
+    }
+
     private static func alpha(cutoff: Double, dt: Double) -> Double {
         let tau = 1.0 / (2 * Double.pi * cutoff)
         return 1.0 / (1.0 + tau / dt)
     }
 
+    /// Exponentially calibrated One Euro parameters across the 3-12 Hz human tremor band:
+    /// low stabilization stays ultra-responsive; high stabilization yields buttery-smooth lines.
     static func parameters(stabilization: Double) -> (minCutoff: Double, beta: Double) {
         let s = BrushMath.clamp(stabilization, 0, 1)
-        return (minCutoff: BrushMath.lerp(65, 12, s),
-                beta: BrushMath.lerp(0.09, 0.02, s))
+        let minCutoff = 18.0 * pow(0.014, s)   // 18 Hz -> 4.0 Hz (0.35) -> 1.1 Hz (0.65) -> 0.25 Hz (1.0)
+        let beta = 0.045 * pow(0.02, s)        // 0.045 -> 0.011 (0.35) -> 0.0035 (0.65) -> 0.0009 (1.0)
+        return (minCutoff: minCutoff, beta: beta)
+    }
+}
+
+extension BrushMath {
+    /// Corner-preserving post-stroke smoothing proportional to `stabilization` (0...1).
+    /// Preserves endpoints and intentional sharp corners (e.g. Chinese 折/钩) while eliminating hand tremor.
+    static func smoothPoints(_ points: [InkPoint], stabilization: Double) -> [InkPoint] {
+        let s = clamp(stabilization, 0, 1)
+        guard s >= 0.08, points.count >= 4 else { return points }
+        let passes = max(1, Int(round(s * 5.0)))
+        let strength = 0.20 + 0.30 * s
+        var current = points
+        for _ in 0..<passes {
+            var next = current
+            for i in 1..<(current.count - 1) {
+                let prev = current[i - 1]
+                let curr = current[i]
+                let after = current[i + 1]
+                let v1x = curr.x - prev.x, v1y = curr.y - prev.y
+                let v2x = after.x - curr.x, v2y = after.y - curr.y
+                let m1 = hypot(v1x, v1y), m2 = hypot(v2x, v2y)
+                var cornerScale = 1.0
+                if m1 > 0.2, m2 > 0.2 {
+                    let cosAngle = (v1x * v2x + v1y * v2y) / (m1 * m2)
+                    // Preserve sharp intentional corners (< ~75 deg turn)
+                    if cosAngle < 0.25 {
+                        cornerScale = 0.12
+                    } else if cosAngle < 0.6 {
+                        cornerScale = 0.45
+                    }
+                }
+                let w = strength * cornerScale
+                let avgX = 0.25 * prev.x + 0.5 * curr.x + 0.25 * after.x
+                let avgY = 0.25 * prev.y + 0.5 * curr.y + 0.25 * after.y
+                next[i].x = curr.x + (avgX - curr.x) * w
+                next[i].y = curr.y + (avgY - curr.y) * w
+            }
+            current = next
+        }
+        return current
     }
 }
 

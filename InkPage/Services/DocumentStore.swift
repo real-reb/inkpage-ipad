@@ -423,6 +423,19 @@ final class DocumentStore: ObservableObject {
         return loadDocument(for: item)
     }
 
+    func movePage(in item: LibraryItem, from source: Int, to destination: Int) -> PDFDocument? {
+        guard !item.isWhiteboard,
+              source != destination,
+              let document = loadDocument(for: item),
+              source >= 0, source < document.pageCount,
+              destination >= 0, destination < document.pageCount,
+              let page = document.page(at: source) else { return nil }
+        document.removePage(at: source)
+        document.insert(page, at: destination)
+        guard write(document, for: item) else { return nil }
+        return loadDocument(for: item)
+    }
+
     func pageThumbnail(for item: LibraryItem, page index: Int,
                        ink: DocumentInkData) -> UIImage? {
         if item.isWhiteboard {

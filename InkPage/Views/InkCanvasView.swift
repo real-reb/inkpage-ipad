@@ -967,6 +967,83 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             context.strokeEllipse(in: rect)
             context.restoreGState()
         }
+
+        if !laserTrail.isEmpty {
+            drawLaserTrail(in: context, colorHex: settings.colorHex(for: .laserPointer))
+        }
+    }
+
+    // MARK: - Notability Laser Pointer (transient glowing dot + fading trail, zero saved ink)
+
+    private var laserTrail: [(point: CGPoint, time: CFTimeInterval)] = []
+    private var laserLink: CADisplayLink?
+    private let laserFadeDuration: CFTimeInterval = 0.75
+
+    private func appendLaserPoint(_ pagePt: CGPoint) {
+        let now = CACurrentMediaTime()
+        laserTrail.append((pagePt, now))
+        if laserTrail.count > 180 { laserTrail.removeFirst(laserTrail.count - 180) }
+        if laserLink == nil {
+            let link = CADisplayLink(target: self, selector: #selector(tickLaserFade))
+            link.add(to: .main, forMode: .common)
+            laserLink = link
+        }
+        requestInkDisplay()
+    }
+
+    @objc private func tickLaserFade() {
+        let cutoff = CACurrentMediaTime() - laserFadeDuration
+        laserTrail.removeAll { $0.time < cutoff }
+        if laserTrail.isEmpty && activeTouch == nil {
+            laserLink?.invalidate()
+            laserLink = nil
+        }
+        requestInkDisplay()
+    }
+
+    private func drawLaserTrail(in context: CGContext, colorHex: String) {
+        let now = CACurrentMediaTime()
+        let baseColor = UIColor(hex: colorHex)
+        context.saveGState()
+        context.setLineCap(.round)
+        context.setLineJoin(.round)
+        if laserTrail.count >= 2 {
+            for i in 1..<laserTrail.count {
+                let age = now - laserTrail[i].time
+                let life = max(0, min(1, 1 - age / laserFadeDuration))
+                if life <= 0.01 { continue }
+                let a = viewPoint(fromPage: laserTrail[i - 1].point)
+                let b = viewPoint(fromPage: laserTrail[i].point)
+                // Outer glow
+                context.setStrokeColor(baseColor.withAlphaComponent(CGFloat(life) * 0.32).cgColor)
+                context.setLineWidth(CGFloat(6 + 6 * life))
+                context.beginPath()
+                context.move(to: a)
+                context.addLine(to: b)
+                context.strokePath()
+                // Bright inner core
+                context.setStrokeColor(UIColor.white.withAlphaComponent(CGFloat(life) * 0.85).cgColor)
+                context.setLineWidth(CGFloat(2 + 2 * life))
+                context.beginPath()
+                context.move(to: a)
+                context.addLine(to: b)
+                context.strokePath()
+            }
+        }
+        if let head = laserTrail.last {
+            let age = now - head.time
+            let life = max(0, min(1, 1 - age / laserFadeDuration))
+            if life > 0.02 {
+                let p = viewPoint(fromPage: head.point)
+                let haloR: CGFloat = 11
+                context.setFillColor(baseColor.withAlphaComponent(CGFloat(life) * 0.35).cgColor)
+                context.fillEllipse(in: CGRect(x: p.x - haloR, y: p.y - haloR, width: haloR * 2, height: haloR * 2))
+                let coreR: CGFloat = 4.5
+                context.setFillColor(UIColor.white.withAlphaComponent(CGFloat(life)).cgColor)
+                context.fillEllipse(in: CGRect(x: p.x - coreR, y: p.y - coreR, width: coreR * 2, height: coreR * 2))
+            }
+        }
+        context.restoreGState()
     }
 
     private func drawAudioHighlight(until date: Date, context: CGContext) {
@@ -1379,6 +1456,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 return
             }
             tapePoints = [point]
+        case .laserPointer:
+            appendLaserPoint(point)
+            return
         default:
             let start = max(0, livePoints.count - 20)
             append(touch: touch, event: event, settings: settings)
@@ -1462,6 +1542,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 let margin = settings.width(for: .tape) + 4
                 let rect = InkGeometry.bounds(of: [last,point]).insetBy(dx: -margin,dy: -margin)
                 requestInkDisplay(viewRect(fromPage: rect))
+            }
+            return
+        case .laserPointer:
+            for sample in event?.coalescedTouches(for: active) ?? [active] {
+                appendLaserPoint(pagePoint(from: sample.location(in: self)))
             }
             return
         case .text, .hand:
@@ -1580,6 +1665,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 content.tapes.append(tape)
                 onTapeFinished?(pageIndex, tape)
             }
+        case .laserPointer:
+            appendLaserPoint(point)
         case .hand:
             break
         default:
@@ -1595,7 +1682,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     InkDiagnostics.shared.record("lift samples=\(livePoints.count) preview_delta_pt=\(shift) held=\(stroke.restedAtLift == true)")
                 }
                 if stroke.points.count > 1 && stroke.shapeKind == nil && stroke.tool != .shape {
-                    StrokeRenderer.freeze(stroke, stream: inkStream)
+                    if settings.stabilization >= 0.08 {
+                        stroke.points = BrushMath.smoothPoints(stroke.points, stabilization: settings.stabilization)
+                    } else {
+                        StrokeRenderer.freeze(stroke, stream: inkStream)
+                    }
                 }
                 commitStrokeLocally(stroke)
                 onStrokeFinished?(pageIndex, stroke)
@@ -1833,27 +1924,25 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         var x = Double(location.x)
         var y = Double(location.y)
         if filtered {
-            var stabilization = settings.stabilization
-            if livePoints.count >= 2 {
-                let a = livePoints[livePoints.count-2], b = livePoints[livePoints.count-1]
-                let u = b.x-a.x, v = b.y-a.y
-                let dx = x-b.x, dy = y-b.y
-                let alignment = (u*dx+v*dy)/max(0.0001, hypot(u,v)*hypot(dx,dy))
-                stabilization *= 0.25 + 0.75*BrushMath.smoothstep(0.1,0.9,alignment)
-            }
-            let params = OneEuroFilter.parameters(stabilization: stabilization)
-            x = filterX.filter(x, timestamp: touch.timestamp,
-                               minCutoff: params.minCutoff, beta: params.beta)
-            y = filterY.filter(y, timestamp: touch.timestamp,
-                               minCutoff: params.minCutoff, beta: params.beta)
-            // Bound positional lag in display points independently of page zoom.
-            if touch.type == .pencil {
-                let dx = x - location.x, dy = y - location.y
-                let distance = hypot(dx,dy) * scaleX * zoomRenderScale
-                let allowance = 0.38 + 1.8 * stabilization
-                if distance > allowance {
-                    x = location.x + dx * allowance / distance
-                    y = location.y + dy * allowance / distance
+            let stabilization = BrushMath.clamp(settings.stabilization, 0, 1)
+            if stabilization >= 0.02 {
+                let params = OneEuroFilter.parameters(stabilization: stabilization)
+                x = filterX.filter(x, timestamp: touch.timestamp,
+                                   minCutoff: params.minCutoff, beta: params.beta)
+                y = filterY.filter(y, timestamp: touch.timestamp,
+                                   minCutoff: params.minCutoff, beta: params.beta)
+                // Scale max positional lag allowance smoothly with stabilization (1pt at low -> 23pt at max)
+                // so high stabilization actually smooths hand tremor instead of clamping back to raw jitter.
+                if touch.type == .pencil {
+                    let dx = x - location.x, dy = y - location.y
+                    let distance = hypot(dx, dy) * scaleX * zoomRenderScale
+                    let allowance = 1.0 + 22.0 * stabilization * stabilization
+                    if distance > allowance {
+                        x = location.x + dx * allowance / distance
+                        y = location.y + dy * allowance / distance
+                        filterX.clampValue(x)
+                        filterY.clampValue(y)
+                    }
                 }
             }
             pressure = filterPressure.filter(pressure, timestamp: touch.timestamp,

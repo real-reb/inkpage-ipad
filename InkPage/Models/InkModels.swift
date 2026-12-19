@@ -14,6 +14,7 @@ enum ToolKind: String, Codable, CaseIterable, Identifiable {
     case text          // 文本框
     case shape         // 形状
     case tape          // 胶带（遮盖/揭示）
+    case laserPointer  // 激光笔（演示指示，不留笔迹）
     case hand          // 手型（滚动/缩放）
 
     var id: String { rawValue }
@@ -29,6 +30,7 @@ enum ToolKind: String, Codable, CaseIterable, Identifiable {
         case .text: return "文本"
         case .shape: return "形状"
         case .tape: return "胶带"
+        case .laserPointer: return "激光笔"
         case .hand: return "手型"
         }
     }
@@ -44,6 +46,7 @@ enum ToolKind: String, Codable, CaseIterable, Identifiable {
         case .text: return "textformat"
         case .shape: return "square.on.circle"
         case .tape: return "bandage"
+        case .laserPointer: return "scope"
         case .hand: return "hand.draw"
         }
     }
@@ -58,7 +61,7 @@ enum ToolKind: String, Codable, CaseIterable, Identifiable {
     /// Tools that genuinely support color selection (excludes eraser, lasso, hand).
     var usesColor: Bool {
         switch self {
-        case .fountainPen, .ballpoint, .pencil, .highlighter, .shape, .tape, .text:
+        case .fountainPen, .ballpoint, .pencil, .highlighter, .shape, .tape, .text, .laserPointer:
             return true
         case .eraser, .lasso, .hand:
             return false
@@ -85,7 +88,7 @@ enum ToolKind: String, Codable, CaseIterable, Identifiable {
         case .shape: return 0.5...10
         case .tape: return 10...60
         case .text: return 10...48
-        case .lasso, .hand: return 1...1
+        case .laserPointer, .lasso, .hand: return 1...1
         }
     }
 
@@ -99,7 +102,7 @@ enum ToolKind: String, Codable, CaseIterable, Identifiable {
         case .shape: return 2.5
         case .tape: return 28
         case .text: return 18
-        case .lasso, .hand: return 1
+        case .laserPointer, .lasso, .hand: return 1
         }
     }
 
@@ -112,6 +115,7 @@ enum ToolKind: String, Codable, CaseIterable, Identifiable {
         case .shape: return "#FF3B30"
         case .tape: return "#FFCC99"
         case .text: return "#1C1C1E"
+        case .laserPointer: return "#FF3B30"
         case .eraser, .lasso, .hand: return "#000000"
         }
     }
@@ -422,6 +426,27 @@ struct DocumentInkData: Codable, Equatable {
         copy.tapes = content.tapes.map { var t = $0; t.id = UUID(); return t }
         setContent(copy, for: destination)
     }
+
+    /// Reorders one page from `source` to `destination`, keeping all ink, bookmarks, and outline aligned.
+    mutating func movePage(from source: Int, to destination: Int) {
+        guard source != destination, source >= 0, destination >= 0 else { return }
+        let savedContent = content(for: source)
+        let savedBookmarks = bookmarks.filter { $0.page == source }
+        let savedOutline = outline.filter { $0.page == source }
+        removePage(at: source)
+        insertPage(at: destination)
+        setContent(savedContent, for: destination)
+        for var b in savedBookmarks {
+            b.page = destination
+            bookmarks.append(b)
+        }
+        bookmarks.sort { $0.page < $1.page }
+        for var o in savedOutline {
+            o.page = destination
+            outline.append(o)
+        }
+        outline.sort { $0.page < $1.page }
+    }
 }
 
 // MARK: - Tool settings & favorites
@@ -450,6 +475,7 @@ struct ToolSettings: Codable, Equatable {
     var eraserHighlighterOnly: Bool = false
     var fingerDrawing: Bool = false        // default: finger scrolls, pencil draws
     var palmRejection: Bool = true         // optional palm / accidental zoom rejection
+    var twoFingerUndoEnabled: Bool = true  // Notability 2-finger tap undo / 3-finger tap redo
     var shapeKind: ShapeKind = .rectangle
     var shapeRoundedCorners: Bool = false  // sharp vs rounded corners for rectangle/triangle
     var shapeSnapEnabled: Bool = true      // draw-and-hold shape recognition
@@ -484,7 +510,7 @@ struct ToolSettings: Codable, Equatable {
         case selectedTool, colors, widths, widthPresets, activeWidthSlot, lineStyles
         case stabilization, pressureSensitivity
         case highlighterOpacity, followsPencil, rectangularLasso, tipSharpness, velocityThinning, eraserMode
-        case eraserHighlighterOnly, fingerDrawing, palmRejection
+        case eraserHighlighterOnly, fingerDrawing, palmRejection, twoFingerUndoEnabled
         case shapeKind, shapeRoundedCorners, shapeSnapEnabled
         case textBold, favorites, tiltShading, minWidthFactor, recentColors
         case glassOpacity, toolbarOrder, hiddenTools
@@ -509,6 +535,7 @@ struct ToolSettings: Codable, Equatable {
         eraserHighlighterOnly = try c.decodeIfPresent(Bool.self, forKey: .eraserHighlighterOnly) ?? false
         fingerDrawing = try c.decodeIfPresent(Bool.self, forKey: .fingerDrawing) ?? false
         palmRejection = try c.decodeIfPresent(Bool.self, forKey: .palmRejection) ?? true
+        twoFingerUndoEnabled = try c.decodeIfPresent(Bool.self, forKey: .twoFingerUndoEnabled) ?? true
         shapeKind = try c.decodeIfPresent(ShapeKind.self, forKey: .shapeKind) ?? .rectangle
         shapeRoundedCorners = try c.decodeIfPresent(Bool.self, forKey: .shapeRoundedCorners) ?? false
         shapeSnapEnabled = try c.decodeIfPresent(Bool.self, forKey: .shapeSnapEnabled) ?? true
@@ -581,7 +608,7 @@ struct ToolSettings: Codable, Equatable {
         case .shape: return [1.6, 2.6, 4.5]
         case .tape: return [18, 28, 42]
         case .text: return [14, 18, 26]
-        case .lasso, .hand: return [1, 1, 1]
+        case .laserPointer, .lasso, .hand: return [1, 1, 1]
         }
     }
 
