@@ -2024,6 +2024,7 @@ extension InkCanvasView {
     }
 
     private static func verifySearch(_ editor: EditorViewModel, dir: URL, check: (Bool, String) -> Void) async {
+        check(editor.document != nil, "search document loaded")
         let preview = await editor.searchPreview(page: 0)
 
         check((preview?.cgImage?.width ?? 0) > 100, "search page thumbnail rendered")
@@ -2197,8 +2198,9 @@ extension InkCanvasView {
         let testStore = DocumentStore()
         let notebook = testStore.demoItem()
         let editor = EditorViewModel(item: notebook, store: testStore)
-        verifyZoomAndTools(editor, line: line, output: dir, check: check)
         await verifySearch(editor, dir: dir, check: check)
+        verifyZoomAndTools(editor, line: line, output: dir, check: check)
+        check(editor.pageCount > 0, "zoom test released its overlay")
         let originalContent = editor.ink.content(for: 0)
         pen.layerID = editor.ink.activeLayer.id
         var marker = line

@@ -1123,25 +1123,47 @@ final class EditorViewModel: ObservableObject {
         return hits
     }
 
+    // Search runs independently of PDFView. Open a worker-local Core Graphics
+    // document so page drawing never goes through a live PDFKit view or its delegates.
+    private static func renderSearchPage(url: URL, source: DocumentInkData, page: Int,
+                                         region: CGRect, scale: CGFloat, board: Bool) -> UIImage? {
+        guard region.width > 0, region.height > 0, scale > 0 else { return nil }
+        let document = board ? nil : CGPDFDocument(url as CFURL)
+        let pdfPage = document?.page(at: page + 1)
+        guard board || pdfPage != nil else { return nil }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let size = CGSize(width: ceil(region.width * scale), height: ceil(region.height * scale))
+        return UIGraphicsImageRenderer(size: size, format: format).image { output in
+            let cg = output.cgContext
+            cg.setFillColor(UIColor.white.cgColor)
+            cg.fill(CGRect(origin: .zero, size: size))
+            cg.scaleBy(x: scale, y: scale)
+            cg.translateBy(x: -region.minX, y: -region.minY)
+            if let pdfPage {
+                cg.saveGState()
+                cg.translateBy(x: 0, y: region.height)
+                cg.scaleBy(x: 1, y: -1)
+                cg.concatenate(pdfPage.getDrawingTransform(.cropBox, rect: region, rotate: 0, preserveAspectRatio: true))
+                cg.drawPDFPage(pdfPage)
+                cg.restoreGState()
+            }
+            StrokeRenderer.drawPage(template: source.template, content: source.content(for: page),
+                                    layers: source.layers, in: region, cullRect: region, context: cg)
+        }
+    }
+
     /// Renders either a PDF page or the infinite whiteboard's stroke world bounds for Vision OCR fallback.
     @MainActor func renderRegionForOCR(page: Int) async -> (UIImage, CGRect)? {
-        let source = ink, note = item, renderer = store
+        let source = ink, board = item.isWhiteboard, url = store.pdfURL(for: item)
         let size = pageSize(page)
-        return await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .utility).async {
-                let rect: CGRect
-                let image: UIImage?
-                if note.isWhiteboard {
-                    rect = DocumentStore.whiteboardWorldRect(ink: source, padding: 56)
-                    image = renderer.renderWhiteboardImage(ink: source, maxDimension: 2200, includeBackground: true)
-                } else {
-                    rect = CGRect(origin: .zero, size: size)
-                    image = renderer.renderPageImage(item: note, ink: source, page: page,
-                        scale: min(2, 2200 / max(size.width, size.height, 1)))
-                }
-                continuation.resume(returning: image.map { ($0, rect) })
-            }
-        }
+        return await Task.detached(priority: .utility) { () -> (UIImage, CGRect)? in
+            let rect = board ? DocumentStore.whiteboardWorldRect(ink: source) : CGRect(origin: .zero, size: size)
+            let scale = min(2, 2200 / max(1, rect.width, rect.height))
+            let image = Self.renderSearchPage(url: url, source: source, page: page, region: rect, scale: scale, board: board)
+            return image.map { ($0, rect) }
+        }.value
     }
 
     func pageSize(_ page: Int) -> CGSize {
@@ -1158,28 +1180,14 @@ final class EditorViewModel: ObservableObject {
         let key = "\(page)-\(region)" as NSString
         if let cached = searchThumbnails.object(forKey: key) { return cached }
         let version = searchGeneration
-        let source = ink, note = item, renderer = store
+        let source = ink, board = item.isWhiteboard, url = store.pdfURL(for: item)
         let image: UIImage? = await withCheckedContinuation { continuation in
             thumbnailQueue.async {
-                let result = autoreleasepool {
-                    () -> UIImage? in
-                    let scale = 480 / max(1, region.width, region.height)
-                    if !note.isWhiteboard {
-                        return renderer.renderPageImage(item: note, ink: source, page: page, scale: scale)
-                    }
-                    let format = UIGraphicsImageRendererFormat()
-                    format.scale = scale
-                    format.opaque = true
-                    return UIGraphicsImageRenderer(size: region.size, format: format).image { output in
-                        let cg = output.cgContext
-                        cg.translateBy(x: -region.minX, y: -region.minY)
-                        cg.setFillColor(UIColor.white.cgColor)
-                        cg.fill(region)
-                        StrokeRenderer.drawPage(template: source.template, content: source.content(for: page),
-                            layers: source.layers, in: region, cullRect: region, context: cg)
-                    }
+                let image = autoreleasepool {
+                    Self.renderSearchPage(url: url, source: source, page: page, region: region,
+                                          scale: 480 / max(1, region.width, region.height), board: board)
                 }
-                continuation.resume(returning: result)
+                continuation.resume(returning: image)
             }
         }
         guard version == searchGeneration else { return nil }

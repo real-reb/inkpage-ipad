@@ -60,9 +60,11 @@ VERIFY_DIR=$(xcrun simctl get_app_container "$DEVICE_ID" com.lou.inkpage data)
 if [ -n "$VERIFY_DIR" ]; then
   rm -f "$VERIFY_DIR/Documents/ink-check.txt" "$VERIFY_DIR/Documents/ink-progress.txt"
 fi
-xcrun simctl launch --terminate-running-process --stderr="$SRCROOT/build/verify-stderr.txt" "$DEVICE_ID" com.lou.inkpage -InkPageVerify
+xcrun simctl launch --terminate-running-process --console "$DEVICE_ID" com.lou.inkpage -InkPageVerify >"$SRCROOT/build/verify-stderr.txt" 2>&1 &
+VERIFY_LAUNCH=$!
 for attempt in $(seq 1 90); do
   [ -s "$VERIFY_DIR/Documents/ink-check.txt" ] && break
+  kill -0 "$VERIFY_LAUNCH" 2>/dev/null || break
   sleep 1
 done
 if [ -s "$VERIFY_DIR/Documents/ink-check.txt" ]; then
@@ -74,7 +76,22 @@ if [ -s "$VERIFY_DIR/Documents/ink-check.txt" ]; then
 else
   echo "InkPage: Missing final simulator report. Last completed checks:"
   cat "$VERIFY_DIR/Documents/ink-progress.txt"
+  echo
   tail -60 "$SRCROOT/build/verify-stderr.txt"
+  for crash in "$HOME"/Library/Logs/DiagnosticReports/InkPage-*.ips; do
+    [ -f "$crash" ] || continue
+    python3 - "$crash" <<'PY'
+import json,sys
+with open(sys.argv[1]) as f:
+    f.readline()
+    report=json.load(f)
+print(report.get("exception"),report.get("termination"))
+for thread in report.get("threads",[]):
+    if thread.get("triggered"):
+        for frame in thread.get("frames",[])[:22]:
+            print(frame.get("symbol","?"), frame.get("sourceLine",""))
+PY
+  done
   xcrun simctl spawn "$DEVICE_ID" log show --last 2m --style compact --predicate 'process == "InkPage" AND (messageType == error OR messageType == fault)' | tail -30
 fi
 xcrun simctl terminate "$DEVICE_ID" com.lou.inkpage 2>/dev/null
