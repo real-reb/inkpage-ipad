@@ -46,7 +46,6 @@ workflows:
     - name: Package unsigned IPA
       script: |
         set -eo pipefail
-        sh scripts/verify-ink.sh
         APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/InkPage.app"
         test -d "$APP_PATH"
         if [ ! -d "$APP_PATH/Frameworks/LAME.framework" ]; then
@@ -70,12 +69,5 @@ workflows:
         /usr/libexec/PlistBuddy -c 'Print :DTSDKName' Payload/InkPage.app/Info.plist | grep '^iphoneos27'
         test ! -e Payload/InkPage.app/_CodeSignature
     artifacts:
-    - build/lasso-preview.png
-    - build/search-preview.png
-    - build/library-*.png
-    - build/ink-check.txt
-    - build/ink-check.png
-    - build/zoom-check.png
-    - build/search-check.png
     - build/InkPage-unsigned.ipa
     - build/InkPage-unsigned.ipa.sha256

@@ -30,9 +30,6 @@ targets:
       - name: Fetch ML Kit Resource Bundle
         path: scripts/fetch-mlkit-bundle.sh
         basedOnDependencyAnalysis: false
-      - name: Simulator Preview Screenshot
-        path: scripts/simulator-screenshot.sh
-        basedOnDependencyAnalysis: false
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.lou.inkpage

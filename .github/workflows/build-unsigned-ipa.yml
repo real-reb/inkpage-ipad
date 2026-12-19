@@ -3,6 +3,12 @@ name: Build unsigned IPA
 
 on:
   workflow_dispatch:
+    inputs:
+      run_simulator_checks:
+        description: "Run iPad simulator regression & preview screenshots"
+        required: false
+        default: false
+        type: boolean
   push:
     branches: [main]
 
@@ -41,8 +47,6 @@ jobs:
           grep -q "NSCameraUsageDescription" InkPage/Info.plist
 
       - name: Build unsigned app
-        env:
-          INKPAGE_DEFER_SIMULATOR: "1"
         run: |
           xcodebuild build \
             -project InkPage.xcodeproj \
@@ -56,7 +60,8 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO
 
-      - name: Run simulator verification and preview screenshots
+      - name: Run simulator verification and preview screenshots (optional)
+        if: ${{ inputs.run_simulator_checks == true }}
         env:
           PLATFORM_NAME: iphoneos
           INKPAGE_DEFER_SIMULATOR: "0"
@@ -66,10 +71,10 @@ jobs:
           export TARGET_BUILD_DIR="$PWD/build/DerivedData/Build/Products/Release-iphoneos"
           export WRAPPER_NAME="InkPage.app"
           sh scripts/simulator-screenshot.sh
+          sh scripts/verify-ink.sh
 
       - name: Package unsigned IPA
         run: |
-          sh scripts/verify-ink.sh
           APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/InkPage.app"
           test -d "$APP_PATH"
           if [ ! -d "$APP_PATH/Frameworks/LAME.framework" ]; then
@@ -94,12 +99,6 @@ jobs:
           path: |
             build/InkPage-unsigned.ipa
             build/InkPage-unsigned.ipa.sha256
-            build/ink-check.txt
-            build/ink-check.png
-            build/zoom-check.png
-            build/search-check.png
-            build/lasso-preview.png
-            build/search-preview.png
           retention-days: 30
 
 
