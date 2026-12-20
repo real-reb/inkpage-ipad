@@ -448,11 +448,12 @@ private struct EditorWorkspaceView: View {
                     }
                 }
             }
+            .modifier(ReadingPaper())
             .overlay(alignment: .top) {
                 if isSplit {
                     Rectangle()
                         .fill(isActive
-                              ? Color(red: 0, green: 0.45, blue: 0.48).opacity(0.85)
+                              ? Color.markAccent.opacity(0.85)
                               : Color.clear)
                         .frame(height: 3)
                         .allowsHitTesting(false)
@@ -462,7 +463,7 @@ private struct EditorWorkspaceView: View {
             if isSplit {
                 HStack(spacing: 6) {
                     Circle()
-                        .fill(isActive ? Color(red: 0, green: 0.48, blue: 0.50) : Color.secondary.opacity(0.4))
+                        .fill(isActive ? Color.markAccent : Color.secondary.opacity(0.4))
                         .frame(width: 7, height: 7)
                     Text(viewModel.item.title)
                         .font(.caption.weight(isActive ? .semibold : .regular))
@@ -694,7 +695,7 @@ private struct EditorWorkspaceView: View {
                 }
             } label: {
                 Image(systemName: isSplit ? "rectangle.split.2x1.fill" : "rectangle.split.2x1")
-                    .foregroundStyle(isSplit ? Color(red: 0, green: 0.45, blue: 0.48) : Color.primary)
+                    .foregroundStyle(isSplit ? Color.markAccent : Color.primary)
                     .frame(width: 34, height: 36)
             }
             .accessibilityLabel("双开笔记")
@@ -712,7 +713,7 @@ private struct EditorWorkspaceView: View {
             } label: {
                 Image(systemName: "sidebar.right")
                     .foregroundStyle(showingThumbnails && !showingSearch
-                                     ? Color(red: 0, green: 0.45, blue: 0.48) : Color.primary)
+                                     ? Color.markAccent : Color.primary)
                     .frame(width: 34, height: 36)
             }
             .accessibilityLabel("侧栏")
@@ -728,7 +729,7 @@ private struct EditorWorkspaceView: View {
                 .font(.subheadline.weight(.semibold))
                 .padding(.horizontal, compactExport ? 10 : 12)
                 .frame(height: 34)
-                .background(Color(red: 0, green: 0.45, blue: 0.48).opacity(0.88),
+                .background(Color.markButton.opacity(0.88),
                             in: Capsule())
                 .foregroundStyle(.white)
             }
@@ -791,7 +792,7 @@ private struct EditorWorkspaceView: View {
                     ),
                     in: 0...max(0.1, activeAudio.playbackDuration)
                 )
-                .tint(Color(red: 0, green: 0.45, blue: 0.48))
+                .tint(Color.markAccent)
                 .frame(width: 150)
 
                 Text(formatTime(activeAudio.playbackDuration))
@@ -895,7 +896,7 @@ private struct EditorWorkspaceView: View {
                 } label: {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 17))
-                        .foregroundStyle(showingSearch ? Color(red: 0, green: 0.45, blue: 0.48) : Color.primary)
+                        .foregroundStyle(showingSearch ? Color.markAccent : Color.primary)
                         .frame(width: 32, height: 34)
                 }
                 .accessibilityLabel("搜索手写与文本")
@@ -925,11 +926,11 @@ private struct EditorWorkspaceView: View {
                                     .padding(.vertical, 5)
                                     .background(
                                         Capsule()
-                                            .fill(selected ? Color(red: 0, green: 0.45, blue: 0.48).opacity(0.18) : Color.secondary.opacity(0.10))
+                                            .fill(selected ? Color.markAccent.opacity(0.18) : Color.secondary.opacity(0.10))
                                     )
                                     .overlay(
                                         Capsule()
-                                            .strokeBorder(selected ? Color(red: 0, green: 0.45, blue: 0.48) : Color.clear, lineWidth: 1.4)
+                                            .strokeBorder(selected ? Color.markAccent : Color.clear, lineWidth: 1.4)
                                     )
                                 }
                                 .buttonStyle(.plain)
@@ -996,13 +997,13 @@ private struct EditorWorkspaceView: View {
                                 .frame(width: 32, height: 28)
                                 .background(
                                     RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                        .fill(selected ? Color(red: 0, green: 0.45, blue: 0.48).opacity(0.16) : Color.secondary.opacity(0.08))
+                                        .fill(selected ? Color.markAccent.opacity(0.16) : Color.secondary.opacity(0.08))
                                 )
                                 .overlay(
                                     RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                        .strokeBorder(selected ? Color(red: 0, green: 0.45, blue: 0.48) : Color.clear, lineWidth: 1.3)
+                                        .strokeBorder(selected ? Color.markAccent : Color.clear, lineWidth: 1.3)
                                 )
-                                .foregroundStyle(selected ? Color(red: 0, green: 0.45, blue: 0.48) : .primary)
+                                .foregroundStyle(selected ? Color.markAccent : .primary)
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel(kind.title)
@@ -1089,13 +1090,13 @@ private struct EditorWorkspaceView: View {
             .padding(.vertical, 5)
             .background {
                 RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .fill(isSelected ? Color(red: 0, green: 0.45, blue: 0.48).opacity(0.16) : Color.secondary.opacity(0.10))
+                    .fill(isSelected ? Color.markAccent.opacity(0.16) : Color.secondary.opacity(0.10))
                     .overlay {
                         RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .strokeBorder(isSelected ? Color(red: 0, green: 0.45, blue: 0.48) : Color.clear, lineWidth: 1.4)
+                            .strokeBorder(isSelected ? Color.markAccent : Color.clear, lineWidth: 1.4)
                     }
             }
-            .foregroundStyle(isSelected ? Color(red: 0, green: 0.36, blue: 0.40) : Color.primary)
+            .foregroundStyle(isSelected ? Color.markAccent : Color.primary)
         }
         .buttonStyle(.plain)
     }
@@ -1116,7 +1117,7 @@ private struct EditorWorkspaceView: View {
                 }
             }
         } label: {
-            Group { if kind == .text { Text("Aa") } else { Image(systemName: kind.systemImage) } }
+            MarkTool(tool:kind).frame(width:26,height:26)
                 .font(.system(size: 19, weight: .semibold))
                 .frame(width: 35, height: 34)
                 .background {
@@ -1125,12 +1126,12 @@ private struct EditorWorkspaceView: View {
                             .fill(Color(uiColor: .systemBackground).opacity(0.92))
                             .overlay {
                                 RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                    .strokeBorder(Color(red: 0, green: 0.45, blue: 0.48), lineWidth: 1.8)
+                                    .strokeBorder(Color.markAccent, lineWidth: 1.8)
                             }
                             .shadow(color: Color.black.opacity(0.14), radius: 4, y: 1)
                     }
                 }
-                .foregroundStyle(selected ? Color(red: 0, green: 0.45, blue: 0.48) : Color.primary)
+                .foregroundStyle(selected ? Color.markAccent : Color.primary)
         }
         .accessibilityLabel(kind.title)
     }
@@ -1154,7 +1155,7 @@ private struct EditorWorkspaceView: View {
                         )
                         .overlay(
                             Circle()
-                                .stroke(selected ? Color(red: 0, green: 0.45, blue: 0.48) : Color.primary.opacity(0.15),
+                                .stroke(selected ? Color.markAccent : Color.primary.opacity(0.15),
                                         lineWidth: selected ? 2 : 0.8)
                                 .padding(selected ? -2 : 0)
                         )
@@ -1175,7 +1176,7 @@ private struct EditorWorkspaceView: View {
                         .frame(width: 23, height: 23)
                         .overlay(
                             Circle()
-                                .stroke(isCustomColor ? Color(red: 0, green: 0.45, blue: 0.48) : Color.clear, lineWidth: 2)
+                                .stroke(isCustomColor ? Color.markAccent : Color.clear, lineWidth: 2)
                                 .padding(isCustomColor ? -2 : 0)
                         )
                     Image(systemName: "plus")
@@ -1197,7 +1198,7 @@ private struct EditorWorkspaceView: View {
         let activeSlot = settings.selectedWidthSlot(for: tool)
         let dotColor: Color = tool == .eraser
             ? Color.primary.opacity(0.75)
-            : Color(hex: settings.colorHex(for: tool))
+            : Color.markSample(settings.colorHex(for: tool))
 
         return HStack(spacing: 10) {
             ForEach(0..<3, id: \.self) { slot in
@@ -1219,7 +1220,7 @@ private struct EditorWorkspaceView: View {
                         ZStack {
                             if isSelected {
                                 Circle()
-                                    .stroke(Color(red: 0, green: 0.45, blue: 0.48), lineWidth: 1.5)
+                                    .stroke(Color.markAccent, lineWidth: 1.5)
                                     .frame(width: 24, height: 24)
                             }
                             Circle()
@@ -1257,7 +1258,7 @@ private struct EditorWorkspaceView: View {
                             set:{ activeViewModel.settings.setWidth($0,for:tool) }
                         ),in:tool.widthRange)
                     }
-                }.tint(Color(red:0,green:0.45,blue:0.48))
+                }.tint(Color.markAccent)
             }
             .padding(16)
             .frame(width: 260)
@@ -1292,7 +1293,7 @@ private struct EditorWorkspaceView: View {
         } label: {
             NotabilityWaveShapeView(
                 style: settings.lineStyle(for: tool),
-                color: Color(hex: settings.colorHex(for: tool))
+                color: Color.markSample(settings.colorHex(for: tool))
             )
             .frame(width: 46, height: 24)
             .padding(.horizontal, 4)
@@ -1323,20 +1324,20 @@ private struct EditorWorkspaceView: View {
                         activeViewModel.applyFavorite(slot: slot)
                     } label: {
                         ZStack(alignment: .bottomTrailing) {
-                            Image(systemName: favorite.tool.systemImage)
+                            MarkTool(tool:favorite.tool).frame(width:20,height:20)
                                 .font(.system(size: 13, weight: .semibold))
                                 .foregroundStyle(Color(hex: favorite.colorHex))
                                 .frame(width: 28, height: 28)
                                 .background(
                                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                                         .fill(isCurrent
-                                              ? Color(red: 0, green: 0.45, blue: 0.48).opacity(0.15)
+                                              ? Color.markAccent.opacity(0.15)
                                               : Color.secondary.opacity(0.10))
                                 )
                                 .overlay(
                                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                                         .strokeBorder(isCurrent
-                                                      ? Color(red: 0, green: 0.45, blue: 0.48)
+                                                      ? Color.markAccent
                                                       : Color.clear, lineWidth: 1.2)
                                 )
                             Circle()
@@ -1794,7 +1795,7 @@ private struct EditorWorkspaceView: View {
                             }
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(page == activeViewModel.currentPage
-                                             ? Color(red: 0, green: 0.45, blue: 0.48)
+                                             ? Color.markAccent
                                              : Color.secondary)
                         }
                     }
@@ -1953,7 +1954,7 @@ private struct EditorWorkspaceView: View {
                                 Image(systemName: candidate.isWhiteboard
                                       ? "rectangle.dashed"
                                       : (candidate.isNotebook ? "note.text" : "doc.richtext"))
-                                    .foregroundStyle(Color(red: 0, green: 0.45, blue: 0.48))
+                                    .foregroundStyle(Color.markAccent)
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(candidate.title).foregroundStyle(.primary)
                                     Text(candidate.folder)
@@ -2053,7 +2054,7 @@ struct NotabilityBrushPopover: View {
     @ObservedObject var viewModel: EditorViewModel
     @State private var showAdvanced = false
 
-    private let tealAccent = Color(red: 0, green: 0.45, blue: 0.48)
+    private let tealAccent = Color.markAccent
     private var tool: ToolKind { viewModel.settings.selectedTool }
     private var currentStyle: StrokeLineStyle { viewModel.settings.lineStyle(for: tool) }
 
@@ -2092,7 +2093,7 @@ struct NotabilityBrushPopover: View {
                         } label: {
                             NotabilityWaveShapeView(
                                 style: style,
-                                color: selected ? Color(red: 0, green: 0.25, blue: 0.30) : .primary.opacity(0.82)
+                                color: selected ? Color.markAccent : .primary.opacity(0.82)
                             )
                             .frame(maxWidth: .infinity)
                             .frame(height: 36)
@@ -2275,6 +2276,8 @@ private struct BoxDefaults: View {
 }
 
 struct EditorSettingsSheet: View {
+    @AppStorage("appearanceMode") private var appearanceMode = 0
+    @AppStorage("nightPaper") private var nightPaper = true
     @AppStorage("keepAwake") private var keepAwake = false
     @AppStorage("hideStatusBar") private var hideStatusBar = false
     @Binding var settings: ToolSettings
@@ -2339,7 +2342,17 @@ struct EditorSettingsSheet: View {
                             sliderRow(title: "轻压最细线宽比例", value: $settings.minWidthFactor)
                         }
                     case .appearance:
-                        Section("显示") { Toggle("隐藏顶部状态栏",isOn:$hideStatusBar) }
+                        Section {
+                            Picker("外观",selection:$appearanceMode) {
+                                Text("跟随系统").tag(0)
+                                Text("浅色").tag(1)
+                                Text("深色").tag(2)
+                            }.pickerStyle(.segmented)
+                            Toggle("深色模式下使用深色纸张",isOn:$nightPaper)
+                            Toggle("隐藏顶部状态栏",isOn:$hideStatusBar)
+                        } header: { Text("显示") } footer: {
+                            Text("深色纸张会调整 PDF、图片和笔迹的显示颜色，导出保留原色。查看彩色图表时可关闭。")
+                        }
                         Section {
                             Toggle("保持 iPad 活跃",isOn:$keepAwake)
                         } footer: {
@@ -2380,9 +2393,8 @@ struct EditorSettingsSheet: View {
                         let isVisible = !settings.hiddenTools.contains(kind)
                         let visibleCount = settings.visibleOrderedTools.count
                         HStack(spacing: 12) {
-                            Image(systemName: kind.systemImage)
-                                .frame(width: 24)
-                                .foregroundStyle(isVisible ? Color(red: 0, green: 0.45, blue: 0.48) : .secondary)
+                            MarkTool(tool:kind).frame(width:24,height:24).opacity(isVisible ? 1 : 0.45)
+                                .foregroundStyle(isVisible ? Color.markAccent : .secondary)
                             Text(kind.title)
                                 .foregroundStyle(isVisible ? .primary : .secondary)
                             Spacer()
@@ -2484,7 +2496,7 @@ struct AudioNotesView: View {
                     .font(.headline)
                     .padding(.horizontal, 18)
                     .padding(.vertical, 10)
-                    .background(audio.isRecording ? Color.red : Color(red: 0, green: 0.45, blue: 0.48),
+                    .background(audio.isRecording ? Color.red : Color.markButton,
                                 in: Capsule())
                     .foregroundStyle(.white)
             }
@@ -2507,7 +2519,7 @@ struct AudioNotesView: View {
                         Button { audio.togglePausePlayback() } label: {
                             Image(systemName: audio.isPaused ? "play.circle.fill" : "pause.circle.fill")
                                 .font(.title)
-                                .foregroundStyle(Color(red: 0, green: 0.45, blue: 0.48))
+                                .foregroundStyle(Color.markAccent)
                         }.buttonStyle(.plain)
                         Button { audio.skip(by: 10) } label: {
                             Image(systemName: "goforward.10").font(.title3)
@@ -2541,7 +2553,7 @@ struct AudioNotesView: View {
                         ),
                         in: 0...max(0.1, audio.playbackDuration)
                     )
-                    .tint(Color(red: 0, green: 0.45, blue: 0.48))
+                    .tint(Color.markAccent)
                 }
                 .padding(10)
                 .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
@@ -2595,7 +2607,7 @@ struct SearchPageImage: View {
         ZStack(alignment: .topLeading) {
             Color.white
             if let image {
-                Image(uiImage: image).resizable()
+                Image(uiImage: image).resizable().modifier(ReadingPaper())
                 ForEach(rects.indices, id: \.self) { index in
                     let rect = rects[index]
                     RoundedRectangle(cornerRadius: 2)
@@ -3030,11 +3042,11 @@ struct LayersPanel: View {
         .padding(12)
         .background {
             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(active ? Color(red: 0, green: 0.45, blue: 0.48).opacity(0.12)
+                .fill(active ? Color.markAccent.opacity(0.12)
                              : Color.secondary.opacity(0.08))
                 .overlay {
                     RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .strokeBorder(active ? Color(red: 0, green: 0.45, blue: 0.48).opacity(0.55)
+                        .strokeBorder(active ? Color.markAccent.opacity(0.55)
                                              : Color.clear, lineWidth: 1)
                 }
         }
@@ -3138,7 +3150,7 @@ struct PalettePanel: View {
                 .frame(width: size, height: size)
                 .overlay(
                     Circle().stroke(
-                        selected ? Color(red: 0, green: 0.45, blue: 0.48) : Color.secondary.opacity(0.25),
+                        selected ? Color.markAccent : Color.secondary.opacity(0.25),
                         lineWidth: selected ? 3 : 1))
         }
         .accessibilityLabel("颜色 \(hex)")
@@ -3265,13 +3277,13 @@ private struct PageOverview: View {
                 }
             } label: {
                 PagePreview(model:model,page:page)
-                    .frame(maxWidth:.infinity).background(Color.white)
+                    .frame(maxWidth:.infinity).background(Color(uiColor:.secondarySystemBackground))
                     .clipShape(RoundedRectangle(cornerRadius:6))
                     .overlay(RoundedRectangle(cornerRadius:6).strokeBorder(selected ? Color.teal : Color.secondary.opacity(0.45),lineWidth:selected ? 3 : 1))
             }.buttonStyle(.plain)
             .overlay(alignment:.topTrailing) {
                 Button { model.toggleBookmark(page:page) } label: {
-                    Image(systemName:marked ? "bookmark.fill" : "bookmark").font(.title2).foregroundStyle(marked ? Color.teal : Color.black).frame(width:40,height:36)
+                    Image(systemName:marked ? "bookmark.fill" : "bookmark").font(.title2).foregroundStyle(marked ? Color.markAccent : Color.primary).frame(width:36,height:36).background(.regularMaterial,in:Circle())
                 }
             }
             .overlay(alignment:.bottomLeading) {
@@ -3311,7 +3323,7 @@ private struct PageReorder: ViewModifier {
             .draggable(PageDrag(session:model.pageSession,pages:group)) {
                 PagePreview(model:model,page:page)
                     .frame(width:126)
-                    .background(Color.white)
+                    .background(Color(uiColor:.secondarySystemBackground))
                     .overlay(alignment:.topTrailing) {
                         if group.count > 1 {
                             Text(String(group.count)).bold().padding(8)
@@ -3351,7 +3363,7 @@ private struct PagePreview: View {
         return Color.secondary.opacity(0.08)
             .aspectRatio(max(1,size.width)/max(1,size.height),contentMode:.fit)
             .overlay {
-                if let image { Image(uiImage:image).resizable().scaledToFit() }
+                if let image { Image(uiImage:image).resizable().scaledToFit().modifier(ReadingPaper()) }
             }
             .task(id:key) {
                 if let image {
@@ -3386,7 +3398,7 @@ struct ExportOptionsView: View {
     @State private var audioAsMP3 = true
     @State private var isExporting = false
 
-    private let tealAccent = Color(red: 0, green: 0.45, blue: 0.48)
+    private let tealAccent = Color.markAccent
     private var audioCount: Int { viewModel.audioRecordingCount }
     @State private var picking = false
     @State private var original: Set<Int> = []
@@ -3565,7 +3577,7 @@ struct ExportOptionsView: View {
                 ZStack(alignment: .topLeading) {
                     ZStack {
                         RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .fill(Color.white)
+                            .fill(Color(uiColor:.secondarySystemBackground))
                         PagePreview(model: viewModel,page: page).padding(4)
                     }
                     .frame(maxWidth: .infinity).frame(height: 152)

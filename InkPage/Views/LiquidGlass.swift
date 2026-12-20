@@ -121,3 +121,47 @@ struct GlassBackdrop: View {
         .ignoresSafeArea()
     }
 }
+
+extension Color {
+    static let markAccent = Color(uiColor: UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red:0.41,green:0.76,blue:1,alpha:1)
+            : UIColor(red:0.05,green:0.34,blue:0.69,alpha:1)
+    })
+    static let markButton = Color(red:0.06,green:0.34,blue:0.68)
+}
+
+struct MarkTool: View {
+    let tool: ToolKind
+    @Environment(\.colorScheme) private var scheme
+    var body: some View {
+        let name = tool == .fountainPen || tool == .inkFeather ? "aeroPen" : tool.rawValue
+        Image("Tool" + name + (scheme == .dark ? "Night" : ""))
+            .resizable().scaledToFit().accessibilityLabel(tool.title)
+    }
+}
+
+struct ReadingPaper: ViewModifier {
+    @Environment(\.colorScheme) private var scheme
+    @AppStorage("nightPaper") private var enabled = true
+
+    func body(content: Content) -> some View {
+        if scheme == .dark && enabled {
+            content.environment(\.colorScheme, .light)
+                .colorInvert().hueRotation(.degrees(180)).contrast(0.86)
+        } else {
+            content
+        }
+    }
+}
+
+extension Color {
+    static func markSample(_ hex: String) -> Color {
+        let ink = UIColor(hex: hex)
+        return Color(uiColor: UIColor { traits in
+            var light: CGFloat = 0
+            ink.getHue(nil, saturation:nil, brightness:&light, alpha:nil)
+            return traits.userInterfaceStyle == .dark && light < 0.35 ? UIColor.white : ink
+        })
+    }
+}

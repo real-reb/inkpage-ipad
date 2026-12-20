@@ -4,6 +4,7 @@ import SwiftUI
 struct InkPageApp: App {
     @AppStorage("keepAwake") private var keepAwake = false
     @Environment(\.scenePhase) private var phase
+    @AppStorage("appearanceMode") private var appearanceMode = 0
     @StateObject private var store = DocumentStore()
 
     var body: some Scene {
@@ -16,6 +17,7 @@ struct InkPageApp: App {
                 }
             }
                 .environmentObject(store)
+                .preferredColorScheme(appearanceMode == 0 ? nil : (appearanceMode == 1 ? .light : .dark))
                 .onAppear { UIApplication.shared.isIdleTimerDisabled = keepAwake && phase == .active }
                 .onChange(of:keepAwake) { enabled in UIApplication.shared.isIdleTimerDisabled = enabled && phase == .active }
                 .onChange(of:phase) { state in UIApplication.shared.isIdleTimerDisabled = keepAwake && state == .active }

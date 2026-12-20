@@ -431,7 +431,7 @@ struct LibraryView: View {
                 } label: {
                     Image(systemName: "folder.badge.plus")
                         .font(.title3)
-                        .foregroundStyle(Color(red: 0, green: 0.42, blue: 0.46))
+                        .foregroundStyle(Color.markAccent)
                         .frame(width: 36, height: 36)
                 }
                 .buttonStyle(.plain)
@@ -482,19 +482,19 @@ struct LibraryView: View {
                     HStack {
                         Text("文件夹")
                             .font(.subheadline.bold())
-                            .foregroundStyle(dropOnRoot ? Color(red: 0, green: 0.45, blue: 0.48) : .secondary)
+                            .foregroundStyle(dropOnRoot ? Color.markAccent : .secondary)
                         Spacer()
                         if dropOnRoot, case .folder? = lift {
                             Text("松开设为顶层")
                                 .font(.caption2.weight(.semibold))
-                                .foregroundStyle(Color(red: 0, green: 0.45, blue: 0.48))
+                                .foregroundStyle(Color.markAccent)
                         }
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
                     .background(
                         RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(dropOnRoot ? Color(red: 0, green: 0.45, blue: 0.48).opacity(0.14) : Color.clear)
+                            .fill(dropOnRoot ? Color.markAccent.opacity(0.14) : Color.clear)
                     )
                     .onDrop(of:[dragType], isTargeted:$dropOnRoot) { _ in
                         guard case let .folder(source)? = lift else { return false }
@@ -639,10 +639,10 @@ struct LibraryView: View {
         .background {
             if let path, hover == FolderHover(target:path,placement:.inside) {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(Color(red: 0, green: 0.45, blue: 0.48).opacity(0.16))
+                    .fill(Color.markAccent.opacity(0.16))
                     .overlay {
                         RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(Color(red: 0, green: 0.45, blue: 0.48), lineWidth: 1.6)
+                            .strokeBorder(Color.markAccent, lineWidth: 1.6)
                     }
             } else if selected {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -801,7 +801,7 @@ struct LibraryView: View {
             if home {
                 ScrollView {
                     VStack(spacing: 20) {
-                        Image(systemName: "pencil.and.outline").font(.system(size: 56)).foregroundStyle(.blue)
+                        Image("HomeMark").resizable().scaledToFit().frame(width:74,height:80).accessibilityHidden(true)
                         Text(Date.now.formatted(.dateTime.month().day().weekday(.wide))).font(.title2)
                         quickActions
                         Text("最近的笔记").font(.title3.bold()).frame(maxWidth: .infinity, alignment: .leading).padding(.top, 20)
@@ -911,7 +911,7 @@ struct LibraryView: View {
                 isSelecting = false
             }
             .buttonStyle(.borderedProminent)
-            .tint(Color(red: 0, green: 0.45, blue: 0.48))
+            .tint(Color.markAccent)
         }
     }
 
@@ -1061,7 +1061,7 @@ struct LibraryView: View {
                 .font(.headline)
                 .padding(.horizontal, 18)
                 .padding(.vertical, 10)
-                .background(Color(red: 0, green: 0.45, blue: 0.48),
+                .background(Color.markButton,
                             in: Capsule())
                 .foregroundStyle(.white)
                 .shadow(color: .black.opacity(0.16), radius: 8, y: 3)
@@ -1073,7 +1073,7 @@ struct LibraryView: View {
             Spacer()
             Image(systemName: "scribble.variable")
                 .font(.system(size: 52))
-                .foregroundStyle(Color(red: 0, green: 0.45, blue: 0.48))
+                .foregroundStyle(Color.markAccent)
             Text("把 PDF 与无限白板变成顺滑的纸")
                 .font(.title2.weight(.semibold))
             Text("导入 PDF、新建纸张笔记或无限大白板。\n钢笔防抖、荧光笔、形状、套索、录音同步全部本地运行。")
@@ -1084,7 +1084,7 @@ struct LibraryView: View {
                     Label("导入 PDF", systemImage: "doc.badge.plus")
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(Color(red: 0, green: 0.45, blue: 0.48))
+                .tint(Color.markAccent)
 
                 Button {
                     _ = store.createNotebook(
@@ -1126,7 +1126,7 @@ private struct LibraryCover: View {
     var body: some View {
         let key = "\(item.id)-\(item.modifiedAt.timeIntervalSince1970)"
         Color.white.overlay {
-            if let image { Image(uiImage: image).resizable().scaledToFill() }
+            if let image { Image(uiImage: image).resizable().scaledToFill().modifier(ReadingPaper()) }
             else { Image(systemName: "doc").foregroundStyle(.secondary) }
         }.clipped().task(id: key) {
             image = Self.cache.object(forKey: key as NSString)
@@ -1152,7 +1152,7 @@ private struct DocumentCard: View {
     /// `nil` = normal browse mode; `Bool` = selected state in batch selection mode.
     let selectionState: Bool?
 
-    private let tealAccent = Color(red: 0, green: 0.45, blue: 0.48)
+    private let tealAccent = Color.markAccent
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -1190,7 +1190,7 @@ private struct DocumentCard: View {
         .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(selectionState == true ? tealAccent : Color.black.opacity(0.05),
+                .strokeBorder(selectionState == true ? tealAccent : Color.primary.opacity(0.10),
                               lineWidth: selectionState == true ? 2.5 : 0.8)
         )
         .overlay(alignment:.topLeading) {
@@ -1243,7 +1243,7 @@ private struct QuickTipsPopover: View {
         HStack(alignment: .top, spacing: 10) {
             Image(systemName: icon)
                 .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(Color(red: 0, green: 0.45, blue: 0.48))
+                .foregroundStyle(Color.markAccent)
                 .frame(width: 22)
                 .padding(.top, 2)
             VStack(alignment: .leading, spacing: 2) {
