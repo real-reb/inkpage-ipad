@@ -75,7 +75,7 @@ struct WhiteboardCanvasView: UIViewRepresentable {
             }
         }
 
-        canvas.highlightUntil = viewModel.audioHighlightUntil
+        canvas.replayAudio = viewModel.replayAudio
         canvas.syncTextEditor(viewModel)
         canvas.searchHighlightRects = viewModel.searchHighlights[0] ?? []
 

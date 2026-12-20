@@ -1,3 +1,4 @@
+import SwiftUI
 import UIKit
 
 /// Draws vector strokes (and notebook templates) into any CGContext whose
@@ -87,7 +88,8 @@ enum StrokeRenderer {
                          layers: [InkLayer] = [],
                          in rect: CGRect,
                          cullRect: CGRect? = nil,
-                         context: CGContext, includeGrain: Bool = true, infiniteBoard: Bool = false) {
+                         context: CGContext, includeGrain: Bool = true, infiniteBoard: Bool = false,
+                         replay: InkReplay? = nil) {
         drawTemplate(template, in: rect, context: context, infiniteBoard:infiniteBoard)
         let effectiveLayers = layers.isEmpty ? [InkLayer(name: "图层 1")] : layers
         let visibleRect = cullRect?.insetBy(dx: -80, dy: -80)
@@ -103,6 +105,37 @@ enum StrokeRenderer {
             let strokes = grouped[layer.id] ?? []
             context.saveGState()
             context.setAlpha(CGFloat(layer.opacity))
+            func paint(_ stroke: InkStroke) {
+                guard let replay, let onset = replay.offset(stroke),
+                      replay.elapsed - onset < (stroke.points.last?.time ?? 0) else {
+                    draw(stroke, context: context, includeGrain: includeGrain)
+                    return
+                }
+                let cursor = replay.elapsed - onset
+                if stroke.tool == .pencil && stroke.inkVersion == 7 && stroke.shapeKind == nil {
+                    drawDust(stroke, context: context, cursor: cursor, opacity: CGFloat(layer.opacity))
+                    return
+                }
+                var future = stroke
+                if cursor >= 0, stroke.shapeKind == nil, stroke.tool != .shape,
+                   let i = stroke.points.firstIndex(where: { $0.time > cursor }), i > 0 {
+                    var p = stroke.points[i-1]
+                    let b = stroke.points[i]
+                    let f = (cursor - p.time) / max(0.000001, b.time - p.time)
+                    p.x += (b.x - p.x) * f
+                    p.y += (b.y - p.y) * f
+                    p.pressure += (b.pressure - p.pressure) * f
+                    p.time = cursor
+                    var past = stroke
+                    past.points = Array(stroke.points[..<i]) + [p]
+                    future.points = [p] + Array(stroke.points[i...])
+                    draw(past, context: context, includeGrain: includeGrain, cacheGeometry: false)
+                }
+                context.saveGState()
+                context.setAlpha(CGFloat(layer.opacity) * 0.22)
+                draw(future, context: context, includeGrain: includeGrain, cacheGeometry: cursor < 0)
+                context.restoreGState()
+            }
             let inLayer: (UUID?) -> Bool = { id in
                 (id ?? effectiveLayers.first?.id) == layer.id
                     || (id != nil && !effectiveLayers.contains { $0.id == id }
@@ -121,7 +154,7 @@ enum StrokeRenderer {
                     switch part {
                     case .ink(let v):
                         if let visibleRect, !InkGeometry.strokeBounds(v).intersects(visibleRect) { continue }
-                        draw(v,context:context,includeGrain:includeGrain)
+                        paint(v)
                     case .photo(let v):
                         if let visibleRect, !rotatedBounds(CGRect(x:v.x,y:v.y,width:v.width,height:v.height),v.rotation).intersects(visibleRect) { continue }
                         drawImage(v,context:context)
@@ -140,12 +173,12 @@ enum StrokeRenderer {
             for stroke in strokes
             where stroke.tool == .highlighter {
                 if let visibleRect, !InkGeometry.strokeBounds(stroke).intersects(visibleRect) { continue }
-                draw(stroke, context: context, includeGrain: includeGrain)
+                paint(stroke)
             }
             for stroke in strokes
             where stroke.tool != .highlighter {
                 if let visibleRect, !InkGeometry.strokeBounds(stroke).intersects(visibleRect) { continue }
-                draw(stroke, context: context, includeGrain: includeGrain)
+                paint(stroke)
             }
             for text in content.texts where inLayer(text.layerID) {
                 if let visibleRect, !actualTextRect(text).intersects(visibleRect) { continue }
@@ -320,13 +353,32 @@ enum StrokeRenderer {
             let radius = 0.47 * pow(random(),0.61)
             let x = radius * cos(angle), y = radius * sin(angle)
             let r = 0.032 + random() * 0.051
-            path.move(to:CGPoint(x:x-r,y:y))
-            path.addLine(to:CGPoint(x:x-r*0.22,y:y-r))
-            path.addLine(to:CGPoint(x:x+r,y:y-r*0.12))
-            path.addLine(to:CGPoint(x:x+r*0.41,y:y+r*0.83))
+            let start = random() * 2 * Double.pi
+            let gap = random() < 0.62 ? 0.28 + 1.4 * random() : 0
+            let center = CGPoint(x:x,y:y)
+            path.move(to:CGPoint(x:x+r*cos(start),y:y+r*sin(start)))
+            path.addArc(center:center,radius:r,startAngle:start,
+                        endAngle:start+2*Double.pi-gap,clockwise:false)
+            if gap > 0 {
+                let bite = r * (0.08 + 0.62 * random())
+                path.addLine(to:CGPoint(x:x+bite*cos(start-gap/2),y:y+bite*sin(start-gap/2)))
+            }
             path.closeSubpath()
         }
         return path
+    }
+
+    static func graphiteSwatch(width:CGFloat, color:Color) -> some View {
+        Canvas { context,size in
+            let d = min(11,max(1.6,width))
+            let steps = Int((size.width-d)/max(0.6,d*0.30))
+            for i in 0...steps {
+                let x = d/2 + CGFloat(i)*((size.width-d)/CGFloat(max(1,steps)))
+                let transform = CGAffineTransform(a:d,b:0,c:0,d:d,tx:x,ty:size.height/2)
+                let stamp = Path(dust[32 + ((i*5) & 7)]).applying(transform)
+                context.fill(stamp,with:.color(color.opacity(0.66)))
+            }
+        }.frame(width:26,height:16)
     }
 
     // Immutable supersampled stamps for bitmap targets. PDF and large
@@ -364,7 +416,7 @@ enum StrokeRenderer {
         return value
     }
 
-    static func drawDust(_ stroke:InkStroke, context:CGContext) {
+    static func drawDust(_ stroke:InkStroke, context:CGContext, cursor: Double = .infinity, opacity: CGFloat = 1) {
         guard let first = stroke.points.first else { return }
         let clip = context.boundingBoxOfClipPath.insetBy(dx:-2*stroke.baseWidth,dy:-2*stroke.baseWidth)
         let ink = UIColor(hex:stroke.colorHex)
@@ -379,8 +431,11 @@ enum StrokeRenderer {
             let f = BrushMath.shapedPressure(BrushMath.normalizedPressure(p.pressure), sensitivity:stroke.pressureSensitivity)
             let band = min(7,Int(f * 8))
             let width = BrushMath.width(for:stroke,point:p,direction:0,velocity:0)
-            let key = band * 8 + (index & 7)
-            context.setAlpha(0.13 + 0.77 * f)
+            var hash = UInt32(truncatingIfNeeded:index) &+ (stroke.graphiteSeed ?? 0)
+            hash = (hash ^ (hash >> 16)) &* 0x7feb352d
+            hash = (hash ^ (hash >> 15)) &* 0x846ca68b
+            let key = band * 8 + Int(hash >> 29)
+            context.setAlpha(CGFloat(0.13 + 0.77 * f) * opacity * (p.time > cursor ? 0.22 : 1))
             if let sprites, width * pixelScale <= 48 {
                 let r = width * 0.64
                 context.draw(sprites.images[key],in:CGRect(x:p.x-r,y:p.y-r,width:r*2,height:r*2))
@@ -394,7 +449,7 @@ enum StrokeRenderer {
             context.restoreGState()
         }
         stamp(first,0)
-        let step = max(0.36,stroke.baseWidth * 0.25)
+        let step = max(0.04,stroke.baseWidth * 0.25)
         var next = step
         var idx = 1
         for i in 1..<stroke.points.count {
@@ -411,6 +466,7 @@ enum StrokeRenderer {
                     p.y += dy*t
                     p.pressure += (b.pressure-a.pressure)*t
                     p.altitude += (b.altitude-a.altitude)*t
+                    p.time += (b.time-a.time)*t
                     stamp(p,idx+j)
                 }
             }

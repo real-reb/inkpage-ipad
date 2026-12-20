@@ -1,3 +1,4 @@
+import Combine
 import AVFoundation
 import Foundation
 
@@ -207,6 +208,7 @@ final class AudioService: NSObject, ObservableObject {
         guard let player else { return }
         if player.isPlaying {
             player.pause()
+            publishReplay()
             isPaused = true
         } else {
             player.rate = playbackRate
@@ -220,6 +222,7 @@ final class AudioService: NSObject, ObservableObject {
         let clamped = min(max(0, time), max(0, player.duration))
         player.currentTime = clamped
         playbackTime = clamped
+        publishReplay()
     }
 
     func skip(by delta: TimeInterval) {
@@ -243,16 +246,29 @@ final class AudioService: NSObject, ObservableObject {
         }
     }
 
+    let replay = CurrentValueSubject<InkReplay?, Never>(nil)
+
+    private func publishReplay() {
+        guard let recording = currentPlayingRecording, let player else { return }
+        replay.send(InkReplay(start: recording.startedAt, duration: player.duration, elapsed: player.currentTime))
+    }
+
     private func startPlaybackTimer() {
+        publishReplay()
         timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: 0.15, repeats: true) { [weak self] _ in
-            guard let self, let player = self.player else { return }
-            self.playbackTime = player.currentTime
-            self.isPaused = !player.isPlaying
+        let clock = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self] _ in
+            guard let self, let player = self.player, player.isPlaying else { return }
+            self.publishReplay()
+            if abs(self.playbackTime - player.currentTime) >= 0.12 {
+                self.playbackTime = player.currentTime
+            }
         }
+        timer = clock
+        RunLoop.main.add(clock, forMode: .common)
     }
 
     func stopPlayback() {
+        replay.send(nil)
         player?.stop()
         player = nil
         playingURL = nil
@@ -261,15 +277,6 @@ final class AudioService: NSObject, ObservableObject {
         playbackDuration = 0
         timer?.invalidate()
         timer = nil
-    }
-
-    /// Date up to which strokes should glow during sync playback (Note Replay).
-    func highlightDate() -> Date? {
-        guard let playingURL,
-              let recording = recordings.first(where: { $0.url == playingURL }) else {
-            return nil
-        }
-        return recording.startedAt.addingTimeInterval(playbackTime)
     }
 
     func delete(_ recording: Recording) {

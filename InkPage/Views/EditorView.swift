@@ -23,6 +23,7 @@ final class SecondaryNoteSession: Identifiable {
         vm.receiveSyncedSettings(initialSettings)
         self.viewModel = vm
         self.audio = AudioService(folder: store.audioFolderURL(for: item))
+        vm.replayAudio = self.audio
     }
 }
 
@@ -86,6 +87,7 @@ struct EditorView: View {
             }
         )
         .onAppear {
+            primaryViewModel.replayAudio = primaryAudio
             if beginRecording {
                 beginRecording = false
                 primaryAudio.toggleRecording()
@@ -140,6 +142,7 @@ private struct SelectionAnchor<Content: View>: View {
 }
 
 private struct EditorWorkspaceView: View {
+    @AppStorage("toolbarTopInset") private var toolbarTopInset = 24.0
     @AppStorage("hideStatusBar") private var hideStatusBar = false
     @ObservedObject var activeViewModel: EditorViewModel
     @ObservedObject var activeAudio: AudioService
@@ -258,34 +261,44 @@ private struct EditorWorkspaceView: View {
                 .ignoresSafeArea(edges: .bottom)
 
                 // Single unified top chrome, floating audio bar, zoom indicator, gesture toast, and page pill.
-                VStack(spacing: 8) {
-                    unifiedTopBar
-                    if activeAudio.isRecording || activeAudio.playingURL != nil {
-                        floatingAudioBar
-                    }
-                    if activeViewModel.isShowingZoomBadge {
-                        zoomBadge
-                    }
-                    if let toast = activeViewModel.gestureToast {
-                        Text(toast)
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.primary)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 6)
-                            .liquidGlass(cornerRadius: 999, interactive: false)
-                            .transition(.opacity.combined(with: .scale(scale: 0.92)))
-                    }
-                    Spacer()
-                    if !activeViewModel.item.isWhiteboard {
-                        HStack {
-                            Spacer()
-                            pageIndicator
+                GeometryReader { chrome in
+                    VStack(spacing: 8) {
+                        unifiedTopBar
+                        if activeAudio.isRecording || activeAudio.playingURL != nil {
+                            floatingAudioBar
+                        }
+                        if activeViewModel.isShowingZoomBadge {
+                            zoomBadge
+                        }
+                        if let toast = activeViewModel.gestureToast {
+                            Text(toast)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.primary)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 6)
+                                .liquidGlass(cornerRadius: 999, interactive: false)
+                                .transition(.opacity.combined(with: .scale(scale: 0.92)))
+                        }
+                        Spacer()
+                        if !activeViewModel.item.isWhiteboard {
+                            HStack {
+                                Spacer()
+                                pageIndicator
+                            }
                         }
                     }
+                    .padding(.horizontal, 12)
+                    .padding(.top, 6 + (hideStatusBar ? max(0,CGFloat(toolbarTopInset)-chrome.safeAreaInsets.top) : 0))
+                    .padding(.bottom, 14)
+                    .onAppear {
+                        if !hideStatusBar && chrome.safeAreaInsets.top > 0 {
+                            toolbarTopInset = Double(chrome.safeAreaInsets.top)
+                        }
+                    }
+                    .onChange(of:chrome.safeAreaInsets.top) { inset in
+                        if !hideStatusBar && inset > 0 { toolbarTopInset = Double(inset) }
+                    }
                 }
-                .padding(.horizontal, 12)
-                .padding(.top, 6)
-                .padding(.bottom, 14)
                 if activeViewModel.selection != nil && activeViewModel.isSelectionToolbarVisible {
                     GeometryReader { geo in
                         SelectionAnchor(model: activeViewModel) { frame in
@@ -400,18 +413,6 @@ private struct EditorWorkspaceView: View {
             Button("取消", role: .cancel) { newOutlineTitle = "" }
         } message: {
             Text("将添加到第 \(activeViewModel.currentPage + 1) 页")
-        }
-        .onChange(of: primaryAudio.playbackTime) { _ in
-            primaryViewModel.audioHighlightUntil = primaryAudio.highlightDate()
-        }
-        .onChange(of: primaryAudio.playingURL) { _ in
-            primaryViewModel.audioHighlightUntil = primaryAudio.highlightDate()
-        }
-        .onChange(of: activeAudio.playbackTime) { _ in
-            activeViewModel.audioHighlightUntil = activeAudio.highlightDate()
-        }
-        .onChange(of: activeAudio.playingURL) { _ in
-            activeViewModel.audioHighlightUntil = activeAudio.highlightDate()
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
             // Safe checkpoint already persisted per stroke.
@@ -1209,18 +1210,25 @@ private struct EditorWorkspaceView: View {
                         activeViewModel.settings.selectWidthSlot(slot, for: tool)
                     }
                 } label: {
-                    ZStack {
-                        if isSelected {
+                    if tool == .pencil {
+                        StrokeRenderer.graphiteSwatch(width:diameter*0.68,color:dotColor)
+                            .frame(width:32,height:32)
+                            .background(Color.primary.opacity(isSelected ? 0.1 : 0),in:RoundedRectangle(cornerRadius:10))
+                            .contentShape(Rectangle())
+                    } else {
+                        ZStack {
+                            if isSelected {
+                                Circle()
+                                    .stroke(Color(red: 0, green: 0.45, blue: 0.48), lineWidth: 1.5)
+                                    .frame(width: 24, height: 24)
+                            }
                             Circle()
-                                .stroke(Color(red: 0, green: 0.45, blue: 0.48), lineWidth: 1.5)
-                                .frame(width: 24, height: 24)
+                                .fill(dotColor)
+                                .frame(width: diameter, height: diameter)
                         }
-                        Circle()
-                            .fill(dotColor)
-                            .frame(width: diameter, height: diameter)
+                        .frame(width: 25, height: 25)
+                        .contentShape(Circle())
                     }
-                    .frame(width: 25, height: 25)
-                    .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("预设粗细 \(slot + 1)，再次点击微调")
@@ -1232,18 +1240,24 @@ private struct EditorWorkspaceView: View {
                     Text("\(tool.title)粗细")
                         .font(.subheadline.weight(.semibold))
                     Spacer()
-                    Text(String(format: "%.1f pt", settings.width(for: tool)))
+                    Text(String(format: "%.2f pt", settings.width(for: tool)))
                         .font(.subheadline.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
-                Slider(
-                    value: Binding(
-                        get: { settings.width(for: tool) },
-                        set: { activeViewModel.settings.setWidth($0, for: tool) }
-                    ),
-                    in: tool.widthRange
-                )
-                .tint(Color(red: 0, green: 0.45, blue: 0.48))
+                Group {
+                    if let ticks = tool.widthTicks {
+                        Slider(value:Binding(
+                            get:{ Double(ticks.firstIndex(of:settings.width(for:tool)) ?? 0) },
+                            set:{ activeViewModel.settings.setWidth(ticks[Int($0.rounded())],for:tool) }
+                        ),in:0...Double(ticks.count-1),step:1)
+                        .accessibilityValue(String(format:"%.2f pt",settings.width(for:tool)))
+                    } else {
+                        Slider(value:Binding(
+                            get:{ settings.width(for:tool) },
+                            set:{ activeViewModel.settings.setWidth($0,for:tool) }
+                        ),in:tool.widthRange)
+                    }
+                }.tint(Color(red:0,green:0.45,blue:0.48))
             }
             .padding(16)
             .frame(width: 260)

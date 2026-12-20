@@ -89,7 +89,7 @@ final class EditorViewModel: ObservableObject {
     @Published var editingTextPage: Int = 0
     @Published var pendingTextPoint: CGPoint?
     @Published var showTextEditor = false
-    @Published var audioHighlightUntil: Date?
+    @Published var replayAudio: AudioService?
 
     // Live zoom indicator badge state (shown below toolbar while zooming).
     @Published var zoomPercentage: Int = 100

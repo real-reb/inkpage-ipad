@@ -345,7 +345,7 @@ final class InkStream {
                 let mix = BrushMath.smoothstep(0, max(1,stroke.baseWidth*1.5), lengths[i])
                 w = BrushMath.lerp(stroke.baseWidth * ratio, w, mix)
             }
-            widths.append(max(0.2,w))
+            widths.append(max(min(0.2,stroke.baseWidth*0.4),w))
         }
         if stroke.tool == .inkFeather && stroke.inkVersion != 6 {
             grain = featherDeposits(stroke, points: points, widths: widths)

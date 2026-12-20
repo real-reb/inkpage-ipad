@@ -41,7 +41,7 @@ enum BrushMath {
         sample.pressure = min(0.16, point.pressure)
         var tip = stroke
         tip.velocityThinning = false
-        return max(0.2, width(for: tip, point: sample, direction: 0, velocity: 0))
+        return max(min(0.2,stroke.baseWidth), width(for: tip, point: sample, direction: 0, velocity: 0))
     }
 
     // MARK: Width model
@@ -522,7 +522,7 @@ enum FlowBezier {
         }
         let vHat = BrushMath.clamp(velocity / 1400.0, 0, 1)
         let velocityFactor = max(0.65, 1.0 - lambdaV * vHat)
-        return max(0.2, w0 * pressureGain * velocityFactor)
+        return max(min(0.2,w0*0.4), w0 * pressureGain * velocityFactor)
     }
 
     /// Module 3: Elliptical nib projection.

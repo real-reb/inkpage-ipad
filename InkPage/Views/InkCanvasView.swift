@@ -1,3 +1,4 @@
+import Combine
 import UIKit
 #if targetEnvironment(simulator)
 import PDFKit
@@ -73,7 +74,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     // more world coverage, live ink or a fresh overlay is needed.
     private func positionNavigationLayer() -> Bool {
         guard isNavigatingWhiteboard, !isBoardPinching, !hasActiveTouch, searchHighlightRects.isEmpty,
-              highlightUntil == nil, let image = navigationImage?.cgImage,
+              replayFrame == nil, let image = navigationImage?.cgImage,
               navigationWorld.contains(visibleWorldRect), scaleX == navigationZoom, navigationImage?.scale == surface.contentScaleFactor else { return false }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -181,9 +182,32 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         set { content.strokes = newValue }
     }
     var settingsProvider: () -> ToolSettings = { ToolSettings() }
-    var highlightUntil: Date? {
-        didSet { if highlightUntil != oldValue { requestInkDisplay() } }
+    private var replaySubscription: AnyCancellable?
+    weak var replayAudio: AudioService? {
+        didSet {
+            guard oldValue !== replayAudio else { return }
+            replaySubscription = replayAudio?.replay.sink { [weak self] in self?.replayFrame = $0 }
+            if replayAudio == nil { replayFrame = nil }
+        }
     }
+
+    private var replayFrame: InkReplay? {
+        didSet {
+            guard let old = oldValue, let frame = replayFrame, old.start == frame.start else {
+                invalidateCache()
+                return
+            }
+            let low = min(old.elapsed, frame.elapsed), high = max(old.elapsed, frame.elapsed)
+            var dirty = CGRect.null
+            for stroke in content.strokes {
+                guard let t = frame.offset(stroke), t <= high,
+                      t + (stroke.points.last?.time ?? 0) >= low else { continue }
+                dirty = dirty.union(viewRect(fromPage: InkGeometry.strokeBounds(stroke)))
+            }
+            if !dirty.isNull { requestInkDisplay(dirty.insetBy(dx: -6, dy: -6)) }
+        }
+    }
+
 
     var onPaneActivated: (() -> Void)?
     var onTouchActiveChanged: ((Bool) -> Void)?
@@ -264,6 +288,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private var predictions: [InkPoint] = []
     private var previewDamage = CGRect.null
     private var livePoints: [InkPoint] = []
+    private var graphiteSeed:UInt32 = 0
     private var strokeStartTime: TimeInterval = 0
     private var lastMoveTime: TimeInterval = 0
     private var filterX = OneEuroFilter()
@@ -925,10 +950,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             let stroke = makeStroke(points: [sample], tool: tool, settings: settings)
             width = tool == .fountainPen ? BrushMath.entryWidth(stroke,sample) : BrushMath.width(for: stroke, point: sample, direction: 0, velocity: 0)
             alpha = tool == .pencil ? 0.72 : 1
-            recentHover = (tool, CACurrentMediaTime(), p, max(tool == .fountainPen ? 0.2 : 0.4,width)/stroke.baseWidth)
+            recentHover = (tool, CACurrentMediaTime(), p, width/stroke.baseWidth)
         }
         let variable = tool.isDrawingTool && settings.lineStyle(for: tool) == .variable
-        let r = tool == .laserPointer ? laserDiameter(settings)/2 : max(variable && tool != .fountainPen ? 0.2 : 0, width / 2) * scaleX
+        let r = tool == .laserPointer ? laserDiameter(settings)/2 : width / 2 * scaleX
         // Position-only hover events need no path allocation or raster change.
         cursor.position = p
         let style = (tool,hex,CGFloat(r),zoomRenderScale,Double(settings.highlighterOpacity))
@@ -1118,6 +1143,21 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private func resolveTap(at anchor: CGPoint, pencil: Bool, model: EditorViewModel) {
         if let centerButton, !centerButton.isHidden, centerButton.frame.contains(anchor) { return }
         let point = pagePoint(from: anchor)
+        if let frame = replayFrame, let audio = replayAudio {
+            for stroke in content.strokes.reversed() {
+                guard let t = frame.offset(stroke), let first = stroke.points.first,
+                      layers.first(where: { $0.id == stroke.layerID })?.visible != false else { continue }
+                let tolerance = stroke.baseWidth * 0.5 + Double(8 / max(0.01, scaleX * zoomRenderScale))
+                let hit = Double(hypot(point.x - first.cgPoint.x, point.y - first.cgPoint.y)) <= tolerance ||
+                    zip(stroke.points, stroke.points.dropFirst()).contains { pair in
+                        BrushMath.distance(from: point, toSegment: pair.0.cgPoint, pair.1.cgPoint) <= tolerance
+                    }
+                if hit {
+                    audio.seek(to: t)
+                    return
+                }
+            }
+        }
         if let button = pasteButton {
             if !button.frame.contains(anchor) { dismissPaste() }
             return
@@ -1309,11 +1349,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
         let targetScale = computeTargetBackingScale()
         if hasActiveTouch || !isNavigatingWhiteboard { clearNavigationLayer() }
-        if isInfiniteWhiteboard && isNavigatingWhiteboard && !hasActiveTouch && !isBoardPinching {
+        if isInfiniteWhiteboard && isNavigatingWhiteboard && !hasActiveTouch && !isBoardPinching && replayFrame == nil {
             if positionNavigationLayer() { return }
             prepareBoardPreview()
         }
-        if isErasing || directViewportDraw || (isInfiniteWhiteboard && isNavigatingWhiteboard) {
+        if replayFrame != nil || isErasing || directViewportDraw || (isInfiniteWhiteboard && isNavigatingWhiteboard) {
             directViewportDraw = false
             clearNavigationLayer()
             navigationImage = nil
@@ -1335,7 +1375,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             }
             let worldRect = visibleWorldRect
             var cull = isInfiniteWhiteboard ? worldRect : CGRect(origin:pagePoint(from:surface.bounds.origin),size:CGSize(width:surface.bounds.width/scaleX,height:surface.bounds.height/scaleY))
-            if isErasing {
+            if isErasing || replayFrame != nil {
                 let dirty = CGRect(origin: pagePoint(from: rect.origin),
                                    size: CGSize(width: rect.width / scaleX, height: rect.height / scaleY))
                     .insetBy(dx: -4, dy: -4)
@@ -1352,7 +1392,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 in: worldRect,
                 cullRect: cull,
                 context: context,
-                includeGrain: true, infiniteBoard:isInfiniteWhiteboard
+                includeGrain: true, infiniteBoard:isInfiniteWhiteboard, replay: replayFrame
             )
             context.restoreGState()
         } else {
@@ -1380,10 +1420,6 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         context.saveGState()
         context.translateBy(x: offsetX, y: offsetY)
         context.scaleBy(x: scaleX, y: scaleY)
-
-        if let highlightUntil {
-            drawAudioHighlight(until: highlightUntil, context: context)
-        }
 
         for highlightRect in searchHighlightRects {
             let path = UIBezierPath(
@@ -1584,22 +1620,6 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         trails.opacity = 0
         trails.add(fade,forKey:"fade")
         CATransaction.commit()
-    }
-
-    private func drawAudioHighlight(until date: Date, context: CGContext) {
-        context.saveGState()
-        context.setStrokeColor(UIColor.systemYellow.withAlphaComponent(0.35).cgColor)
-        context.setLineCap(.round)
-        context.setLineJoin(.round)
-        for stroke in content.strokes where stroke.createdAt <= date {
-            guard stroke.points.count > 1 else { continue }
-            context.setLineWidth(stroke.baseWidth + 7)
-            context.beginPath()
-            context.move(to: stroke.points[0].cgPoint)
-            for point in stroke.points.dropFirst() { context.addLine(to: point.cgPoint) }
-            context.strokePath()
-        }
-        context.restoreGState()
     }
 
     var toolbarRect: CGRect? {
@@ -2041,6 +2061,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         recordPencilStartIfNeeded(touch)
         onTouchActiveChanged?(true)
 
+        if currentTool == .pencil { graphiteSeed = .random(in:0...UInt32.max) }
         strokeStartTime = touch.timestamp
         lastMoveTime = touch.timestamp
         if usingGPU {
@@ -2399,6 +2420,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 let heldFor = active.timestamp - lastMoveTime
                 stroke.restedAtLift = active.timestamp - strokeStartTime - (livePoints.last?.time ?? 0) > 0.055 || heldFor > 0.055
                 if let snapped = snapPreview { stroke = snapped }
+                stroke.writtenAt = Date().addingTimeInterval(-max(0, active.timestamp - strokeStartTime))
                 if let end = livePoints.last {
                     let shift = preview.map { hypot($0.x-end.x,$0.y-end.y) * scaleX * zoomRenderScale } ?? 0
                     InkDiagnostics.shared.record("lift samples=\(livePoints.count) preview_delta_pt=\(shift) held=\(stroke.restedAtLift == true)")
@@ -2798,6 +2820,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             highlighterOpacity: tool == .highlighter ? settings.highlighterOpacity : nil,
             inkVersion: tool == .pencil ? 7 : 2, landingWidthRatio: landingRatio
         )
+        if tool == .pencil { stroke.graphiteSeed = graphiteSeed }
         if tool == .fountainPen, stroke.lineStyle == .variable, let first = points.first {
             stroke.inkVersion = 5
             stroke.flowFlex = settings.pressureSensitivity

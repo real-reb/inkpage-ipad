@@ -84,15 +84,35 @@ enum ToolKind: String, Codable, CaseIterable, Identifiable {
         usesColor
     }
 
+    // Integer hundredths avoid accumulating floating-point error at the joins.
+    var widthTicks: [Double]? {
+        switch self {
+        case .fountainPen,.aeroPen,.pencil,.highlighter,.eraser:
+            let upper = Int((widthRange.upperBound * 100).rounded())
+            let fine = Array(stride(from:10,through:100,by:5))
+            let medium = Array(stride(from:110,through:400,by:10))
+            let coarse = Array(stride(from:450,through:upper,by:50))
+            return (fine + medium + coarse).map { Double($0)/100 }
+        default: return nil
+        }
+    }
+
+    func adjustedWidth(_ value:Double) -> Double {
+        let v = min(max(value,widthRange.lowerBound),widthRange.upperBound)
+        guard self == .aeroPen || self == .fountainPen || self == .pencil || self == .eraser || self == .highlighter else { return value }
+        let units = v <= 1 ? 20.0 : (v <= 4 ? 10.0 : 2.0)
+        return (v*units).rounded()/units
+    }
+
     var widthRange: ClosedRange<Double> {
         switch self {
-        case .fountainPen: return 0.5...8
-        case .aeroPen: return 0.42...8.5      // 0.15...3.0 mm (1 mm ≈ 2.835 pt)
+        case .fountainPen: return 0.1...8
+        case .aeroPen: return 0.1...8.5
         case .inkFeather: return 0.85...17.0  // 0.30...6.0 mm
         case .ballpoint: return 0.5...6
-        case .pencil: return 1...12
-        case .highlighter: return 4...40
-        case .eraser: return 4...60
+        case .pencil: return 0.1...12
+        case .highlighter: return 0.1...40
+        case .eraser: return 0.1...60
         case .shape: return 0.5...10
         case .tape: return 10...60
         case .text: return 10...48
@@ -104,7 +124,7 @@ enum ToolKind: String, Codable, CaseIterable, Identifiable {
     var defaultWidth: Double {
         switch self {
         case .fountainPen: return 2.0         // Notability-matched default pen width
-        case .aeroPen: return 1.28            // 0.45 mm
+        case .aeroPen: return 1.30            // 0.45 mm
         case .inkFeather: return 2.27         // 0.80 mm
         case .ballpoint: return 1.8
         case .pencil: return 3.0
@@ -245,6 +265,8 @@ struct InkStroke: Codable, Identifiable, Equatable {
     var shapeRoundedCorners: Bool?
     var lineStyle: StrokeLineStyle?
     var highlighterOpacity: Double? = nil
+    var writtenAt: Date? = nil
+    var graphiteSeed: UInt32? = nil
     var inkVersion: Int? = nil
     var restedAtLift: Bool? = nil
     var landingWidthRatio: Double? = nil
@@ -677,11 +699,11 @@ struct ToolSettings: Codable, Equatable {
     }
 
     func width(for tool: ToolKind) -> Double {
-        widths[tool.rawValue] ?? tool.defaultWidth
+        tool.adjustedWidth(widths[tool.rawValue] ?? tool.defaultWidth)
     }
 
     mutating func setWidth(_ width: Double, for tool: ToolKind) {
-        let clamped = min(max(width, tool.widthRange.lowerBound), tool.widthRange.upperBound)
+        let clamped = tool.adjustedWidth(min(max(width,tool.widthRange.lowerBound),tool.widthRange.upperBound))
         var presets = presetsFor(tool)
         let slot = selectedWidthSlot(for: tool)
         activeWidthSlot[tool.rawValue] = slot
@@ -695,7 +717,7 @@ struct ToolSettings: Codable, Equatable {
     static func defaultWidthPresets(for tool: ToolKind) -> [Double] {
         switch tool {
         case .fountainPen: return [1.5, 2.5, 4.2]
-        case .aeroPen: return [0.85, 1.28, 2.55]       // 0.30 / 0.45 / 0.90 mm
+        case .aeroPen: return [0.85, 1.30, 2.60]       // 0.30 / 0.45 / 0.90 mm
         case .inkFeather: return [1.42, 2.27, 4.25]    // 0.50 / 0.80 / 1.50 mm
         case .ballpoint: return [1.2, 2.0, 3.4]
         case .pencil: return [2.0, 3.4, 6.0]
@@ -710,7 +732,7 @@ struct ToolSettings: Codable, Equatable {
 
     func presetsFor(_ tool: ToolKind) -> [Double] {
         if let saved = widthPresets[tool.rawValue], saved.count == 3 {
-            return saved
+            return saved.map { tool.adjustedWidth($0) }
         }
         return Self.defaultWidthPresets(for: tool)
     }
@@ -875,5 +897,18 @@ extension PageContent {
     var ranked: Bool {
         images.contains { $0.stackRank != nil } || texts.contains { $0.stackRank != nil } ||
         tapes.contains { $0.stackRank != nil } || strokes.contains { $0.stackRank != nil }
+    }
+}
+
+struct InkReplay {
+    let start: Date
+    let duration: TimeInterval
+    let elapsed: TimeInterval
+
+    func offset(_ stroke: InkStroke) -> TimeInterval? {
+        let length = max(0, stroke.points.last?.time ?? 0)
+        let onset = stroke.writtenAt ?? stroke.createdAt.addingTimeInterval(-length)
+        let t = onset.timeIntervalSince(start)
+        return t >= 0 && t <= duration ? t : nil
     }
 }

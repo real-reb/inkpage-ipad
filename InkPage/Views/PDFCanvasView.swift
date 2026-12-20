@@ -310,7 +310,7 @@ struct PDFCanvasView: UIViewRepresentable {
                 canvas.content = content
             }
             canvas.setZoomRenderScale(max(1.0, view.scaleFactor))
-            canvas.highlightUntil = viewModel.audioHighlightUntil
+            canvas.replayAudio = viewModel.replayAudio
             canvas.syncTextEditor(viewModel)
             canvas.searchHighlightRects = viewModel.searchHighlights[index] ?? []
             canvas.settingsProvider = { [weak viewModel] in
@@ -407,7 +407,7 @@ struct PDFCanvasView: UIViewRepresentable {
                     }
                 }
 
-                canvas.highlightUntil = viewModel.audioHighlightUntil
+                canvas.replayAudio = viewModel.replayAudio
                 canvas.syncTextEditor(viewModel)
                 canvas.searchHighlightRects = viewModel.searchHighlights[index] ?? []
                 canvas.isUserInteractionEnabled = true
