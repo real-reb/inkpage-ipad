@@ -126,6 +126,7 @@ struct WhiteboardCanvasView: UIViewRepresentable {
             speed = CGPoint(x: speed.x*decay,y: speed.y*decay)
         }
         private var pinchStartZoom: CGFloat = 1.0
+        private var pinchWorldAnchor = CGPoint.zero
         private var palmGuardWorkItem: DispatchWorkItem?
         private var isDraggingLassoSelection = false
         var lastSelectionClearToken = 0
@@ -343,6 +344,11 @@ struct WhiteboardCanvasView: UIViewRepresentable {
 
         @objc private func handlePan(_ gesture: UIPanGestureRecognizer) {
             guard let canvas else { return }
+            // The pinch centroid already carries the two-finger translation.
+            if canvas.isBoardPinching {
+                gesture.setTranslation(.zero,in:canvas)
+                return
+            }
             switch gesture.state {
             case .began:
                 onActivate?()
@@ -374,10 +380,11 @@ struct WhiteboardCanvasView: UIViewRepresentable {
                 coast = nil
                 canvas.isBoardPinching = true
                 pinchStartZoom = canvas.whiteboardZoom
+                pinchWorldAnchor = canvas.pagePoint(from:gesture.location(in:canvas))
                 canvas.isNavigatingWhiteboard = true
             case .changed:
                 let anchorView = gesture.location(in: canvas)
-                let worldBefore = canvas.pagePoint(from: anchorView)
+                let worldBefore = pinchWorldAnchor
                 let newZoom = max(0.15, min(8.0, pinchStartZoom * gesture.scale))
                 canvas.setCamera(zoom:newZoom,offset:CGPoint(
                     x: anchorView.x - worldBefore.x * newZoom,
@@ -385,6 +392,7 @@ struct WhiteboardCanvasView: UIViewRepresentable {
                 ))
 
             case .ended, .cancelled, .failed:
+                panGesture?.setTranslation(.zero,in:canvas)
                 canvas.isBoardPinching = false
                 canvas.isNavigatingWhiteboard = panGesture?.state == .changed
                 let pct = Int(round(canvas.whiteboardZoom * 100))

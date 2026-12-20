@@ -70,7 +70,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
               navigationWorld.contains(visibleWorldRect), scaleX == navigationZoom, navigationImage?.scale == surface.contentScaleFactor else { return false }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        if navigationLayer.contents == nil { navigationLayer.contents = image }
+        navigationLayer.contents = image
         let density = surface.contentScaleFactor
         var frame = viewRect(fromPage:navigationWorld)
         frame.origin.x = (frame.origin.x*density).rounded()/density
@@ -88,7 +88,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             if let screen = window?.screen {
                 InkDiagnostics.shared.viewportChanged(screen: screen, board: true, zoom: scaleX)
             }
-            if !positionNavigationLayer() { clearNavigationLayer(); requestInkDisplay() }
+            if !positionNavigationLayer() { requestInkDisplay() }
         } else { invalidateCache() }
         if isNavigatingWhiteboard {
             if let editor = inlineText {
@@ -1180,7 +1180,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         previewRevision &+= 1
         lastBoardPreview = nil
         navigationImage = nil
-        clearNavigationLayer()
+        // Remove the old overlay in the same transaction as its replacement.
+        if !isInfiniteWhiteboard { clearNavigationLayer() }
         pendingInk = []
         cachedImage = nil
         requestInkDisplay()
@@ -1245,7 +1246,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }
 
         let targetScale = computeTargetBackingScale()
-        if hasActiveTouch { clearNavigationLayer() }
+        if hasActiveTouch || !isNavigatingWhiteboard { clearNavigationLayer() }
         if isInfiniteWhiteboard && isNavigatingWhiteboard && !hasActiveTouch && !isBoardPinching {
             if positionNavigationLayer() { return }
             prepareBoardPreview()
@@ -1289,7 +1290,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 in: worldRect,
                 cullRect: cull,
                 context: context,
-                includeGrain: true
+                includeGrain: true, infiniteBoard:isInfiniteWhiteboard
             )
             context.restoreGState()
         } else {
@@ -1735,7 +1736,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     layers: layers,
                     in: worldRect,
                     cullRect: clip,
-                    context: context, includeGrain: true
+                    context: context, includeGrain: true, infiniteBoard:isInfiniteWhiteboard
                 )
             }
         }
@@ -1979,7 +1980,12 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
         strokeStartTime = touch.timestamp
         lastMoveTime = touch.timestamp
-        if usingGPU { gpuInk?.clear(); usingGPU = false }
+        if usingGPU {
+            // Finish the preceding vector handoff before recycling the drawable.
+            surface.layer.displayIfNeeded()
+            gpuInk?.clear()
+            usingGPU = false
+        }
         cpuOnly = false
         filterX.reset(); filterY.reset(); filterPressure.reset(); flowFilter.reset()
         lastRawPoint = nil
@@ -2610,28 +2616,36 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }
         guard touch.type == .pencil, touch.phase == .moved,
               let predicted = event?.predictedTouches(for: touch), livePoints.count >= 3,
-              let tip = lastRawPoint else { return }
+              let tip = lastRawPoint, let filteredTip = livePoints.last else { return }
         let a = livePoints[livePoints.count-3], b = livePoints[livePoints.count-2]
         let dx = tip.x-b.x, dy = tip.y-b.y
         let distance = hypot(dx,dy)
         let dot = dx*(b.x-a.x) + dy*(b.y-a.y)
-        guard distance > 0.05, dot > 0.30 * distance * hypot(b.x-a.x,b.y-a.y) else { return }
+        guard distance > 0.05, dot > 0.68 * distance * hypot(b.x-a.x,b.y-a.y) else { return }
         let pixelScale = Double(max(0.01, scaleX * zoomRenderScale))
         let speed = distance * pixelScale / max(0.001,tip.time-b.time)
-        let limit = BrushMath.clamp(speed * 0.025, 8, 28) / pixelScale
+        let horizon = min(0.014, 0.85 / Double(window?.screen.maximumFramesPerSecond ?? 60))
+        let limit = min(distance * 1.6, BrushMath.clamp(speed * horizon, 1.5, 6) / pixelScale)
+        let reach = tip.pressure < 0.12 ? min(limit,2/pixelScale) : limit
         guard tip.pressure >= 0.04 else { return }
-        for sample in predicted.prefix(4) {
+        for sample in predicted.prefix(3) {
             guard var p = inkPoint(from: sample, settings: settings, filtered: false),
-                  p.time > tip.time, p.time-tip.time <= 0.028 else { break }
+                  p.time > tip.time, p.time-tip.time <= horizon else { break }
             let x = p.x-tip.x, y = p.y-tip.y
             let d = hypot(x,y)
-            guard d > 0.01, x*dx+y*dy > 0.35*d*distance else { break }
-            let ratio = min(1,limit/d)
+            guard d > 0.01, x*dx+y*dy > 0.78*d*distance else { break }
+            let ratio = min(1,reach/d)
             p.x = tip.x + x*ratio
             p.y = tip.y + y*ratio
+            // Limit the entire visible extension, including filter lag.
+            let extensionLength = hypot(p.x-filteredTip.x,p.y-filteredTip.y)
+            if extensionLength > reach {
+                p.x = filteredTip.x + (p.x-filteredTip.x)*reach/extensionLength
+                p.y = filteredTip.y + (p.y-filteredTip.y)*reach/extensionLength
+            }
             p.pressure = tip.pressure
             predictions.append(p)
-            if ratio < 1 { break }
+            if ratio < 1 || extensionLength >= reach { break }
         }
     }
 
@@ -2691,7 +2705,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 }
             }
             pressure = filterPressure.filter(pressure, timestamp: touch.timestamp,
-                                             minCutoff: 12, beta: 0.03)
+                                             minCutoff: 4, beta: 0.01)
         }
         return InkPoint(
             x: x, y: y,

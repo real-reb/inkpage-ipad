@@ -88,7 +88,7 @@ final class MetalLiveInkView: UIView {
             metal.device = device
             metal.isOpaque = false
             metal.maximumDrawableCount = 2
-            metal.presentsWithTransaction = false
+            metal.presentsWithTransaction = true
             metal.framebufferOnly = true
             metal.pixelFormat = .bgra8Unorm
             metal.colorspace = CGColorSpace(name:CGColorSpace.sRGB)
@@ -128,7 +128,8 @@ final class MetalLiveInkView: UIView {
         }
         if link == nil {
             let tick = CADisplayLink(target:self,selector:#selector(presentFrame))
-            tick.preferredFrameRateRange = CAFrameRateRange(minimum:60,maximum:120,preferred:120)
+            let hz = Float(window?.screen.maximumFramesPerSecond ?? 60)
+            tick.preferredFrameRateRange = CAFrameRateRange(minimum:min(60,hz),maximum:hz,preferred:hz)
             tick.add(to:.main,forMode:.common)
             link = tick
         }
@@ -165,8 +166,10 @@ final class MetalLiveInkView: UIView {
         encoder.setVertexBuffer(predictedBuffer,offset:0,index:0)
         encoder.drawPrimitives(type:.triangleStrip,vertexStart:0,vertexCount:tail.count)
         encoder.endEncoding()
-        command.present(drawable)
+        // Pair the first visible drawable and layer visibility atomically.
         command.commit()
+        command.waitUntilScheduled()
+        drawable.present()
         isHidden = false
     }
 

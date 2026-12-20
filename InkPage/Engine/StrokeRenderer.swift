@@ -87,8 +87,8 @@ enum StrokeRenderer {
                          layers: [InkLayer] = [],
                          in rect: CGRect,
                          cullRect: CGRect? = nil,
-                         context: CGContext, includeGrain: Bool = true) {
-        drawTemplate(template, in: rect, context: context)
+                         context: CGContext, includeGrain: Bool = true, infiniteBoard: Bool = false) {
+        drawTemplate(template, in: rect, context: context, infiniteBoard:infiniteBoard)
         let effectiveLayers = layers.isEmpty ? [InkLayer(name: "图层 1")] : layers
         let visibleRect = cullRect?.insetBy(dx: -80, dy: -80)
 
@@ -610,12 +610,12 @@ enum StrokeRenderer {
 
     // MARK: Notebook & Whiteboard templates (world-coordinate aligned)
 
-    static func drawTemplate(_ template: PageTemplate, in rect: CGRect, context: CGContext) {
+    static func drawTemplate(_ template: PageTemplate, in rect: CGRect, context: CGContext, infiniteBoard: Bool = false) {
         guard template != .none, rect.width > 0, rect.height > 0 else { return }
         let spacing: CGFloat = 28
         let lineColor = UIColor(red: 0.62, green: 0.74, blue: 0.92, alpha: 0.55)
         let marginColor = UIColor(red: 0.95, green: 0.55, blue: 0.55, alpha: 0.5)
-        let isPagedOrigin = abs(rect.minX) < 0.01 && abs(rect.minY) < 0.01
+        let isPagedOrigin = !infiniteBoard && abs(rect.minX) < 0.01 && abs(rect.minY) < 0.01
         context.saveGState()
         context.setStrokeColor(lineColor.cgColor)
         context.setLineWidth(0.6)
@@ -653,6 +653,32 @@ enum StrokeRenderer {
                 context.strokePath()
             }
         case .dotted:
+            // Repeat a small native-density cell in world coordinates. At 15%
+            // the visible board alone contains over 54,000 grid points.
+            let density = hypot(context.ctm.a,context.ctm.b)
+            if infiniteBoard, density > 0, density <= 3 {
+                let side = spacing * 8
+                let pixels = ceil(side * density)
+                let format = UIGraphicsImageRendererFormat()
+                format.scale = pixels / side
+                format.opaque = false
+                let tile = UIGraphicsImageRenderer(size:CGSize(width:side,height:side),format:format).image { renderer in
+                    let ctx = renderer.cgContext
+                    ctx.setFillColor(lineColor.cgColor)
+                    for row in 0..<8 {
+                        for column in 0..<8 {
+                            let x = (CGFloat(column)+0.5)*spacing
+                            let y = (CGFloat(row)+0.5)*spacing
+                            ctx.fillEllipse(in:CGRect(x:x-1,y:y-1,width:2,height:2))
+                        }
+                    }
+                }
+                if let image = tile.cgImage {
+                    context.clip(to:rect)
+                    context.draw(image,in:CGRect(x:-spacing/2,y:-spacing/2,width:side,height:side),byTiling:true)
+                    break
+                }
+            }
             context.setFillColor(lineColor.cgColor)
             let startY = isPagedOrigin
                 ? rect.minY + spacing

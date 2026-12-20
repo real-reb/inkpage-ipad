@@ -452,8 +452,8 @@ struct FlowBezierFilter {
         let dt = max(timestamp - pt, 1.0 / 480.0)
         let speed = hypot(x - px, y - py) / dt // pt/s
         // α_min(s): 0.92 at s=0 down to 0.16 at s=1; velocity term β·s·v snaps α -> 0.96 on fast strokes.
-        let alphaMin = BrushMath.lerp(0.95, 0.38, s)
-        let beta = 0.0022
+        let alphaMin = BrushMath.lerp(0.92, 0.16, s)
+        let beta = 0.00145
         let alpha = BrushMath.clamp(alphaMin + beta * s * speed, 0.16, 0.96)
         let fx = alpha * x + (1.0 - alpha) * px
         let fy = alpha * y + (1.0 - alpha) * py
