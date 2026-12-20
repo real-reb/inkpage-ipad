@@ -175,7 +175,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
     var activeLayerID: UUID?
     var content: PageContent = PageContent() {
-        didSet { viewportIndex = nil; if !isErasing && !appendingInk && content != oldValue { invalidateCache() } }
+        didSet { replayIntervals = nil; viewportIndex = nil; if !isErasing && !appendingInk && content != oldValue { invalidateCache() } }
     }
     var strokes: [InkStroke] {
         get { content.strokes }
@@ -191,17 +191,49 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }
     }
 
+    private struct ReplayInterval {
+        let start, end, latestEnd: Double
+        let strokeIndex: Int
+    }
+    private var replayIntervals: [ReplayInterval]?
+
+    private func intervals(for frame: InkReplay) -> [ReplayInterval] {
+        if let replayIntervals { return replayIntervals }
+        var times: [(start: Double, index: Int)] = []
+        for (index, stroke) in content.strokes.enumerated() {
+            if let t = frame.offset(stroke) { times.append((t,index)) }
+        }
+        times.sort { $0.start < $1.start }
+        var latest = 0.0
+        var result = [ReplayInterval]()
+        for item in times {
+            let end = item.start + (content.strokes[item.index].points.last?.time ?? 0)
+            latest = max(latest, end)
+            result.append(ReplayInterval(start:item.start, end:end, latestEnd:latest, strokeIndex:item.index))
+        }
+        replayIntervals = result
+        return result
+    }
+
     private var replayFrame: InkReplay? {
         didSet {
             guard let old = oldValue, let frame = replayFrame, old.start == frame.start else {
+                replayIntervals = nil
                 invalidateCache()
                 return
             }
             let low = min(old.elapsed, frame.elapsed), high = max(old.elapsed, frame.elapsed)
             var dirty = CGRect.null
-            for stroke in content.strokes {
-                guard let t = frame.offset(stroke), t <= high,
-                      t + (stroke.points.last?.time ?? 0) >= low else { continue }
+            let entries = intervals(for: frame)
+            var left = 0, right = entries.count
+            while left < right {
+                let mid = (left + right) / 2
+                if entries[mid].latestEnd < low { left = mid + 1 } else { right = mid }
+            }
+            for entry in entries[left...] {
+                if entry.start > high { break }
+                if entry.end < low { continue }
+                let stroke = content.strokes[entry.strokeIndex]
                 dirty = dirty.union(viewRect(fromPage: InkGeometry.strokeBounds(stroke)))
             }
             if !dirty.isNull { requestInkDisplay(dirty.insetBy(dx: -6, dy: -6)) }
@@ -611,6 +643,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private let dragLayer = CALayer()
     private let outline = CAShapeLayer()
     private let cursor = CAShapeLayer()
+    private var dustStream: StrokeRenderer.DustStream?
+    private var hoverTip: InkStroke?
     private var cursorStyle: (ToolKind,String,CGFloat,CGFloat,Double)?
     private var recentHover: (tool: ToolKind, time: Double, location: CGPoint, ratio: Double)?
     private var landingRatio: Double?
@@ -935,30 +969,41 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             return
         }
         let p = gesture.location(in: self)
-        var altitude = CGFloat.pi / 2
-        var angle: CGFloat = 0
-        if #available(iOS 16.4, *) {
-            altitude = gesture.altitudeAngle
-            angle = gesture.azimuthAngle(in: self)
-        }
+        cursor.position = p
         var width = settings.width(for: tool)
-        let hex = settings.colorHex(for:tool)
-        let color = UIColor(hex:hex)
+        let hex = settings.colorHex(for: tool)
         var alpha: CGFloat = 0.9
-        if tool.isDrawingTool && settings.lineStyle(for: tool) == .variable {
-            let sample = InkPoint(x: 0, y: 0, pressure: tool == .fountainPen ? 0.08 : 0.28, altitude: altitude, azimuth: angle, time: 0)
-            let stroke = makeStroke(points: [sample], tool: tool, settings: settings)
+        let variable = tool.isDrawingTool && settings.lineStyle(for: tool) == .variable
+        if variable {
+            var altitude = CGFloat.pi / 2
+            if #available(iOS 16.4, *), tool == .pencil || tool == .inkFeather {
+                altitude = gesture.altitudeAngle
+            }
+            // No UUID, date, sample array or color parsing on position-only events.
+            if hoverTip?.tool != tool { hoverTip = makeStroke(points: [], tool: tool, settings: settings) }
+            guard var stroke = hoverTip else { return }
+            stroke.baseWidth = width
+            stroke.pressureSensitivity = settings.pressureSensitivity
+            stroke.tiltShading = settings.tiltShading
+            stroke.flowFlex = tool == .aeroPen ? settings.aeroFlex : settings.pressureSensitivity
+            stroke.flowChisel = tool == .aeroPen ? settings.aeroChisel : (settings.followsPencil ? 0.28 : 0.12)
+            if tool == .inkFeather {
+                stroke.flowFlex = settings.featherFlex
+                stroke.flowTiltShade = settings.featherTiltShade
+            }
+            if tool == .fountainPen { stroke.inkVersion = 5 }
+            let sample = InkPoint(x: 0, y: 0, pressure: tool == .fountainPen ? 0.08 : 0.28,
+                                  altitude: altitude, azimuth: 0, time: 0)
             width = tool == .fountainPen ? BrushMath.entryWidth(stroke,sample) : BrushMath.width(for: stroke, point: sample, direction: 0, velocity: 0)
             alpha = tool == .pencil ? 0.72 : 1
             recentHover = (tool, CACurrentMediaTime(), p, width/stroke.baseWidth)
         }
-        let variable = tool.isDrawingTool && settings.lineStyle(for: tool) == .variable
         let r = tool == .laserPointer ? laserDiameter(settings)/2 : width / 2 * scaleX
         // Position-only hover events need no path allocation or raster change.
-        cursor.position = p
         let style = (tool,hex,CGFloat(r),zoomRenderScale,Double(settings.highlighterOpacity))
         if cursor.path != nil, let old = cursorStyle, old == style { return }
         cursorStyle = style
+        let color = UIColor(hex:hex)
         let box = CGRect(x: -r, y: -r, width: 2*r, height: 2*r)
         var path = UIBezierPath(ovalIn: box)
         cursor.lineDashPattern = nil
@@ -1012,7 +1057,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private func startPencilUpdates() {
         guard #available(iOS 18.0, *), let screen = window?.screen,
               !isNavigatingWhiteboard, let tool = lockedTool,
-              tool == .aeroPen || tool == .pencil, cachedImage != nil else { return }
+              tool == .aeroPen || tool == .fountainPen || tool == .pencil, cachedImage != nil else { return }
         let link = (pencilUpdates as? UIUpdateLink) ?? UIUpdateLink(view:self)
         pencilUpdates = link
         let hz = Float(screen.maximumFramesPerSecond)
@@ -1100,7 +1145,6 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
     func refresh() {
         invalidateCache()
-        requestInkDisplay()
     }
 
     func clearSelection() {
@@ -1437,7 +1481,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             let stroke = makeStroke(points: livePoints,
                                     tool: currentTool, settings: settings)
             if currentTool == .pencil {
-                StrokeRenderer.drawDust(stroke,context:context)
+                StrokeRenderer.drawDust(stroke,context:context,stream:dustStream)
             } else if livePoints.count + predictions.count > 1 {
                 let path = inkStream.path(stroke, predictions: predictions, finished: false,
                                           clip: context.boundingBoxOfClipPath.insetBy(dx: -2, dy: -2))
@@ -1543,11 +1587,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }
         guard let head = beam.samples.last else { return }
         let diameter = laserDiameter(settings) / scaleX
-        let color = laserColor(settings).cgColor
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
         if beam.root.superlayer == nil {
+            let color = laserColor(settings).cgColor
             beam.root.opacity = 1
             if settings.laserMode == .dot {
                 layer.addSublayer(beam.root)
@@ -1828,7 +1872,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private var inkDamage: CGRect = .null
 
     private func damage(_ points: ArraySlice<InkPoint>, width: Double) -> CGRect {
-        let pad = max(8, width * scaleX * 4.8)
+        let pad = lockedTool == .pencil ? 3 + width * scaleX * 1.5 : max(8, width * scaleX * 4.8)
         return points.reduce(CGRect.null) { area, point in
             area.union(CGRect(origin: viewPoint(fromPage: point.cgPoint), size: .zero))
         }.insetBy(dx: -pad, dy: -pad)
@@ -1837,6 +1881,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private func commitStrokeLocally(_ stroke: InkStroke) {
         let topLayer = layers.last(where: { $0.visible }) ?? layers.first
         func overlapsForeground() -> Bool {
+            if stroke.tool != .highlighter && content.images.isEmpty && content.texts.isEmpty && content.tapes.isEmpty { return false }
             let box = InkGeometry.strokeBounds(stroke).insetBy(dx: -4,dy: -4)
             if content.images.contains(where: { $0.aboveContent == true }) { return true }
             if content.texts.contains(where: { StrokeRenderer.actualTextRect($0).intersects(box) }) { return true }
@@ -1850,12 +1895,13 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }
         let canIncrementalComposite = cachedImage != nil
             && cachedBoundsSize == bounds.size
+            && !content.ranked && pendingInk.count < 96
             && !overlapsForeground()
             && (topLayer == nil || (topLayer!.id == (stroke.layerID ?? layers.first?.id) && abs(topLayer!.opacity - 1.0) < 0.001))
 
         previewRevision &+= 1
         lastBoardPreview = nil
-        if canIncrementalComposite && !content.ranked && pendingInk.count < 96 {
+        if canIncrementalComposite {
             let area = damage(stroke.points[...], width: stroke.baseWidth)
             pendingInk.append((stroke, area))
             appendingInk = true
@@ -2061,6 +2107,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         recordPencilStartIfNeeded(touch)
         onTouchActiveChanged?(true)
 
+        dustStream = currentTool == .pencil ? StrokeRenderer.DustStream() : nil
         if currentTool == .pencil { graphiteSeed = .random(in:0...UInt32.max) }
         strokeStartTime = touch.timestamp
         lastMoveTime = touch.timestamp
@@ -2144,7 +2191,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             drawBeam([touch],settings:settings)
             return
         default:
-            let start = max(0, livePoints.count - 20)
+            let start = max(0, livePoints.count - (currentTool == .pencil ? 1 : 20))
             append(touch: touch, event: event, settings: settings)
             let previous = previewDamage
             let width = settings.width(for: currentTool)
@@ -2273,7 +2320,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         case .hand:
             break
         default:
-            let start = max(0, livePoints.count - 20)
+            let start = max(0, livePoints.count - (currentTool == .pencil ? 1 : 20))
             if snapPreview != nil {
                 resizeSnap(to: point)
                 return
@@ -2426,7 +2473,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     InkDiagnostics.shared.record("lift samples=\(livePoints.count) preview_delta_pt=\(shift) held=\(stroke.restedAtLift == true)")
                 }
                 if stroke.points.count > 1 && stroke.shapeKind == nil && stroke.tool != .shape {
-                    if stroke.tool == .aeroPen {
+                    if stroke.tool == .aeroPen || (stroke.tool == .fountainPen && stroke.inkVersion == 5) {
                         // Preserve the filtered centreline and frozen chunks on lift.
                         StrokeRenderer.freeze(stroke, stream: inkStream)
                     } else if stroke.tool == .inkFeather {
@@ -2701,7 +2748,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 livePoints.append(real)
             }
         }
-        guard touch.type == .pencil, touch.phase == .moved,
+        guard lockedTool != .pencil, touch.type == .pencil, touch.phase == .moved,
               let predicted = event?.predictedTouches(for: touch), livePoints.count >= 3,
               let tip = lastRawPoint, let filteredTip = livePoints.last else { return }
         let a = livePoints[livePoints.count-3], b = livePoints[livePoints.count-2]
@@ -2818,7 +2865,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             minWidthFactor: settings.minWidthFactor,
             lineStyle: settings.lineStyle(for: tool),
             highlighterOpacity: tool == .highlighter ? settings.highlighterOpacity : nil,
-            inkVersion: tool == .pencil ? 7 : 2, landingWidthRatio: landingRatio
+            inkVersion: tool == .pencil ? 8 : 2, landingWidthRatio: landingRatio
         )
         if tool == .pencil { stroke.graphiteSeed = graphiteSeed }
         if tool == .fountainPen, stroke.lineStyle == .variable, let first = points.first {

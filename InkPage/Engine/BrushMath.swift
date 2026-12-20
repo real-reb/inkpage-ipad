@@ -48,7 +48,6 @@ enum BrushMath {
 
     static func width(for stroke: InkStroke, point: InkPoint,
                       direction: Double, velocity: Double) -> Double {
-        let p = shapedPressure(point.pressure, sensitivity: stroke.pressureSensitivity)
         switch stroke.tool {
         case .fountainPen:
             if stroke.inkVersion == 5 {
@@ -76,6 +75,7 @@ enum BrushMath {
             if stroke.velocityThinning {
                 velocityFactor = clamp(1.15 - velocity / 2500, 0.55, 1.10)
             }
+            let p = shapedPressure(point.pressure, sensitivity: stroke.pressureSensitivity)
             let minFactor = stroke.minWidthFactor ?? 0.25
             return stroke.baseWidth * (minFactor + (1.6 - minFactor) * p) * nibFactor * velocityFactor
         case .aeroPen:
@@ -104,6 +104,7 @@ enum BrushMath {
             let tiltGain = FlowBezier.featherTiltGain(altitude: point.altitude, tiltShade: tiltShade)
             return base * tiltGain
         case .ballpoint:
+            let p = shapedPressure(point.pressure, sensitivity: stroke.pressureSensitivity)
             return stroke.baseWidth * (0.92 + 0.08 * p)
         case .pencil:
             let tilt = (stroke.tiltShading ?? true)

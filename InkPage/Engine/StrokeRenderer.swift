@@ -112,7 +112,7 @@ enum StrokeRenderer {
                     return
                 }
                 let cursor = replay.elapsed - onset
-                if stroke.tool == .pencil && stroke.inkVersion == 7 && stroke.shapeKind == nil {
+                if stroke.tool == .pencil && (stroke.inkVersion == 7 || stroke.inkVersion == 8) && stroke.shapeKind == nil {
                     drawDust(stroke, context: context, cursor: cursor, opacity: CGFloat(layer.opacity))
                     return
                 }
@@ -341,37 +341,62 @@ enum StrokeRenderer {
 
     // Unit-space vector stamps. Seed by sample order, so a redraw, zoom or
     // export places the exact same grains. No filled ribbon beneath the dust.
-    private static let dust: [CGPath] = (0..<64).map { key in
-        let path = CGMutablePath()
-        var seed = UInt64(key + 1)
-        func random() -> Double {
-            seed = seed &* 6364136223846793005 &+ 1442695040888963407
-            return Double(seed >> 32) / 4294967296.0
+    private static let fineDust = makeDust(0)
+    private static let mediumDust = makeDust(1)
+    private static let broadDust = makeDust(2)
+
+    private static func tier(_ width: Double) -> Int {
+        width >= 6 ? 2 : (width >= 3 ? 1 : 0)
+    }
+
+    private static func particles(_ level: Int) -> [CGPath] {
+        switch level {
+        case 2: return broadDust
+        case 1: return mediumDust
+        default: return fineDust
         }
-        for _ in 0..<(4 + (key / 8) * 5) {
-            let angle = 2 * Double.pi * random()
-            let radius = 0.47 * pow(random(),0.61)
-            let x = radius * cos(angle), y = radius * sin(angle)
-            let r = 0.032 + random() * 0.051
-            let start = random() * 2 * Double.pi
-            let gap = random() < 0.62 ? 0.28 + 1.4 * random() : 0
-            let center = CGPoint(x:x,y:y)
-            path.move(to:CGPoint(x:x+r*cos(start),y:y+r*sin(start)))
-            path.addArc(center:center,radius:r,startAngle:start,
-                        endAngle:start+2*Double.pi-gap,clockwise:false)
-            if gap > 0 {
-                let bite = r * (0.08 + 0.62 * random())
-                path.addLine(to:CGPoint(x:x+bite*cos(start-gap/2),y:y+bite*sin(start-gap/2)))
+    }
+
+    private static func makeDust(_ level: Int) -> [CGPath] {
+        (0..<64).map { key in
+            let path = CGMutablePath()
+            var seed = UInt64(key + 1)
+            func random() -> Double {
+                seed = seed &* 6364136223846793005 &+ 1442695040888963407
+                return Double(seed >> 32) / 4294967296.0
             }
-            path.closeSubpath()
+            let count = (4 + (key / 8) * 5) * (level + 1)
+            let phase = level == 0 ? 0 : random() * 2 * Double.pi
+            for i in 0..<count {
+                // Jittered golden angle keeps the core populated without a grid.
+                let angle = level == 0 ? 2 * Double.pi * random()
+                    : phase + Double(i) * 2.39996323 + (random() - 0.5) * 0.48
+                let u = level == 0 ? random() : (Double(i) + random()) / Double(count)
+                let radius = 0.47 * pow(u, level == 0 ? 0.61 : 0.69)
+                let x = radius * cos(angle), y = radius * sin(angle)
+                let r = (0.032 + random() * 0.051) * (level == 2 ? 0.71 : (level == 1 ? 0.83 : 1))
+                let start = random() * 2 * Double.pi
+                let gap = random() < 0.62 ? 0.28 + 1.4 * random() : 0
+                let center = CGPoint(x:x,y:y)
+                path.move(to:CGPoint(x:x+r*cos(start),y:y+r*sin(start)))
+                path.addArc(center:center,radius:r,startAngle:start,
+                            endAngle:start+2*Double.pi-gap,clockwise:false)
+                if gap > 0 {
+                    let bite = r * (0.08 + 0.62 * random())
+                    path.addLine(to:CGPoint(x:x+bite*cos(start-gap/2),y:y+bite*sin(start-gap/2)))
+                }
+                path.closeSubpath()
+            }
+            return path
         }
-        return path
     }
 
     static func graphiteSwatch(width:CGFloat, color:Color) -> some View {
         Canvas { context,size in
             let d = min(11,max(1.6,width))
-            let steps = Int((size.width-d)/max(0.6,d*0.30))
+            let level = tier(Double(width))
+            let dust = particles(level)
+            let steps = Int((size.width-d)/max(0.4,d*(level == 0 ? 0.25 : 0.22)))
             for i in 0...steps {
                 let x = d/2 + CGFloat(i)*((size.width-d)/CGFloat(max(1,steps)))
                 let transform = CGAffineTransform(a:d,b:0,c:0,d:d,tx:x,ty:size.height/2)
@@ -409,14 +434,22 @@ enum StrokeRenderer {
         return cache
     }()
 
-    private static func atlas(_ hex:String, ink:CGColor) -> DustAtlas {
+    private static func atlas(_ hex:String, ink:CGColor, level:Int) -> DustAtlas {
+        let hex = "\(hex)-\(level)"
         if let existing = atlases.object(forKey:hex as NSString) { return existing }
-        let value = DustAtlas(dust,color:ink)
+        let value = DustAtlas(particles(level),color:ink)
         atlases.setObject(value,forKey:hex as NSString)
         return value
     }
 
-    static func drawDust(_ stroke:InkStroke, context:CGContext, cursor: Double = .infinity, opacity: CGFloat = 1) {
+    // Append-only, scoped to one live stroke. Resume with the exact stamp
+    // phase and seed index even when a dirty rect skips a whole block.
+    final class DustStream {
+        fileprivate var blocks: [(box: CGRect, next: Double, index: Int)] = []
+        fileprivate var step = 0.0
+    }
+
+    static func drawDust(_ stroke:InkStroke, context:CGContext, cursor: Double = .infinity, opacity: CGFloat = 1, stream: DustStream? = nil) {
         guard let first = stroke.points.first else { return }
         let clip = context.boundingBoxOfClipPath.insetBy(dx:-2*stroke.baseWidth,dy:-2*stroke.baseWidth)
         let ink = UIColor(hex:stroke.colorHex)
@@ -424,8 +457,10 @@ enum StrokeRenderer {
         defer { context.restoreGState() }
         context.setFillColor(ink.cgColor)
         let pixelScale = hypot(context.ctm.a,context.ctm.b)
+        let level = stroke.inkVersion == 8 ? tier(stroke.baseWidth) : 0
+        let dust = particles(level)
         let sprites = context.width > 0 && stroke.baseWidth * pixelScale < 60
-            ? atlas(stroke.colorHex,ink:ink.cgColor) : nil
+            ? atlas(stroke.colorHex,ink:ink.cgColor,level:level) : nil
         func stamp(_ p:InkPoint, _ index:Int) {
             guard clip.contains(p.cgPoint) else { return }
             let f = BrushMath.shapedPressure(BrushMath.normalizedPressure(p.pressure), sensitivity:stroke.pressureSensitivity)
@@ -449,16 +484,41 @@ enum StrokeRenderer {
             context.restoreGState()
         }
         stamp(first,0)
-        let step = max(0.04,stroke.baseWidth * 0.25)
+        let step = max(0.04,stroke.baseWidth * (level == 0 ? 0.25 : 0.22))
         var next = step
         var idx = 1
-        for i in 1..<stroke.points.count {
+        if let stream, stream.step != step {
+            stream.blocks.removeAll(keepingCapacity: true)
+            stream.step = step
+        }
+        var i = 1
+        var box = CGRect.null
+        while i < stroke.points.count {
+            let block = (i-1) / 32
+            if let stream, (i-1) % 32 == 0, block < stream.blocks.count {
+                let cached = stream.blocks[block]
+                if !cached.box.intersects(clip) {
+                    next = cached.next
+                    idx = cached.index
+                    i += 32
+                    continue
+                }
+            }
             let a = stroke.points[i-1], b = stroke.points[i]
+            let segment = CGRect(x:min(a.x,b.x),y:min(a.y,b.y),width:abs(b.x-a.x)+0.01,height:abs(b.y-a.y)+0.01)
+            if let stream, block == stream.blocks.count { box = box.union(segment) }
+            defer {
+                if let stream, i % 32 == 0, block == stream.blocks.count {
+                    stream.blocks.append((box, next, idx))
+                    box = .null
+                }
+                i += 1
+            }
             let dx = b.x-a.x, dy = b.y-a.y
             let length = hypot(dx,dy)
             guard length > 0, length.isFinite else { continue }
             let count = max(0, Int(floor((length-next)/step)) + 1)
-            if count > 0 && CGRect(x:min(a.x,b.x),y:min(a.y,b.y),width:abs(dx)+0.01,height:abs(dy)+0.01).intersects(clip) {
+            if count > 0 && segment.intersects(clip) {
                 for j in 0..<count {
                     let t = (next + Double(j)*step)/length
                     var p = a
@@ -483,7 +543,7 @@ enum StrokeRenderer {
 
     static func draw(_ stroke: InkStroke, context: CGContext, includeGrain: Bool = true, cacheGeometry: Bool = true) {
         guard !stroke.points.isEmpty else { return }
-        if stroke.tool == .pencil && stroke.inkVersion == 7 && stroke.shapeKind == nil { drawDust(stroke,context:context); return }
+        if stroke.tool == .pencil && (stroke.inkVersion == 7 || stroke.inkVersion == 8) && stroke.shapeKind == nil { drawDust(stroke,context:context); return }
 
         // 1) Crisp geometric rendering for shapes (no Catmull-Rom spline distortion!).
         if stroke.tool == .shape || stroke.shapeKind != nil {

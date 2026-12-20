@@ -39,6 +39,7 @@ final class MetalLiveInkView: UIView {
     private var committedBuffer: MTLBuffer?
     private var count = 0
     private var tail = [Vertex]()
+    private var availableTails = [MTLBuffer]()
     private var uniforms = Uniforms()
     private var link: CADisplayLink?
     var fallback: (() -> Void)?
@@ -140,7 +141,6 @@ final class MetalLiveInkView: UIView {
         link?.invalidate()
         link = nil
         guard let (device,queue,pipeline) = Self.resources, !tail.isEmpty,
-              let predictedBuffer = tail.withUnsafeBytes({ device.makeBuffer(bytes:$0.baseAddress!,length:$0.count,options:.storageModeShared) }),
               let command = queue.makeCommandBuffer(), let drawable = metal.nextDrawable() else {
             clear()
             fallback?()
@@ -163,7 +163,28 @@ final class MetalLiveInkView: UIView {
             encoder.setVertexBuffer(committedBuffer,offset:0,index:0)
             encoder.drawPrimitives(type:.triangleStrip,vertexStart:0,vertexCount:count)
         }
-        encoder.setVertexBuffer(predictedBuffer,offset:0,index:0)
+        // A submitted buffer is immutable until the GPU finishes consuming it.
+        let bytes = tail.count * MemoryLayout<Vertex>.stride
+        if bytes < 4096 {
+            tail.withUnsafeBytes { encoder.setVertexBytes($0.baseAddress!, length: bytes, index: 0) }
+        } else {
+            let slot = availableTails.firstIndex { $0.length >= bytes }
+            guard let buffer = slot.map({ availableTails.remove(at: $0) }) ??
+                    device.makeBuffer(length: max(32768,bytes), options: .storageModeShared) else {
+                encoder.endEncoding()
+                clear()
+                fallback?()
+                return
+            }
+            tail.withUnsafeBytes { buffer.contents().copyMemory(from: $0.baseAddress!, byteCount: bytes) }
+            encoder.setVertexBuffer(buffer, offset: 0, index: 0)
+            command.addCompletedHandler { [weak self] _ in
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.availableTails.count < 3 else { return }
+                    self.availableTails.append(buffer)
+                }
+            }
+        }
         encoder.drawPrimitives(type:.triangleStrip,vertexStart:0,vertexCount:tail.count)
         encoder.endEncoding()
         // Pair the first visible drawable and layer visibility atomically.
