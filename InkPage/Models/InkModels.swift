@@ -570,10 +570,10 @@ struct ToolSettings: Codable, Equatable {
     var hiddenTools: Set<ToolKind> = []
     // FlowBezier: 流锋钢笔 (Aero Fountain Pen)
     var aeroStability: Double = 0.22
-    var aeroFlex: Double = 0.55            // 0...1
-    var aeroTaper: Double = 0.70           // 0...1
-    var aeroChisel: Double = 0.30          // 0...0.70
-    var aeroAutoSmooth: Double = 0.25      // 0...1
+    var aeroFlex: Double = 0.99            // 0...1
+    var aeroTaper: Double = 0.45           // 0...1
+    var aeroChisel: Double = 0.40          // 0...0.70
+    var aeroAutoSmooth: Double = 0.45      // 0...1
     // FlowBezier: 墨羽笔 (InkFeather)
     var featherFlex: Double = 0.84         // 0...1
     var featherInkDensity: Double = 0.89   // 0...1
