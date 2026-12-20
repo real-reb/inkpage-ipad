@@ -436,7 +436,7 @@ struct FlowBezierFilter {
         prevTime = nil
     }
 
-    mutating func filter(x: Double, y: Double, timestamp: Double, autoSmooth: Double) -> (Double, Double) {
+    mutating func filter(x: Double, y: Double, timestamp: Double, autoSmooth: Double, stability: Double = 0) -> (Double, Double) {
         let s = BrushMath.clamp(autoSmooth, 0, 1)
         guard let px = prevX, let py = prevY, let pt = prevTime else {
             prevX = x
@@ -444,7 +444,7 @@ struct FlowBezierFilter {
             prevTime = timestamp
             return (x, y)
         }
-        if s < 0.02 {
+        if s < 0.02 && stability < 0.02 {
             prevX = x
             prevY = y
             prevTime = timestamp
@@ -455,7 +455,9 @@ struct FlowBezierFilter {
         // α_min(s): 0.92 at s=0 down to 0.16 at s=1; velocity term β·s·v snaps α -> 0.96 on fast strokes.
         let alphaMin = BrushMath.lerp(0.92, 0.16, s)
         let beta = 0.00145
-        let alpha = BrushMath.clamp(alphaMin + beta * s * speed, 0.16, 0.96)
+        // Reduce low-speed tremor in the same pass, releasing on fast strokes.
+        let damping = BrushMath.clamp(stability,0,1) * 0.76 / (1 + speed / 320)
+        let alpha = max(0.08, BrushMath.clamp(alphaMin + beta * s * speed, 0.16, 0.96) * (1 - damping))
         let fx = alpha * x + (1.0 - alpha) * px
         let fy = alpha * y + (1.0 - alpha) * py
         prevX = fx

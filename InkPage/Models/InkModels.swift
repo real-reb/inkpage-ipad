@@ -569,6 +569,7 @@ struct ToolSettings: Codable, Equatable {
     var toolbarOrder: [ToolKind] = ToolKind.allCases
     var hiddenTools: Set<ToolKind> = []
     // FlowBezier: 流锋钢笔 (Aero Fountain Pen)
+    var aeroStability: Double = 0.22
     var aeroFlex: Double = 0.55            // 0...1
     var aeroTaper: Double = 0.70           // 0...1
     var aeroChisel: Double = 0.30          // 0...0.70
@@ -605,7 +606,7 @@ struct ToolSettings: Codable, Equatable {
         case shapeKind, shapeRoundedCorners, shapeSnapEnabled
         case textBold, favorites, tiltShading, minWidthFactor, recentColors, swatches
         case glassOpacity, toolbarOrder, hiddenTools
-        case aeroFlex, aeroTaper, aeroChisel, aeroAutoSmooth
+        case aeroStability, aeroFlex, aeroTaper, aeroChisel, aeroAutoSmooth
         case featherFlex, featherInkDensity, featherTiltShade, featherGrain
     }
 
@@ -654,10 +655,18 @@ struct ToolSettings: Codable, Equatable {
         if normalizedToolbarOrder.allSatisfy({ hiddenTools.contains($0) }) {
             hiddenTools.removeAll()
         }
-        aeroFlex = try c.decodeIfPresent(Double.self, forKey: .aeroFlex) ?? 0.55
-        aeroTaper = try c.decodeIfPresent(Double.self, forKey: .aeroTaper) ?? 0.70
-        aeroChisel = try c.decodeIfPresent(Double.self, forKey: .aeroChisel) ?? 0.30
-        aeroAutoSmooth = try c.decodeIfPresent(Double.self, forKey: .aeroAutoSmooth) ?? 0.25
+        aeroFlex = try c.decodeIfPresent(Double.self, forKey: .aeroFlex) ?? 0.99
+        aeroTaper = try c.decodeIfPresent(Double.self, forKey: .aeroTaper) ?? 0.45
+        aeroChisel = try c.decodeIfPresent(Double.self, forKey: .aeroChisel) ?? 0.40
+        aeroAutoSmooth = try c.decodeIfPresent(Double.self, forKey: .aeroAutoSmooth) ?? 0.45
+        aeroStability = try c.decodeIfPresent(Double.self, forKey: .aeroStability) ?? 0.22
+        if !c.contains(.aeroStability), aeroFlex == 0.55, aeroTaper == 0.70,
+           aeroChisel == 0.30, aeroAutoSmooth == 0.25 {
+            aeroFlex = 0.99
+            aeroTaper = 0.45
+            aeroChisel = 0.40
+            aeroAutoSmooth = 0.45
+        }
         featherFlex = try c.decodeIfPresent(Double.self, forKey: .featherFlex) ?? 0.84
         featherInkDensity = try c.decodeIfPresent(Double.self, forKey: .featherInkDensity) ?? 0.89
         featherTiltShade = try c.decodeIfPresent(Double.self, forKey: .featherTiltShade) ?? 0.24
@@ -791,10 +800,11 @@ struct ToolSettings: Codable, Equatable {
             followsPencil = false
             minWidthFactor = 0.25
         case .aeroPen:
-            aeroFlex = 0.55
-            aeroTaper = 0.70
-            aeroChisel = 0.30
-            aeroAutoSmooth = 0.25
+            aeroStability = 0.22
+            aeroFlex = 0.99
+            aeroTaper = 0.45
+            aeroChisel = 0.40
+            aeroAutoSmooth = 0.45
         case .inkFeather:
             featherFlex = 0.84
             featherInkDensity = 0.89

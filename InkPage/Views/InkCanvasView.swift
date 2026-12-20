@@ -2820,13 +2820,15 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 case .inkFeather: smoothStrength = min(settings.stabilization, 0.40)
                 default: smoothStrength = settings.stabilization
                 }
-                let (fx, fy) = flowFilter.filter(x: x, y: y, timestamp: touch.timestamp, autoSmooth: smoothStrength)
+                let stability = activeTool == .aeroPen ? settings.aeroStability : 0
+                let limitStrength = max(stability, smoothStrength)
+                let (fx, fy) = flowFilter.filter(x: x, y: y, timestamp: touch.timestamp, autoSmooth: smoothStrength, stability: stability)
                 x = fx
                 y = fy
-                if touch.type == .pencil && smoothStrength >= 0.02 {
+                if touch.type == .pencil && limitStrength >= 0.02 {
                     let dx = x - location.x, dy = y - location.y
                     let distance = hypot(dx, dy) * scaleX * zoomRenderScale
-                    let allowance = 1.5 + 18.0 * smoothStrength * smoothStrength
+                    let allowance = 1.5 + 18.0 * limitStrength * limitStrength
                     if distance > allowance {
                         x = location.x + dx * allowance / distance
                         y = location.y + dy * allowance / distance

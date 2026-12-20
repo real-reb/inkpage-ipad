@@ -2128,6 +2128,10 @@ struct NotabilityBrushPopover: View {
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
+                    compactSlider(title: "防抖", value: Binding(
+                        get: { viewModel.settings.aeroStability },
+                        set: { viewModel.settings.aeroStability = $0 }
+                    ))
                     compactSlider(title: "压感弹性 Flex", value: Binding(
                         get: { viewModel.settings.aeroFlex },
                         set: { viewModel.settings.aeroFlex = $0 }
