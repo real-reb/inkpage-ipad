@@ -455,17 +455,19 @@ final class DocumentStore: ObservableObject {
         return loadDocument(for: item)
     }
 
-    func movePage(in item: LibraryItem, from source: Int, to destination: Int) -> PDFDocument? {
-        guard !item.isWhiteboard,
-              source != destination,
-              let document = loadDocument(for: item),
-              source >= 0, source < document.pageCount,
-              destination >= 0, destination < document.pageCount,
-              let page = document.page(at: source) else { return nil }
-        document.removePage(at: source)
-        document.insert(page, at: destination)
-        guard write(document, for: item) else { return nil }
-        return loadDocument(for: item)
+    // Destination is an insertion index after lifting all requested pages.
+    func movePages(in item: LibraryItem, sources: IndexSet, to destination: Int,
+                   expectedCount: Int) -> PDFDocument? {
+        guard !item.isWhiteboard, !sources.isEmpty,
+              let document = loadDocument(for:item), document.pageCount == expectedCount,
+              sources.allSatisfy({ (0..<expectedCount).contains($0) }),
+              (0...(expectedCount-sources.count)).contains(destination) else { return nil }
+        let lifted = sources.compactMap { document.page(at:$0) }
+        guard lifted.count == sources.count else { return nil }
+        for index in sources.reversed() { document.removePage(at:index) }
+        for (offset,page) in lifted.enumerated() { document.insert(page,at:destination+offset) }
+        guard document.pageCount == expectedCount, write(document,for:item) else { return nil }
+        return document
     }
 
     func pageThumbnail(for item: LibraryItem, page index: Int,

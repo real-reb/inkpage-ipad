@@ -11,7 +11,35 @@ struct SelectionScaleEvent: Equatable {
 
 final class EditorViewModel: ObservableObject {
     @Published var item: LibraryItem
-    @Published var document: PDFDocument?
+    @Published var document: PDFDocument? {
+        didSet {
+            pageSession = UUID()
+            pagePreviews.removeAllObjects()
+            searchThumbnails.removeAllObjects()
+            searchGeneration += 1
+        }
+    }
+    private(set) var pageSession = UUID()
+    private final class PreviewEntry {
+        let image: UIImage
+        let content: PageContent
+        let layers: [InkLayer]
+        let template: PageTemplate
+        var generation: Int
+        init(_ image: UIImage, model: EditorViewModel, page: Int) {
+            self.image = image
+            content = model.ink.content(for:page)
+            layers = model.ink.layers
+            template = model.ink.template
+            generation = model.searchGeneration
+        }
+    }
+    private let pagePreviews: NSCache<NSNumber,PreviewEntry> = {
+        let cache = NSCache<NSNumber,PreviewEntry>()
+        cache.totalCostLimit = 32 * 1024 * 1024
+        cache.countLimit = 72
+        return cache
+    }()
     @Published var ink: DocumentInkData {
         didSet {
             counts = nil
@@ -442,23 +470,52 @@ final class EditorViewModel: ObservableObject {
     }
 
     func movePage(from source: Int, to destination: Int) {
+        guard source >= 0 else { return }
+        _ = movePages(IndexSet(integer:source),to:destination)
+    }
+
+    @discardableResult
+    func movePages(_ sources:IndexSet, to destination:Int) -> Bool {
+        guard !item.isWhiteboard, !sources.isEmpty, sources.count <= pageCount,
+              sources.allSatisfy({ (0..<pageCount).contains($0) }),
+              (0...(pageCount-sources.count)).contains(destination) else { return false }
+        var order = (0..<pageCount).filter { !sources.contains($0) }
+        order.insert(contentsOf:sources,at:destination)
+        guard !order.elementsEqual(0..<pageCount) else { return false }
         let finishTrace = traceMutation()
         defer { finishTrace() }
-        guard !item.isWhiteboard,
-              source != destination,
-              source >= 0, source < pageCount,
-              destination >= 0, destination < pageCount else { return }
-        guard let newDocument = store.movePage(in: item, from: source, to: destination) else {
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),to:nil,from:nil,for:nil)
+        guard let newDocument = store.movePages(in:item,sources:sources,to:destination,expectedCount:pageCount) else {
             errorMessage = store.errorMessage ?? "移动页面失败。"
-            return
+            return false
         }
-        ink.movePage(from: source, to: destination)
+        var updated = ink
+        var positions = [Int:Int]()
+        for (new,old) in order.enumerated() where old != new {
+            positions[old] = new
+            updated.setContent(ink.content(for:old),for:new)
+        }
+        updated.bookmarks = ink.bookmarks.map { value in
+            var result = value
+            result.page = positions[value.page] ?? value.page
+            return result
+        }.sorted { $0.page < $1.page }
+        updated.outline = ink.outline.map { value in
+            var result = value
+            result.page = positions[value.page] ?? value.page
+            return result
+        }.sorted { $0.page < $1.page }
+        clearSelection()
+        clearSearchHighlights()
+        requestedFocusPage = nil
+        requestedFocusRect = nil
+        ink = updated
         document = newDocument
-        pageCount = newDocument.pageCount
         undoStack.removeAll(); redoStack.removeAll(); updateUndoFlags()
         inkVersion += 1
         persistInk()
         goToPage(destination)
+        return true
     }
 
     func clearPage(at index: Int) {
@@ -1430,9 +1487,33 @@ final class EditorViewModel: ObservableObject {
             ?? CGSize(width: 595, height: 842)
     }
 
+    func previewArea(_ page:Int) -> CGRect {
+        if item.isWhiteboard { return DocumentStore.whiteboardWorldRect(ink:ink) }
+        var size = pageSize(page)
+        if let sheet = document?.page(at:page), abs(sheet.rotation % 180) == 90 {
+            size = CGSize(width:size.height,height:size.width)
+        }
+        return CGRect(origin:.zero,size:size)
+    }
+
+    func cachedPreview(_ page:Int) -> UIImage? {
+        guard let entry = pagePreviews.object(forKey:NSNumber(value:page)) else { return nil }
+        if entry.generation != searchGeneration {
+            guard entry.template == ink.template, entry.layers == ink.layers,
+                  entry.content == ink.content(for:page) else { return nil }
+            entry.generation = searchGeneration
+        }
+        return entry.image
+    }
+
     @MainActor func searchPreview(page: Int) async -> UIImage? {
-        let area = item.isWhiteboard ? DocumentStore.whiteboardWorldRect(ink: ink) : CGRect(origin: .zero, size: pageSize(page))
-        return await searchPreview(page: page, region: area)
+        if let image = cachedPreview(page) { return image }
+        let version = searchGeneration
+        guard let image = await searchPreview(page:page,region:previewArea(page)),
+              version == searchGeneration else { return nil }
+        pagePreviews.setObject(PreviewEntry(image,model:self,page:page),forKey:NSNumber(value:page),
+                               cost:Int(image.size.width*image.size.height*4))
+        return image
     }
 
     @MainActor func searchPreview(page: Int, region: CGRect) async -> UIImage? {

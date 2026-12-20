@@ -1,3 +1,5 @@
+import UniformTypeIdentifiers
+import CoreTransferable
 import SwiftUI
 import UIKit
 import Vision
@@ -1749,9 +1751,7 @@ private struct EditorWorkspaceView: View {
                                 }
                                 .padding(6)
                             }
-                            .contextMenu {
-                                pageManagerMenuItems(for: page, isBookmarked: isBookmarked)
-                            }
+                            .modifier(PageReorder(model:activeViewModel,page:page))
 
                             HStack(spacing: 4) {
                                 if isBookmarked {
@@ -3166,7 +3166,11 @@ private struct PageOverview: View {
                 ScrollView {
                     LazyVGrid(columns:[GridItem(.adaptive(minimum:170),spacing:22)],spacing:22) {
                         ForEach(pages,id:\.self) { page in
-                            tile(page).id(page)
+                            tile(page)
+                                .modifier(PageReorder(model:model,page:page,chosen:chosen) { moved in
+                                    chosen = selecting ? moved : []
+                                })
+                                .id(page)
                         }
                     }.padding(.horizontal,20).padding(.vertical,4)
                     if pages.isEmpty && !busy { Text("没有匹配页面").foregroundStyle(.secondary) }
@@ -3185,7 +3189,7 @@ private struct PageOverview: View {
             }
         }.padding(.horizontal,16).padding(.top,8)
         .background(Color(uiColor:.systemGroupedBackground)).tint(.primary)
-        .task(id:query) {
+        .task(id:model.pageSession.uuidString + query) {
             let term = query.trimmingCharacters(in:.whitespacesAndNewlines)
             busy = !term.isEmpty
             matches = Set((0..<model.pageCount).filter { String($0+1) == term })
@@ -3236,20 +3240,81 @@ private struct PageOverview: View {
     }
 }
 
+private struct PageDrag: Codable, Transferable {
+    let session: UUID
+    let pages: [Int]
+    static var transferRepresentation: some TransferRepresentation {
+        CodableRepresentation(contentType:UTType(exportedAs:"com.lou.inkpage.page-order",conformingTo:.data))
+            .visibility(.ownProcess)
+    }
+}
+
+private struct PageReorder: ViewModifier {
+    let model: EditorViewModel
+    let page: Int
+    var chosen: Set<Int> = []
+    var onMove: (Set<Int>) -> Void = { _ in }
+    @State private var targeted = false
+
+    func body(content:Content) -> some View {
+        let group = chosen.contains(page) ? chosen.sorted() : [page]
+        return content
+            .contentShape(Rectangle())
+            .draggable(PageDrag(session:model.pageSession,pages:group)) {
+                PagePreview(model:model,page:page)
+                    .frame(width:126)
+                    .background(Color.white)
+                    .overlay(alignment:.topTrailing) {
+                        if group.count > 1 {
+                            Text(String(group.count)).bold().padding(8)
+                                .foregroundStyle(.white).background(Color.teal,in:Circle())
+                        }
+                    }
+            }
+            .overlay {
+                if targeted {
+                    RoundedRectangle(cornerRadius:8).strokeBorder(Color.teal,lineWidth:4)
+                        .background(Color.teal.opacity(0.12)).allowsHitTesting(false)
+                }
+            }
+            .dropDestination(for:PageDrag.self) { items,_ in
+                guard let drag = items.first, drag.session == model.pageSession,
+                      drag.pages.allSatisfy({ (0..<model.pageCount).contains($0) }),
+                      (0..<model.pageCount).contains(page) else { return false }
+                let sources = IndexSet(drag.pages)
+                guard let first = sources.first, !sources.contains(page) else { return false }
+                // Downward drags land after the target, upward drags before it.
+                let destination = page - sources.count(in:0..<page) + (first < page ? 1 : 0)
+                guard model.movePages(sources,to:destination) else { return false }
+                onMove(Set(destination..<(destination+sources.count)))
+                return true
+            } isTargeted: { targeted = $0 }
+    }
+}
+
 private struct PagePreview: View {
     let model: EditorViewModel
     let page: Int
-    @State private var image: UIImage?
+    @State private var rendered: (key:String,image:UIImage)?
     var body: some View {
-        Group {
-            if let image { Image(uiImage: image).resizable().scaledToFit() }
-            else { Color.secondary.opacity(0.08).aspectRatio(0.76, contentMode: .fit) }
-        }.task(id: "\(model.item.id)-\(page)-\(model.searchGeneration)") {
-            try? await Task.sleep(nanoseconds: 65_000_000)
-            guard !Task.isCancelled else { return }
-            let next = await model.searchPreview(page: page)
-            if !Task.isCancelled { image = next }
-        }
+        let size = model.previewArea(page).size
+        let key = "\(model.pageSession)-\(page)-\(model.searchGeneration)"
+        let image = rendered?.key == key ? rendered?.image : model.cachedPreview(page)
+        return Color.secondary.opacity(0.08)
+            .aspectRatio(max(1,size.width)/max(1,size.height),contentMode:.fit)
+            .overlay {
+                if let image { Image(uiImage:image).resizable().scaledToFit() }
+            }
+            .task(id:key) {
+                if let image {
+                    if rendered?.key != key { rendered = (key,image) }
+                    return
+                }
+                await Task.yield()
+                guard !Task.isCancelled, let next = await model.searchPreview(page:page),
+                      !Task.isCancelled else { return }
+                rendered = (key,next)
+            }
     }
 }
 
