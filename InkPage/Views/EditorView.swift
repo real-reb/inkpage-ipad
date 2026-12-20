@@ -1629,6 +1629,22 @@ private struct EditorWorkspaceView: View {
 
     // MARK: - Right Sidebar (Pages / Bookmarks / Outline / Layers + Search)
 
+    private func openOverviewResult() {
+        let model = activeViewModel
+        guard let result = model.pendingOverview else { return }
+        showingThumbnails = false
+        guard result.session == model.pageSession else { model.pendingOverview = nil; return }
+        let rects = result.hits.filter { $0.page == result.page }.flatMap(\.rects)
+        if rects.isEmpty {
+            model.pendingOverview = nil
+            model.clearSearchHighlights()
+            model.goToPage(result.page)
+        } else {
+            showingSearch = true
+            model.showSearchHit(.init(page:result.page,snippet:result.keyword,source:"页面搜索",rects:rects))
+        }
+    }
+
     private var thumbnailSidebar: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
@@ -1636,11 +1652,10 @@ private struct EditorWorkspaceView: View {
                     Button { overview = true } label: {
                         Image(systemName:"arrow.up.left.and.arrow.down.right").frame(width:34,height:40)
                     }.accessibilityLabel("全屏预览页面")
-                    .fullScreenCover(isPresented:$overview) {
-                        PageOverview(model:activeViewModel, jump:{ page in
+                    .fullScreenCover(isPresented:$overview,onDismiss:openOverviewResult) {
+                        PageOverview(model:activeViewModel, jump:{ result in
+                            activeViewModel.pendingOverview = result
                             overview = false
-                            showingThumbnails = false
-                            activeViewModel.goToPage(page)
                         }, actions:{ page,marked in
                             AnyView(Group { pageManagerMenuItems(for:page,isBookmarked:marked) })
                         })
@@ -2279,33 +2294,43 @@ struct EditorSettingsSheet: View {
     @Environment(\.horizontalSizeClass) private var sizeClass
     private enum Pane: String, CaseIterable {
         case editor = "笔记编辑器", appearance = "外观", toolbar = "工具栏", about = "关于应用"
+        var icon:String {
+            switch self {
+            case .editor: return "square.and.pencil"
+            case .appearance: return "paintpalette"
+            case .toolbar: return "slider.horizontal.3"
+            case .about: return "info.circle"
+            }
+        }
     }
     @State private var pane = Pane.editor
 
     var body: some View {
         NavigationStack {
             HStack(spacing: 0) {
-                if sizeClass == .regular {
-                    VStack(alignment: .leading, spacing: 4) {
-                        ForEach(Pane.allCases, id: \.self) { entry in
-                            Button { pane = entry } label: {
-                                Text(entry.rawValue).fontWeight(pane == entry ? .bold : .regular)
-                                    .padding(.horizontal,14)
-                                    .frame(maxWidth: .infinity,minHeight: 50,alignment: .leading)
-                                    .background(Color.primary.opacity(pane == entry ? 0.07 : 0),in: RoundedRectangle(cornerRadius: 10))
-                                    .contentShape(Rectangle())
-                            }.buttonStyle(.plain)
+                let wide = sizeClass == .regular
+                VStack(spacing: 6) {
+                    ForEach(Pane.allCases, id: \.self) { entry in
+                        Button { pane = entry } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: entry.icon).frame(width:24)
+                                if wide { Text(entry.rawValue) }
+                            }
+                            .fontWeight(pane == entry ? .bold : .regular)
+                            .padding(.horizontal,10)
+                            .frame(maxWidth:.infinity,minHeight:48,alignment:wide ? .leading : .center)
+                            .background(Color.primary.opacity(pane == entry ? 0.08 : 0),in:RoundedRectangle(cornerRadius:10))
+                            .contentShape(Rectangle())
                         }
-                        Spacer()
-                        Text(version).font(.caption).foregroundStyle(.secondary)
-                    }.padding(16).frame(width: 200)
-                }
-                Form {
-                    if sizeClass != .regular {
-                        Picker("设置分类", selection: $pane) {
-                            ForEach(Pane.allCases,id: \.self) { Text($0.rawValue).tag($0) }
-                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(entry.rawValue)
+                        .accessibilityAddTraits(pane == entry ? .isSelected : [])
                     }
+                    Spacer()
+                    if wide { Text(version).font(.caption).foregroundStyle(.secondary) }
+                }.padding(wide ? 14 : 6).frame(width:wide ? 192 : 60)
+                Divider()
+                Form {
                     switch pane {
                     case .editor:
                         Section("文档默认设置") {
@@ -2644,6 +2669,16 @@ struct SearchView: View {
 
     @State private var scope = 0
 
+    init(viewModel:EditorViewModel, showing:Binding<Bool>) {
+        self.viewModel = viewModel
+        _showing = showing
+        if let result = viewModel.pendingOverview {
+            _query = State(initialValue:result.keyword)
+            _hits = State(initialValue:result.hits)
+            _searched = State(initialValue:true)
+        }
+    }
+
     private var results: [EditorViewModel.SearchHit] {
         if viewModel.item.isWhiteboard || scope == 0 { return hits }
         if scope == 1 { return hits.filter { $0.page == viewModel.currentPage } }
@@ -2728,6 +2763,11 @@ struct SearchView: View {
         }
         .background(Color(uiColor: .secondarySystemBackground))
         .onAppear {
+            if let result = viewModel.pendingOverview {
+                viewModel.pendingOverview = nil
+                if !result.complete { runSearch(keepingHighlight:true) }
+                return
+            }
             #if targetEnvironment(simulator)
             if CommandLine.arguments.contains("-InkPageSearchPreview") {
                 query = "Markable"
@@ -2742,10 +2782,10 @@ struct SearchView: View {
         }
     }
     @State private var searchTask: Task<Void, Never>?
-    private func runSearch() {
+    private func runSearch(keepingHighlight:Bool = false) {
         let keyword = query.trimmingCharacters(in: .whitespaces)
         searchTask?.cancel()
-        viewModel.clearSearchHighlights()
+        if !keepingHighlight { viewModel.clearSearchHighlights() }
         hits = []
         searched = false
         searchingOCR = false
@@ -2770,41 +2810,46 @@ struct SearchView: View {
             defer {
                 InkDiagnostics.shared.record("search ms=\(Int((CACurrentMediaTime()-started)*1000)) cancelled=\(Task.isCancelled)")
             }
-            let pdf = await viewModel.pdfMatches(keyword)
+            await Self.collectMatches(viewModel,keyword:keyword,generation:generation) { hits += $0 }
+        }
+    }
+
+    @MainActor static func collectMatches(_ viewModel:EditorViewModel, keyword:String, generation:Int,
+                                          receive:([EditorViewModel.SearchHit])->Void) async {
+        let pdf = await viewModel.pdfMatches(keyword)
+        guard !Task.isCancelled, generation == viewModel.searchGeneration else { return }
+        // Keep one PDF thumbnail per matching page with all locations marked.
+        receive(pdf)
+        let mlKitHits = await viewModel.searchHandwritingMLKit(keyword)
+        guard !Task.isCancelled, generation == viewModel.searchGeneration else { return }
+        receive(mlKitHits)
+        if !mlKitHits.isEmpty { return }
+        for page in 0..<viewModel.pageCount {
             guard !Task.isCancelled, generation == viewModel.searchGeneration else { return }
-            // Keep one PDF thumbnail per matching page with all locations marked.
-            hits += pdf
-            let mlKitHits = await viewModel.searchHandwritingMLKit(keyword)
-            guard !Task.isCancelled, generation == viewModel.searchGeneration else { return }
-            hits += mlKitHits
-            if !mlKitHits.isEmpty { return }
-            for page in 0..<viewModel.pageCount {
-                guard !Task.isCancelled, generation == viewModel.searchGeneration else { return }
-                if let rows = viewModel.visionPages[page] {
-                    hits += rows.filter { $0.snippet.localizedCaseInsensitiveContains(keyword) }
-                    continue
-                }
-                if viewModel.ink.strokes(for: page).isEmpty && viewModel.ink.images(for: page).isEmpty { continue }
-                var ocrHits: [EditorViewModel.SearchHit] = []
-                guard let (image, worldRect) = await viewModel.renderRegionForOCR(page: page), let cgImage = image.cgImage else { continue }
-                guard !Task.isCancelled, generation == viewModel.searchGeneration else { return }
-                let observations = await Self.recognizeObservations(in: cgImage)
-                guard !Task.isCancelled, generation == viewModel.searchGeneration else { return }
-                for observation in observations {
-                    let box = observation.boundingBox
-                    let rect = CGRect(
-                        x: worldRect.minX + box.minX * worldRect.width,
-                        y: worldRect.minY + (1 - box.maxY) * worldRect.height,
-                        width: box.width * worldRect.width,
-                        height: box.height * worldRect.height
-                    )
-                    ocrHits.append(EditorViewModel.SearchHit(
-                        page: page, snippet: observation.text,
-                        source: "手写识别", rects: [rect]))
-                }
-                viewModel.visionPages[page] = ocrHits
-                hits += ocrHits.filter { $0.snippet.localizedCaseInsensitiveContains(keyword) }
+            if let rows = viewModel.visionPages[page] {
+                receive(rows.filter { $0.snippet.localizedCaseInsensitiveContains(keyword) })
+                continue
             }
+            if viewModel.ink.strokes(for: page).isEmpty && viewModel.ink.images(for: page).isEmpty { continue }
+            var ocrHits: [EditorViewModel.SearchHit] = []
+            guard let (image, worldRect) = await viewModel.renderRegionForOCR(page: page), let cgImage = image.cgImage else { continue }
+            guard !Task.isCancelled, generation == viewModel.searchGeneration else { return }
+            let observations = await Self.recognizeObservations(in: cgImage)
+            guard !Task.isCancelled, generation == viewModel.searchGeneration else { return }
+            for observation in observations {
+                let box = observation.boundingBox
+                let rect = CGRect(
+                    x: worldRect.minX + box.minX * worldRect.width,
+                    y: worldRect.minY + (1 - box.maxY) * worldRect.height,
+                    width: box.width * worldRect.width,
+                    height: box.height * worldRect.height
+                )
+                ocrHits.append(EditorViewModel.SearchHit(
+                    page: page, snippet: observation.text,
+                    source: "手写识别", rects: [rect]))
+            }
+            viewModel.visionPages[page] = ocrHits
+            receive(ocrHits.filter { $0.snippet.localizedCaseInsensitiveContains(keyword) })
         }
     }
 
@@ -3117,13 +3162,15 @@ struct PalettePanel: View {
 
 private struct PageOverview: View {
     @ObservedObject var model: EditorViewModel
-    let jump: (Int)->Void
+    let jump: (EditorViewModel.OverviewJump)->Void
     let actions: (Int,Bool)->AnyView
     @Environment(\.dismiss) private var dismiss
     @State private var markedOnly = false
     @State private var selecting = false
     @State private var chosen = Set<Int>()
     @State private var query = ""
+    @State private var contentHits:[EditorViewModel.SearchHit] = []
+    @State private var searchedTerm = ""
     @State private var matches = Set<Int>()
     @State private var busy = false
 
@@ -3191,18 +3238,22 @@ private struct PageOverview: View {
         .background(Color(uiColor:.systemGroupedBackground)).tint(.primary)
         .task(id:model.pageSession.uuidString + query) {
             let term = query.trimmingCharacters(in:.whitespacesAndNewlines)
+            contentHits = []
+            searchedTerm = term
             busy = !term.isEmpty
             matches = Set((0..<model.pageCount).filter { String($0+1) == term })
             guard !term.isEmpty else { matches = Set(0..<model.pageCount); return }
             try? await Task.sleep(nanoseconds:250_000_000)
             guard !Task.isCancelled else { return }
-            matches.formUnion(model.searchText(term).map(\.page))
-            let pdf = await model.pdfMatches(term)
+            let generation = model.searchGeneration
+            contentHits = model.searchText(term)
+            matches.formUnion(contentHits.map(\.page))
+            await SearchView.collectMatches(model,keyword:term,generation:generation) { batch in
+                guard !batch.isEmpty else { return }
+                contentHits += batch
+                matches.formUnion(batch.map(\.page))
+            }
             guard !Task.isCancelled else { return }
-            matches.formUnion(pdf.map(\.page))
-            let ink = await model.searchHandwritingMLKit(term)
-            guard !Task.isCancelled else { return }
-            matches.formUnion(ink.map(\.page))
             busy = false
         }
     }
@@ -3214,7 +3265,10 @@ private struct PageOverview: View {
             Button {
                 if selecting {
                     if !chosen.insert(page).inserted { chosen.remove(page) }
-                } else { jump(page) }
+                } else {
+                    guard searchedTerm == query.trimmingCharacters(in:.whitespacesAndNewlines) else { return }
+                    jump(.init(page:page,keyword:searchedTerm,hits:contentHits,complete:!busy,session:model.pageSession))
+                }
             } label: {
                 PagePreview(model:model,page:page)
                     .frame(maxWidth:.infinity).background(Color.white)

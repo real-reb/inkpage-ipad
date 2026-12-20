@@ -9,6 +9,84 @@ enum LibrarySortMode: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+private enum LibraryLift {
+    case folder(String)
+    case notes(Set<UUID>)
+}
+
+private struct FolderDragHandle: ViewModifier {
+    let path:String?
+    let title:String
+    let color:Color
+    let make:(LibraryLift)->NSItemProvider
+    let types:[String]
+    let receiver:(String)->FolderReceiver
+    @ViewBuilder func body(content:Content) -> some View {
+        if let path {
+            content.onDrag { make(.folder(path)) } preview: {
+                Label(title,systemImage:"folder.fill").foregroundStyle(color)
+                    .padding(.horizontal,16).frame(width:220,height:40,alignment:.leading)
+                    .background(.regularMaterial,in:RoundedRectangle(cornerRadius:12))
+            }.onDrop(of:types,delegate:receiver(path))
+        } else { content }
+    }
+}
+
+private struct FolderHover: Equatable {
+    let target:String
+    let placement:DocumentStore.FolderPlacement
+}
+
+private struct FolderReceiver: DropDelegate {
+    let path:String
+    @Binding var lift:LibraryLift?
+    @Binding var hover:FolderHover?
+    let allowed:(DocumentStore.FolderPlacement) -> Bool
+    let commit:(DocumentStore.FolderPlacement) -> Bool
+
+    private func position(_ info:DropInfo) -> DocumentStore.FolderPlacement {
+        guard case .folder? = lift else { return .inside }
+        if info.location.y < 14 { return .before }
+        return info.location.y > 32 ? .after : .inside
+    }
+
+    func dropEntered(info:DropInfo) { _ = dropUpdated(info:info) }
+    func dropUpdated(info:DropInfo) -> DropProposal? {
+        let mode = position(info)
+        let valid = allowed(mode)
+        let next = valid ? FolderHover(target:path,placement:mode) : nil
+        if hover != next { hover = next }
+        return DropProposal(operation:valid ? .move : .forbidden)
+    }
+    func dropExited(info:DropInfo) {
+        if hover?.target == path { hover = nil }
+    }
+    func performDrop(info:DropInfo) -> Bool {
+        hover = nil
+        let mode = position(info)
+        return allowed(mode) && commit(mode)
+    }
+}
+
+private func libraryTint(_ path:String) -> Color {
+    if path == "未分类" || path.isEmpty { return .secondary }
+    let palette:[Color] = [.teal,.blue,.purple,.orange,.pink,.green,.indigo,.brown]
+    return palette[path.utf8.reduce(0) { ($0 * 31 + Int($1)) % palette.count }]
+}
+
+private struct FolderChip: View {
+    let path:String
+    var body:some View {
+        let tint = libraryTint(path)
+        let name = path == "未分类" || path.isEmpty ? "未归档" : String(path.split(separator:"/").last ?? "")
+        Text(name).font(.caption2.weight(.semibold)).lineLimit(1)
+            .padding(.horizontal,8).padding(.vertical,3)
+            .background(tint.opacity(0.16),in:Capsule())
+            .overlay(Capsule().stroke(tint.opacity(0.65),lineWidth:0.8))
+            .accessibilityLabel("文件夹，"+path)
+    }
+}
+
 /// Notability-style library: subject sidebar on the left, uniformly-sized note
 /// cards on the right, working settings / tips / sort / batch actions, and
 /// "新建" menu supporting Infinite Whiteboards, Notebooks, PDFs, Photos & Scans.
@@ -37,16 +115,15 @@ struct LibraryView: View {
     @State private var showingNewFolder = false
     @State private var newFolderName = ""
     @State private var newFolderParent: String?
-    @State private var dropTargetFolder: String?
+    @State private var lift: LibraryLift?
+    @State private var hover: FolderHover?
+    @State private var dragType = "com.lou.inkpage.library." + UUID().uuidString.lowercased()
     @State private var dropOnRoot = false
     @State private var renameFolderTarget: String?
     @State private var renameFolderText = ""
     @State private var deleteFolderTarget: String?
 
     private let columns = [GridItem(.adaptive(minimum: 225, maximum: 280), spacing: 20)]
-    private let folderColors: [Color] = [.teal, .blue, .purple, .orange,
-                                         .pink, .green, .indigo, .brown]
-
     @State private var quickItem: LibraryItem?
     @State private var openQuickItem = false
     @State private var wantsRecording = false
@@ -405,7 +482,7 @@ struct LibraryView: View {
                             .font(.subheadline.bold())
                             .foregroundStyle(dropOnRoot ? Color(red: 0, green: 0.45, blue: 0.48) : .secondary)
                         Spacer()
-                        if dropOnRoot {
+                        if dropOnRoot, case .folder? = lift {
                             Text("松开设为顶层")
                                 .font(.caption2.weight(.semibold))
                                 .foregroundStyle(Color(red: 0, green: 0.45, blue: 0.48))
@@ -417,20 +494,14 @@ struct LibraryView: View {
                         RoundedRectangle(cornerRadius: 10, style: .continuous)
                             .fill(dropOnRoot ? Color(red: 0, green: 0.45, blue: 0.48).opacity(0.14) : Color.clear)
                     )
-                    .dropDestination(for: String.self) { items, _ in
-                        guard let raw = items.first, raw.hasPrefix("folder:") else { return false }
-                        let dragged = String(raw.dropFirst("folder:".count))
-                        if let moved = store.reparentFolder(dragged, into: nil) {
-                            if selectedFolder == dragged { selectedFolder = moved }
-                        }
-                        return true
-                    } isTargeted: { targeted in
-                        dropOnRoot = targeted
+                    .onDrop(of:[dragType], isTargeted:$dropOnRoot) { _ in
+                        guard case let .folder(source)? = lift else { return false }
+                        return place(source,target:nil,mode:.inside)
                     }
-                    ForEach(Array(tree.enumerated()), id: \.element) { i,path in
+                    ForEach(tree, id: \.self) { path in
                         let parts = path.components(separatedBy: "/")
                         folderRow(title: parts.last ?? path, path: path,
-                                  color: folderColors[i % folderColors.count],
+                                  color: libraryTint(path),
                                   indent: CGFloat(min(5,parts.count-1))*24, count: store.count(in: path),
                                   expandable: !subfolders(of: path).isEmpty)
                     }
@@ -438,7 +509,12 @@ struct LibraryView: View {
                 .padding(.horizontal, 10)
                 .padding(.bottom, 24)
             }
-            Spacer(minLength: 0)
+            Divider()
+            Button { showingSettings = true } label: {
+                Label("设置",systemImage:"gearshape").font(.body.weight(.medium))
+                    .padding(.horizontal,22).frame(maxWidth:.infinity,minHeight:52,alignment:.leading)
+                    .contentShape(Rectangle())
+            }.buttonStyle(.plain)
         }
         .background {
             ZStack {
@@ -455,6 +531,73 @@ struct LibraryView: View {
                     .offset(x: 140, y: 520)
             }
             .clipped()
+        }
+    }
+
+    private func provider(_ value:LibraryLift) -> NSItemProvider {
+        lift = value
+        hover = nil
+        let provider = NSItemProvider()
+        provider.registerDataRepresentation(forTypeIdentifier:dragType,visibility:.ownProcess) { finish in
+            finish(Data([1]),nil)
+            return nil
+        }
+        return provider
+    }
+
+    private func place(_ source:String,target:String?,mode:DocumentStore.FolderPlacement) -> Bool {
+        guard let moved = store.placeFolder(source,target:target,placement:mode) else { return false }
+        func remap(_ path:String) -> String {
+            path == source || path.hasPrefix(source+"/") ? moved+String(path.dropFirst(source.count)) : path
+        }
+        selectedFolder = selectedFolder.map(remap)
+        expandedFolders = Set(expandedFolders.map(remap))
+        if mode == .inside, let target { expandedFolders.insert(target) }
+        lift = nil
+        hover = nil
+        return true
+    }
+
+    private func file(_ ids:Set<UUID>, in path:String) -> Bool {
+        guard !ids.isEmpty else { return false }
+        store.fileNotes(ids,in:path)
+        selectedItemIDs.subtract(ids)
+        if selectedItemIDs.isEmpty { isSelecting = false }
+        lift = nil
+        hover = nil
+        return true
+    }
+
+    private func receiver(_ path:String) -> FolderReceiver {
+        FolderReceiver(path:path,lift:$lift,hover:$hover,allowed:{ mode in
+            switch lift {
+            case .folder(let source):
+                return store.folderDestination(source,target:path,placement:mode) != nil
+            case .notes: return true
+            case nil: return false
+            }
+        },commit:{ mode in
+            switch lift {
+            case .folder(let source): return place(source,target:path,mode:mode)
+            case .notes(let ids): return file(ids,in:path)
+            case nil: return false
+            }
+        })
+    }
+
+    @ViewBuilder private func insertion(_ path:String) -> some View {
+        if let hover, hover.placement != .inside {
+            let above = hover.placement == .before
+            let anchor = above ? hover.target : (tree.last { $0.hasPrefix(hover.target+"/") } ?? hover.target)
+            if anchor == path {
+                let depth = min(5,max(0,hover.target.split(separator:"/").count-1))
+                HStack(spacing:0) {
+                    Circle().frame(width:11,height:11)
+                    Capsule().frame(height:2)
+                }.foregroundStyle(.teal).padding(.leading,CGFloat(depth)*24+5)
+                    .frame(maxHeight:.infinity,alignment:above ? .top : .bottom)
+                    .offset(y:above ? -5 : 5).allowsHitTesting(false)
+            }
         }
     }
 
@@ -497,7 +640,7 @@ struct LibraryView: View {
         .padding(.trailing, 10)
         .frame(minHeight: 46)
         .background {
-            if let path, dropTargetFolder == path {
+            if let path, hover == FolderHover(target:path,placement:.inside) {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .fill(Color(red: 0, green: 0.45, blue: 0.48).opacity(0.16))
                     .overlay {
@@ -514,26 +657,8 @@ struct LibraryView: View {
             }
         }
         .contentShape(Rectangle())
-        .draggable(path.map { "folder:\($0)" } ?? "")
-        .dropDestination(for: String.self) { items, location in
-            guard let targetPath = path,
-                  let raw = items.first, raw.hasPrefix("folder:") else { return false }
-            let dragged = String(raw.dropFirst("folder:".count))
-            guard dragged != targetPath, !targetPath.hasPrefix(dragged+"/") else { return false }
-            if location.y < 14 && dragged.split(separator:"/").dropLast().elementsEqual(targetPath.split(separator:"/").dropLast()) {
-                store.reorderFolder(dragged,before:targetPath)
-                return true
-            }
-            // Drop folder onto another folder -> auto-nest as subfolder!
-            if let moved = store.reparentFolder(dragged, into: targetPath) {
-                expandedFolders.insert(targetPath)
-                if selectedFolder == dragged { selectedFolder = moved }
-            }
-            return true
-        } isTargeted: { targeted in
-            guard let path else { return }
-            dropTargetFolder = targeted ? path : (dropTargetFolder == path ? nil : dropTargetFolder)
-        }
+        .overlay { if let path { insertion(path) } }
+        .modifier(FolderDragHandle(path:path,title:title,color:color,make:provider,types:[dragType],receiver:receiver))
         .onTapGesture {
             isHome = false
             selectedFolder = path
@@ -558,9 +683,7 @@ struct LibraryView: View {
                 }
                 if path.contains("/") {
                     Button {
-                        if let moved = store.reparentFolder(path, into: nil) {
-                            if selectedFolder == path { selectedFolder = moved }
-                        }
+                        _ = place(path,target:nil,mode:.inside)
                     } label: {
                         Label("移出为主文件夹", systemImage: "arrow.up.left.square")
                     }
@@ -730,13 +853,13 @@ struct LibraryView: View {
     }
 
     private var folderLinks: some View {
-        ForEach(Array(children.enumerated()), id: \.element) { i,path in
+        ForEach(children, id: \.self) { path in
             Button {
                 selectedFolder = path
                 expandedFolders.insert(path)
             } label: {
                 HStack {
-                    Image(systemName: "folder.fill").foregroundStyle(folderColors[i % folderColors.count])
+                    Image(systemName: "folder.fill").foregroundStyle(libraryTint(path))
                     Text(path.components(separatedBy: "/").last ?? path).font(.headline)
                     Spacer()
                     Text(String(store.count(in: path)))
@@ -744,18 +867,21 @@ struct LibraryView: View {
                 }.padding(.horizontal, 16).frame(minHeight: 50).contentShape(Rectangle())
                 .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.secondary.opacity(0.25)))
             }.buttonStyle(.plain).padding(.vertical, 4)
+            .background(hover?.target == path ? Color.teal.opacity(0.16) : Color.clear,in:RoundedRectangle(cornerRadius:12))
+            .onDrop(of:[dragType],delegate:receiver(path))
         }
     }
 
     private var batchSelectionBar: some View {
-        HStack(spacing: 10) {
+        let candidates = home ? Array(store.items.sorted { $0.modifiedAt > $1.modifiedAt }.prefix(20)) : visibleItems
+        return HStack(spacing: 10) {
             Text("已选 \(selectedItemIDs.count) 项")
                 .font(.subheadline.weight(.semibold))
-            Button(selectedItemIDs.count == visibleItems.count ? "取消全选" : "全选") {
-                if selectedItemIDs.count == visibleItems.count {
+            Button(selectedItemIDs.count == candidates.count ? "取消全选" : "全选") {
+                if selectedItemIDs.count == candidates.count {
                     selectedItemIDs.removeAll()
                 } else {
-                    selectedItemIDs = Set(visibleItems.map(\.id))
+                    selectedItemIDs = Set(candidates.map(\.id))
                 }
             }
             .buttonStyle(.bordered)
@@ -797,32 +923,7 @@ struct LibraryView: View {
             VStack(spacing: 0) { folderLinks }.padding(.horizontal,26)
             LazyVGrid(columns: columns, spacing: 22) {
                 ForEach(visibleItems) { item in
-                    if isSelecting {
-                        let checked = selectedItemIDs.contains(item.id)
-                        Button {
-                            if checked { selectedItemIDs.remove(item.id) }
-                            else { selectedItemIDs.insert(item.id) }
-                        } label: {
-                            DocumentCard(
-                                item: item,
-                                selectionState: checked
-                            )
-                        }
-                        .buttonStyle(.plain)
-                    } else {
-                        NavigationLink {
-                            EditorView(item: item, store: store).onAppear { remember(item) }
-                        } label: {
-                            DocumentCard(
-                                item: item,
-                                selectionState: nil
-                            )
-                        }
-                        .buttonStyle(.plain)
-                        .contextMenu {
-                            itemContextMenu(item)
-                        }
-                    }
+                    noteLink(item) { DocumentCard(item:item,selectionState:nil) }
                 }
             }
             .padding(.horizontal, 26)
@@ -831,18 +932,29 @@ struct LibraryView: View {
     }
 
     @ViewBuilder private func noteLink<Label:View>(_ item: LibraryItem, @ViewBuilder label: () -> Label) -> some View {
-        if isSelecting {
-            Button {
-                if !selectedItemIDs.insert(item.id).inserted { selectedItemIDs.remove(item.id) }
-            } label: {
-                label().contentShape(Rectangle()).overlay(alignment:.topLeading) {
-                    Image(systemName:selectedItemIDs.contains(item.id) ? "checkmark.circle.fill" : "circle")
-                        .font(.title2).foregroundStyle(.teal).background(.white,in:Circle()).padding(6).allowsHitTesting(false)
+        let ids:Set<UUID> = isSelecting && selectedItemIDs.contains(item.id) ? selectedItemIDs : [item.id]
+        Group {
+            if isSelecting {
+                Button {
+                    if !selectedItemIDs.insert(item.id).inserted { selectedItemIDs.remove(item.id) }
+                } label: {
+                    label().contentShape(Rectangle()).overlay(alignment:.topLeading) {
+                        Image(systemName:selectedItemIDs.contains(item.id) ? "checkmark.circle.fill" : "circle")
+                            .font(.title2).foregroundStyle(.teal).background(.white,in:Circle()).padding(6).allowsHitTesting(false)
+                    }
+                }.buttonStyle(.plain)
+            } else {
+                NavigationLink { EditorView(item:item,store:store).onAppear { remember(item) } } label: { label() }
+                    .buttonStyle(.plain).contextMenu { itemContextMenu(item) }
+            }
+        }.onDrag { provider(.notes(ids)) } preview: {
+            HStack {
+                Image(systemName:"doc.text")
+                Text(item.title).lineLimit(1)
+                if ids.count > 1 {
+                    Text(String(ids.count)).bold().padding(6).foregroundStyle(.white).background(Color.teal,in:Circle())
                 }
-            }.buttonStyle(.plain)
-        } else {
-            NavigationLink { EditorView(item:item,store:store).onAppear { remember(item) } } label: { label() }
-                .buttonStyle(.plain).contextMenu { itemContextMenu(item) }
+            }.padding(12).frame(maxWidth:240).background(.regularMaterial,in:RoundedRectangle(cornerRadius:14))
         }
     }
 
@@ -856,7 +968,10 @@ struct LibraryView: View {
                             LibraryCover(item: item).frame(width: 70,height: 70)
                                 .clipShape(RoundedRectangle(cornerRadius: 9))
                                 .shadow(color: .black.opacity(0.10), radius: 6,y: 2)
-                            Text(item.title).font(.headline).lineLimit(2)
+                            VStack(alignment:.leading,spacing:5) {
+                                Text(item.title).font(.headline).lineLimit(2)
+                                FolderChip(path:item.folder)
+                            }
                             Spacer()
                             Text(item.modifiedAt.formatted(.dateTime.year().month().day()))
                                 .font(.subheadline).foregroundStyle(.secondary)
@@ -1063,11 +1178,9 @@ private struct DocumentCard: View {
                     .foregroundStyle(.primary)
                 HStack(spacing: 6) {
                     Text(item.modifiedAt.formatted(.dateTime.year().month().day()))
-                    if item.folder != "未分类" && !item.folder.isEmpty {
-                        Text(item.folder.components(separatedBy: "/").last ?? item.folder)
-                            .lineLimit(1).padding(.horizontal,7).padding(.vertical,3)
-                            .background(Color.teal.opacity(0.12),in: Capsule())
-                    }
+                        .lineLimit(1)
+                    Spacer(minLength:0)
+                    FolderChip(path:item.folder).layoutPriority(1)
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)

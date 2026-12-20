@@ -1320,6 +1320,14 @@ final class EditorViewModel: ObservableObject {
         var rects: [CGRect] = []
     }
 
+    struct OverviewJump {
+        let page:Int
+        let keyword:String
+        let hits:[SearchHit]
+        let complete:Bool
+        let session:UUID
+    }
+    var pendingOverview: OverviewJump?
     @Published var searchHighlights: [Int: [CGRect]] = [:]
 
     func showSearchHit(_ hit: SearchHit) {

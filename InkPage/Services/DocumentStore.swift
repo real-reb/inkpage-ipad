@@ -87,36 +87,85 @@ final class DocumentStore: ObservableObject {
         saveIndex()
     }
 
-    /// Moves a folder (and all nested subfolders & items) into `parent` (or promotes to top-level when `parent == nil`).
-    @discardableResult
-    func reparentFolder(_ source: String, into parent: String?) -> String? {
-        let leaf = source.components(separatedBy: "/").last ?? source
-        let targetPath: String
-        if let parent, !parent.isEmpty {
-            // Prevent dropping a folder into itself or one of its descendants
-            if source == parent || parent.hasPrefix(source + "/") { return nil }
-            targetPath = "\(parent)/\(leaf)"
-        } else {
-            targetPath = leaf
+    enum FolderPlacement { case before, inside, after }
+
+    func folderDestination(_ source:String, target:String?, placement:FolderPlacement) -> String? {
+        guard !source.isEmpty, source != "未分类",
+              folders.contains(where:{ $0 == source || $0.hasPrefix(source+"/") }) else { return nil }
+        var parent = ""
+        if let target {
+            guard target != source, !target.hasPrefix(source+"/"),
+                  folders.contains(where:{ $0 == target || $0.hasPrefix(target+"/") }) else { return nil }
+            parent = placement == .inside ? target : target.split(separator:"/").dropLast().joined(separator:"/")
         }
-        guard targetPath != source else { return source }
-        renameFolder(from: source, to: targetPath)
-        return targetPath
+        let leaf = source.components(separatedBy:"/").last ?? source
+        let next = parent.isEmpty ? leaf : parent+"/"+leaf
+        guard next != "未分类", next == source || !folders.contains(where:{
+            $0 == next || $0.hasPrefix(next+"/")
+        }) else { return nil }
+        return next
     }
 
-    /// Reorders `source` folder (along with its subtree) to appear before `target` in `folders`.
-    func reorderFolder(_ source: String, before target: String) {
-        guard source != target else { return }
-        let subtree = folders.filter { $0 == source || $0.hasPrefix(source + "/") }
-        guard !subtree.isEmpty else { return }
-        var remaining = folders.filter { !($0 == source || $0.hasPrefix(source + "/")) }
-        if let destIdx = remaining.firstIndex(of: target) {
-            remaining.insert(contentsOf: subtree, at: destIdx)
-        } else {
-            remaining.append(contentsOf: subtree)
+    @discardableResult
+    func placeFolder(_ source:String, target:String?, placement:FolderPlacement) -> String? {
+        guard let next = folderDestination(source,target:target,placement:placement) else { return nil }
+        func within(_ path:String,_ root:String) -> Bool { path == root || path.hasPrefix(root+"/") }
+        // Keep each visible subtree contiguous even when children were created later.
+        var children: [String:[String]] = [:]
+        var seen = Set<String>()
+        for path in folders {
+            var prefix = ""
+            for part in path.split(separator:"/") {
+                let key = prefix.isEmpty ? String(part) : prefix + "/" + String(part)
+                if seen.insert(key).inserted { children[prefix,default:[]].append(key) }
+                prefix = key
+            }
         }
+        func flattened(_ parent:String) -> [String] {
+            (children[parent] ?? []).flatMap { [$0] + flattened($0) }
+        }
+        let ordered = flattened("")
+        let branch = ordered.filter { within($0,source) }.map { next + String($0.dropFirst(source.count)) }
+        var remaining = ordered.filter { !within($0,source) }
+        var insertion = remaining.count
+        if let target {
+            if placement == .before {
+                insertion = remaining.firstIndex { within($0,target) } ?? remaining.count
+            } else if let last = remaining.lastIndex(where:{ within($0,target) }) {
+                insertion = last+1
+            }
+        }
+        remaining.insert(contentsOf:branch,at:insertion)
         folders = remaining
+        if next != source {
+            var updated = items
+            for i in updated.indices where within(updated[i].folder,source) {
+                updated[i].folder = next + String(updated[i].folder.dropFirst(source.count))
+            }
+            items = updated
+            saveIndex()
+        }
         saveFolders()
+        return next
+    }
+
+    @discardableResult
+    func reparentFolder(_ source:String, into parent:String?) -> String? {
+        placeFolder(source,target:parent,placement:.inside)
+    }
+
+    func reorderFolder(_ source:String, before target:String) {
+        placeFolder(source,target:target,placement:.before)
+    }
+
+    func fileNotes(_ ids:Set<UUID>, in folder:String) {
+        guard !ids.isEmpty, folders.contains(where:{ $0 == folder || $0.hasPrefix(folder+"/") }) else { return }
+        var updated = items
+        for i in updated.indices where ids.contains(updated[i].id) {
+            updated[i].folder = folder
+        }
+        items = updated
+        saveIndex()
     }
 
     func move(_ item: LibraryItem, to folder: String) {
