@@ -248,13 +248,31 @@ struct PDFCanvasView: UIViewRepresentable {
                 self.captureBaselineScaleIfNeeded(pdfView)
                 let base = max(self.baselineScaleFactor, 0.1)
                 let pct = max(10, min(999, Int(round((pdfView.scaleFactor / base) * 100))))
-                if !self.isProgrammaticZoom && pct != self.lastReportedZoomPct {
-                    self.lastReportedZoomPct = pct
-                    let isPinching = Self.findScrollView(in: pdfView)?.isZooming ?? true
-                    self.viewModel?.reportZoomChanged(percentage: pct, interactive: isPinching || abs(pct - 100) > 1)
+                self.sharpness?.cancel()
+                let notify = !self.isProgrammaticZoom
+                let job = DispatchWorkItem { [weak self, weak pdfView] in
+                    guard let self, let pdfView else { return }
+                    if notify && pct != self.lastReportedZoomPct {
+                        self.lastReportedZoomPct = pct
+                        self.viewModel?.reportZoomChanged(percentage:pct,interactive:true)
+                    }
+                    self.updateCanvasZoomScales()
+                    if let document = pdfView.documentView {
+                        self.refreshTiles(document, in:pdfView)
+                    }
                 }
-                self.updateCanvasZoomScales()
+                self.sharpness = job
+                DispatchQueue.main.asyncAfter(deadline:.now()+0.12,execute:job)
             }
+        }
+
+        private var sharpness: DispatchWorkItem?
+        private func refreshTiles(_ view:UIView, in pdf:PDFView) {
+            guard !(view is InkCanvasView) else { return }
+            let rect = view.convert(pdf.bounds,from:pdf).intersection(view.bounds)
+            guard !rect.isEmpty else { return }
+            if view.layer is CATiledLayer { view.setNeedsDisplay(rect) }
+            for child in view.subviews { refreshTiles(child,in:pdf) }
         }
 
         private var lastReportedZoomPct: Int = 100

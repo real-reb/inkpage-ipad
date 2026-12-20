@@ -122,6 +122,13 @@ final class InkStream {
     }
 
     func path(_ stroke: InkStroke, predictions: [InkPoint], finished: Bool, clip: CGRect) -> CGPath {
+        // Never persist preview tessellation in the final vector path.
+        if finished && coarsePrefix {
+            prefix.removeAll()
+            cursor = 0
+            state = State()
+            coarsePrefix = false
+        }
         let real = stroke.points
         let result = CGMutablePath()
         deposits = []
@@ -133,10 +140,11 @@ final class InkStream {
         guard real.count + predictions.count > 1 else { return result }
         // Leave room for the two spline neighbours and the lift profile.
         while real.count > cursor + strideSize + 16 {
+            coarsePrefix = !finished
             let end = cursor + strideSize
             var grain = [CGPath]()
             let segment = Self.build(stroke, from: cursor, to: end, predictions: [],
-                                     finished: false, state: &state, grain: &grain)
+                                     finished: false, state: &state, grain: &grain, preview: !finished)
             prefix.append((segment.boundingBoxOfPath, segment, grain))
             cursor = end
         }
@@ -148,14 +156,32 @@ final class InkStream {
         var scratch = state
         let end = real.count + predictions.count - 1
         result.addPath(Self.build(stroke, from: cursor, to: end, predictions: predictions,
-                                  finished: finished, state: &scratch, grain: &grain))
+                                  finished: finished, state: &scratch, grain: &grain, preview: !finished))
         merge(grain)
         deposits = bands
         return result
     }
 
+    private var coarsePrefix = false
+
+    // A separate stream owns the GPU prefix. Keep mutable taper and predictions
+    // together, never advancing the committed damper with speculative samples.
+    typealias MeshSink = ([InkPoint],[Double]) -> Void
+    func mesh(_ stroke: InkStroke, predictions: [InkPoint], append: @escaping MeshSink, tail: @escaping MeshSink) {
+        var unused = [CGPath]()
+        while stroke.points.count > cursor + 12 {
+            _ = Self.build(stroke,from:cursor,to:cursor+8,predictions:[],finished:false,
+                           state:&state,grain:&unused,preview:true,sink:append)
+            cursor += 8
+        }
+        var copy = state
+        _ = Self.build(stroke,from:cursor,to:stroke.points.count+predictions.count-1,
+                       predictions:predictions,finished:false,state:&copy,grain:&unused,preview:true,sink:tail)
+    }
+
     private static func build(_ stroke: InkStroke, from start: Int, to end: Int,
-                              predictions: [InkPoint], finished: Bool, state: inout State, grain: inout [CGPath]) -> CGPath {
+                              predictions: [InkPoint], finished: Bool, state: inout State, grain: inout [CGPath],
+                              preview: Bool, sink: MeshSink? = nil) -> CGPath {
         let real = stroke.points
         func sample(_ index: Int) -> InkPoint {
             let i = max(0, min(index, real.count + predictions.count - 1))
@@ -171,7 +197,7 @@ final class InkStream {
         for i in start..<end {
             let a = sample(i-1), b = sample(i), c = sample(i+1), d = sample(i+2)
             let distance = hypot(c.x-b.x, c.y-b.y)
-            let resolution = variable ? min(step,0.55) : step
+            let resolution = variable ? min(step,preview ? 1.6 : 0.55) : step
             let n = max(1, min(48, Int(ceil(distance / resolution))))
             let dot = (b.x-a.x)*(c.x-b.x) + (b.y-a.y)*(c.y-b.y)
             let corner = dot < 0 || distance < 0.25
@@ -197,11 +223,13 @@ final class InkStream {
         if points.count < 2 {
             let p = points[0]
             let w = variable ? BrushMath.width(for: stroke, point: p, direction: 0, velocity: 0) : stroke.baseWidth
+            if let sink { sink(points,[w]); return path }
             path.addEllipse(in: CGRect(x:p.x-w/2, y:p.y-w/2, width:w, height:w))
             return path
         }
-        grain = graphite(stroke, points: points)
+        if sink == nil { grain = graphite(stroke, points: points) }
         if !variable {
+            if let sink { sink(points,Array(repeating:stroke.baseWidth,count:points.count)); return path }
             path.addLines(between: points.map(\.cgPoint))
             let w = stroke.baseWidth
             let center: CGPath
@@ -332,6 +360,7 @@ final class InkStream {
         if stroke.tool == .inkFeather && stroke.inkVersion != 6 {
             grain = featherDeposits(stroke, points: points, widths: widths)
         }
+        if let sink { sink(points,widths); return path }
         // A reversal swaps the ribbon edges. Join two round caps in one fill.
         func appendRun(_ first: Int, _ last: Int) {
             let polygon = BrushMath.ribbonPolygon(points: Array(points[first...last]),

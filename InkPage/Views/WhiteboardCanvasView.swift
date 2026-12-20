@@ -383,8 +383,7 @@ struct WhiteboardCanvasView: UIViewRepresentable {
                     x: anchorView.x - worldBefore.x * newZoom,
                     y: anchorView.y - worldBefore.y * newZoom
                 ))
-                let pct = Int(round(newZoom * 100))
-                viewModel?.reportZoomChanged(percentage: pct, interactive: true)
+
             case .ended, .cancelled, .failed:
                 canvas.isBoardPinching = false
                 canvas.isNavigatingWhiteboard = panGesture?.state == .changed
