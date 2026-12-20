@@ -148,7 +148,10 @@ struct ReadingPaper: ViewModifier {
     func body(content: Content) -> some View {
         if scheme == .dark && enabled {
             content.environment(\.colorScheme, .light)
-                .colorInvert().hueRotation(.degrees(180)).contrast(0.86)
+                .background(Color.white)
+                .overlay { Color.white.blendMode(.difference).allowsHitTesting(false).accessibilityHidden(true) }
+                .compositingGroup()
+                .hueRotation(.degrees(180))
         } else {
             content
         }

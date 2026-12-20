@@ -2865,7 +2865,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             minWidthFactor: settings.minWidthFactor,
             lineStyle: settings.lineStyle(for: tool),
             highlighterOpacity: tool == .highlighter ? settings.highlighterOpacity : nil,
-            inkVersion: tool == .pencil ? 8 : 2, landingWidthRatio: landingRatio
+            inkVersion: tool == .pencil ? 9 : 2, landingWidthRatio: landingRatio
         )
         if tool == .pencil { stroke.graphiteSeed = graphiteSeed }
         if tool == .fountainPen, stroke.lineStyle == .variable, let first = points.first {

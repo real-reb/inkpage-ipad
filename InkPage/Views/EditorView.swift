@@ -2297,15 +2297,24 @@ struct EditorSettingsSheet: View {
     @State private var pane = Pane.editor
 
     var body: some View {
-        NavigationStack {
-            HStack(spacing: 0) {
-                let wide = sizeClass == .regular
+        if #available(iOS 18.0, *) {
+            panel.presentationSizing(.page)
+        } else {
+            panel
+        }
+    }
+
+    private var panel: some View {
+        GeometryReader { geometry in
+            HStack(spacing: geometry.size.width >= 700 ? 20 : 6) {
+                let wide = geometry.size.width >= 700
+                ScrollView {
                 VStack(spacing: 6) {
                     ForEach(Pane.allCases, id: \.self) { entry in
                         Button { pane = entry } label: {
-                            HStack(spacing: 10) {
-                                Image(systemName: entry.icon).frame(width:24)
-                                Text(entry.rawValue).font(.body).fixedSize(horizontal:false,vertical:true)
+                            HStack(spacing: wide ? 14 : 6) {
+                                if geometry.size.width >= 500 { Image(systemName: entry.icon).frame(width:24) }
+                                Text(entry.rawValue).font(.system(size:wide ? 18 : 15)).fixedSize(horizontal:false,vertical:true)
                             }
                             .fontWeight(pane == entry ? .bold : .regular)
                             .padding(.horizontal,10)
@@ -2319,8 +2328,10 @@ struct EditorSettingsSheet: View {
                     }
                     Spacer()
                     if wide { Text(version).font(.caption).foregroundStyle(.secondary) }
-                }.padding(wide ? 14 : 6).frame(width:wide ? 218 : 164)
-                Divider()
+                }.padding(.horizontal,wide ? 16 : 4).padding(.top,24)
+                }
+                .frame(width:min(320, geometry.size.width * 0.34))
+                NavigationStack {
                 Form {
                     switch pane {
                     case .editor:
@@ -2368,8 +2379,8 @@ struct EditorSettingsSheet: View {
                         toolbarRows
                     }
                 }.environment(\.defaultMinListRowHeight, 48)
-            }
-            .background(Color(uiColor: .systemGroupedBackground))
+                .scrollContentBackground(.hidden)
+                .background(Color(uiColor: .systemGroupedBackground))
             .navigationTitle(pane.rawValue)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -2377,6 +2388,9 @@ struct EditorSettingsSheet: View {
                     Button { dismiss() } label: { Image(systemName: "xmark") }.accessibilityLabel("关闭设置")
                 }
             }
+                }
+            }
+            .background(Color(uiColor:.systemGroupedBackground))
         }
     }
 

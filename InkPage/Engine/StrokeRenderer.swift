@@ -112,7 +112,7 @@ enum StrokeRenderer {
                     return
                 }
                 let cursor = replay.elapsed - onset
-                if stroke.tool == .pencil && (stroke.inkVersion == 7 || stroke.inkVersion == 8) && stroke.shapeKind == nil {
+                if stroke.tool == .pencil && (stroke.inkVersion == 7 || stroke.inkVersion == 8 || stroke.inkVersion == 9) && stroke.shapeKind == nil {
                     drawDust(stroke, context: context, cursor: cursor, opacity: CGFloat(layer.opacity))
                     return
                 }
@@ -394,51 +394,59 @@ enum StrokeRenderer {
     static func graphiteSwatch(width:CGFloat, color:Color) -> some View {
         Canvas { context,size in
             let d = min(11,max(1.6,width))
-            let level = tier(Double(width))
+            let level = 0
             let dust = particles(level)
             let steps = Int((size.width-d)/max(0.4,d*(level == 0 ? 0.25 : 0.22)))
             for i in 0...steps {
                 let x = d/2 + CGFloat(i)*((size.width-d)/CGFloat(max(1,steps)))
                 let transform = CGAffineTransform(a:d,b:0,c:0,d:d,tx:x,ty:size.height/2)
-                let stamp = Path(dust[32 + ((i*5) & 7)]).applying(transform)
-                context.fill(stamp,with:.color(color.opacity(0.66)))
+                let stamp = Path(dust[24 + ((i*5) & 7)]).applying(transform)
+                context.fill(stamp,with:.color(color.opacity(0.52)))
             }
         }.frame(width:26,height:16)
     }
 
-    // Immutable supersampled stamps for bitmap targets. PDF and large
-    // footprints keep the vector path; never stretch a previous canvas frame.
+    // Build only the pressure/seed variants used on screen. High pressure
+    // must never switch thousands of stamps to individual vector paths.
     private final class DustAtlas {
-        let images:[CGImage]
-        init(_ paths:[CGPath], color:CGColor) {
-            let format = UIGraphicsImageRendererFormat()
-            format.scale = 1
-            format.opaque = false
-            format.preferredRange = .standard
-            let renderer = UIGraphicsImageRenderer(size:CGSize(width:64,height:64),format:format)
-            images = paths.map { path in
-                renderer.image { output in
-                    let c = output.cgContext
-                    c.translateBy(x:32,y:32)
-                    c.scaleBy(x:50,y:-50)
-                    c.setFillColor(color)
-                    c.addPath(path)
-                    c.fillPath()
-                }.cgImage!
-            }
+        let paths: [CGPath]
+        let color: CGColor
+        let side: Int
+        let images = NSCache<NSNumber, CGImage>()
+        init(_ paths: [CGPath], color: CGColor, side: Int) {
+            self.paths = paths
+            self.color = color
+            self.side = side
+        }
+        func image(_ key: Int) -> CGImage? {
+            let id = NSNumber(value:key)
+            if let image = images.object(forKey:id) { return image }
+            guard let c = CGContext(data:nil, width:side, height:side, bitsPerComponent:8,
+                                    bytesPerRow:0, space:CGColorSpaceCreateDeviceRGB(),
+                                    bitmapInfo:CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+            let d = CGFloat(side)
+            c.translateBy(x:d/2,y:d/2)
+            c.scaleBy(x:d/1.28,y:d/1.28)
+            c.setFillColor(color)
+            c.addPath(paths[key])
+            c.fillPath()
+            guard let image = c.makeImage() else { return nil }
+            images.setObject(image,forKey:id)
+            return image
         }
     }
     private static let atlases:NSCache<NSString,DustAtlas> = {
         let cache = NSCache<NSString,DustAtlas>()
-        cache.countLimit = 12
+        cache.totalCostLimit = 48 * 1024 * 1024
+        cache.countLimit = 16
         return cache
     }()
 
-    private static func atlas(_ hex:String, ink:CGColor, level:Int) -> DustAtlas {
-        let hex = "\(hex)-\(level)"
-        if let existing = atlases.object(forKey:hex as NSString) { return existing }
-        let value = DustAtlas(particles(level),color:ink)
-        atlases.setObject(value,forKey:hex as NSString)
+    private static func atlas(_ hex:String, ink:CGColor, level:Int, side:Int) -> DustAtlas {
+        let id = "\(hex)-\(level)-\(side)" as NSString
+        if let existing = atlases.object(forKey:id) { return existing }
+        let value = DustAtlas(particles(level),color:ink,side:side)
+        atlases.setObject(value,forKey:id,cost:side*side*4*64)
         return value
     }
 
@@ -459,21 +467,24 @@ enum StrokeRenderer {
         let pixelScale = hypot(context.ctm.a,context.ctm.b)
         let level = stroke.inkVersion == 8 ? tier(stroke.baseWidth) : 0
         let dust = particles(level)
-        let sprites = context.width > 0 && stroke.baseWidth * pixelScale < 60
-            ? atlas(stroke.colorHex,ink:ink.cgColor,level:level) : nil
+        let footprint = stroke.baseWidth * pixelScale * 2.88
+        let side = footprint <= 64 ? 64 : (footprint <= 128 ? 128 : 256)
+        let sprites = context.width > 0 || stream != nil
+            ? atlas(stroke.colorHex,ink:ink.cgColor,level:level,side:side) : nil
+        let soft = stroke.inkVersion == 9
         func stamp(_ p:InkPoint, _ index:Int) {
             guard clip.contains(p.cgPoint) else { return }
             let f = BrushMath.shapedPressure(BrushMath.normalizedPressure(p.pressure), sensitivity:stroke.pressureSensitivity)
-            let band = min(7,Int(f * 8))
+            let band = soft ? min(4,Int(f * 5)) : min(7,Int(f * 8))
             let width = BrushMath.width(for:stroke,point:p,direction:0,velocity:0)
             var hash = UInt32(truncatingIfNeeded:index) &+ (stroke.graphiteSeed ?? 0)
             hash = (hash ^ (hash >> 16)) &* 0x7feb352d
             hash = (hash ^ (hash >> 15)) &* 0x846ca68b
             let key = band * 8 + Int(hash >> 29)
-            context.setAlpha(CGFloat(0.13 + 0.77 * f) * opacity * (p.time > cursor ? 0.22 : 1))
-            if let sprites, width * pixelScale <= 48 {
+            context.setAlpha(CGFloat(soft ? 0.12 + 0.48 * f : 0.13 + 0.77 * f) * opacity * (p.time > cursor ? 0.22 : 1))
+            if let image = sprites?.image(key) {
                 let r = width * 0.64
-                context.draw(sprites.images[key],in:CGRect(x:p.x-r,y:p.y-r,width:r*2,height:r*2))
+                context.draw(image,in:CGRect(x:p.x-r,y:p.y-r,width:r*2,height:r*2))
                 return
             }
             context.saveGState()
@@ -543,7 +554,7 @@ enum StrokeRenderer {
 
     static func draw(_ stroke: InkStroke, context: CGContext, includeGrain: Bool = true, cacheGeometry: Bool = true) {
         guard !stroke.points.isEmpty else { return }
-        if stroke.tool == .pencil && (stroke.inkVersion == 7 || stroke.inkVersion == 8) && stroke.shapeKind == nil { drawDust(stroke,context:context); return }
+        if stroke.tool == .pencil && (stroke.inkVersion == 7 || stroke.inkVersion == 8 || stroke.inkVersion == 9) && stroke.shapeKind == nil { drawDust(stroke,context:context); return }
 
         // 1) Crisp geometric rendering for shapes (no Catmull-Rom spline distortion!).
         if stroke.tool == .shape || stroke.shapeKind != nil {
