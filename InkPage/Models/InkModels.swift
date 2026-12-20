@@ -24,7 +24,7 @@ enum ToolKind: String, Codable, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .fountainPen: return "钢笔"
-        case .aeroPen: return "流锋钢笔"
+        case .aeroPen: return "钢笔"
         case .inkFeather: return "墨羽笔"
         case .ballpoint: return "圆珠笔"
         case .pencil: return "铅笔"
@@ -42,7 +42,7 @@ enum ToolKind: String, Codable, CaseIterable, Identifiable {
     var systemImage: String {
         switch self {
         case .fountainPen: return "scribble.variable"
-        case .aeroPen: return "pencil.and.outline"
+        case .aeroPen: return "scribble.variable"
         case .inkFeather: return "paintbrush.pointed"
         case .ballpoint: return "pencil.tip"
         case .pencil: return "pencil"
@@ -498,7 +498,7 @@ struct FavoritePreset: Codable, Equatable {
 }
 
 struct ToolSettings: Codable, Equatable {
-    var selectedTool: ToolKind = .fountainPen
+    var selectedTool: ToolKind = .aeroPen
     var colors: [String: String] = [:]
     var widths: [String: Double] = [:]
     var widthPresets: [String: [Double]] = [:]
@@ -625,7 +625,11 @@ struct ToolSettings: Codable, Equatable {
         let rawOrder = try c.decodeIfPresent([ToolKind].self, forKey: .toolbarOrder) ?? ToolKind.allCases
         toolbarOrder = Self.normalizeOrder(rawOrder)
         hiddenTools = try c.decodeIfPresent(Set<ToolKind>.self, forKey: .hiddenTools) ?? []
-        if visibleOrderedTools.isEmpty {
+        if selectedTool == .fountainPen || selectedTool == .inkFeather {
+            selectedTool = .aeroPen
+            hiddenTools.remove(.aeroPen)
+        }
+        if normalizedToolbarOrder.allSatisfy({ hiddenTools.contains($0) }) {
             hiddenTools.removeAll()
         }
         aeroFlex = try c.decodeIfPresent(Double.self, forKey: .aeroFlex) ?? 0.55
@@ -652,7 +656,7 @@ struct ToolSettings: Codable, Equatable {
         for kind in ToolKind.allCases where !seen.contains(kind) {
             seen.append(kind)
         }
-        return seen
+        return seen.filter { $0 != .fountainPen && $0 != .inkFeather }
     }
 
     var normalizedToolbarOrder: [ToolKind] {
@@ -661,7 +665,7 @@ struct ToolSettings: Codable, Equatable {
 
     var visibleOrderedTools: [ToolKind] {
         let filtered = normalizedToolbarOrder.filter { !hiddenTools.contains($0) }
-        return filtered.isEmpty ? [ToolKind.fountainPen] : filtered
+        return filtered.isEmpty ? [ToolKind.aeroPen] : filtered
     }
 
     func colorHex(for tool: ToolKind) -> String {

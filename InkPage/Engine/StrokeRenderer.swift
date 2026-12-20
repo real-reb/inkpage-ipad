@@ -306,6 +306,75 @@ enum StrokeRenderer {
         context.restoreGState()
     }
 
+    // Unit-space vector stamps. Seed by sample order, so a redraw, zoom or
+    // export places the exact same grains. No filled ribbon beneath the dust.
+    private static let dust: [CGPath] = (0..<64).map { key in
+        let path = CGMutablePath()
+        var seed = UInt64(key + 1)
+        func random() -> Double {
+            seed = seed &* 6364136223846793005 &+ 1442695040888963407
+            return Double(seed >> 32) / 4294967296.0
+        }
+        for _ in 0..<(4 + (key / 8) * 5) {
+            let angle = 2 * Double.pi * random()
+            let radius = 0.47 * pow(random(),0.61)
+            let x = radius * cos(angle), y = radius * sin(angle)
+            let r = 0.032 + random() * 0.051
+            path.move(to:CGPoint(x:x-r,y:y))
+            path.addLine(to:CGPoint(x:x-r*0.22,y:y-r))
+            path.addLine(to:CGPoint(x:x+r,y:y-r*0.12))
+            path.addLine(to:CGPoint(x:x+r*0.41,y:y+r*0.83))
+            path.closeSubpath()
+        }
+        return path
+    }
+
+    static func drawDust(_ stroke:InkStroke, context:CGContext) {
+        guard let first = stroke.points.first else { return }
+        let clip = context.boundingBoxOfClipPath.insetBy(dx:-2*stroke.baseWidth,dy:-2*stroke.baseWidth)
+        let ink = UIColor(hex:stroke.colorHex)
+        context.saveGState()
+        defer { context.restoreGState() }
+        context.setFillColor(ink.cgColor)
+        func stamp(_ p:InkPoint, _ index:Int) {
+            guard clip.contains(p.cgPoint) else { return }
+            let f = BrushMath.shapedPressure(BrushMath.normalizedPressure(p.pressure), sensitivity:stroke.pressureSensitivity)
+            let band = min(7,Int(f * 8))
+            let width = BrushMath.width(for:stroke,point:p,direction:0,velocity:0)
+            context.saveGState()
+            context.translateBy(x:p.x,y:p.y)
+            context.scaleBy(x:width,y:width)
+            context.setAlpha(0.13 + 0.77 * f)
+            context.addPath(dust[band * 8 + (index & 7)])
+            context.fillPath()
+            context.restoreGState()
+        }
+        stamp(first,0)
+        let step = max(0.36,stroke.baseWidth * 0.25)
+        var next = step
+        var idx = 1
+        for i in 1..<stroke.points.count {
+            let a = stroke.points[i-1], b = stroke.points[i]
+            let dx = b.x-a.x, dy = b.y-a.y
+            let length = hypot(dx,dy)
+            guard length > 0, length.isFinite else { continue }
+            let count = max(0, Int(floor((length-next)/step)) + 1)
+            if count > 0 && CGRect(x:min(a.x,b.x),y:min(a.y,b.y),width:abs(dx)+0.01,height:abs(dy)+0.01).intersects(clip) {
+                for j in 0..<count {
+                    let t = (next + Double(j)*step)/length
+                    var p = a
+                    p.x += dx*t
+                    p.y += dy*t
+                    p.pressure += (b.pressure-a.pressure)*t
+                    p.altitude += (b.altitude-a.altitude)*t
+                    stamp(p,idx+j)
+                }
+            }
+            next += Double(count)*step-length
+            idx += count
+        }
+    }
+
     static func freeze(_ stroke: InkStroke, stream: InkStream) {
         let path = stream.path(stroke, predictions: [], finished: true, clip: .infinite)
         let ribbon = Ribbon(stroke, path: path, color: stream.color(stroke), deposits: stream.deposits)
@@ -314,6 +383,7 @@ enum StrokeRenderer {
 
     static func draw(_ stroke: InkStroke, context: CGContext, includeGrain: Bool = true, cacheGeometry: Bool = true) {
         guard !stroke.points.isEmpty else { return }
+        if stroke.tool == .pencil && stroke.inkVersion == 7 && stroke.shapeKind == nil { drawDust(stroke,context:context); return }
 
         // 1) Crisp geometric rendering for shapes (no Catmull-Rom spline distortion!).
         if stroke.tool == .shape || stroke.shapeKind != nil {

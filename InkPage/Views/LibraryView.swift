@@ -91,6 +91,7 @@ private struct FolderChip: View {
 /// cards on the right, working settings / tips / sort / batch actions, and
 /// "新建" menu supporting Infinite Whiteboards, Notebooks, PDFs, Photos & Scans.
 struct LibraryView: View {
+    @AppStorage("hideStatusBar") private var hideStatusBar = false
     @EnvironmentObject private var store: DocumentStore
     @State private var showingImporter = false
     @State private var showingPhotoImporter = false
@@ -235,6 +236,7 @@ struct LibraryView: View {
             }
             .background(Color(uiColor: .systemBackground))
             .navigationBarHidden(true)
+            .statusBarHidden(hideStatusBar)
             #if targetEnvironment(simulator)
             .onAppear {
                 if CommandLine.arguments.contains("-InkPageListCheck") {
@@ -509,12 +511,7 @@ struct LibraryView: View {
                 .padding(.horizontal, 10)
                 .padding(.bottom, 24)
             }
-            Divider()
-            Button { showingSettings = true } label: {
-                Label("设置",systemImage:"gearshape").font(.body.weight(.medium))
-                    .padding(.horizontal,22).frame(maxWidth:.infinity,minHeight:52,alignment:.leading)
-                    .contentShape(Rectangle())
-            }.buttonStyle(.plain)
+
         }
         .background {
             ZStack {
@@ -530,7 +527,7 @@ struct LibraryView: View {
                     .blur(radius: 70)
                     .offset(x: 140, y: 520)
             }
-            .clipped()
+            .clipped().ignoresSafeArea(edges:.bottom)
         }
     }
 

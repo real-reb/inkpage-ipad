@@ -140,6 +140,7 @@ private struct SelectionAnchor<Content: View>: View {
 }
 
 private struct EditorWorkspaceView: View {
+    @AppStorage("hideStatusBar") private var hideStatusBar = false
     @ObservedObject var activeViewModel: EditorViewModel
     @ObservedObject var activeAudio: AudioService
     @ObservedObject var primaryViewModel: EditorViewModel
@@ -332,6 +333,7 @@ private struct EditorWorkspaceView: View {
         .animation(.easeOut(duration: 0.20), value: activeViewModel.isSelectionToolbarVisible)
         .animation(.easeOut(duration: 0.18), value: activeViewModel.isShowingZoomBadge)
         .navigationBarHidden(true)
+        .statusBarHidden(hideStatusBar)
         .sheet(item: $exportPayload) { payload in
             ActivityView(items: payload.urls, cleanup: payload.temporary ? payload.urls.first : nil)
         }
@@ -2105,7 +2107,7 @@ struct NotabilityBrushPopover: View {
             if tool == .aeroPen {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
-                        Label("流锋钢笔 · FlowBezier", systemImage: "pencil.and.outline")
+                        Label("钢笔 · FlowBezier", systemImage: "scribble.variable")
                             .font(.subheadline.weight(.semibold))
                         Spacer()
                         Text(String(format: "%.2f mm", viewModel.settings.width(for: .aeroPen) / 2.83465))
@@ -2127,36 +2129,6 @@ struct NotabilityBrushPopover: View {
                     compactSlider(title: "自适应平滑 Auto-Smooth", value: Binding(
                         get: { viewModel.settings.aeroAutoSmooth },
                         set: { viewModel.settings.aeroAutoSmooth = $0 }
-                    ))
-                }
-            } else if tool == .inkFeather {
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack {
-                        Label("墨羽笔 · 双模态矢量", systemImage: "paintbrush.pointed")
-                            .font(.subheadline.weight(.semibold))
-                        Spacer()
-                        Text(String(format: "%.2f mm", viewModel.settings.width(for: .inkFeather) / 2.83465))
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-                    Text("立锋 ≥55° 柔韧秀丽笔 · 侧锋 <55° 扫底墨影")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                    compactSlider(title: "压感弹性 Flex", value: Binding(
-                        get: { viewModel.settings.featherFlex },
-                        set: { viewModel.settings.featherFlex = $0 }
-                    ))
-                    compactSlider(title: "墨韵浓淡 Ink Density", value: Binding(
-                        get: { viewModel.settings.featherInkDensity },
-                        set: { viewModel.settings.featherInkDensity = $0 }
-                    ))
-                    compactSlider(title: "侧锋倾角 Tilt Shade", value: Binding(
-                        get: { viewModel.settings.featherTiltShade },
-                        set: { viewModel.settings.featherTiltShade = $0 }
-                    ))
-                    compactSlider(title: "飞白纹理 Feather Grain", value: Binding(
-                        get: { viewModel.settings.featherGrain },
-                        set: { viewModel.settings.featherGrain = $0 }
                     ))
                 }
             } else {
@@ -2289,6 +2261,7 @@ private struct BoxDefaults: View {
 }
 
 struct EditorSettingsSheet: View {
+    @AppStorage("hideStatusBar") private var hideStatusBar = false
     @Binding var settings: ToolSettings
     @Environment(\.dismiss) private var dismiss
     @Environment(\.horizontalSizeClass) private var sizeClass
@@ -2314,11 +2287,11 @@ struct EditorSettingsSheet: View {
                         Button { pane = entry } label: {
                             HStack(spacing: 10) {
                                 Image(systemName: entry.icon).frame(width:24)
-                                if wide { Text(entry.rawValue) }
+                                Text(entry.rawValue).font(wide ? .body : .caption).fixedSize(horizontal:false,vertical:true)
                             }
                             .fontWeight(pane == entry ? .bold : .regular)
                             .padding(.horizontal,10)
-                            .frame(maxWidth:.infinity,minHeight:48,alignment:wide ? .leading : .center)
+                            .frame(maxWidth:.infinity,minHeight:48,alignment:.leading)
                             .background(Color.primary.opacity(pane == entry ? 0.08 : 0),in:RoundedRectangle(cornerRadius:10))
                             .contentShape(Rectangle())
                         }
@@ -2328,7 +2301,7 @@ struct EditorSettingsSheet: View {
                     }
                     Spacer()
                     if wide { Text(version).font(.caption).foregroundStyle(.secondary) }
-                }.padding(wide ? 14 : 6).frame(width:wide ? 192 : 60)
+                }.padding(wide ? 14 : 6).frame(width:wide ? 192 : 132)
                 Divider()
                 Form {
                     switch pane {
@@ -2351,6 +2324,7 @@ struct EditorSettingsSheet: View {
                             sliderRow(title: "轻压最细线宽比例", value: $settings.minWidthFactor)
                         }
                     case .appearance:
+                        Section("显示") { Toggle("隐藏顶部状态栏",isOn:$hideStatusBar) }
                         Section("液态玻璃") {
                             LabeledContent("导航栏与工具栏不透明度", value: "\(Int(settings.glassOpacity*100))%")
                             Slider(value: $settings.glassOpacity, in: 0.14...0.85).accessibilityLabel("不透明度")

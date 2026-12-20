@@ -1719,7 +1719,7 @@ final class EditorViewModel: ObservableObject {
 
     func pencilDoubleTap() {
         if settings.selectedTool == .eraser {
-            settings.selectedTool = toolBeforeEraser ?? .fountainPen
+            settings.selectedTool = toolBeforeEraser ?? .aeroPen
             toolBeforeEraser = nil
         } else {
             toolBeforeEraser = settings.selectedTool

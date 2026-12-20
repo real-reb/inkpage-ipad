@@ -65,7 +65,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     // Move the padded bitmap in Core Animation. Re-enter draw(_:) only when
     // more world coverage, live ink or a fresh overlay is needed.
     private func positionNavigationLayer() -> Bool {
-        guard isNavigatingWhiteboard, !hasActiveTouch, searchHighlightRects.isEmpty,
+        guard isNavigatingWhiteboard, !isBoardPinching, !hasActiveTouch, searchHighlightRects.isEmpty,
               highlightUntil == nil, let image = navigationImage?.cgImage,
               navigationWorld.contains(visibleWorldRect), scaleX == navigationZoom, navigationImage?.scale == surface.contentScaleFactor else { return false }
         CATransaction.begin()
@@ -204,8 +204,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private var cpuOnly = false
 
     private func showLiveInk(_ tool:ToolKind, settings:ToolSettings) -> Bool {
+        // Keep FlowBezier in the same dirty-rect surface from contact through
+        // lift. Switching from the drawable mesh to the ribbon changes coverage.
         guard !cpuOnly, window != nil, !livePoints.isEmpty,
-              [.fountainPen,.aeroPen,.inkFeather,.ballpoint,.highlighter].contains(tool),
+              [.ballpoint,.highlighter].contains(tool),
               settings.lineStyle(for:tool) != .dashed, settings.lineStyle(for:tool) != .dotted else { return false }
         if gpuInk == nil {
             let view = MetalLiveInkView()
@@ -317,21 +319,14 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         shapePreviewLayer.lineCap = .round
         shapePreviewLayer.lineJoin = .round
         layer.addSublayer(shapePreviewLayer)
-        for laserLayer in [laserGlowLayer, laserCoreLayer, laserDotLayer] {
-            laserLayer.fillColor = nil
-            laserLayer.lineCap = .round
-            laserLayer.lineJoin = .round
-            layer.addSublayer(laserLayer)
-        }
+
         outline.strokeColor = UIColor.systemBlue.cgColor
         outline.lineJoin = .round
         outline.lineCap = .round
     }
 
     private let shapePreviewLayer = CAShapeLayer()
-    private let laserGlowLayer = CAShapeLayer()
-    private let laserCoreLayer = CAShapeLayer()
-    private let laserDotLayer = CAShapeLayer()
+
     private var activeShapeVertexIndex: Int?
     private var editingShapeBase: InkStroke?
     private var editingShapePoints: [InkPoint] = []
@@ -565,6 +560,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private let dragLayer = CALayer()
     private let outline = CAShapeLayer()
     private let cursor = CAShapeLayer()
+    private var cursorStyle: (ToolKind,String,CGFloat,CGFloat,Double)?
     private var recentHover: (tool: ToolKind, time: Double, location: CGPoint, ratio: Double)?
     private var landingRatio: Double?
     private lazy var readingTap: UITapGestureRecognizer = {
@@ -877,6 +873,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
 
     @objc private func trackHover(_ gesture: UIHoverGestureRecognizer) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
         let settings = settingsProvider()
         let tool = settings.selectedTool
         guard activeTouch == nil, gesture.state == .began || gesture.state == .changed,
@@ -884,9 +883,6 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             cursor.path = nil
             return
         }
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        defer { CATransaction.commit() }
         let p = gesture.location(in: self)
         var altitude = CGFloat.pi / 2
         var angle: CGFloat = 0
@@ -895,7 +891,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             angle = gesture.azimuthAngle(in: self)
         }
         var width = settings.width(for: tool)
-        let color = UIColor(hex: settings.colorHex(for: tool))
+        let hex = settings.colorHex(for:tool)
+        let color = UIColor(hex:hex)
         var alpha: CGFloat = 0.9
         if tool.isDrawingTool && settings.lineStyle(for: tool) == .variable {
             let sample = InkPoint(x: 0, y: 0, pressure: tool == .fountainPen ? 0.08 : 0.28, altitude: altitude, azimuth: angle, time: 0)
@@ -905,7 +902,12 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             recentHover = (tool, CACurrentMediaTime(), p, max(tool == .fountainPen ? 0.2 : 0.4,width)/stroke.baseWidth)
         }
         let variable = tool.isDrawingTool && settings.lineStyle(for: tool) == .variable
-        let r = max(variable && tool != .fountainPen ? 0.2 : 0, width / 2) * scaleX
+        let r = tool == .laserPointer ? laserDiameter(settings)/2 : max(variable && tool != .fountainPen ? 0.2 : 0, width / 2) * scaleX
+        // Position-only hover events need no path allocation or raster change.
+        cursor.position = p
+        let style = (tool,hex,CGFloat(r),zoomRenderScale,Double(settings.highlighterOpacity))
+        if cursor.path != nil, let old = cursorStyle, old == style { return }
+        cursorStyle = style
         let box = CGRect(x: -r, y: -r, width: 2*r, height: 2*r)
         var path = UIBezierPath(ovalIn: box)
         cursor.lineDashPattern = nil
@@ -913,6 +915,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         cursor.strokeColor = UIColor.clear.cgColor
         cursor.fillColor = color.withAlphaComponent(alpha).cgColor
         switch tool {
+        case .laserPointer:
+            cursor.fillColor = UIColor.white.cgColor
+            cursor.strokeColor = laserColor(settings).cgColor
+            cursor.lineWidth = 0.66*r
+            path = UIBezierPath(ovalIn:box.insetBy(dx:r*0.33,dy:r*0.33))
         case .eraser:
             cursor.fillColor = UIColor.white.withAlphaComponent(0.45).cgColor
             cursor.strokeColor = UIColor.darkGray.cgColor
@@ -938,7 +945,6 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                                                        alpha: variable ? alpha : 0.72).cgColor
         default: break
         }
-        path.apply(CGAffineTransform(translationX: p.x, y: p.y))
         cursor.path = path.cgPath
     }
 
@@ -1338,7 +1344,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         } else if !usingGPU, !livePoints.isEmpty, currentTool.isDrawingTool {
             let stroke = makeStroke(points: livePoints,
                                     tool: currentTool, settings: settings)
-            if livePoints.count + predictions.count > 1 {
+            if currentTool == .pencil {
+                StrokeRenderer.drawDust(stroke,context:context)
+            } else if livePoints.count + predictions.count > 1 {
                 let path = inkStream.path(stroke, predictions: predictions, finished: false,
                                           clip: context.boundingBoxOfClipPath.insetBy(dx: -2, dy: -2))
                 context.setFillColor(inkStream.color(stroke))
@@ -1381,152 +1389,111 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             context.restoreGState()
         }
 
-        // Laser pointer is rendered at 120fps on dedicated GPU CAShapeLayers (laserGlowLayer/laserCoreLayer/laserDotLayer).
+
     }
 
     // MARK: - GoodNotes-style Laser Pointer (120fps GPU CAShapeLayers: Dot & Trail modes, zero saved ink)
 
-    private var laserSegment = 0
-    private var laserTrail: [(point: CGPoint, time: CFTimeInterval, segment: Int)] = []
-    private var laserLink: CADisplayLink?
-    private let laserHoldDuration: CFTimeInterval = 0.35
-    private let laserFadeDuration: CFTimeInterval = 1.05
+    private final class Beam {
+        let root = CALayer()
+        let rim = CAShapeLayer()
+        let core = CAShapeLayer()
+        let stream = InkStream()
+        var samples = [InkPoint]()
+        let edgePrefix = CGMutablePath()
+        let corePrefix = CGMutablePath()
+    }
+    private var beam: Beam?
 
-    private func appendLaserPoint(_ pagePt: CGPoint) {
-        let settings = settingsProvider()
-        let now = CACurrentMediaTime()
-        if settings.laserMode == .dot {
-            laserTrail = [(pagePt, now, laserSegment)]
-            updateLaserLayers(colorHex: settings.colorHex(for: .laserPointer), mode: .dot)
-            return
-        }
-        if let last = laserTrail.last, last.segment == laserSegment {
-            let vp1 = viewPoint(fromPage: last.point)
-            let vp2 = viewPoint(fromPage: pagePt)
-            if hypot(vp2.x - vp1.x, vp2.y - vp1.y) < 1.2 {
-                laserTrail[laserTrail.count - 1].time = now
-                updateLaserLayers(colorHex: settings.colorHex(for: .laserPointer), mode: .trail)
-                return
-            }
-        }
-        laserTrail.append((pagePt, now, laserSegment))
-        if laserTrail.count > 220 { laserTrail.removeFirst(laserTrail.count - 220) }
-        if laserLink == nil {
-            let link = CADisplayLink(target: self, selector: #selector(tickLaserFade))
-            link.add(to: .main, forMode: .common)
-            laserLink = link
-        }
-        updateLaserLayers(colorHex: settings.colorHex(for: .laserPointer), mode: .trail)
+    private func laserDiameter(_ settings:ToolSettings) -> CGFloat {
+        CGFloat(settings.width(for:.laserPointer)) / max(zoomRenderScale,0.5)
     }
 
-    private func endLaserTouch() {
-        let settings = settingsProvider()
-        if settings.laserMode == .dot {
-            laserTrail.removeAll()
-            laserLink?.invalidate()
-            laserLink = nil
-            updateLaserLayers(colorHex: settings.colorHex(for: .laserPointer), mode: .dot)
-        }
+    private func laserColor(_ settings:ToolSettings) -> UIColor {
+        let c = UIColor(hex:settings.colorHex(for:.laserPointer))
+        var h:CGFloat = 0, s:CGFloat = 0, v:CGFloat = 0, a:CGFloat = 0
+        guard c.getHue(&h,saturation:&s,brightness:&v,alpha:&a), s > 0.1 else { return c }
+        return UIColor(hue:h,saturation:1,brightness:1,alpha:1)
     }
 
-    @objc private func tickLaserFade() {
-        let now = CACurrentMediaTime()
-        let totalLife = laserHoldDuration + laserFadeDuration
-        let cutoff = now - totalLife
-        laserTrail.removeAll { $0.time < cutoff }
-        if laserTrail.isEmpty && activeTouch == nil {
-            laserLink?.invalidate()
-            laserLink = nil
+    private func drawBeam(_ touches:[UITouch], settings:ToolSettings) {
+        guard let beam else { return }
+        for sample in touches {
+            if let prev = beam.samples.last, sample.timestamp-strokeStartTime <= prev.time { continue }
+            guard let p = inkPoint(from:sample,settings:settings,filtered:true) else { continue }
+            if let prev = beam.samples.last, hypot(p.x-prev.x,p.y-prev.y)*scaleX*zoomRenderScale < 0.25 { continue }
+            if settings.laserMode == .dot { beam.samples.removeAll(keepingCapacity:true) }
+            beam.samples.append(p)
         }
-        let settings = settingsProvider()
-        updateLaserLayers(colorHex: settings.colorHex(for: .laserPointer), mode: settings.laserMode)
-    }
-
-    private func updateLaserLayers(colorHex: String, mode: LaserPointerMode) {
+        guard let head = beam.samples.last else { return }
+        let diameter = laserDiameter(settings)
+        let color = laserColor(settings).cgColor
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
+        if beam.root.superlayer == nil {
+            beam.root.opacity = 1
+            layer.addSublayer(beam.root)
+            beam.root.addSublayer(beam.rim)
+            beam.root.addSublayer(beam.core)
+            beam.rim.fillColor = color
+            beam.rim.shadowOpacity = 0.95
+            beam.rim.shadowOffset = .zero
+            beam.rim.shadowColor = color
+            beam.rim.shadowRadius = diameter * 0.65
+            beam.core.fillColor = UIColor.white.cgColor
+            for part in [beam.rim,beam.core] { part.contentsScale = surface.contentScaleFactor }
+        }
+        if beam.samples.count == 1 {
+            let p = viewPoint(fromPage:head.cgPoint)
+            func dot(_ r:CGFloat) -> CGPath {
+                CGPath(ellipseIn:CGRect(x:p.x-r,y:p.y-r,width:2*r,height:2*r),transform:nil)
+            }
+            beam.rim.path = dot(diameter/2)
+            beam.core.path = dot(diameter*0.18)
+        } else {
+            var stroke = makeStroke(points:beam.samples,tool:.aeroPen,settings:settings)
+            stroke.baseWidth = diameter/scaleX
+            stroke.landingWidthRatio = 1
+            let edge = CGMutablePath(), core = CGMutablePath()
+            let transform = CGAffineTransform(a:scaleX,b:0,c:0,d:scaleY,tx:offsetX,ty:offsetY)
+            func add(_ pts:[InkPoint],_ widths:[Double],_ outer:CGMutablePath,_ inner:CGMutablePath) {
+                guard pts.count > 1 else { return }
+                outer.addLines(between:BrushMath.ribbonPolygon(points:pts,widths:widths),transform:transform)
+                outer.closeSubpath()
+                inner.addLines(between:BrushMath.ribbonPolygon(points:pts,widths:widths.map { $0 * 0.34 }),transform:transform)
+                inner.closeSubpath()
+            }
+            beam.stream.mesh(stroke,predictions:[],append:{ pts,w in
+                add(pts,w,beam.edgePrefix,beam.corePrefix)
+            },tail:{ pts,w in add(pts,w,edge,core) })
+            edge.addPath(beam.edgePrefix)
+            core.addPath(beam.corePrefix)
+            beam.rim.path = edge
+            beam.core.path = core
+        }
+        beam.rim.shadowPath = beam.rim.path
+    }
 
-        let laserSize = CGFloat(settingsProvider().width(for:.laserPointer)) / 3.2
-        guard let head = laserTrail.last else {
-            laserGlowLayer.path = nil
-            laserCoreLayer.path = nil
-            laserDotLayer.path = nil
+    private func endLaserTouch() {
+        guard let current = beam else { return }
+        beam = nil
+        if settingsProvider().laserMode == .dot {
+            current.root.removeFromSuperlayer()
             return
         }
-
-        let now = CACurrentMediaTime()
-        let baseColor = UIColor(hex: colorHex)
-        let invZoom = 1.0 / max(zoomRenderScale, 0.5)
-
-        if mode == .trail && laserTrail.count >= 2 {
-            let newestAge = now - head.time
-            let fadeAlpha: Float
-            if newestAge <= laserHoldDuration {
-                fadeAlpha = 1.0
-            } else {
-                fadeAlpha = Float(max(0, min(1, 1.0 - (newestAge - laserHoldDuration) / laserFadeDuration)))
-            }
-            let path = CGMutablePath()
-            let first = viewPoint(fromPage: laserTrail[0].point)
-            path.move(to: first)
-            var prev = first
-            var segment = laserTrail[0].segment
-            for item in laserTrail.dropFirst() {
-                let next = viewPoint(fromPage: item.point)
-                if item.segment != segment {
-                    path.addLine(to:prev)
-                    path.move(to:next)
-                    prev = next
-                    segment = item.segment
-                    continue
-                }
-                let mid = CGPoint(x: (prev.x + next.x) * 0.5, y: (prev.y + next.y) * 0.5)
-                path.addQuadCurve(to: mid, control: prev)
-                prev = next
-            }
-            path.addLine(to: prev)
-
-            laserGlowLayer.path = path
-            laserGlowLayer.strokeColor = baseColor.withAlphaComponent(0.38).cgColor
-            laserGlowLayer.lineWidth = 10.0 * invZoom * laserSize
-            laserGlowLayer.opacity = fadeAlpha
-
-            laserCoreLayer.path = path
-            laserCoreLayer.strokeColor = UIColor.white.withAlphaComponent(0.92).cgColor
-            laserCoreLayer.lineWidth = 3.2 * invZoom * laserSize
-            laserCoreLayer.opacity = fadeAlpha
-        } else {
-            laserGlowLayer.path = nil
-            laserCoreLayer.path = nil
-        }
-
-        // Bright GoodNotes laser head dot (in Dot mode or while actively touching in Trail mode)
-        let showHead = (mode == .dot) || (activeTouch != nil)
-        if showHead {
-            let p = viewPoint(fromPage: head.point)
-            let haloR: CGFloat = (mode == .dot ? 12.0 : 9.5) * invZoom * laserSize
-            let coreR: CGFloat = (mode == .dot ? 5.2 : 4.2) * invZoom * laserSize
-            let haloPath = CGPath(ellipseIn: CGRect(x: p.x - haloR, y: p.y - haloR, width: haloR * 2, height: haloR * 2), transform: nil)
-            let corePath = CGPath(ellipseIn: CGRect(x: p.x - coreR, y: p.y - coreR, width: coreR * 2, height: coreR * 2), transform: nil)
-            laserDotLayer.path = haloPath
-            laserDotLayer.fillColor = baseColor.withAlphaComponent(0.36).cgColor
-            laserDotLayer.strokeColor = baseColor.withAlphaComponent(0.85).cgColor
-            laserDotLayer.lineWidth = 1.6 * invZoom
-            laserDotLayer.opacity = 1.0
-            // Reuse laserCoreLayer in dot mode for crisp bright center dot
-            if mode == .dot {
-                laserCoreLayer.path = corePath
-                laserCoreLayer.fillColor = UIColor.white.cgColor
-                laserCoreLayer.strokeColor = nil
-                laserCoreLayer.opacity = 1.0
-            } else {
-                laserCoreLayer.fillColor = nil
-            }
-        } else {
-            laserDotLayer.path = nil
-            laserCoreLayer.fillColor = nil
-        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        CATransaction.setCompletionBlock { current.root.removeFromSuperlayer() }
+        let fade = CABasicAnimation(keyPath:"opacity")
+        fade.fromValue = 1
+        fade.toValue = 0
+        fade.beginTime = CACurrentMediaTime() + 0.35
+        fade.fillMode = .backwards
+        fade.duration = 1.05
+        current.root.opacity = 0
+        current.root.add(fade,forKey:"fade")
+        CATransaction.commit()
     }
 
     private func drawAudioHighlight(until date: Date, context: CGContext) {
@@ -2056,8 +2023,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             }
             tapePoints = [point]
         case .laserPointer:
-            laserSegment &+= 1
-            appendLaserPoint(point)
+            beam = Beam()
+            drawBeam([touch],settings:settings)
             return
         default:
             let start = max(0, livePoints.count - 20)
@@ -2172,9 +2139,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             }
             return
         case .laserPointer:
-            for sample in event?.coalescedTouches(for: active) ?? [active] {
-                appendLaserPoint(pagePoint(from: sample.location(in: self)))
-            }
+            drawBeam(event?.coalescedTouches(for:active) ?? [active],settings:settings)
             return
         case .text:
             if let origin = drawOrigin {
@@ -2327,7 +2292,6 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 onTapeFinished?(pageIndex, tape)
             }
         case .laserPointer:
-            appendLaserPoint(point)
             endLaserTouch()
         case .hand:
             break
@@ -2345,17 +2309,17 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 }
                 if stroke.points.count > 1 && stroke.shapeKind == nil && stroke.tool != .shape {
                     if stroke.tool == .aeroPen {
-                        if settings.aeroAutoSmooth >= 0.08 {
-                            stroke.points = FlowBezier.refineOnLift(stroke.points, autoSmooth: settings.aeroAutoSmooth)
-                        } else {
-                            StrokeRenderer.freeze(stroke, stream: inkStream)
-                        }
+                        // Preserve the filtered centreline and frozen chunks on lift.
+                        StrokeRenderer.freeze(stroke, stream: inkStream)
                     } else if stroke.tool == .inkFeather {
                         if settings.stabilization >= 0.12 {
                             stroke.points = FlowBezier.refineOnLift(stroke.points, autoSmooth: min(settings.stabilization, 0.45))
                         } else {
                             StrokeRenderer.freeze(stroke, stream: inkStream)
                         }
+                    } else if stroke.tool == .pencil {
+                        // Grain positions depend on the original sample distances.
+                        stroke.points = livePoints
                     } else if settings.stabilization >= 0.08 {
                         stroke.points = BrushMath.smoothPoints(stroke.points, stabilization: settings.stabilization)
                     } else {
@@ -2384,6 +2348,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
 
     private func finishTouchSession() {
+        if beam != nil { endLaserTouch() }
         InkDiagnostics.shared.finish(tool: lockedTool ?? .hand, count: livePoints.count,
                                      zoom: scaleX * zoomRenderScale, whiteboard: isInfiniteWhiteboard)
         textModel?.trace.add(lockedTool?.rawValue ?? "touch", activeTouch?.phase == .cancelled ? "cancelled" : "end",
@@ -2438,6 +2403,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         tapePoints = []
         if wasLasso { updateOutline() }
         else if !wasInk { requestInkDisplay() }
+        else if !inkDamage.isNull {
+            requestInkDisplay(inkDamage)
+            if usingGPU { surface.layer.displayIfNeeded() }
+        }
         inkDamage = .null
     }
 
@@ -2624,8 +2593,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         guard distance > 0.05, dot > 0.68 * distance * hypot(b.x-a.x,b.y-a.y) else { return }
         let pixelScale = Double(max(0.01, scaleX * zoomRenderScale))
         let speed = distance * pixelScale / max(0.001,tip.time-b.time)
-        let horizon = min(0.014, 0.85 / Double(window?.screen.maximumFramesPerSecond ?? 60))
-        let limit = min(distance * 1.6, BrushMath.clamp(speed * horizon, 1.5, 6) / pixelScale)
+        let horizon = min(0.010, 0.85 / Double(window?.screen.maximumFramesPerSecond ?? 60))
+        let limit = min(distance * 1.6, BrushMath.clamp(speed * horizon, 1.0, 3.5) / pixelScale)
         let reach = tip.pressure < 0.12 ? min(limit,2/pixelScale) : limit
         guard tip.pressure >= 0.04 else { return }
         for sample in predicted.prefix(3) {
@@ -2661,10 +2630,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         var y = Double(location.y)
         if filtered {
             let activeTool = lockedTool ?? settings.selectedTool
-            if activeTool == .aeroPen || activeTool == .inkFeather || activeTool == .fountainPen {
+            if activeTool == .laserPointer || activeTool == .aeroPen || activeTool == .inkFeather || activeTool == .fountainPen {
                 let smoothStrength: Double
                 switch activeTool {
-                case .aeroPen: smoothStrength = settings.aeroAutoSmooth
+                case .aeroPen, .laserPointer: smoothStrength = settings.aeroAutoSmooth
                 case .inkFeather: smoothStrength = min(settings.stabilization, 0.40)
                 default: smoothStrength = settings.stabilization
                 }
@@ -2731,7 +2700,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             minWidthFactor: settings.minWidthFactor,
             lineStyle: settings.lineStyle(for: tool),
             highlighterOpacity: tool == .highlighter ? settings.highlighterOpacity : nil,
-            inkVersion: tool == .pencil ? 4 : 2, landingWidthRatio: landingRatio
+            inkVersion: tool == .pencil ? 7 : 2, landingWidthRatio: landingRatio
         )
         if tool == .fountainPen, stroke.lineStyle == .variable, let first = points.first {
             stroke.inkVersion = 5

@@ -115,6 +115,7 @@ struct WhiteboardCanvasView: UIViewRepresentable {
         }
 
         @objc private func advanceGlide(_ link: CADisplayLink) {
+            guard link === coast else { return }
             guard let canvas, canvas.window != nil, !canvas.hasActiveTouch,
                   hypot(speed.x,speed.y) > 12 else { stopGlide(); return }
             let dt = CGFloat(min(0.05,max(0,link.timestamp-lastTick)))
@@ -125,6 +126,9 @@ struct WhiteboardCanvasView: UIViewRepresentable {
                                           y: canvas.cameraOffset.y + speed.y*step)
             speed = CGPoint(x: speed.x*decay,y: speed.y*decay)
         }
+        // A pan recognized in the same touch sequence can end after the pinch.
+        // Ignore its remaining centroid shifts and release velocity until a fresh pan.
+        private var consumedPan = false
         private var pinchStartZoom: CGFloat = 1.0
         private var pinchWorldAnchor = CGPoint.zero
         private var palmGuardWorkItem: DispatchWorkItem?
@@ -345,7 +349,8 @@ struct WhiteboardCanvasView: UIViewRepresentable {
         @objc private func handlePan(_ gesture: UIPanGestureRecognizer) {
             guard let canvas else { return }
             // The pinch centroid already carries the two-finger translation.
-            if canvas.isBoardPinching {
+            if gesture.state == .began { consumedPan = canvas.isBoardPinching }
+            if consumedPan || canvas.isBoardPinching {
                 gesture.setTranslation(.zero,in:canvas)
                 return
             }
@@ -378,11 +383,14 @@ struct WhiteboardCanvasView: UIViewRepresentable {
                 onActivate?()
                 coast?.invalidate()
                 coast = nil
+                consumedPan = true
+                panGesture?.setTranslation(.zero,in:canvas)
                 canvas.isBoardPinching = true
                 pinchStartZoom = canvas.whiteboardZoom
                 pinchWorldAnchor = canvas.pagePoint(from:gesture.location(in:canvas))
                 canvas.isNavigatingWhiteboard = true
             case .changed:
+                guard gesture.numberOfTouches == 2 else { return }
                 let anchorView = gesture.location(in: canvas)
                 let worldBefore = pinchWorldAnchor
                 let newZoom = max(0.15, min(8.0, pinchStartZoom * gesture.scale))
@@ -394,7 +402,7 @@ struct WhiteboardCanvasView: UIViewRepresentable {
             case .ended, .cancelled, .failed:
                 panGesture?.setTranslation(.zero,in:canvas)
                 canvas.isBoardPinching = false
-                canvas.isNavigatingWhiteboard = panGesture?.state == .changed
+                canvas.isNavigatingWhiteboard = false
                 let pct = Int(round(canvas.whiteboardZoom * 100))
                 viewModel?.reportZoomChanged(percentage: pct, interactive: true)
                 viewModel?.whiteboardViewportRect = canvas.visibleWorldRect
