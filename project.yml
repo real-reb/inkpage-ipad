@@ -19,7 +19,11 @@ targets:
     type: application
     platform: iOS
     sources:
-      - InkPage
+      # Hosted Xcode images may omit the optional offline Metal compiler.
+      # MetalLiveInkView compiles the same source on-device in that case.
+      - path: InkPage
+        excludes:
+          - Engine/InkShaders.metal
     dependencies:
       - package: SwiftMath
       - package: GoogleMLKit
