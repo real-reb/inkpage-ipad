@@ -372,20 +372,21 @@ struct WhiteboardCanvasView: UIViewRepresentable {
                 onActivate?()
                 coast?.invalidate()
                 coast = nil
+                canvas.isBoardPinching = true
                 pinchStartZoom = canvas.whiteboardZoom
                 canvas.isNavigatingWhiteboard = true
             case .changed:
                 let anchorView = gesture.location(in: canvas)
                 let worldBefore = canvas.pagePoint(from: anchorView)
                 let newZoom = max(0.15, min(8.0, pinchStartZoom * gesture.scale))
-                canvas.whiteboardZoom = newZoom
-                canvas.cameraOffset = CGPoint(
+                canvas.setCamera(zoom:newZoom,offset:CGPoint(
                     x: anchorView.x - worldBefore.x * newZoom,
                     y: anchorView.y - worldBefore.y * newZoom
-                )
+                ))
                 let pct = Int(round(newZoom * 100))
                 viewModel?.reportZoomChanged(percentage: pct, interactive: true)
             case .ended, .cancelled, .failed:
+                canvas.isBoardPinching = false
                 canvas.isNavigatingWhiteboard = panGesture?.state == .changed
                 let pct = Int(round(canvas.whiteboardZoom * 100))
                 viewModel?.reportZoomChanged(percentage: pct, interactive: true)

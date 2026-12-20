@@ -40,12 +40,22 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         didSet { if isInfiniteWhiteboard != oldValue { invalidateCache() } }
     }
     var cameraOffset: CGPoint = .zero {
-        didSet { if cameraOffset != oldValue { cameraChanged() } }
+        didSet { if !changingCamera && cameraOffset != oldValue { cameraChanged() } }
     }
     var whiteboardZoom: CGFloat = 1.0 {
-        didSet { if abs(whiteboardZoom - oldValue) > 0.0001 { cameraChanged() } }
+        didSet { if !changingCamera && whiteboardZoom != oldValue { cameraChanged() } }
     }
-    // Overscan allows most pan/pinch frames to reuse a single composite.
+    private var changingCamera = false
+    var isBoardPinching = false
+    func setCamera(zoom: CGFloat, offset: CGPoint) {
+        guard zoom != whiteboardZoom || offset != cameraOffset else { return }
+        changingCamera = true
+        whiteboardZoom = zoom
+        cameraOffset = offset
+        changingCamera = false
+        cameraChanged()
+    }
+    // Only pan an image at its original pixel density and world scale.
     private var lastBoardPreview: (UIImage,CGRect,CGFloat)?
     private var navigationImage: UIImage?
     private var navigationWorld = CGRect.null
@@ -57,11 +67,17 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private func positionNavigationLayer() -> Bool {
         guard isNavigatingWhiteboard, !hasActiveTouch, searchHighlightRects.isEmpty,
               highlightUntil == nil, let image = navigationImage?.cgImage,
-              navigationWorld.contains(visibleWorldRect), scaleX <= navigationZoom * 1.65 else { return false }
+              navigationWorld.contains(visibleWorldRect), scaleX == navigationZoom, navigationImage?.scale == surface.contentScaleFactor else { return false }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         if navigationLayer.contents == nil { navigationLayer.contents = image }
-        navigationLayer.frame = viewRect(fromPage: navigationWorld)
+        let density = surface.contentScaleFactor
+        var frame = viewRect(fromPage:navigationWorld)
+        frame.origin.x = (frame.origin.x*density).rounded()/density
+        frame.origin.y = (frame.origin.y*density).rounded()/density
+        frame.size = CGSize(width:CGFloat(image.width)/density,height:CGFloat(image.height)/density)
+        navigationLayer.contentsScale = density
+        navigationLayer.frame = frame
         CATransaction.commit()
         return true
     }
@@ -72,7 +88,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             if let screen = window?.screen {
                 InkDiagnostics.shared.viewportChanged(screen: screen, board: true, zoom: scaleX)
             }
-            if !positionNavigationLayer() { requestInkDisplay() }
+            if !positionNavigationLayer() { clearNavigationLayer(); requestInkDisplay() }
         } else { invalidateCache() }
         if isNavigatingWhiteboard {
             if let editor = inlineText {
@@ -107,7 +123,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 invalidateCache()
                 lastBoardPreview = preview
             } else {
-                if let (image,world,zoom) = lastBoardPreview, world.contains(visibleWorldRect), scaleX <= zoom*1.65 {
+                if let (image,world,zoom) = lastBoardPreview, world.contains(visibleWorldRect), scaleX == zoom, image.scale == surface.contentScaleFactor {
                     navigationImage = image
                     navigationWorld = world
                     navigationZoom = zoom
@@ -901,9 +917,6 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
     func setZoomRenderScale(_ scale: CGFloat) {
         let next = max(0.01, scale)
-        if cachedImage != nil && abs(next - zoomRenderScale) / max(zoomRenderScale, 0.1) < 0.05 {
-            return
-        }
         if abs(next - zoomRenderScale) > 0.001 {
             outline.removeAnimation(forKey: "march")
             zoomRenderScale = next
@@ -928,6 +941,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         return page.intersection(padded)
     }
 
+    private var directViewportDraw = false
     func refreshViewport(duringPinch: Bool = false) {
         guard !bounds.isEmpty else { return }
         let retina = window?.screen.scale ?? UIScreen.main.scale
@@ -939,10 +953,6 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             let visible = convert(window.bounds,from: window).intersection(bounds)
             guard !visible.isEmpty else { return }
             let required = visible.insetBy(dx: -10/factor,dy: -10/factor).intersection(bounds)
-            if duringPinch && surface.bounds.contains(required) && bounds.contains(surface.bounds) {
-                zoomRenderScale = factor
-                return
-            }
             let canReuse = surface.bounds.contains(required) && bounds.contains(surface.bounds)
                 && abs(surface.contentScaleFactor - retina*factor) < 0.001
             area = canReuse ? surface.bounds : Self.renderWindow(page: bounds,visible: visible,magnification: factor)
@@ -950,6 +960,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }
         let target = retina*factor
         guard surface.bounds != area || abs(surface.contentScaleFactor-target) > 0.001 else { return }
+        directViewportDraw = duringPinch && !isInfiniteWhiteboard
         UIView.performWithoutAnimation {
             surface.bounds = area
             surface.center = CGPoint(x: area.midX,y: area.midY)
@@ -1181,20 +1192,26 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
         let targetScale = computeTargetBackingScale()
         if hasActiveTouch { clearNavigationLayer() }
-        if isInfiniteWhiteboard && isNavigatingWhiteboard && !hasActiveTouch {
+        if isInfiniteWhiteboard && isNavigatingWhiteboard && !hasActiveTouch && !isBoardPinching {
             let world = visibleWorldRect
-            if navigationImage == nil || !navigationWorld.contains(world) || scaleX > navigationZoom * 1.65 {
-                let margin = min(360, max(bounds.width, bounds.height) * 0.26)
+            if navigationImage == nil || !navigationWorld.contains(world) || scaleX != navigationZoom || navigationImage?.scale != targetScale {
+                let margin = ceil(min(160, max(bounds.width, bounds.height) * 0.12))
                 navigationWorld = world.insetBy(dx: -margin / scaleX, dy: -margin / scaleY)
                 navigationZoom = scaleX
                 clearNavigationLayer()
-                navigationImage = renderCache(scale: min(0.85, targetScale), margin: margin)
+                navigationImage = renderCache(scale: targetScale, margin: margin)
             }
             if positionNavigationLayer() { return }
             clearNavigationLayer()
             navigationImage?.draw(in: viewRect(fromPage: navigationWorld))
-        } else if isErasing {
+        } else if isErasing || directViewportDraw || (isInfiniteWhiteboard && isBoardPinching && isNavigatingWhiteboard) {
+            directViewportDraw = false
+            clearNavigationLayer()
+            navigationImage = nil
             var visible = content
+            if inlineText != nil, let id = textModel?.editingText?.id {
+                visible.texts.removeAll { $0.id == id }
+            }
             if cacheExcludingSelection, let selection {
                 visible.strokes.removeAll { selection.strokeIDs.contains($0.id) }
                 visible.texts.removeAll { selection.textIDs.contains($0.id) }
@@ -1202,7 +1219,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 visible.tapes.removeAll { selection.tapeIDs.contains($0.id) }
             }
             let worldRect = visibleWorldRect
-            var cull = worldRect
+            var cull = isInfiniteWhiteboard ? worldRect : CGRect(origin:pagePoint(from:surface.bounds.origin),size:CGSize(width:surface.bounds.width/scaleX,height:surface.bounds.height/scaleY))
             if isErasing {
                 let dirty = CGRect(origin: pagePoint(from: rect.origin),
                                    size: CGSize(width: rect.width / scaleX, height: rect.height / scaleY))
@@ -1630,7 +1647,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 layers: layers,
                 in: worldRect,
                 cullRect: isInfiniteWhiteboard ? worldRect : CGRect(origin: pagePoint(from: area.origin), size: CGSize(width: area.width/scaleX,height: area.height/scaleY)),
-                context: context, includeGrain: margin == 0 || scaleX > 0.85
+                context: context, includeGrain: true
             )
         }
     }
@@ -2771,7 +2788,8 @@ extension InkCanvasView {
         zoomed.center = CGPoint(x: (320-72)*6, y: (420-126)*6)
         window.addSubview(zoomed)
         defer { zoomed.removeFromSuperview() }
-        zoomed.refreshViewport()
+        zoomed.refreshViewport(duringPinch:true)
+        check(abs(zoomed.surface.contentScaleFactor-6*window.screen.scale)<0.01,"pinch immediately tracks display scale")
         let first = zoomed.surface.bounds
         let scale = zoomed.surface.contentScaleFactor
         check(abs(scale-6*window.screen.scale) < 0.01 && first.width < zoomed.bounds.width &&
@@ -2838,11 +2856,13 @@ extension InkCanvasView {
             board.paintInk(board.bounds)
             let before = board.navigationImage
             board.cameraOffset = CGPoint(x: 10, y: 8)
-            board.whiteboardZoom = 1.05
             check(board.navigationLayer.contents != nil && board.navigationLayer.frame.contains(board.bounds),
                   "navigation uses compositor layer")
             board.paintInk(board.bounds)
-            check(before != nil && before === board.navigationImage, "whiteboard pan and pinch reuse composite")
+            check(before != nil && before === board.navigationImage, "pan reuses composite at native scale")
+            board.whiteboardZoom = 1.05
+            board.paintInk(board.bounds)
+            check(board.navigationImage !== before && board.navigationImage?.scale == board.surface.contentScaleFactor,"zoom refreshes native scale")
         }
         board.isNavigatingWhiteboard = false
         check(board.navigationImage == nil, "navigation returns to vector rendering")

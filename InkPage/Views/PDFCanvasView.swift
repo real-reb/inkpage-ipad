@@ -150,7 +150,6 @@ struct PDFCanvasView: UIViewRepresentable {
         private var canvases: [Int: InkCanvasView] = [:]
         private var pageObserver: NSObjectProtocol?
         private var scaleObserver: NSObjectProtocol?
-        private var zoomSettleWorkItem: DispatchWorkItem?
         private var palmGuardWorkItem: DispatchWorkItem?
         private var baselineScaleFactor: CGFloat = 0
         private var isProgrammaticZoom = false
@@ -166,7 +165,6 @@ struct PDFCanvasView: UIViewRepresentable {
         deinit {
             if let pageObserver { NotificationCenter.default.removeObserver(pageObserver) }
             if let scaleObserver { NotificationCenter.default.removeObserver(scaleObserver) }
-            zoomSettleWorkItem?.cancel()
             palmGuardWorkItem?.cancel()
         }
 
@@ -255,27 +253,11 @@ struct PDFCanvasView: UIViewRepresentable {
                     let isPinching = Self.findScrollView(in: pdfView)?.isZooming ?? true
                     self.viewModel?.reportZoomChanged(percentage: pct, interactive: isPinching || abs(pct - 100) > 1)
                 }
-                self.scheduleZoomSharpnessRefresh()
+                self.updateCanvasZoomScales()
             }
         }
 
         private var lastReportedZoomPct: Int = 100
-
-        private func scheduleZoomSharpnessRefresh() {
-            zoomSettleWorkItem?.cancel()
-            let item = DispatchWorkItem { [weak self] in
-                guard let self, let pdfView = self.pdfView else { return }
-                if let sv = Self.findScrollView(in: pdfView),
-                   sv.isZooming || sv.isDragging || sv.isDecelerating {
-                    // Defer rasterization while user is still actively pinching/scrolling!
-                    self.scheduleZoomSharpnessRefresh()
-                    return
-                }
-                self.updateCanvasZoomScales()
-            }
-            zoomSettleWorkItem = item
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.24, execute: item)
-        }
 
         private func updateCanvasZoomScales() {
             guard let pdfView, let document = pdfView.document else { return }

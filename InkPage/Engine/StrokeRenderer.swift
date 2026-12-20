@@ -663,7 +663,6 @@ enum StrokeRenderer {
                 : floor(rect.minX / spacing) * spacing
             let endX = isPagedOrigin ? rect.maxX - spacing / 2 : rect.maxX
             var y = startY
-            if !isPagedOrigin && abs(context.ctm.a) < 0.4 { break }
             var dotCount = 0
             while y <= endY && dotCount < 25000 {
                 var x = startX
