@@ -2,6 +2,8 @@ import SwiftUI
 
 @main
 struct InkPageApp: App {
+    @AppStorage("keepAwake") private var keepAwake = false
+    @Environment(\.scenePhase) private var phase
     @StateObject private var store = DocumentStore()
 
     var body: some Scene {
@@ -14,6 +16,9 @@ struct InkPageApp: App {
                 }
             }
                 .environmentObject(store)
+                .onAppear { UIApplication.shared.isIdleTimerDisabled = keepAwake && phase == .active }
+                .onChange(of:keepAwake) { enabled in UIApplication.shared.isIdleTimerDisabled = enabled && phase == .active }
+                .onChange(of:phase) { state in UIApplication.shared.isIdleTimerDisabled = keepAwake && state == .active }
                 .task {
                     #if targetEnvironment(simulator)
                     if CommandLine.arguments.contains("-InkPageVerify") {

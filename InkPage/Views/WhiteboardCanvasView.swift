@@ -23,6 +23,23 @@ struct WhiteboardCanvasView: UIViewRepresentable {
         canvas.pageIndex = 0
         canvas.whiteboardZoom = 1.0
         context.coordinator.canvas = canvas
+        var style: UIButton.Configuration
+        if #available(iOS 26.0, *) { style = .glass() } else { style = .gray() }
+        style.image = UIImage(systemName:"scope")
+        style.cornerStyle = .capsule
+        let center = UIButton(configuration:style)
+        center.accessibilityLabel = "回到白板中心"
+        center.isHidden = true
+        center.translatesAutoresizingMaskIntoConstraints = false
+        center.addTarget(context.coordinator,action:#selector(Coordinator.recenter),for:.touchUpInside)
+        canvas.addSubview(center)
+        canvas.centerButton = center
+        NSLayoutConstraint.activate([
+            center.widthAnchor.constraint(equalToConstant:48),
+            center.heightAnchor.constraint(equalToConstant:48),
+            center.trailingAnchor.constraint(equalTo:canvas.safeAreaLayoutGuide.trailingAnchor,constant:-20),
+            center.bottomAnchor.constraint(equalTo:canvas.safeAreaLayoutGuide.bottomAnchor,constant:-24)
+        ])
         context.coordinator.attachGestures(to: canvas)
         context.coordinator.bindCallbacks(to: canvas)
         return canvas
@@ -409,6 +426,17 @@ struct WhiteboardCanvasView: UIViewRepresentable {
             default:
                 break
             }
+        }
+
+        @objc func recenter() {
+            guard let canvas, !canvas.isBoardPinching else { return }
+            onActivate?()
+            coast?.invalidate()
+            coast = nil
+            canvas.isNavigatingWhiteboard = false
+            canvas.setCamera(zoom:canvas.whiteboardZoom,offset:CGPoint(x:canvas.bounds.midX,y:canvas.bounds.midY))
+            viewModel?.whiteboardViewportRect = canvas.visibleWorldRect
+            saveCamera(canvas)
         }
 
         func resetZoom(_ canvas: InkCanvasView) {

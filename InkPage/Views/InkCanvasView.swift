@@ -47,6 +47,13 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
     private var changingCamera = false
     var isBoardPinching = false
+    weak var centerButton:UIButton?
+    private func updateCenterButton() {
+        guard let button = centerButton, !bounds.isEmpty else { return }
+        let threshold = min(bounds.width,bounds.height) * 0.28
+        let hidden = hypot(cameraOffset.x-bounds.midX,cameraOffset.y-bounds.midY) < threshold
+        if hidden != button.isHidden { button.isHidden = hidden }
+    }
     func setCamera(zoom: CGFloat, offset: CGPoint) {
         guard zoom != whiteboardZoom || offset != cameraOffset else { return }
         changingCamera = true
@@ -83,6 +90,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
 
     private func cameraChanged() {
+        syncTrails()
+        updateCenterButton()
         dismissPaste()
         if isNavigatingWhiteboard {
             if let screen = window?.screen {
@@ -105,7 +114,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     var isNavigatingWhiteboard: Bool = false {
         didSet {
             guard oldValue != isNavigatingWhiteboard else { return }
-            if isNavigatingWhiteboard { textModel?.isSelectionToolbarVisible = false }
+            if isNavigatingWhiteboard { stopPencilUpdates(); textModel?.isSelectionToolbarVisible = false }
             editorControls.forEach { $0.isHidden = isNavigatingWhiteboard }
             textBackdrop?.isHidden = isNavigatingWhiteboard
             if isNavigatingWhiteboard {
@@ -120,8 +129,25 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 updateOutline()
                 if let editor = inlineText { positionText(editor) }
                 let preview = navigationImage.map { ($0,navigationWorld,navigationZoom) }
+                let viewport = visibleWorldRect
                 invalidateCache()
                 lastBoardPreview = preview
+                // Hand off the exact native-density pan buffer without a second
+                // synchronous full vector pass when the fingers lift.
+                if let (image,world,zoom) = preview, zoom == scaleX, world.contains(viewport),
+                   image.scale == surface.contentScaleFactor, let source = image.cgImage {
+                    let pixels = zoom * image.scale
+                    let crop = CGRect(x:((viewport.minX-world.minX)*pixels).rounded(),
+                                      y:((viewport.minY-world.minY)*pixels).rounded(),
+                                      width:(surface.bounds.width * image.scale).rounded(),
+                                      height:(surface.bounds.height * image.scale).rounded())
+                    if let part = source.cropping(to:crop), CGFloat(part.width) == crop.width,
+                       CGFloat(part.height) == crop.height {
+                        cachedImage = UIImage(cgImage:part,scale:image.scale,orientation:.up)
+                        cachedScale = image.scale
+                        cachedBoundsSize = bounds.size
+                    }
+                }
             } else {
                 if let (image,world,zoom) = lastBoardPreview, world.contains(visibleWorldRect), scaleX == zoom, image.scale == surface.contentScaleFactor {
                     navigationImage = image
@@ -879,7 +905,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let settings = settingsProvider()
         let tool = settings.selectedTool
         guard activeTouch == nil, gesture.state == .began || gesture.state == .changed,
-              tool != .hand, inlineText == nil else {
+              tool != .hand, tool != .tape, inlineText == nil else {
             cursor.path = nil
             return
         }
@@ -924,10 +950,6 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             cursor.fillColor = UIColor.white.withAlphaComponent(0.45).cgColor
             cursor.strokeColor = UIColor.darkGray.cgColor
         case .highlighter: cursor.fillColor = color.withAlphaComponent(settings.highlighterOpacity).cgColor
-        case .tape:
-            let dot = 2.5 / zoomRenderScale
-            path = UIBezierPath(ovalIn: CGRect(x: -dot, y: -dot, width: 2*dot, height: 2*dot))
-            cursor.strokeColor = UIColor.label.withAlphaComponent(0.45).cgColor
         case .lasso:
             let size = 1.0 / zoomRenderScale
             path = UIBezierPath(ovalIn: CGRect(x: -size/2, y: -size/2, width: size, height: size))
@@ -950,13 +972,41 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
+    // iPadOS 18+ can deliver Pencil events closer to the display deadline.
+    // Keep this scoped to active inking, never expensive viewport changes.
+    private var pencilUpdates: AnyObject?
+    private var lowLatencyBudget: CFTimeInterval = 0
+
+    private func stopPencilUpdates() {
+        if #available(iOS 18.0, *) {
+            (pencilUpdates as? UIUpdateLink)?.isEnabled = false
+        }
+        lowLatencyBudget = 0
+    }
+
+    private func startPencilUpdates() {
+        guard #available(iOS 18.0, *), let screen = window?.screen,
+              !isNavigatingWhiteboard, let tool = lockedTool,
+              tool == .aeroPen || tool == .pencil, cachedImage != nil else { return }
+        let link = (pencilUpdates as? UIUpdateLink) ?? UIUpdateLink(view:self)
+        pencilUpdates = link
+        let hz = Float(screen.maximumFramesPerSecond)
+        link.preferredFrameRateRange = CAFrameRateRange(minimum:min(60,hz),maximum:hz,preferred:hz)
+        link.wantsLowLatencyEventDispatch = true
+        link.wantsImmediatePresentation = true
+        lowLatencyBudget = 0.35 / Double(hz)
+        link.isEnabled = true
+    }
+
     override func didMoveToWindow() {
         super.didMoveToWindow()
+        if window == nil { stopPencilUpdates(); pencilUpdates = nil }
         updateBackingScaleIfNeeded()
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        updateCenterButton()
         updateBackingScaleIfNeeded()
         if bounds.size != cachedBoundsSize {
             invalidateCache()
@@ -1066,6 +1116,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
 
     private func resolveTap(at anchor: CGPoint, pencil: Bool, model: EditorViewModel) {
+        if let centerButton, !centerButton.isHidden, centerButton.frame.contains(anchor) { return }
         let point = pagePoint(from: anchor)
         if let button = pasteButton {
             if !button.frame.contains(anchor) { dismissPaste() }
@@ -1243,7 +1294,12 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             }
         }
         let drawStart = CACurrentMediaTime()
-        defer { InkDiagnostics.shared.rendered(since: drawStart) }
+        defer {
+            InkDiagnostics.shared.rendered(since:drawStart)
+            if lowLatencyBudget > 0 && CACurrentMediaTime()-drawStart > lowLatencyBudget {
+                stopPencilUpdates()
+            }
+        }
         guard let context = UIGraphicsGetCurrentContext(), bounds.width > 0 else { return }
 
         if isInfiniteWhiteboard {
@@ -1404,6 +1460,30 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let corePrefix = CGMutablePath()
     }
     private var beam: Beam?
+    // Every trail in this page shares one fade clock, but owns a separate path.
+    private let trails = CALayer()
+    private var fadeGeneration = 0
+    private var expires: CFTimeInterval = 0
+
+    private func syncTrails() {
+        guard trails.superlayer != nil else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        trails.setAffineTransform(CGAffineTransform(a:scaleX,b:0,c:0,d:scaleY,tx:offsetX,ty:offsetY))
+        CATransaction.commit()
+    }
+
+    private func beginTrail() {
+        fadeGeneration &+= 1
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if CACurrentMediaTime() >= expires { trails.sublayers = nil }
+        trails.removeAnimation(forKey:"fade")
+        trails.opacity = 1
+        if trails.superlayer == nil { layer.addSublayer(trails) }
+        syncTrails()
+        CATransaction.commit()
+    }
 
     private func laserDiameter(_ settings:ToolSettings) -> CGFloat {
         CGFloat(settings.width(for:.laserPointer)) / max(zoomRenderScale,0.5)
@@ -1426,14 +1506,18 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             beam.samples.append(p)
         }
         guard let head = beam.samples.last else { return }
-        let diameter = laserDiameter(settings)
+        let diameter = laserDiameter(settings) / scaleX
         let color = laserColor(settings).cgColor
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
         if beam.root.superlayer == nil {
             beam.root.opacity = 1
-            layer.addSublayer(beam.root)
+            if settings.laserMode == .dot {
+                layer.addSublayer(beam.root)
+                beam.root.setAffineTransform(CGAffineTransform(a:scaleX,b:0,c:0,d:scaleY,tx:offsetX,ty:offsetY))
+            }
+            else { beginTrail(); trails.addSublayer(beam.root) }
             beam.root.addSublayer(beam.rim)
             beam.root.addSublayer(beam.core)
             beam.rim.fillColor = color
@@ -1445,7 +1529,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             for part in [beam.rim,beam.core] { part.contentsScale = surface.contentScaleFactor }
         }
         if beam.samples.count == 1 {
-            let p = viewPoint(fromPage:head.cgPoint)
+            let p = head.cgPoint
             func dot(_ r:CGFloat) -> CGPath {
                 CGPath(ellipseIn:CGRect(x:p.x-r,y:p.y-r,width:2*r,height:2*r),transform:nil)
             }
@@ -1453,10 +1537,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             beam.core.path = dot(diameter*0.18)
         } else {
             var stroke = makeStroke(points:beam.samples,tool:.aeroPen,settings:settings)
-            stroke.baseWidth = diameter/scaleX
+            stroke.baseWidth = diameter
             stroke.landingWidthRatio = 1
             let edge = CGMutablePath(), core = CGMutablePath()
-            let transform = CGAffineTransform(a:scaleX,b:0,c:0,d:scaleY,tx:offsetX,ty:offsetY)
+            let transform = CGAffineTransform.identity
             func add(_ pts:[InkPoint],_ widths:[Double],_ outer:CGMutablePath,_ inner:CGMutablePath) {
                 guard pts.count > 1 else { return }
                 outer.addLines(between:BrushMath.ribbonPolygon(points:pts,widths:widths),transform:transform)
@@ -1478,21 +1562,27 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private func endLaserTouch() {
         guard let current = beam else { return }
         beam = nil
-        if settingsProvider().laserMode == .dot {
+        if current.root.superlayer !== trails {
             current.root.removeFromSuperlayer()
             return
         }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        CATransaction.setCompletionBlock { current.root.removeFromSuperlayer() }
+        let generation = fadeGeneration
+        CATransaction.setCompletionBlock { [weak self] in
+            guard let self, self.fadeGeneration == generation else { return }
+            self.trails.sublayers = nil
+            self.trails.removeFromSuperlayer()
+        }
         let fade = CABasicAnimation(keyPath:"opacity")
         fade.fromValue = 1
         fade.toValue = 0
         fade.beginTime = CACurrentMediaTime() + 0.35
         fade.fillMode = .backwards
         fade.duration = 1.05
-        current.root.opacity = 0
-        current.root.add(fade,forKey:"fade")
+        expires = fade.beginTime + fade.duration
+        trails.opacity = 0
+        trails.add(fade,forKey:"fade")
         CATransaction.commit()
     }
 
@@ -1687,6 +1777,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let worldRect = visibleWorldRect.insetBy(dx: -margin / scaleX, dy: -margin / scaleY)
         let clip = isInfiniteWhiteboard ? worldRect : CGRect(origin:pagePoint(from:area.origin),
             size:CGSize(width:area.width/scaleX,height:area.height/scaleY))
+        if isInfiniteWhiteboard, visible.strokes.count >= 200, !cacheExcludingSelection, !isErasing {
+            if viewportIndex == nil { viewportIndex = EraseGrid(visible.strokes) }
+            if let viewportIndex { visible.strokes = viewportIndex.visible(in:clip.insetBy(dx:-80,dy:-80)) }
+        }
         return { [offsetX,offsetY,scaleX,scaleY,template,layers,isInfiniteWhiteboard] in
             renderer.image { rendererContext in
                 let context = rendererContext.cgContext
@@ -1781,6 +1875,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private func recordPencilStartIfNeeded(_ touch: UITouch) {
         if touch.type == .pencil {
             activeTouchIsPencil = true
+            startPencilUpdates()
             Self.activePencilTouches += 1
             Self.lastPencilActivityUptime = ProcessInfo.processInfo.systemUptime
             onPencilActivity?()
@@ -1792,6 +1887,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private func recordPencilEndIfNeeded() {
         if activeTouchIsPencil {
             activeTouchIsPencil = false
+            stopPencilUpdates()
             Self.activePencilTouches = max(0, Self.activePencilTouches - 1)
             Self.lastPencilActivityUptime = ProcessInfo.processInfo.systemUptime
             onPencilActivity?()

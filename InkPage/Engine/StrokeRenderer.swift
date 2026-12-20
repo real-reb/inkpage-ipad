@@ -288,7 +288,7 @@ enum StrokeRenderer {
         context.setLineJoin(.round)
         context.setLineWidth(tape.width)
         let color = UIColor(hex: tape.colorHex)
-        context.setStrokeColor(color.withAlphaComponent(tape.revealed ? 0.18 : 0.92).cgColor)
+        context.setStrokeColor(color.withAlphaComponent(tape.revealed ? 0.18 : 1.0).cgColor)
         context.beginPath()
         context.move(to: points[0])
         for point in points.dropFirst() { context.addLine(to: point) }
@@ -329,6 +329,41 @@ enum StrokeRenderer {
         return path
     }
 
+    // Immutable supersampled stamps for bitmap targets. PDF and large
+    // footprints keep the vector path; never stretch a previous canvas frame.
+    private final class DustAtlas {
+        let images:[CGImage]
+        init(_ paths:[CGPath], color:CGColor) {
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 1
+            format.opaque = false
+            format.preferredRange = .standard
+            let renderer = UIGraphicsImageRenderer(size:CGSize(width:64,height:64),format:format)
+            images = paths.map { path in
+                renderer.image { output in
+                    let c = output.cgContext
+                    c.translateBy(x:32,y:32)
+                    c.scaleBy(x:50,y:-50)
+                    c.setFillColor(color)
+                    c.addPath(path)
+                    c.fillPath()
+                }.cgImage!
+            }
+        }
+    }
+    private static let atlases:NSCache<NSString,DustAtlas> = {
+        let cache = NSCache<NSString,DustAtlas>()
+        cache.countLimit = 12
+        return cache
+    }()
+
+    private static func atlas(_ hex:String, ink:CGColor) -> DustAtlas {
+        if let existing = atlases.object(forKey:hex as NSString) { return existing }
+        let value = DustAtlas(dust,color:ink)
+        atlases.setObject(value,forKey:hex as NSString)
+        return value
+    }
+
     static func drawDust(_ stroke:InkStroke, context:CGContext) {
         guard let first = stroke.points.first else { return }
         let clip = context.boundingBoxOfClipPath.insetBy(dx:-2*stroke.baseWidth,dy:-2*stroke.baseWidth)
@@ -336,16 +371,25 @@ enum StrokeRenderer {
         context.saveGState()
         defer { context.restoreGState() }
         context.setFillColor(ink.cgColor)
+        let pixelScale = hypot(context.ctm.a,context.ctm.b)
+        let sprites = context.width > 0 && stroke.baseWidth * pixelScale < 60
+            ? atlas(stroke.colorHex,ink:ink.cgColor) : nil
         func stamp(_ p:InkPoint, _ index:Int) {
             guard clip.contains(p.cgPoint) else { return }
             let f = BrushMath.shapedPressure(BrushMath.normalizedPressure(p.pressure), sensitivity:stroke.pressureSensitivity)
             let band = min(7,Int(f * 8))
             let width = BrushMath.width(for:stroke,point:p,direction:0,velocity:0)
+            let key = band * 8 + (index & 7)
+            context.setAlpha(0.13 + 0.77 * f)
+            if let sprites, width * pixelScale <= 48 {
+                let r = width * 0.64
+                context.draw(sprites.images[key],in:CGRect(x:p.x-r,y:p.y-r,width:r*2,height:r*2))
+                return
+            }
             context.saveGState()
             context.translateBy(x:p.x,y:p.y)
             context.scaleBy(x:width,y:width)
-            context.setAlpha(0.13 + 0.77 * f)
-            context.addPath(dust[band * 8 + (index & 7)])
+            context.addPath(dust[key])
             context.fillPath()
             context.restoreGState()
         }

@@ -2261,6 +2261,7 @@ private struct BoxDefaults: View {
 }
 
 struct EditorSettingsSheet: View {
+    @AppStorage("keepAwake") private var keepAwake = false
     @AppStorage("hideStatusBar") private var hideStatusBar = false
     @Binding var settings: ToolSettings
     @Environment(\.dismiss) private var dismiss
@@ -2287,11 +2288,11 @@ struct EditorSettingsSheet: View {
                         Button { pane = entry } label: {
                             HStack(spacing: 10) {
                                 Image(systemName: entry.icon).frame(width:24)
-                                Text(entry.rawValue).font(wide ? .body : .caption).fixedSize(horizontal:false,vertical:true)
+                                Text(entry.rawValue).font(.body).fixedSize(horizontal:false,vertical:true)
                             }
                             .fontWeight(pane == entry ? .bold : .regular)
                             .padding(.horizontal,10)
-                            .frame(maxWidth:.infinity,minHeight:48,alignment:.leading)
+                            .frame(maxWidth:.infinity,minHeight:54,alignment:.leading)
                             .background(Color.primary.opacity(pane == entry ? 0.08 : 0),in:RoundedRectangle(cornerRadius:10))
                             .contentShape(Rectangle())
                         }
@@ -2301,7 +2302,7 @@ struct EditorSettingsSheet: View {
                     }
                     Spacer()
                     if wide { Text(version).font(.caption).foregroundStyle(.secondary) }
-                }.padding(wide ? 14 : 6).frame(width:wide ? 192 : 132)
+                }.padding(wide ? 14 : 6).frame(width:wide ? 218 : 164)
                 Divider()
                 Form {
                     switch pane {
@@ -2325,6 +2326,11 @@ struct EditorSettingsSheet: View {
                         }
                     case .appearance:
                         Section("显示") { Toggle("隐藏顶部状态栏",isOn:$hideStatusBar) }
+                        Section {
+                            Toggle("保持 iPad 活跃",isOn:$keepAwake)
+                        } footer: {
+                            Text("使用 Markable 时保持屏幕常亮，切到后台后恢复系统自动锁定。")
+                        }
                         Section("液态玻璃") {
                             LabeledContent("导航栏与工具栏不透明度", value: "\(Int(settings.glassOpacity*100))%")
                             Slider(value: $settings.glassOpacity, in: 0.14...0.85).accessibilityLabel("不透明度")
