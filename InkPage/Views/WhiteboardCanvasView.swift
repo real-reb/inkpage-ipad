@@ -6,6 +6,9 @@ import UIKit
 /// Apple Pencil writes at full Retina viewport clarity at any zoom (15%...800%),
 /// and search hits smoothly pan/zoom directly to the matched world region.
 struct WhiteboardCanvasView: UIViewRepresentable {
+    @Environment(\.colorScheme) var paperScheme
+    @AppStorage("nightPaper") var nightEnabled = true
+    var night: Bool { nightEnabled && paperScheme == .dark }
     @ObservedObject var viewModel: EditorViewModel
     var onActivate: (() -> Void)? = nil
 
@@ -20,6 +23,7 @@ struct WhiteboardCanvasView: UIViewRepresentable {
     func makeUIView(context: Context) -> InkCanvasView {
         let canvas = InkCanvasView()
         canvas.isInfiniteWhiteboard = true
+        canvas.applyPaper(night)
         canvas.pageIndex = 0
         canvas.whiteboardZoom = 1.0
         context.coordinator.canvas = canvas
@@ -46,6 +50,7 @@ struct WhiteboardCanvasView: UIViewRepresentable {
     }
 
     func updateUIView(_ canvas: InkCanvasView, context: Context) {
+        canvas.applyPaper(night)
         context.coordinator.viewModel = viewModel
         context.coordinator.onActivate = onActivate
         context.coordinator.initializeCameraIfNeeded(canvas)

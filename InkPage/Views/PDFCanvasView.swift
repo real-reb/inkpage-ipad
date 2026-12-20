@@ -7,6 +7,9 @@ import UIKit
 /// - Implements optional palm rejection guard while writing rapidly with Apple Pencil.
 /// - Dynamically scales InkCanvasView backing store when zoomed in so ink stays razor sharp.
 struct PDFCanvasView: UIViewRepresentable {
+    @Environment(\.colorScheme) var paperScheme
+    @AppStorage("nightPaper") var nightEnabled = true
+    var night: Bool { nightEnabled && paperScheme == .dark }
     @ObservedObject var viewModel: EditorViewModel
     var onActivate: (() -> Void)? = nil
 
@@ -22,6 +25,7 @@ struct PDFCanvasView: UIViewRepresentable {
     }
 
     func makeUIView(context: Context) -> PDFView {
+        context.coordinator.night = night
         let pdfView = PDFView()
         pdfView.pageOverlayViewProvider = context.coordinator
         pdfView.autoScales = true
@@ -92,6 +96,7 @@ struct PDFCanvasView: UIViewRepresentable {
     }
 
     func updateUIView(_ pdfView: PDFView, context: Context) {
+        context.coordinator.night = night
         context.coordinator.viewModel = viewModel
         context.coordinator.onActivate = onActivate
 
@@ -135,6 +140,7 @@ struct PDFCanvasView: UIViewRepresentable {
 
     final class Coordinator: NSObject, PDFPageOverlayViewProvider, UIPencilInteractionDelegate, UIGestureRecognizerDelegate {
         let noteID: UUID
+        var night = false
         weak var viewModel: EditorViewModel?
         var onActivate: (() -> Void)?
         weak var pdfView: PDFView?
@@ -302,6 +308,7 @@ struct PDFCanvasView: UIViewRepresentable {
             canvas.isInfiniteWhiteboard = false
             canvas.pageIndex = index
             canvas.pageSize = page.bounds(for: .cropBox).size
+            canvas.applyPaper(night, page:page)
             canvas.template = viewModel.ink.template
             canvas.layers = viewModel.ink.layers
             canvas.activeLayerID = viewModel.ink.activeLayer.id
@@ -389,6 +396,7 @@ struct PDFCanvasView: UIViewRepresentable {
             if let scaleEvent { lastSelectionScaleToken = scaleEvent.token }
 
             for (index, canvas) in canvases {
+                canvas.applyPaper(night, page:viewModel.document?.page(at:index))
                 canvas.template = viewModel.ink.template
                 canvas.layers = viewModel.ink.layers
                 canvas.activeLayerID = viewModel.ink.activeLayer.id

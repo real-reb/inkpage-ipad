@@ -1,3 +1,4 @@
+import PDFKit
 import Combine
 import UIKit
 #if targetEnvironment(simulator)
@@ -24,6 +25,23 @@ struct LassoSelection: Equatable {
 /// - Locked per-touch tool keeps squeeze-to-eraser active until Pencil lifts.
 /// - Dynamic backing scale keeps zoomed-in strokes razor sharp.
 final class InkCanvasView: UIView, UITextViewDelegate {
+    private var night = false
+    private var paperView: NightPDF?
+    func applyPaper(_ enabled: Bool, page: PDFPage? = nil) {
+        guard night != enabled || (enabled && paperView == nil && page?.pageRef != nil) else { return }
+        night = enabled
+        paperView?.removeFromSuperview()
+        paperView = nil
+        backgroundColor = enabled ? .black : .clear
+        if enabled, let ref = page?.pageRef {
+            let view = NightPDF(ref,frame:bounds.isEmpty ? CGRect(origin:.zero,size:pageSize) : bounds)
+            insertSubview(view,at:0)
+            paperView = view
+        }
+        clearNavigationLayer()
+        invalidateCache()
+    }
+
     /// Global Apple Pencil activity tracker used by palm rejection across scroll/zoom gestures.
     static var activePencilTouches: Int = 0
     static var lastPencilActivityUptime: TimeInterval = 0
@@ -301,7 +319,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             gpuInk = view
         }
         let stroke = makeStroke(points:livePoints,tool:tool,settings:settings)
-        usingGPU = gpuInk?.update(stroke,predictions:predictions,area:surface.bounds,
+        usingGPU = gpuInk?.update(NightPaper.stroke(stroke,night),predictions:predictions,area:surface.bounds,
                                    density:surface.contentScaleFactor,origin:CGPoint(x:offsetX,y:offsetY),
                                    sx:scaleX,sy:scaleY) == true
         if !usingGPU { useSoftwareInk() }
@@ -564,7 +582,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             if isClosed { path.closeSubpath() }
         }
         shapePreviewLayer.path = path
-        shapePreviewLayer.strokeColor = UIColor(hex: stroke.colorHex).cgColor
+        shapePreviewLayer.strokeColor = UIColor(hex: NightPaper.stroke(stroke,night).colorHex).cgColor
         shapePreviewLayer.lineWidth = CGFloat(stroke.baseWidth) * scaleX
         let rounded = stroke.shapeRoundedCorners ?? false
         shapePreviewLayer.lineJoin = rounded ? .round : .miter
@@ -1003,7 +1021,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let style = (tool,hex,CGFloat(r),zoomRenderScale,Double(settings.highlighterOpacity))
         if cursor.path != nil, let old = cursorStyle, old == style { return }
         cursorStyle = style
-        let color = UIColor(hex:hex)
+        let color = UIColor(hex:night ? NightPaper.hex(hex) : hex)
         let box = CGRect(x: -r, y: -r, width: 2*r, height: 2*r)
         var path = UIBezierPath(ovalIn: box)
         cursor.lineDashPattern = nil
@@ -1076,6 +1094,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        if paperView?.frame != bounds { paperView?.frame = bounds }
         updateCenterButton()
         updateBackingScaleIfNeeded()
         if bounds.size != cachedBoundsSize {
@@ -1387,7 +1406,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         guard let context = UIGraphicsGetCurrentContext(), bounds.width > 0 else { return }
 
         if isInfiniteWhiteboard {
-            UIColor.white.setFill()
+            (night ? UIColor.black : UIColor.white).setFill()
             context.fill(bounds)
         }
 
@@ -1431,7 +1450,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             context.scaleBy(x: scaleX, y: scaleY)
             StrokeRenderer.drawPage(
                 template: template,
-                content: visible,
+                content: NightPaper.page(visible,night),
                 layers: layers,
                 in: worldRect,
                 cullRect: cull,
@@ -1452,7 +1471,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 context.translateBy(x: offsetX, y: offsetY)
                 context.scaleBy(x: scaleX, y: scaleY)
                 for entry in pendingInk where rect.intersects(entry.1) {
-                    StrokeRenderer.draw(entry.0, context: context)
+                    StrokeRenderer.draw(NightPaper.stroke(entry.0,night), context: context)
                 }
                 context.restoreGState()
             }
@@ -1476,10 +1495,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }
 
         if let snapped = snapPreview {
-            StrokeRenderer.draw(snapped, context: context, cacheGeometry: false)
+            StrokeRenderer.draw(NightPaper.stroke(snapped,night), context: context, cacheGeometry: false)
         } else if !usingGPU, !livePoints.isEmpty, currentTool.isDrawingTool {
-            let stroke = makeStroke(points: livePoints,
-                                    tool: currentTool, settings: settings)
+            let stroke = NightPaper.stroke(makeStroke(points: livePoints, tool: currentTool, settings: settings),night)
             if currentTool == .pencil {
                 StrokeRenderer.drawDust(stroke,context:context,stream:dustStream)
             } else if livePoints.count + predictions.count > 1 {
@@ -1782,7 +1800,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             texts: content.texts.filter { selection.textIDs.contains($0.id) },
             images: content.images.filter { selection.imageIDs.contains($0.id) },
             tapes: content.tapes.filter { selection.tapeIDs.contains($0.id) })
-        StrokeRenderer.drawPage(template: .none, content: selected, layers: layers,
+        StrokeRenderer.drawPage(template: .none, content: NightPaper.page(selected,night), layers: layers,
                                 in: visibleWorldRect,
                                 context: context, includeGrain: true)
     }
@@ -1845,19 +1863,19 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             if viewportIndex == nil { viewportIndex = EraseGrid(visible.strokes) }
             if let viewportIndex { visible.strokes = viewportIndex.visible(in:clip.insetBy(dx:-80,dy:-80)) }
         }
-        return { [offsetX,offsetY,scaleX,scaleY,template,layers,isInfiniteWhiteboard] in
+        return { [offsetX,offsetY,scaleX,scaleY,template,layers,isInfiniteWhiteboard,night] in
             renderer.image { rendererContext in
                 let context = rendererContext.cgContext
                 context.translateBy(x: -area.minX, y: -area.minY)
                 if isInfiniteWhiteboard {
-                    UIColor.white.setFill()
+                    (night ? UIColor.black : UIColor.white).setFill()
                     context.fill(area)
                 }
                 context.translateBy(x: offsetX, y: offsetY)
                 context.scaleBy(x: scaleX, y: scaleY)
                 StrokeRenderer.drawPage(
                     template: template,
-                    content: visible,
+                    content: NightPaper.page(visible,night),
                     layers: layers,
                     in: worldRect,
                     cullRect: clip,

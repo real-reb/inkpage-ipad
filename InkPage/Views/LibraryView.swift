@@ -1126,7 +1126,7 @@ private struct LibraryCover: View {
     var body: some View {
         let key = "\(item.id)-\(item.modifiedAt.timeIntervalSince1970)"
         Color.white.overlay {
-            if let image { Image(uiImage: image).resizable().scaledToFill().modifier(ReadingPaper()) }
+            if let image { PaperPreview(source:image).scaledToFill() }
             else { Image(systemName: "doc").foregroundStyle(.secondary) }
         }.clipped().task(id: key) {
             image = Self.cache.object(forKey: key as NSString)

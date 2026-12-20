@@ -1,0 +1,118 @@
+import PDFKit
+import SwiftUI
+
+enum NightPaper {
+    // Work in premultiplied sRGB. Keep chromatic pixels untouched.
+    static func hex(_ value: String) -> String {
+        guard let n = Int(value.hasPrefix("#") ? String(value.dropFirst()) : value, radix:16),
+              (0...0xffffff).contains(n) else { return value }
+        let r = n >> 16, g = (n >> 8) & 255, b = n & 255
+        guard max(r,g,b) - min(r,g,b) <= 5 else { return value }
+        return String(format:"#%06X", 0xffffff - n)
+    }
+
+    static func stroke(_ input: InkStroke, _ enabled: Bool) -> InkStroke {
+        guard enabled else { return input }
+        var result = input
+        result.colorHex = hex(input.colorHex)
+        return result
+    }
+
+    static func page(_ input: PageContent, _ enabled: Bool) -> PageContent {
+        guard enabled else { return input }
+        var result = input
+        result.strokes = input.strokes.map { stroke($0,true) }
+        for i in input.texts.indices {
+            result.texts[i].colorHex = hex(input.texts[i].colorHex)
+            result.texts[i].runs = input.texts[i].runs?.map { run in
+                var copy = run
+                copy.color = hex(run.color)
+                return copy
+            }
+        }
+        return result
+    }
+
+    static func bitmap(_ w:Int, _ h:Int, draw:(CGContext)->Void) -> CGImage? {
+        guard w > 0, h > 0, let ctx = CGContext(data:nil,width:w,height:h,bitsPerComponent:8,bytesPerRow:w*4,
+            space:CGColorSpace(name:CGColorSpace.sRGB)!,
+            bitmapInfo:CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue),
+            let raw = ctx.data else { return nil }
+        draw(ctx)
+        let p = raw.assumingMemoryBound(to:UInt8.self)
+        for i in stride(from:0,to:w*h*4,by:4) {
+            let r = p[i], g = p[i+1], b = p[i+2], a = p[i+3]
+            if Int(max(r,g,b)-min(r,g,b))*255 <= Int(a)*5 {
+                p[i] = a &- min(a,r)
+                p[i+1] = a &- min(a,g)
+                p[i+2] = a &- min(a,b)
+            }
+        }
+        return ctx.makeImage()
+    }
+
+    private static let cache: NSCache<UIImage,UIImage> = {
+        let cache = NSCache<UIImage,UIImage>()
+        cache.totalCostLimit = 48*1024*1024
+        return cache
+    }()
+    static func image(_ source:UIImage) -> UIImage {
+        if let hit = cache.object(forKey:source) { return hit }
+        guard let cg = source.cgImage, let out = bitmap(cg.width,cg.height,draw:{
+            $0.draw(cg,in:CGRect(x:0,y:0,width:cg.width,height:cg.height))
+        }) else { return source }
+        let result = UIImage(cgImage:out,scale:source.scale,orientation:source.imageOrientation)
+        cache.setObject(result,forKey:source,cost:out.bytesPerRow*out.height)
+        return result
+    }
+}
+
+struct PaperPreview: View {
+    @Environment(\.colorScheme) var scheme
+    @AppStorage("nightPaper") var enabled = true
+    let source: UIImage
+    var body: some View {
+        Image(uiImage: enabled && scheme == .dark ? NightPaper.image(source) : source).resizable()
+    }
+}
+
+private final class PaperTiles: CATiledLayer {
+    override class func fadeDuration() -> CFTimeInterval { 0 }
+}
+
+final class NightPDF: UIView {
+    override class var layerClass: AnyClass { PaperTiles.self }
+    let source: CGPDFPage
+    private let documentRef: CGPDFDocument?
+    init(_ page: CGPDFPage, frame: CGRect) {
+        source = page
+        documentRef = page.document
+        super.init(frame:frame)
+        isUserInteractionEnabled = false
+        autoresizingMask = [.flexibleWidth,.flexibleHeight]
+        backgroundColor = .black
+        if let tiles = layer as? CATiledLayer {
+            tiles.levelsOfDetail = 4
+            tiles.levelsOfDetailBias = 5
+            tiles.tileSize = CGSize(width:512,height:512)
+        }
+    }
+    required init?(coder:NSCoder) { fatalError() }
+    override func draw(_ rect:CGRect) {
+        guard let target = UIGraphicsGetCurrentContext(), !rect.isEmpty else { return }
+        let size = target.boundingBoxOfClipPath.intersection(rect)
+        guard !size.isEmpty else { return }
+        let factor = hypot(target.ctm.a,target.ctm.b)
+        let w = Int(ceil(size.width*factor)), h = Int(ceil(size.height*factor))
+        let pageRect = bounds
+        guard let tile = NightPaper.bitmap(w,h,draw:{ c in
+            c.setFillColor(gray:1,alpha:1)
+            c.fill(CGRect(x:0,y:0,width:w,height:h))
+            c.scaleBy(x:CGFloat(w)/size.width,y:CGFloat(h)/size.height)
+            c.translateBy(x:-size.minX,y:size.maxY-pageRect.height)
+            c.concatenate(source.getDrawingTransform(.cropBox,rect:pageRect,rotate:0,preserveAspectRatio:true))
+            c.drawPDFPage(source)
+        }) else { return }
+        UIImage(cgImage:tile).draw(in:size)
+    }
+}

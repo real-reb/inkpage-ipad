@@ -141,23 +141,6 @@ struct MarkTool: View {
     }
 }
 
-struct ReadingPaper: ViewModifier {
-    @Environment(\.colorScheme) private var scheme
-    @AppStorage("nightPaper") private var enabled = true
-
-    func body(content: Content) -> some View {
-        if scheme == .dark && enabled {
-            content.environment(\.colorScheme, .light)
-                .background(Color.white)
-                .overlay { Color.white.blendMode(.difference).allowsHitTesting(false).accessibilityHidden(true) }
-                .compositingGroup()
-                .hueRotation(.degrees(180))
-        } else {
-            content
-        }
-    }
-}
-
 extension Color {
     static func markSample(_ hex: String) -> Color {
         let ink = UIColor(hex: hex)

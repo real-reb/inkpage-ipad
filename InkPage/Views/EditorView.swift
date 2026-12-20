@@ -448,7 +448,6 @@ private struct EditorWorkspaceView: View {
                     }
                 }
             }
-            .modifier(ReadingPaper())
             .overlay(alignment: .top) {
                 if isSplit {
                     Rectangle()
@@ -2362,7 +2361,7 @@ struct EditorSettingsSheet: View {
                             Toggle("深色模式下使用深色纸张",isOn:$nightPaper)
                             Toggle("隐藏顶部状态栏",isOn:$hideStatusBar)
                         } header: { Text("显示") } footer: {
-                            Text("深色纸张会调整 PDF、图片和笔迹的显示颜色，导出保留原色。查看彩色图表时可关闭。")
+                            Text("黑白纸面、文字与笔迹明暗互换，彩色内容保留原色。切回浅色或导出时显示原色。")
                         }
                         Section {
                             Toggle("保持 iPad 活跃",isOn:$keepAwake)
@@ -2621,7 +2620,7 @@ struct SearchPageImage: View {
         ZStack(alignment: .topLeading) {
             Color.white
             if let image {
-                Image(uiImage: image).resizable().modifier(ReadingPaper())
+                PaperPreview(source:image)
                 ForEach(rects.indices, id: \.self) { index in
                     let rect = rects[index]
                     RoundedRectangle(cornerRadius: 2)
@@ -3377,7 +3376,7 @@ private struct PagePreview: View {
         return Color.secondary.opacity(0.08)
             .aspectRatio(max(1,size.width)/max(1,size.height),contentMode:.fit)
             .overlay {
-                if let image { Image(uiImage:image).resizable().scaledToFit().modifier(ReadingPaper()) }
+                if let image { PaperPreview(source:image).scaledToFit() }
             }
             .task(id:key) {
                 if let image {
