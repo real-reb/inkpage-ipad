@@ -560,6 +560,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     /// Lightweight gesture-time update for PDF pages: repositions any open text editor chrome
     /// without triggering backing-store reallocations or main-thread stroke redraws.
     func syncViewportChromeDuringGesture() {
+        dismissPaste()
         guard !isInfiniteWhiteboard, let window else { return }
         let unit = convert(CGRect(x: 0, y: 0, width: 1, height: 1), to: window)
         let factor = max(0.01, unit.width, unit.height)
@@ -2835,12 +2836,17 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         button.addTarget(self, action: #selector(pasteFromMenu), for: .touchUpInside)
         pasteTargetPoint = point
         addSubview(button)
+        Self.activePasteCanvas?.dismissPaste()
         pasteButton = button
+        Self.activePasteCanvas = self
     }
 
-    private func dismissPaste() {
+    private static weak var activePasteCanvas: InkCanvasView?
+
+    func dismissPaste() {
         let button = pasteButton
         pasteButton = nil
+        if Self.activePasteCanvas === self { Self.activePasteCanvas = nil }
         button?.removeFromSuperview()
     }
 
@@ -3853,6 +3859,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         onPaneActivated?()
+        if let activeCanvas = Self.activePasteCanvas, let button = activeCanvas.pasteButton {
+            let tappedPaste = (activeCanvas === self) && touches.contains { button.frame.contains($0.location(in: self)) }
+            if !tappedPaste { activeCanvas.dismissPaste() }
+        }
         if let editor = inlineText {
             if let loc = touches.first?.location(in: self) {
                 if let panel = textBackdrop, !panel.isHidden, panel.frame.insetBy(dx: -4, dy: -4).contains(loc) { return }
