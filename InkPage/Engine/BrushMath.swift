@@ -521,7 +521,7 @@ enum FlowBezier {
             pressureGain = (1.0 - 0.68 * fp) + 2.35 * fp * tanhNorm
         } else {
             // Aero Fountain Pen & upgraded Fountain Pen: crisp ~2.5x natural flex
-            pressureGain = (1.0 - 0.55 * fp) + 1.35 * fp * tanhNorm
+            pressureGain = (1.0 - 0.63 * fp) + 1.52 * fp * tanhNorm
         }
         let vHat = BrushMath.clamp(velocity / 1400.0, 0, 1)
         let velocityFactor = max(0.65, 1.0 - lambdaV * vHat)

@@ -109,9 +109,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         return true
     }
 
-    var onBoardCamera: ((InkCanvasView) -> Void)?
     private func cameraChanged() {
-        onBoardCamera?(self)
         syncTrails()
         updateCenterButton()
         dismissPaste()
@@ -136,7 +134,6 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     var isNavigatingWhiteboard: Bool = false {
         didSet {
             guard oldValue != isNavigatingWhiteboard else { return }
-            onBoardCamera?(self)
             if isNavigatingWhiteboard { stopPencilUpdates(); textModel?.isSelectionToolbarVisible = false }
             editorControls.forEach { $0.isHidden = isNavigatingWhiteboard }
             textBackdrop?.isHidden = isNavigatingWhiteboard
@@ -482,27 +479,23 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             return pr
         }
         guard let first = rects.first, let last = rects.last else { return nil }
-        return (raw, rects, CGPoint(x: first.minX, y: first.midY), CGPoint(x: last.maxX, y: last.midY))
+        return (raw, rects, CGPoint(x: first.minX+min(1,first.width/2), y: first.midY), CGPoint(x: last.maxX-min(1,last.width/2), y: last.midY))
     }
 
     private func pdfWordAt(_ pagePt: CGPoint) -> (text: String, rects: [CGRect], startPt: CGPoint, endPt: CGPoint)? {
         guard let pdfPage, let p = pdfCoord(fromPage: pagePt) else { return nil }
-        if let word = pdfPage.selectionForWord(at: p), let res = extractPDFSelection(word) {
-            let union = res.rects.reduce(CGRect.null) { $0.union($1) }
-            if union.insetBy(dx: -12, dy: -10).contains(pagePt) {
-                return res
-            }
-        }
-        for offset in [CGPoint(x: -4, y: 0), CGPoint(x: 4, y: 0), CGPoint(x: 0, y: -4), CGPoint(x: 0, y: 4)] {
-            let q = CGPoint(x: p.x + offset.x, y: p.y + offset.y)
-            if let word = pdfPage.selectionForWord(at: q), let res = extractPDFSelection(word) {
-                let union = res.rects.reduce(CGRect.null) { $0.union($1) }
-                if union.insetBy(dx: -12, dy: -10).contains(pagePt) {
-                    return res
-                }
-            }
-        }
-        return nil
+        let i = pdfPage.characterIndex(at:p)
+        guard i >= 0, i < pdfPage.numberOfCharacters, let string = pdfPage.string as NSString?,
+              i < string.length, pdfPage.characterBounds(at:i).insetBy(dx:-1,dy:-1).contains(p) else { return nil }
+        let range = string.rangeOfComposedCharacterSequence(at:i)
+        let token = string.substring(with:range)
+        if token.range(of:"^[a-zA-Z0-9]$",options:.regularExpression) != nil,
+           let word = extractPDFSelection(pdfPage.selectionForWord(at:p)), word.rects.count == 1,
+           word.text.range(of:"^[a-zA-Z0-9’'-]+$",options:.regularExpression) != nil { return word }
+        guard let rect = pageCoordRect(fromPDF:pdfPage.characterBounds(at:i)),
+              !token.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else { return nil }
+        let center = CGPoint(x:rect.midX,y:rect.midY)
+        return (token,[rect],center,center)
     }
 
     private func pdfRange(from aPage: CGPoint, to bPage: CGPoint) -> (text: String, rects: [CGRect], startPt: CGPoint, endPt: CGPoint)? {
@@ -510,7 +503,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         if hypot(aPage.x - bPage.x, aPage.y - bPage.y) < 4 {
             return pdfWordAt(aPage)
         }
-        if let sel = pdfPage.selection(from: pa, to: pb), let res = extractPDFSelection(sel) {
+        let i = pdfPage.characterIndex(at:pa), j = pdfPage.characterIndex(at:pb)
+        if i == j { return pdfWordAt(aPage) }
+        if i >= 0, j >= 0, max(i,j) < pdfPage.numberOfCharacters,
+           let sel = pdfPage.selection(for:NSRange(location:min(i,j),length:abs(i-j)+1)), let res = extractPDFSelection(sel) {
             return res
         }
         return pdfWordAt(bPage) ?? pdfWordAt(aPage)
@@ -532,9 +528,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let settings = settingsProvider()
         let path = CGMutablePath()
         for r in smartHighlightRects {
-            let vr = viewRect(fromPage: r.insetBy(dx: -1.0, dy: -0.8))
-            path.addPath(UIBezierPath(roundedRect: vr, cornerRadius: 2.2 * scaleX).cgPath)
+            let vr = viewRect(fromPage: r.insetBy(dx:0,dy:r.height*0.065))
+            path.addRect(vr)
         }
+        pdfSmartHighlightPreviewLayer.zPosition = 149
         pdfSmartHighlightPreviewLayer.path = path
         pdfSmartHighlightPreviewLayer.fillColor = UIColor(hex: settings.colorHex(for: .highlighter))
             .withAlphaComponent(CGFloat(settings.highlighterOpacity)).cgColor
@@ -565,6 +562,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let fillPath = CGMutablePath()
         for r in pdfSelectedLineRects {
             fillPath.addRect(viewRect(fromPage: r.insetBy(dx: -0.8, dy: -0.6)))
+        }
+        for overlay in [pdfTextSelectionFillLayer,pdfTextSelectionHandlesLayer] {
+            overlay.zPosition = 150
+            overlay.frame = bounds
+            overlay.isHidden = false
         }
         pdfTextSelectionFillLayer.path = fillPath
         pdfTextSelectionFillLayer.fillColor = selectionTint.withAlphaComponent(0.22).cgColor
@@ -1249,7 +1251,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }
         let r = tool == .laserPointer ? laserDiameter(settings)/2 : width / 2 * scaleX
         // Position-only hover events need no path allocation or raster change.
-        let style = (tool,hex,CGFloat(r),zoomRenderScale,Double(settings.highlighterOpacity))
+        let style = (tool,night ? NightPaper.hex(hex) : hex,CGFloat(r),zoomRenderScale,Double(settings.highlighterOpacity))
         if cursor.path != nil, let old = cursorStyle, old == style { return }
         cursorStyle = style
         let color = UIColor(hex:night ? NightPaper.hex(hex) : hex)
@@ -1282,8 +1284,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             path.addLine(to: CGPoint(x: 0, y: 7))
             cursor.strokeColor = color.cgColor
         case .pencil:
-            cursor.fillColor = StrokeRenderer.inkColor(makeStroke(points: [], tool: tool, settings: settings),
-                                                       alpha: variable ? alpha : 0.72).cgColor
+            cursor.fillColor = color.withAlphaComponent(0.25).cgColor
+            let radius = max(r,2/max(1,zoomRenderScale))
+            path = UIBezierPath(ovalIn:CGRect(x:-radius,y:-radius,width:radius*2,height:radius*2))
         default: break
         }
         cursor.path = path.cgPath
@@ -1632,7 +1635,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let scale = CGFloat(pow(2.0,Double(level)/4))
         let side = 512 / scale
         let gutter = 2 / scale
-        var source: PageContent?
+        if viewportIndex == nil { viewportIndex = EraseGrid(visible.strokes) }
         ctx.saveGState()
         defer { ctx.restoreGState() }
         ctx.setShouldAntialias(false)
@@ -1645,7 +1648,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 if let hit = boardTiles.object(forKey:key) {
                     tile = hit
                 } else {
-                    if source == nil { source = NightPaper.page(visible,night) }
+                    var subset = visible
+                    if let viewportIndex { subset.strokes = viewportIndex.visible(in:padded.insetBy(dx:-8,dy:-8)) }
+                    let source = NightPaper.page(subset,night)
                     let format = UIGraphicsImageRendererFormat()
                     format.scale = scale
                     format.opaque = true
@@ -1655,7 +1660,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                         c.translateBy(x:-padded.minX,y:-padded.minY)
                         c.setFillColor(gray:night ? 0 : 1,alpha:1)
                         c.fill(padded)
-                        StrokeRenderer.drawPage(template:template,content:source!,layers:layers,
+                        StrokeRenderer.drawPage(template:template,content:source,layers:layers,
                             in:padded,cullRect:padded,context:c,infiniteBoard:true)
                     }
                     boardTiles.setObject(tile,forKey:key,cost:516*516*4)
@@ -1743,6 +1748,15 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             context.fill(bounds)
         }
 
+        if isInfiniteWhiteboard && content.isEmpty && !hasActiveTouch && replayFrame == nil && searchHighlightRects.isEmpty && inlineText == nil {
+            clearNavigationLayer()
+            context.saveGState()
+            context.translateBy(x:offsetX,y:offsetY)
+            context.scaleBy(x:scaleX,y:scaleY)
+            StrokeRenderer.drawTemplate(template,in:context.boundingBoxOfClipPath,context:context,infiniteBoard:true)
+            context.restoreGState()
+            return
+        }
         let targetScale = computeTargetBackingScale()
         if hasActiveTouch || !isNavigatingWhiteboard { clearNavigationLayer() }
         if isInfiniteWhiteboard && isNavigatingWhiteboard && !hasActiveTouch && !isBoardPinching && replayFrame == nil {
@@ -1754,7 +1768,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             clearNavigationLayer()
             navigationImage = nil
             var visible = content
-            if !isErasing && visible.strokes.count >= 200 {
+            if !isErasing && visible.strokes.count >= 24 {
                 if viewportIndex == nil { viewportIndex = EraseGrid(visible.strokes) }
                 let area = CGRect(origin:pagePoint(from:surface.bounds.origin),
                                   size:CGSize(width:surface.bounds.width/scaleX,height:surface.bounds.height/scaleY))
@@ -1781,7 +1795,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             context.saveGState()
             context.translateBy(x: offsetX, y: offsetY)
             context.scaleBy(x: scaleX, y: scaleY)
-            if isInfiniteWhiteboard && isNavigatingWhiteboard && !isErasing && replayFrame == nil && !cacheExcludingSelection && inlineText == nil {
+            if isInfiniteWhiteboard && isNavigatingWhiteboard && !isBoardPinching && !isErasing && replayFrame == nil && !cacheExcludingSelection && inlineText == nil {
                 drawBoardCells(context,visible:content,area:cull)
             } else {
                 StrokeRenderer.drawPage(
@@ -2218,7 +2232,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let worldRect = visibleWorldRect.insetBy(dx: -margin / scaleX, dy: -margin / scaleY)
         let clip = isInfiniteWhiteboard ? worldRect : CGRect(origin:pagePoint(from:area.origin),
             size:CGSize(width:area.width/scaleX,height:area.height/scaleY))
-        if isInfiniteWhiteboard, visible.strokes.count >= 200, !cacheExcludingSelection, !isErasing {
+        if isInfiniteWhiteboard, visible.strokes.count >= 24, !cacheExcludingSelection, !isErasing {
             if viewportIndex == nil { viewportIndex = EraseGrid(visible.strokes) }
             if let viewportIndex { visible.strokes = viewportIndex.visible(in:clip.insetBy(dx:-80,dy:-80)) }
         }

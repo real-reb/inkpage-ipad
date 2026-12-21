@@ -335,11 +335,10 @@ enum StrokeRenderer {
         case .highlight:
             context.setFillColor(baseColor.withAlphaComponent(CGFloat(BrushMath.clamp(markup.opacity, 0.05, 1.0))).cgColor)
             for rect in markup.rects where !rect.isEmpty {
-                let padded = rect.insetBy(dx: -1.0, dy: -0.8)
-                let path = UIBezierPath(roundedRect: padded, cornerRadius: 2.2)
-                context.addPath(path.cgPath)
-                context.fillPath()
+                let band = rect.insetBy(dx:0,dy:rect.height*0.065)
+                context.addRect(band)
             }
+            context.fillPath()
         case .underline:
             context.setStrokeColor(baseColor.withAlphaComponent(0.92).cgColor)
             context.setLineCap(.round)
@@ -960,6 +959,12 @@ enum StrokeRenderer {
 
     // MARK: Notebook & Whiteboard templates (world-coordinate aligned)
 
+    private static let dotPatterns: NSCache<NSNumber,UIImage> = {
+        let cache = NSCache<NSNumber,UIImage>()
+        cache.totalCostLimit = 8*1024*1024
+        return cache
+    }()
+
     static func drawTemplate(_ template: PageTemplate, in rect: CGRect, context: CGContext, infiniteBoard: Bool = false) {
         guard template != .none, rect.width > 0, rect.height > 0 else { return }
         let spacing: CGFloat = 28
@@ -1009,6 +1014,12 @@ enum StrokeRenderer {
             if infiniteBoard, density > 0, density <= 3 {
                 let side = spacing * 8
                 let pixels = ceil(side * density)
+                let key = NSNumber(value:Int(pixels))
+                if let image = dotPatterns.object(forKey:key)?.cgImage {
+                    context.clip(to:rect)
+                    context.draw(image,in:CGRect(x:-spacing/2,y:-spacing/2,width:side,height:side),byTiling:true)
+                    break
+                }
                 let format = UIGraphicsImageRendererFormat()
                 format.scale = pixels / side
                 format.opaque = false
@@ -1023,6 +1034,7 @@ enum StrokeRenderer {
                         }
                     }
                 }
+                dotPatterns.setObject(tile,forKey:key,cost:Int(pixels*pixels*4))
                 if let image = tile.cgImage {
                     context.clip(to:rect)
                     context.draw(image,in:CGRect(x:-spacing/2,y:-spacing/2,width:side,height:side),byTiling:true)

@@ -26,8 +26,6 @@ struct SelectedPDFMarkupState: Equatable {
 
 final class EditorViewModel: ObservableObject {
     let linkedPDFs = NSHashTable<PDFView>.weakObjects()
-    let linkedBoards = NSHashTable<InkCanvasView>.weakObjects()
-    var syncingViewport = false
     @Published var activePDFTextSelection: ActivePDFTextSelection?
     @Published var selectedPDFMarkup: SelectedPDFMarkupState?
     @Published var item: LibraryItem
@@ -1739,6 +1737,25 @@ final class EditorViewModel: ObservableObject {
             layerID: ink.activeLayer.id
         )
         mutateContent(page: page) { content in
+            if kind == .highlight {
+                // Replace overlapping ink on the same text baseline without stacking alpha.
+                for index in content.pdfMarkups.indices {
+                    let previous = content.pdfMarkups[index]
+                    guard previous.kind == .highlight, previous.layerID == markup.layerID else { continue }
+                    var pieces = previous.rects
+                    for band in validRects {
+                        pieces = pieces.flatMap { old -> [CGRect] in
+                            guard old.intersects(band), abs(old.midY-band.midY) < min(old.height,band.height)*0.4 else { return [old] }
+                            var rest:[CGRect] = []
+                            if old.minX < band.minX { rest.append(CGRect(x:old.minX,y:old.minY,width:band.minX-old.minX,height:old.height)) }
+                            if old.maxX > band.maxX { rest.append(CGRect(x:band.maxX,y:old.minY,width:old.maxX-band.maxX,height:old.height)) }
+                            return rest
+                        }
+                    }
+                    content.pdfMarkups[index].rects = pieces
+                }
+                content.pdfMarkups.removeAll { $0.rects.isEmpty }
+            }
             content.pdfMarkups.append(markup)
         }
         activePDFTextSelection = nil

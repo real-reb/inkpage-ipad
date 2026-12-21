@@ -457,6 +457,30 @@ final class DocumentStore: ObservableObject {
         updateDeletionIndex(items.filter { $0.id != item.id },[copy] + recentlyDeleted)
     }
 
+    func purgeDeleted(_ item:LibraryItem) {
+        guard let removed = recentlyDeleted.first(where:{ $0.id == item.id }),
+              !items.contains(where:{ $0.id == item.id }) else { return }
+        let remaining = recentlyDeleted.filter { $0.id != removed.id }
+        let staging = libraryURL.appendingPathComponent(".purge-" + UUID().uuidString)
+        var moved:[(URL,URL)] = []
+        do {
+            try fileManager.createDirectory(at:staging,withIntermediateDirectories:true)
+            for url in [historyFolder(removed),folderURL(for:removed)] where fileManager.fileExists(atPath:url.path) {
+                let target = staging.appendingPathComponent(String(moved.count))
+                try fileManager.moveItem(at:url,to:target)
+                moved.append((target,url))
+            }
+            try JSONEncoder().encode(items + remaining).write(to:indexURL,options:.atomic)
+        } catch {
+            for (target,url) in moved.reversed() { try? fileManager.moveItem(at:target,to:url) }
+            errorMessage = error.localizedDescription
+            return
+        }
+        recentlyDeleted = remaining
+        do { try fileManager.removeItem(at:staging) }
+        catch { errorMessage = error.localizedDescription }
+    }
+
     func restoreDeleted(_ item:LibraryItem) {
         guard var copy = recentlyDeleted.first(where:{ $0.id == item.id }) else { return }
         copy.deletedAt = nil

@@ -1,3 +1,4 @@
+import Translation
 import UniformTypeIdentifiers
 import CoreTransferable
 import SwiftUI
@@ -402,11 +403,7 @@ private struct EditorWorkspaceView: View {
                 DictionaryLookupSheet(term: term)
             }
         }
-        .sheet(isPresented: Binding(get: { translateShareText != nil }, set: { if !$0 { translateShareText = nil } })) {
-            if let txt = translateShareText {
-                ActivityView(items: [txt])
-            }
-        }
+        .modifier(NoteTranslation(text:$translateShareText))
         .sheet(isPresented: $showingSplitPicker) {
             splitPicker
         }
@@ -559,10 +556,10 @@ private struct EditorWorkspaceView: View {
                     Circle()
                         .fill(Color(hex: settings.colorHex(for: .highlighter)).opacity(max(0.45, settings.highlighterOpacity)))
                         .frame(width: 12, height: 12)
-                    Text("添加高亮")
+                    Text("添加高亮").lineLimit(1).fixedSize()
                 }
             }
-            .buttonStyle(SelectionActionStyle())
+            .buttonStyle(SelectionActionStyle(width:92))
 
             Divider().frame(height: 18)
 
@@ -617,7 +614,7 @@ private struct EditorWorkspaceView: View {
         .foregroundStyle(Color.primary)
         .padding(.horizontal, 8)
         .frame(height: 44)
-        .liquidGlass(cornerRadius: 22, interactive: true)
+        .liquidGlass(cornerRadius: 22, interactive: true, opacity:min(1,settings.glassOpacity+0.20))
     }
 
     private func pdfMarkupEditBar(_ markup: PDFTextMarkup) -> some View {
@@ -693,7 +690,7 @@ private struct EditorWorkspaceView: View {
         .foregroundStyle(Color.primary)
         .padding(.horizontal, 6)
         .frame(height: 44)
-        .liquidGlass(cornerRadius: 22, interactive: true)
+        .liquidGlass(cornerRadius: 22, interactive: true, opacity:min(1,settings.glassOpacity+0.20))
     }
 
     private func notePane(
@@ -706,11 +703,11 @@ private struct EditorWorkspaceView: View {
         ZStack(alignment: .bottomLeading) {
             Group {
                 if viewModel.item.isWhiteboard {
-                    WhiteboardCanvasView(viewModel: viewModel) {
+                    WhiteboardCanvasView(viewModel: viewModel,isActive:isActive) {
                         if activeSide != side { activeSide = side }
                     }
                 } else {
-                    PDFCanvasView(viewModel: viewModel) {
+                    PDFCanvasView(viewModel: viewModel,isActive:isActive) {
                         if activeSide != side { activeSide = side }
                     }
                 }
@@ -1381,7 +1378,7 @@ private struct EditorWorkspaceView: View {
                 }
             }
         } label: {
-            MarkTool(tool:kind).frame(width:26,height:26)
+            MarkTool(tool:kind,hex:settings.colorHex(for:kind)).frame(width:26,height:26)
                 .font(.system(size: 19, weight: .semibold))
                 .frame(width: 35, height: 34)
                 .background {
@@ -1588,7 +1585,7 @@ private struct EditorWorkspaceView: View {
                         activeViewModel.applyFavorite(slot: slot)
                     } label: {
                         ZStack(alignment: .bottomTrailing) {
-                            MarkTool(tool:favorite.tool).frame(width:20,height:20)
+                            MarkTool(tool:favorite.tool,hex:favorite.colorHex).frame(width:20,height:20)
                                 .font(.system(size: 13, weight: .semibold))
                                 .foregroundStyle(Color(hex: favorite.colorHex))
                                 .frame(width: 28, height: 28)
@@ -1892,9 +1889,10 @@ private struct EditorWorkspaceView: View {
     }
 
     private struct SelectionActionStyle: ButtonStyle {
+        var width: CGFloat = 50
         func makeBody(configuration: Configuration) -> some View {
             configuration.label.font(.system(size: 15))
-                .frame(width: 50, height: 44)
+                .frame(width: width, height: 44)
                 .contentShape(Rectangle())
                 .background {
                     if #available(iOS 26.0, *), configuration.isPressed {
@@ -2652,15 +2650,7 @@ struct EditorSettingsSheet: View {
                             Text("没有最近删除的笔记").foregroundStyle(.secondary)
                         }
                         ForEach(library.recentlyDeleted) { item in
-                            HStack {
-                                VStack(alignment:.leading,spacing:4) {
-                                    Text(item.title).lineLimit(2)
-                                    Text(item.folder + " · " + (item.deletedAt ?? item.modifiedAt).formatted(date:.abbreviated,time:.shortened))
-                                        .font(.caption).foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                Button("恢复") { library.restoreDeleted(item) }.buttonStyle(.borderless)
-                            }
+                            DeletedNoteRow(library:library,item:item)
                         }
                     case .about:
                         Section("Markable") { Text(version) }
@@ -3980,4 +3970,49 @@ struct DictionaryLookupSheet: UIViewControllerRepresentable {
         UIReferenceLibraryViewController(term: term)
     }
     func updateUIViewController(_ uiViewController: UIReferenceLibraryViewController, context: Context) {}
+}
+
+private struct NoteTranslation: ViewModifier {
+    @Binding var text:String?
+    func body(content: Content) -> some View {
+        let shown = Binding(get:{ text != nil },set:{ if !$0 { text = nil } })
+        if #available(iOS 17.4, *) {
+            content.translationPresentation(isPresented:shown,text:text ?? "")
+        } else {
+            content.alert("系统翻译需要 iPadOS 17.4 或更高版本",isPresented:shown) {
+                Button("拷贝原文") { UIPasteboard.general.string = text }
+                Button("取消",role:.cancel) {}
+            }
+        }
+    }
+}
+
+private struct DeletedNoteRow: View {
+    let library:DocumentStore
+    let item:LibraryItem
+    @State private var preview:UIImage?
+    @State private var confirm = false
+    @State private var deleting = false
+    var body: some View {
+        HStack {
+            Group {
+                if let preview { Image(uiImage:preview).resizable().scaledToFit() }
+                else { Image(systemName:"doc") }
+            }.frame(width:46,height:58).background(Color.white).clipShape(RoundedRectangle(cornerRadius:5))
+            VStack(alignment:.leading,spacing:4) {
+                Text(item.title).lineLimit(2)
+                Text(item.folder + " · " + (item.deletedAt ?? item.modifiedAt).formatted(date:.abbreviated,time:.shortened))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button("恢复") { deleting = false; confirm = true }
+            Button(role:.destructive) { deleting = true; confirm = true } label: { Label("永久删除",systemImage:"trash").labelStyle(.iconOnly) }
+        }.buttonStyle(.borderless)
+        .task(id:item.id) { if preview == nil { preview = library.thumbnail(for:item) } }
+        .alert(deleting ? "永久删除这份笔记？" : "恢复这份笔记？",isPresented:$confirm) {
+            if deleting { Button("永久删除",role:.destructive) { library.purgeDeleted(item) } }
+            else { Button("恢复") { library.restoreDeleted(item) } }
+            Button("取消",role:.cancel) {}
+        } message: { Text(item.title + (deleting ? "及所有历史版本将被永久删除，无法撤销。" : "将回到笔记列表。")) }
+    }
 }

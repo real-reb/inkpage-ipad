@@ -11,6 +11,7 @@ struct PDFCanvasView: UIViewRepresentable {
     @AppStorage("nightPaper") var nightEnabled = true
     var night: Bool { nightEnabled && paperScheme == .dark }
     @ObservedObject var viewModel: EditorViewModel
+    var isActive = true
     var onActivate: (() -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
@@ -91,22 +92,8 @@ struct PDFCanvasView: UIViewRepresentable {
         let pencilInteraction = UIPencilInteraction()
         pencilInteraction.delegate = context.coordinator
         pdfView.addInteraction(pencilInteraction)
-        let existingPeer = viewModel.linkedPDFs.allObjects.first { $0 !== pdfView && $0.window != nil }
         viewModel.linkedPDFs.add(pdfView)
-        if let peer = existingPeer {
-            DispatchQueue.main.async { [weak pdfView, weak peer] in
-                guard let v = pdfView, let peer,
-                      let sv = Coordinator.findScrollView(in: v),
-                      let peerSV = Coordinator.findScrollView(in: peer) else { return }
-                v.scaleFactor = peer.scaleFactor
-                v.layoutDocumentView()
-                let b = peerSV.bounds, s = peerSV.contentSize, t = sv.contentSize
-                let i = sv.adjustedContentInset
-                let cx = max(-i.left, min(t.width - sv.bounds.width + i.right, b.midX / max(1, s.width) * t.width - sv.bounds.width / 2))
-                let cy = max(-i.top, min(t.height - sv.bounds.height + i.bottom, b.midY / max(1, s.height) * t.height - sv.bounds.height / 2))
-                sv.setContentOffset(CGPoint(x: cx, y: cy), animated: false)
-            }
-        } else if let a = UserDefaults.standard.array(forKey:"reader."+viewModel.item.id.uuidString) as? [Double], a.count == 4,
+        if let a = UserDefaults.standard.array(forKey:"reader."+viewModel.item.id.uuidString) as? [Double], a.count == 4,
            viewModel.requestedPage == nil, let page = pdfView.document?.page(at:Int(a[0])) {
             DispatchQueue.main.async { [weak pdfView] in
                 guard let v = pdfView else { return }
@@ -132,7 +119,7 @@ struct PDFCanvasView: UIViewRepresentable {
             context.coordinator.clearPageCache()
             let oldScale = pdfView.scaleFactor
             let oldOffset = Coordinator.findScrollView(in:pdfView)?.contentOffset
-            let preserve = viewModel.requestedPage == nil && abs((pdfView.document?.pageCount ?? 0) - viewModel.pageCount) <= 1
+            let preserve = !isActive || viewModel.requestedPage == nil && abs((pdfView.document?.pageCount ?? 0) - viewModel.pageCount) <= 1
             if context.coordinator.usesIndependentDocument {
                 pdfView.document = PDFDocument(url: viewModel.store.pdfURL(for: viewModel.item)) ?? viewModel.document
             } else {
@@ -152,10 +139,10 @@ struct PDFCanvasView: UIViewRepresentable {
 
         if viewModel.zoomResetToken != context.coordinator.lastZoomResetToken {
             context.coordinator.lastZoomResetToken = viewModel.zoomResetToken
-            context.coordinator.resetZoomToFit(pdfView)
+            if isActive { context.coordinator.resetZoomToFit(pdfView) }
         }
 
-        if let requested = viewModel.requestedPage,
+        if isActive, let requested = viewModel.requestedPage,
            let document = pdfView.document,
            requested >= 0, requested < document.pageCount,
            let page = document.page(at: requested) {
@@ -579,23 +566,6 @@ struct PDFCanvasView: UIViewRepresentable {
                 scroll?.panGestureRecognizer.addTarget(self,action: #selector(updateGlide(_:)))
                 viewportObservation = scroll?.observe(\.bounds, options: [.new]) { [weak self] scrollView, _ in
                     guard let self else { return }
-                    if scrollView.isDragging || scrollView.isZooming || scrollView.isDecelerating,
-                       let pdf = self.pdfView, let model = self.viewModel, !model.syncingViewport, model.linkedPDFs.count > 1 {
-                        model.syncingViewport = true
-                        defer { model.syncingViewport = false }
-                        for other in model.linkedPDFs.allObjects where other !== pdf && other.window != nil {
-                            guard let peer = Self.findScrollView(in:other) else { continue }
-                            if scrollView.isZooming { other.scaleFactor = pdf.scaleFactor }
-                            func center(_ mid:CGFloat,_ extent:CGFloat,_ target:CGFloat,_ size:CGFloat,_ before:CGFloat,_ after:CGFloat) -> CGFloat {
-                                max(-before,min(target-size+after,mid/max(1,extent)*target-size/2))
-                            }
-                            let b = scrollView.bounds, s = scrollView.contentSize, t = peer.contentSize
-                            let i = peer.adjustedContentInset
-                            peer.contentOffset = CGPoint(
-                                x:center(b.midX,s.width,t.width,peer.bounds.width,i.left,i.right),
-                                y:center(b.midY,s.height,t.height,peer.bounds.height,i.top,i.bottom))
-                        }
-                    }
                     if (scrollView.isDragging || scrollView.isZooming || scrollView.isDecelerating) {
                         if self.viewModel?.isSelectionToolbarVisible == true {
                             self.viewModel?.isSelectionToolbarVisible = false

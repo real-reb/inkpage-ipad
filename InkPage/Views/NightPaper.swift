@@ -21,6 +21,7 @@ enum NightPaper {
     static func page(_ input: PageContent, _ enabled: Bool) -> PageContent {
         guard enabled else { return input }
         var result = input
+        for i in input.pdfMarkups.indices { result.pdfMarkups[i].colorHex = hex(input.pdfMarkups[i].colorHex) }
         result.strokes = input.strokes.map { stroke($0,true) }
         for i in input.texts.indices {
             result.texts[i].colorHex = hex(input.texts[i].colorHex)

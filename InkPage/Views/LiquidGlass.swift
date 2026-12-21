@@ -133,11 +133,13 @@ extension Color {
 
 struct MarkTool: View {
     let tool: ToolKind
+    var hex:String? = nil
     @Environment(\.colorScheme) private var scheme
     var body: some View {
         let name = tool == .fountainPen || tool == .inkFeather ? "aeroPen" : tool.rawValue
         Image("Tool" + name + (scheme == .dark ? "Night" : ""))
-            .resizable().scaledToFit().accessibilityLabel(tool.title)
+            .renderingMode(tool.usesColor && hex != nil ? .template : .original)
+            .resizable().scaledToFit().foregroundStyle(Color.markSample(hex ?? tool.defaultColorHex)).accessibilityLabel(tool.title)
     }
 }
 
@@ -145,9 +147,10 @@ extension Color {
     static func markSample(_ hex: String) -> Color {
         let ink = UIColor(hex: hex)
         return Color(uiColor: UIColor { traits in
-            var light: CGFloat = 0
-            ink.getHue(nil, saturation:nil, brightness:&light, alpha:nil)
-            return traits.userInterfaceStyle == .dark && light < 0.35 ? UIColor.white : ink
+            var r:CGFloat = 0,g:CGFloat = 0,b:CGFloat = 0
+            ink.getRed(&r,green:&g,blue:&b,alpha:nil)
+            guard traits.userInterfaceStyle == .dark,max(r,g,b)-min(r,g,b)<0.025 else { return ink }
+            return UIColor(white:1-r,alpha:1)
         })
     }
 }
