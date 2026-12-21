@@ -355,7 +355,7 @@ struct LibraryView: View {
                     renameFolderTarget = nil
                 }
             }
-            .confirmationDialog("删除这份文档？批注会一起删除。", isPresented: Binding(
+            .confirmationDialog("将这份文档和批注移入最近删除？", isPresented: Binding(
                 get: { deleteTarget != nil },
                 set: { if !$0 { deleteTarget = nil } }
             ), titleVisibility: .visible) {
@@ -365,7 +365,7 @@ struct LibraryView: View {
                 }
                 Button("取消", role: .cancel) { deleteTarget = nil }
             }
-            .confirmationDialog("删除已勾选的 \(selectedItemIDs.count) 份笔记？此操作不可恢复。",
+            .confirmationDialog("删除已勾选的 \(selectedItemIDs.count) 份笔记？可在设置的「最近删除」中恢复。",
                                 isPresented: $confirmingBatchDelete,
                                 titleVisibility: .visible) {
                 Button("删除 \(selectedItemIDs.count) 份笔记", role: .destructive) {

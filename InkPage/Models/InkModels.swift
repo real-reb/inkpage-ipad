@@ -827,6 +827,7 @@ struct ToolSettings: Codable, Equatable {
 // MARK: - Library item
 
 struct LibraryItem: Codable, Identifiable, Equatable {
+    var deletedAt: Date? = nil
     var id: UUID = UUID()
     var title: String
     var createdAt: Date = Date()
@@ -852,7 +853,7 @@ struct LibraryItem: Codable, Identifiable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, title, createdAt, modifiedAt, pageCount, isNotebook, isWhiteboard, folder
+        case deletedAt, id, title, createdAt, modifiedAt, pageCount, isNotebook, isWhiteboard, folder
     }
 
     init(from decoder: Decoder) throws {
@@ -861,6 +862,7 @@ struct LibraryItem: Codable, Identifiable, Equatable {
         title = try container.decodeIfPresent(String.self, forKey: .title) ?? "未命名"
         createdAt = try container.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
         modifiedAt = try container.decodeIfPresent(Date.self, forKey: .modifiedAt) ?? Date()
+        deletedAt = try container.decodeIfPresent(Date.self, forKey:.deletedAt)
         pageCount = try container.decodeIfPresent(Int.self, forKey: .pageCount) ?? 1
         isNotebook = try container.decodeIfPresent(Bool.self, forKey: .isNotebook) ?? false
         isWhiteboard = try container.decodeIfPresent(Bool.self, forKey: .isWhiteboard)

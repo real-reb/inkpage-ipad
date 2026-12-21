@@ -200,16 +200,18 @@ final class DocumentStore: ObservableObject {
             items = []
             return
         }
-        items = decoded.sorted { $0.modifiedAt > $1.modifiedAt }
+        recentlyDeleted = decoded.filter { $0.deletedAt != nil }.sorted { ($0.deletedAt ?? .distantPast) > ($1.deletedAt ?? .distantPast) }
+        items = decoded.filter { $0.deletedAt == nil }.sorted { $0.modifiedAt > $1.modifiedAt }
     }
 
     private func saveIndex() {
-        if let data = try? JSONEncoder().encode(items) {
+        if let data = try? JSONEncoder().encode(items + recentlyDeleted) {
             try? data.write(to: indexURL, options: .atomic)
         }
     }
 
     private func upsert(_ item: LibraryItem) {
+        guard !recentlyDeleted.contains(where:{ $0.id == item.id }) else { return }
         if let index = items.firstIndex(where: { $0.id == item.id }) {
             items[index] = item
         } else {
@@ -349,10 +351,28 @@ final class DocumentStore: ObservableObject {
         return item
     }
 
+    @Published private(set) var recentlyDeleted: [LibraryItem] = []
+
+    private func updateDeletionIndex(_ active:[LibraryItem], _ removed:[LibraryItem]) {
+        do {
+            try JSONEncoder().encode(active + removed).write(to:indexURL,options:.atomic)
+            items = active
+            recentlyDeleted = removed
+        } catch { errorMessage = "无法保存笔记列表：\(error.localizedDescription)" }
+    }
+
     func delete(_ item: LibraryItem) {
-        try? fileManager.removeItem(at: folderURL(for: item))
-        items.removeAll { $0.id == item.id }
-        saveIndex()
+        guard var copy = items.first(where:{ $0.id == item.id }) else { return }
+        copy.deletedAt = Date()
+        updateDeletionIndex(items.filter { $0.id != item.id },[copy] + recentlyDeleted)
+    }
+
+    func restoreDeleted(_ item:LibraryItem) {
+        guard var copy = recentlyDeleted.first(where:{ $0.id == item.id }) else { return }
+        copy.deletedAt = nil
+        if !folders.contains(copy.folder) { copy.folder = "未分类" }
+        copy.modifiedAt = Date()
+        updateDeletionIndex([copy] + items,recentlyDeleted.filter { $0.id != item.id })
     }
 
     func rename(_ item: LibraryItem, to title: String) {
@@ -455,7 +475,7 @@ final class DocumentStore: ObservableObject {
     func insertBlankPage(in item: LibraryItem, after index: Int) -> PDFDocument? {
         guard !item.isWhiteboard,
               let document = loadDocument(for: item),
-              let current = document.page(at: index) else { return nil }
+              index >= -1, let current = document.page(at: max(0,index)) else { return nil }
         let size = current.bounds(for: .cropBox).size
         let blank = PDFDocument(data: Self.blankPDFData(pageSize: size, pages: 1))
         guard let blankPage = blank?.page(at: 0) else { return nil }

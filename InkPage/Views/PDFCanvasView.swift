@@ -101,8 +101,16 @@ struct PDFCanvasView: UIViewRepresentable {
         context.coordinator.onActivate = onActivate
 
         if pdfView.document !== viewModel.document {
+            let oldScale = pdfView.scaleFactor
+            let oldOffset = Coordinator.findScrollView(in:pdfView)?.contentOffset
+            let preserve = viewModel.requestedPage == nil && (pdfView.document?.pageCount ?? 0) + 1 == viewModel.pageCount
             pdfView.document = viewModel.document
             pdfView.layoutDocumentView()
+            if preserve, let oldOffset {
+                pdfView.scaleFactor = oldScale
+                pdfView.layoutDocumentView()
+                Coordinator.findScrollView(in:pdfView)?.setContentOffset(oldOffset,animated:false)
+            }
             context.coordinator.resetBaselineScale(pdfView)
         }
         context.coordinator.captureBaselineScaleIfNeeded(pdfView)
@@ -334,7 +342,14 @@ struct PDFCanvasView: UIViewRepresentable {
             }
             // Synchronous main-thread callbacks eliminate 1-frame ink disappearance flicker!
             canvas.onStrokeFinished = { [weak viewModel] page, stroke in
-                viewModel?.addStroke(page: page, stroke: stroke)
+                guard let viewModel else { return }
+                viewModel.addStroke(page:page,stroke:stroke)
+                if page == viewModel.pageCount-1 {
+                    let session = viewModel.pageSession
+                    DispatchQueue.main.asyncAfter(deadline:.now()+0.18) { [weak viewModel] in
+                        viewModel?.extendAfterWriting(page,session:session)
+                    }
+                }
             }
             canvas.onEraseBegan = { [weak viewModel] page in
                 viewModel?.eraseBegan(page: page)
@@ -440,7 +455,56 @@ struct PDFCanvasView: UIViewRepresentable {
         /// Apple Pencil touches so rapid handwriting NEVER triggers double-tap zoom, and pauses
         /// finger pan/pinch while Apple Pencil is actively writing when palm rejection is enabled.
         private var gestureState: [Bool] = []
+        private let pullHint = UILabel()
+        private let ring = CAShapeLayer()
+        private var armedEdge = 0
+        private func trackPull(_ pan: UIPanGestureRecognizer) {
+            guard let scroll = configuredScroll, let model = viewModel, let pdfView,
+                  !scroll.isZooming, pan.numberOfTouches <= 1,
+                  UserDefaults.standard.object(forKey:"pullExtendPages") as? Bool ?? true else {
+                armedEdge = 0
+                pullHint.removeFromSuperview()
+                return
+            }
+            if pan.state == .ended || pan.state == .cancelled || pan.state == .failed {
+                let edge = armedEdge
+                armedEdge = 0
+                pullHint.removeFromSuperview()
+                if pan.state == .ended && edge != 0 {
+                    model.insertBlankPage(after:edge < 0 ? -1 : model.pageCount-1)
+                }
+                return
+            }
+            let top = -scroll.adjustedContentInset.top
+            let bottom = max(top,scroll.contentSize.height-scroll.bounds.height+scroll.adjustedContentInset.bottom)
+            let offset = scroll.contentOffset.y
+            let distance = max(top-offset,offset-bottom)
+            guard distance > 12 else { armedEdge = 0; pullHint.removeFromSuperview(); return }
+            let first = offset < top
+            let next = distance >= 94 ? (first ? -1 : 1) : 0
+            if next != 0 && armedEdge == 0 { UISelectionFeedbackGenerator().selectionChanged() }
+            armedEdge = next
+            if pullHint.superview == nil {
+                pdfView.addSubview(pullHint)
+                pullHint.isUserInteractionEnabled = false
+                pullHint.font = .preferredFont(forTextStyle:.footnote)
+                pullHint.textAlignment = .center
+                pullHint.backgroundColor = .secondarySystemBackground
+                pullHint.layer.cornerRadius = 18
+                pullHint.clipsToBounds = true
+                ring.path = UIBezierPath(arcCenter:CGPoint(x:19,y:18),radius:10,startAngle: -CGFloat.pi/2,endAngle:1.5*CGFloat.pi,clockwise:true).cgPath
+                ring.fillColor = nil
+                ring.lineWidth = 2
+                ring.strokeColor = pdfView.tintColor.cgColor
+                pullHint.layer.addSublayer(ring)
+            }
+            ring.strokeEnd = min(1,distance/94)
+            pullHint.frame = CGRect(x:pdfView.bounds.midX-96,y:first ? 98 : pdfView.bounds.height-82,width:192,height:36)
+            pullHint.text = "    " + (next == 0 ? "拉动" : "松开") + (first ? "添加上一页" : "添加下一页")
+        }
+
         @objc private func updateGlide(_ pan: UIPanGestureRecognizer) {
+            trackPull(pan)
             guard let scroll = configuredScroll, pan.state == .changed || pan.state == .began else { return }
             let velocity = pan.velocity(in: scroll)
             let drag = InkCanvasView.scrollDrag(hypot(velocity.x,velocity.y))
@@ -461,6 +525,7 @@ struct PDFCanvasView: UIViewRepresentable {
             guard force || scroll !== configuredScroll || state != gestureState else { return }
             let gestureModeChanged = gestureState.first != drawingMode || configuredScroll !== scroll || gestureState.dropFirst(2).first != settings.palmRejection
             if configuredScroll !== scroll {
+                scroll?.alwaysBounceVertical = true
                 configuredScroll?.panGestureRecognizer.removeTarget(self,action: #selector(updateGlide(_:)))
                 scroll?.panGestureRecognizer.addTarget(self,action: #selector(updateGlide(_:)))
                 viewportObservation = scroll?.observe(\.bounds, options: [.new]) { [weak self] scrollView, _ in

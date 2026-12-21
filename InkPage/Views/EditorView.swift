@@ -2273,6 +2273,9 @@ private struct BoxDefaults: View {
 }
 
 struct EditorSettingsSheet: View {
+    @EnvironmentObject private var library: DocumentStore
+    @AppStorage("autoExtendPages") private var autoExtendPages = true
+    @AppStorage("pullExtendPages") private var pullExtendPages = true
     @AppStorage("appearanceMode") private var appearanceMode = 0
     @AppStorage("nightPaper") private var nightPaper = true
     @AppStorage("keepAwake") private var keepAwake = false
@@ -2281,12 +2284,13 @@ struct EditorSettingsSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.horizontalSizeClass) private var sizeClass
     private enum Pane: String, CaseIterable {
-        case editor = "笔记编辑器", appearance = "外观", toolbar = "工具栏", about = "关于应用"
+        case editor = "笔记编辑器", appearance = "外观", toolbar = "工具栏", about = "关于应用", deleted = "最近删除"
         var icon:String {
             switch self {
             case .editor: return "square.and.pencil"
             case .appearance: return "paintpalette"
             case .toolbar: return "slider.horizontal.3"
+            case .deleted: return "trash"
             case .about: return "info.circle"
             }
         }
@@ -2340,6 +2344,10 @@ struct EditorSettingsSheet: View {
                             Toggle("允许手指书写", isOn: $settings.fingerDrawing)
                             Toggle("停笔识别形状", isOn: $settings.shapeSnapEnabled)
                         }
+                        Section("页面") {
+                            Toggle("末页书写时自动添加下一页",isOn:$autoExtendPages)
+                            Toggle("滑动添加页面",isOn:$pullExtendPages)
+                        }
                         Section("手势") {
                             Toggle("双指撤销，三指重做", isOn: $settings.twoFingerUndoEnabled)
                         }
@@ -2363,6 +2371,21 @@ struct EditorSettingsSheet: View {
                         Section("液态玻璃") {
                             LabeledContent("导航栏与工具栏不透明度", value: "\(Int(settings.glassOpacity*100))%")
                             Slider(value: $settings.glassOpacity, in: 0.14...0.85).accessibilityLabel("不透明度")
+                        }
+                    case .deleted:
+                        if library.recentlyDeleted.isEmpty {
+                            Text("没有最近删除的笔记").foregroundStyle(.secondary)
+                        }
+                        ForEach(library.recentlyDeleted) { item in
+                            HStack {
+                                VStack(alignment:.leading,spacing:4) {
+                                    Text(item.title).lineLimit(2)
+                                    Text(item.folder + " · " + (item.deletedAt ?? item.modifiedAt).formatted(date:.abbreviated,time:.shortened))
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Button("恢复") { library.restoreDeleted(item) }.buttonStyle(.borderless)
+                            }
                         }
                     case .about:
                         Section("Markable") { Text(version) }

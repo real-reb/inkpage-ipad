@@ -290,6 +290,18 @@ final class EditorViewModel: ObservableObject {
         scheduleSave()
     }
 
+    func extendAfterWriting(_ page:Int, session:UUID) {
+        guard !item.isWhiteboard, pageSession == session, page == pageCount-1,
+              UserDefaults.standard.object(forKey:"autoExtendPages") as? Bool ?? true else { return }
+        if isCanvasTouchActive {
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.15) { [weak self] in
+                self?.extendAfterWriting(page,session:session)
+            }
+            return
+        }
+        insertBlankPage(after:page,automatic:true)
+    }
+
     func eraseBegan(page: Int) {
         snapshotForUndo()
     }
@@ -404,7 +416,7 @@ final class EditorViewModel: ObservableObject {
         insertBlankPage(after: currentPage)
     }
 
-    func insertBlankPage(after index: Int) {
+    func insertBlankPage(after index: Int, automatic: Bool = false) {
         let finishTrace = traceMutation()
         defer { finishTrace() }
         guard !item.isWhiteboard else { return }
@@ -412,9 +424,10 @@ final class EditorViewModel: ObservableObject {
             errorMessage = store.errorMessage ?? "添加页面失败。"
             return
         }
-        ink.insertPage(at: index + 1)
+        if !automatic { ink.insertPage(at: index + 1) }
         document = newDocument
         pageCount = newDocument.pageCount
+        if automatic { persistInk(); return }
         undoStack.removeAll(); redoStack.removeAll(); updateUndoFlags()
         inkVersion += 1
         persistInk()
