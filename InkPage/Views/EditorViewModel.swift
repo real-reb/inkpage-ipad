@@ -230,6 +230,81 @@ final class EditorViewModel: ObservableObject {
     private var saveRevision = 0
     private var waitingForIdle = false
     private let encodingQueue = DispatchQueue(label: "com.lou.inkpage.sidecar", qos: .utility)
+    /// Accumulates world-space bounds modified during the current whiteboard editing session.
+    /// Remains `.null` when the user only views/pans without editing, preserving the prior edit rect.
+    private var sessionEditedWorldRect: CGRect = .null
+
+    private func recordWhiteboardEditedRect(_ rect: CGRect) {
+        guard item.isWhiteboard, !rect.isNull, !rect.isInfinite,
+              rect.minX.isFinite, rect.minY.isFinite, rect.width.isFinite, rect.height.isFinite else { return }
+        sessionEditedWorldRect = sessionEditedWorldRect.isNull ? rect : sessionEditedWorldRect.union(rect)
+        ink.lastEditedWorldRect = sessionEditedWorldRect
+    }
+
+    private func recordWhiteboardDiff(before: PageContent, after: PageContent) {
+        guard item.isWhiteboard else { return }
+        if after.isEmpty {
+            sessionEditedWorldRect = .null
+            ink.lastEditedWorldRect = nil
+            return
+        }
+        var activeDelta = CGRect.null
+        var removedDelta = CGRect.null
+
+        let oldStrokes = Dictionary(uniqueKeysWithValues: before.strokes.map { ($0.id, $0) })
+        let newStrokeIDs = Set(after.strokes.map(\.id))
+        for s in after.strokes {
+            if oldStrokes[s.id] != s {
+                activeDelta = activeDelta.union(InkGeometry.strokeBounds(s))
+            }
+        }
+        for s in before.strokes where !newStrokeIDs.contains(s.id) {
+            removedDelta = removedDelta.union(InkGeometry.strokeBounds(s))
+        }
+
+        let oldTexts = Dictionary(uniqueKeysWithValues: before.texts.map { ($0.id, $0) })
+        let newTextIDs = Set(after.texts.map(\.id))
+        for t in after.texts {
+            if oldTexts[t.id] != t {
+                activeDelta = activeDelta.union(StrokeRenderer.actualTextRect(t))
+            }
+        }
+        for t in before.texts where !newTextIDs.contains(t.id) {
+            removedDelta = removedDelta.union(StrokeRenderer.actualTextRect(t))
+        }
+
+        let oldImages = Dictionary(uniqueKeysWithValues: before.images.map { ($0.id, $0) })
+        let newImageIDs = Set(after.images.map(\.id))
+        for img in after.images {
+            if oldImages[img.id] != img {
+                let r = CGRect(x: img.x, y: img.y, width: img.width, height: img.height)
+                activeDelta = activeDelta.union(StrokeRenderer.rotatedBounds(r, img.rotation))
+            }
+        }
+        for img in before.images where !newImageIDs.contains(img.id) {
+            let r = CGRect(x: img.x, y: img.y, width: img.width, height: img.height)
+            removedDelta = removedDelta.union(StrokeRenderer.rotatedBounds(r, img.rotation))
+        }
+
+        let oldTapes = Dictionary(uniqueKeysWithValues: before.tapes.map { ($0.id, $0) })
+        let newTapeIDs = Set(after.tapes.map(\.id))
+        for tp in after.tapes {
+            if oldTapes[tp.id] != tp {
+                let r = InkGeometry.bounds(of: tp.points.map(\.cgPoint)).insetBy(dx: -tp.width / 2, dy: -tp.width / 2)
+                activeDelta = activeDelta.union(r)
+            }
+        }
+        for tp in before.tapes where !newTapeIDs.contains(tp.id) {
+            let r = InkGeometry.bounds(of: tp.points.map(\.cgPoint)).insetBy(dx: -tp.width / 2, dy: -tp.width / 2)
+            removedDelta = removedDelta.union(r)
+        }
+
+        // Prefer added/moved/modified bounds; fall back to erased/deleted bounds for pure erase/delete ops.
+        let delta = !activeDelta.isNull ? activeDelta : removedDelta
+        if !delta.isNull {
+            recordWhiteboardEditedRect(delta)
+        }
+    }
 
     func flushPendingSave() {
         if pendingSave != nil { persistInk() }
@@ -306,6 +381,9 @@ final class EditorViewModel: ObservableObject {
         var strokes = ink.strokes(for: page)
         strokes.append(stroke)
         ink.setStrokes(strokes, for: page)
+        if item.isWhiteboard && page == 0 {
+            recordWhiteboardEditedRect(InkGeometry.strokeBounds(stroke))
+        }
         trace.add("stroke", "committed", page, stroke: stroke)
         inkVersion += 1
         scheduleSave()
@@ -333,7 +411,9 @@ final class EditorViewModel: ObservableObject {
         }
         let finishTrace = traceMutation()
         defer { finishTrace() }
+        let before = item.isWhiteboard && page == 0 ? ink.content(for: 0) : nil
         ink.setContent(content, for: page)
+        if let before { recordWhiteboardDiff(before: before, after: content) }
         inkVersion += 1
         scheduleSave()
     }
@@ -348,6 +428,10 @@ final class EditorViewModel: ObservableObject {
         content.images.removeAll { ink.isEditable(layerID: $0.layerID) }
         content.tapes.removeAll { ink.isEditable(layerID: $0.layerID) }
         ink.setContent(content, for: currentPage)
+        if item.isWhiteboard && currentPage == 0 && content.isEmpty {
+            sessionEditedWorldRect = .null
+            ink.lastEditedWorldRect = nil
+        }
         selection = nil
         isSelectionToolbarVisible = false
         selectionClearToken += 1
@@ -613,9 +697,13 @@ final class EditorViewModel: ObservableObject {
 
     private func mutateContent(page: Int, _ mutate: (inout PageContent) -> Void) {
         snapshotForUndo()
-        var content = ink.content(for: page)
+        let before = ink.content(for: page)
+        var content = before
         mutate(&content)
         ink.setContent(content, for: page)
+        if item.isWhiteboard && page == 0 {
+            recordWhiteboardDiff(before: before, after: content)
+        }
         inkVersion += 1
         scheduleSave()
     }
@@ -1099,13 +1187,19 @@ final class EditorViewModel: ObservableObject {
         showTextEditor = true
     }
 
-    func saveText(_ text: String, origin: CGPoint? = nil, width: Double? = nil, rotation: Double? = nil, runs: [BoxRun], paper: BoxPaper?, minimumHeight: Double) {
+    @discardableResult
+    func saveText(_ text: String, origin: CGPoint? = nil, width: Double? = nil, rotation: Double? = nil,
+                  runs: [BoxRun], paper: BoxPaper?, minimumHeight: Double,
+                  locked: Bool = false, preserveEmpty: Bool = false) -> UUID? {
         let finishTrace = traceMutation()
         defer { finishTrace() }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasStyle = paper?.hasVisibleDecoration == true
+        let shouldKeep = !trimmed.isEmpty || preserveEmpty || hasStyle || locked
+        var savedID: UUID? = nil
         if let editing = editingText {
             mutateContent(page: editingTextPage) { content in
-                if trimmed.isEmpty {
+                if !shouldKeep {
                     content.texts.removeAll { $0.id == editing.id }
                 } else if let index = content.texts.firstIndex(where: { $0.id == editing.id }) {
                     if let origin { content.texts[index].x = origin.x; content.texts[index].y = origin.y }
@@ -1118,24 +1212,29 @@ final class EditorViewModel: ObservableObject {
                     content.texts[index].runs = runs
                     content.texts[index].paper = paper
                     content.texts[index].minimumHeight = minimumHeight
+                    content.texts[index].locked = locked ? true : nil
+                    savedID = editing.id
                 }
             }
-        } else if let point = pendingTextPoint, !trimmed.isEmpty {
+        } else if let point = pendingTextPoint, shouldKeep {
             let annotation = TextAnnotation(
                 rotation: rotation, text: text,
                 x: Double((origin ?? point).x), y: Double((origin ?? point).y),
                 width: width ?? 320,
                 fontSize: settings.width(for: .text),
                 colorHex: settings.colorHex(for: .text),
-                bold: settings.textBold, runs:runs, paper:paper, minimumHeight:minimumHeight,
+                bold: settings.textBold, runs: runs, paper: paper, minimumHeight: minimumHeight,
+                locked: locked ? true : nil,
                 layerID: ink.activeLayer.id)
             mutateContent(page: editingTextPage) { content in
                 content.texts.append(annotation)
             }
+            savedID = annotation.id
         }
         editingText = nil
         pendingTextPoint = nil
         showTextEditor = false
+        return savedID
     }
 
     func deleteEditingText() {

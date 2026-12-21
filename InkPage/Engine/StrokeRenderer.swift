@@ -290,12 +290,14 @@ enum StrokeRenderer {
     }()
 
     private static func measuredTextSize(_ annotation: TextAnnotation) -> CGSize {
-        let key = "\(annotation.runs?.hashValue ?? 0)-\(annotation.text.hashValue)-\(Int(annotation.width * 2))-\(Int(annotation.fontSize * 4))-\(annotation.bold ? 1 : 0)-\(annotation.italic == true)" as NSString
+        let insets = annotation.paper?.contentInsets ?? .zero
+        let innerWidth = max(12, annotation.width - insets.left - insets.right)
+        let key = "\(annotation.runs?.hashValue ?? 0)-\(annotation.text.hashValue)-\(Int(innerWidth * 2))-\(Int(annotation.fontSize * 4))-\(annotation.bold ? 1 : 0)-\(annotation.italic == true)" as NSString
         if let cached = textSizeCache.object(forKey: key) {
             return cached.cgSizeValue
         }
         let rect = styledText(annotation).boundingRect(
-            with: CGSize(width: annotation.width, height: .greatestFiniteMagnitude),
+            with: CGSize(width: innerWidth, height: .greatestFiniteMagnitude),
             options: [.usesLineFragmentOrigin, .usesFontLeading],
             context: nil)
         let size = rect.size
@@ -305,15 +307,21 @@ enum StrokeRenderer {
 
     static func textHeight(_ annotation: TextAnnotation) -> Double {
         let size = measuredTextSize(annotation)
-        return max(annotation.minimumHeight ?? 0,annotation.fontSize * 1.3, ceil(size.height))
+        let insets = annotation.paper?.contentInsets ?? .zero
+        return max(annotation.minimumHeight ?? 0, annotation.fontSize * 1.3 + insets.top + insets.bottom, ceil(size.height) + insets.top + insets.bottom)
     }
 
     /// Tight actual rendered bounding rectangle of `TextAnnotation`, avoiding the overly wide
     /// default container width so lasso selection and search highlight fit the real characters.
     static func actualTextRect(_ annotation: TextAnnotation) -> CGRect {
         let measured = measuredTextSize(annotation)
-        let w = annotation.paper != nil ? annotation.width : min(annotation.width, max(annotation.fontSize, ceil(measured.width) + 4))
-        let h = max(annotation.minimumHeight ?? 0,annotation.fontSize * 1.3, ceil(measured.height) + 2)
+        let insets = annotation.paper?.contentInsets ?? .zero
+        let hasDeco = annotation.paper?.hasVisibleDecoration == true
+        let isEmptyText = annotation.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let w = (hasDeco || isEmptyText)
+            ? max(48, annotation.width)
+            : min(annotation.width, max(annotation.fontSize, ceil(measured.width) + 4 + insets.left + insets.right))
+        let h = max(annotation.minimumHeight ?? 0, annotation.fontSize * 1.3 + insets.top + insets.bottom, ceil(measured.height) + 2 + insets.top + insets.bottom, isEmptyText ? 28 : 0)
         return rotatedBounds(CGRect(x: annotation.x, y: annotation.y, width: w, height: h), annotation.rotation)
     }
 
@@ -324,10 +332,14 @@ enum StrokeRenderer {
         UIGraphicsPushContext(context)
         let rect = CGRect(x: annotation.x, y: annotation.y,
                           width: annotation.width, height: textHeight(annotation) + 4)
-        annotation.paper?.draw(rect,in:context)
-        styledText(annotation).draw(with: rect,
-                                           options: [.usesLineFragmentOrigin, .usesFontLeading],
-                                           context: nil)
+        annotation.paper?.draw(rect, in: context)
+        let insets = annotation.paper?.contentInsets ?? .zero
+        let textRect = rect.inset(by: insets)
+        if !annotation.text.isEmpty {
+            styledText(annotation).draw(with: textRect,
+                                        options: [.usesLineFragmentOrigin, .usesFontLeading],
+                                        context: nil)
+        }
         UIGraphicsPopContext()
     }
 
@@ -889,7 +901,7 @@ enum StrokeRenderer {
 
         context.beginPath()
         context.addPath(shapeCGPath(for: stroke))
-        context.drawPath(stroke.shapeFilled == true ? .fillStroke : .stroke)
+        context.drawPath(using: stroke.shapeFilled == true ? .fillStroke : .stroke)
         context.restoreGState()
     }
 

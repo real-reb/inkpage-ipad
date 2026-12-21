@@ -4080,11 +4080,19 @@ private struct DeletedNoteRow: View {
     @State private var confirm = false
     @State private var deleting = false
     var body: some View {
-        HStack {
-            Group {
-                if let preview { Image(uiImage:preview).resizable().scaledToFit() }
-                else { Image(systemName:"doc") }
-            }.frame(width:46,height:58).background(Color.white).clipShape(RoundedRectangle(cornerRadius:5))
+        let thumbKey = "\(item.id)-\(item.modifiedAt.timeIntervalSince1970)"
+        HStack(spacing: 12) {
+            Color.white
+                .frame(width: 74, height: 60)
+                .overlay {
+                    if let preview {
+                        PaperPreview(source: preview).scaledToFill()
+                    } else {
+                        Image(systemName: "doc").foregroundStyle(.secondary)
+                    }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 7))
+                .shadow(color: .black.opacity(0.08), radius: 4, y: 1)
             VStack(alignment:.leading,spacing:4) {
                 Text(item.title).lineLimit(2)
                 Text(item.folder + " · " + (item.deletedAt ?? item.modifiedAt).formatted(date:.abbreviated,time:.shortened))
@@ -4094,7 +4102,13 @@ private struct DeletedNoteRow: View {
             Button("恢复") { deleting = false; confirm = true }
             Button(role:.destructive) { deleting = true; confirm = true } label: { Label("永久删除",systemImage:"trash").labelStyle(.iconOnly) }
         }.buttonStyle(.borderless)
-        .task(id:item.id) { if preview == nil { preview = library.thumbnail(for:item) } }
+        .task(id: thumbKey) {
+            let store = library, note = item
+            let rendered: UIImage? = await Task.detached(priority: .userInitiated) {
+                autoreleasepool { store.thumbnail(for: note) }
+            }.value
+            if !Task.isCancelled { preview = rendered }
+        }
         .alert(deleting ? "永久删除这份笔记？" : "恢复这份笔记？",isPresented:$confirm) {
             if deleting { Button("永久删除",role:.destructive) { library.purgeDeleted(item) } }
             else { Button("恢复") { library.restoreDeleted(item) } }

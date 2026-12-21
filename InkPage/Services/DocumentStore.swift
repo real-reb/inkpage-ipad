@@ -534,13 +534,84 @@ final class DocumentStore: ObservableObject {
         return CGRect(x: -360, y: -270, width: 720, height: 540)
     }
 
-    /// Unified cover thumbnail (includes template & handwriting ink!) for LibraryView cards.
+    /// Standardized cover thumbnail ratio shared across Library Grid, Library List, and Recently Deleted.
+    static let coverAspectRatio: CGFloat = 1.24
+
+    /// Computes a centered framing rect (top-left to bottom-right) around the most recently edited
+    /// whiteboard area (falling back to all content bounds for legacy whiteboards), matched cleanly
+    /// to `aspectRatio` so Grid, List, and Recently Deleted display identical centered thumbnails.
+    static func whiteboardThumbnailRect(ink: DocumentInkData, aspectRatio: CGFloat = coverAspectRatio) -> CGRect {
+        let raw: CGRect?
+        if let edited = ink.lastEditedWorldRect,
+           !edited.isNull, !edited.isInfinite,
+           edited.minX.isFinite, edited.minY.isFinite, edited.width.isFinite, edited.height.isFinite,
+           (edited.width > 0.5 || edited.height > 0.5) {
+            raw = edited
+        } else if let all = WhiteboardCanvasView.Coordinator.contentBounds(of: ink.content(for: 0)),
+                  !all.isNull, !all.isInfinite {
+            raw = all
+        } else {
+            raw = nil
+        }
+
+        guard let target = raw else {
+            let w: CGFloat = 720
+            let h = w / aspectRatio
+            return CGRect(x: -w / 2, y: -h / 2, width: w, height: h)
+        }
+
+        let pad = max(24, min(64, max(target.width, target.height) * 0.12))
+        let padded = target.insetBy(dx: -pad, dy: -pad)
+        var frameW = max(padded.width, 240)
+        var frameH = max(padded.height, 240 / aspectRatio)
+        if frameW / frameH > aspectRatio {
+            frameH = frameW / aspectRatio
+        } else {
+            frameW = frameH * aspectRatio
+        }
+        return CGRect(
+            x: padded.midX - frameW / 2,
+            y: padded.midY - frameH / 2,
+            width: frameW,
+            height: frameH
+        )
+    }
+
+    /// Unified cover thumbnail (includes template & handwriting ink!) for Library Grid, List & Recently Deleted.
     func thumbnail(for item: LibraryItem) -> UIImage? {
         let ink = loadInk(for: item)
         if item.isWhiteboard {
-            return renderWhiteboardImage(ink: ink, maxDimension: 480)
+            return renderWhiteboardThumbnail(ink: ink, maxWidth: 496)
         }
         return renderPageImage(item: item, ink: ink, page: 0, scale: 0.45)
+    }
+
+    func renderWhiteboardThumbnail(ink: DocumentInkData, aspectRatio: CGFloat = coverAspectRatio,
+                                   maxWidth: CGFloat = 496, includeBackground: Bool = true) -> UIImage? {
+        let worldRect = Self.whiteboardThumbnailRect(ink: ink, aspectRatio: aspectRatio)
+        let width = max(1, maxWidth)
+        let height = max(1, (width / aspectRatio).rounded())
+        let scale = width / max(worldRect.width, 1)
+        let size = CGSize(width: width, height: height)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = includeBackground
+        return UIGraphicsImageRenderer(size: size, format: format).image { ctx in
+            let cg = ctx.cgContext
+            if includeBackground {
+                UIColor.white.setFill()
+                cg.fill(CGRect(origin: .zero, size: size))
+            }
+            cg.scaleBy(x: scale, y: scale)
+            cg.translateBy(x: -worldRect.minX, y: -worldRect.minY)
+            StrokeRenderer.drawPage(
+                template: includeBackground ? ink.template : .none,
+                content: ink.content(for: 0),
+                layers: ink.layers,
+                in: worldRect,
+                context: cg
+            )
+        }
     }
 
     func renderWhiteboardImage(ink: DocumentInkData, maxDimension: CGFloat = 1600,

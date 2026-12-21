@@ -961,87 +961,687 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private var boxHeight: CGFloat = 0
     private var drawOrigin: CGPoint?
     private let boxGuide = CAShapeLayer()
-    @objc private func italicType() { (inlineText as? BoxEditor)?.toggle(.traitItalic) }
-    @objc private func underlineType() {
-        (inlineText as? BoxEditor)?.apply { attrs in
-            attrs[.underlineStyle] = ((attrs[.underlineStyle] as? Int ?? 0) == 0) ? 1 : 0
-        }
-    }
-    private let fontReadout = UIBarButtonItem(title: "",style: .plain,target: nil,action: nil)
+    private var textLocked: Bool = false
+    private var forceKeepEmptyText: Bool = false
+    private var forceDeleteActiveText: Bool = false
+    private var lastSavedTextID: UUID?
     private var textActions: UIStackView?
     private var textBackdrop: UIVisualEffectView?
+    private var textStyleButton: UIButton?
+    private var textLockButton: UIButton?
+    private var textMoreButton: UIButton?
+    private var kbPresetButton: UIButton?
+    private var kbFontButton: UIButton?
+    private var kbSizeButton: UIButton?
+    private var kbColorButton: UIButton?
+    private var kbBoldButton: UIButton?
+    private var kbItalicButton: UIButton?
+    private var kbUnderlineButton: UIButton?
+    private var kbStrikeButton: UIButton?
+    private var kbHighlightButton: UIButton?
+    private var kbAlignButton: UIButton?
+
+    private func nearestViewController() -> UIViewController? {
+        var responder: UIResponder? = next
+        while let r = responder {
+            if let vc = r as? UIViewController { return vc }
+            responder = r.next
+        }
+        return window?.rootViewController
+    }
+
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        if inlineText != nil {
+            if let panel = textBackdrop, !panel.isHidden {
+                let p = convert(point, to: panel)
+                if panel.bounds.contains(p), let hit = panel.hitTest(p, with: event) {
+                    return hit
+                }
+            }
+            for control in editorControls.reversed() where !control.isHidden {
+                let p = convert(point, to: control)
+                if control.bounds.insetBy(dx: -6, dy: -6).contains(p) {
+                    return control
+                }
+            }
+        }
+        return super.hitTest(point, with: event)
+    }
 
     private func commitTextAction(_ action: Int) {
         guard let editor = inlineText, let model = textModel else { return }
         if action == 5 {
-            // Directly clear & delete the active text box without intermediate select-then-delete drift!
+            // Directly delete the active text box (whether empty, styled, or locked) without drift.
             CATransaction.begin()
             CATransaction.setDisableActions(true)
+            forceDeleteActiveText = true
+            forceKeepEmptyText = false
+            textLocked = false
             editor.text = ""
             _ = editor.resignFirstResponder()
             CATransaction.commit()
             return
         }
-        guard !editor.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        // Works immediately upon creation even when the text box is still empty!
+        forceKeepEmptyText = true
         let existing = model.editingText?.id
-        guard editor.resignFirstResponder() else { return }
+        lastSavedTextID = nil
+        _ = editor.resignFirstResponder()
         let page = model.ink.content(for: pageIndex)
-        guard let id = existing ?? page.texts.last?.id else { return }
-        model.selectObjects(in: page,page: pageIndex,id: id)
+        guard let id = lastSavedTextID ?? existing ?? page.texts.last?.id else { return }
+        model.selectObjects(in: page, page: pageIndex, id: id)
         switch action {
         case 0: model.duplicateSelection()
         case 1: model.copyInk(cut: true)
         case 2: model.copyInk()
         case 3: model.reorderSelection(.up)
         case 4: model.reorderSelection(.down)
+        case 6: model.reorderSelection(.front)
+        case 7: model.reorderSelection(.back)
         default: break
         }
     }
 
-    private func installTextTools(_ editor: UITextView) {
-        let bar = UIToolbar()
-        bar.sizeToFit()
-        let palette = UIBarButtonItem(image: UIImage(systemName: "paintpalette"), style: .plain, target: nil, action: nil)
-        palette.menu = UIMenu(children: [("黑色","#1C1C1E"),("蓝色","#0A5CFF"),("红色","#FF3B30"),("绿色","#15803D"),("紫色","#AF52DE")].map { pair in
-            let icon = UIImage(systemName: "circle.fill")?.withTintColor(UIColor(hex: pair.1), renderingMode: .alwaysOriginal)
-            return UIAction(title: pair.0, image: icon) { [weak self] _ in
-                (self?.inlineText as? BoxEditor)?.apply { $0[.foregroundColor] = UIColor(hex:pair.1) }
+    private func toggleTextLock() {
+        guard let editor = inlineText else { return }
+        textLocked.toggle()
+        editor.inputView = textLocked ? UIView(frame: .zero) : nil
+        editor.reloadInputViews()
+        syncTextLockAppearance(editor)
+        positionText(editor)
+    }
+
+    private func syncTextLockAppearance(_ editor: UITextView) {
+        if let lockBtn = textLockButton {
+            var cfg = lockBtn.configuration ?? .plain()
+            cfg.image = InkBoxIcons.icon(textLocked ? .lock : .unlock, size: 19)
+            cfg.background.backgroundColor = textLocked ? UIColor.systemOrange.withAlphaComponent(0.16) : .clear
+            lockBtn.configuration = cfg
+            lockBtn.tintColor = textLocked ? .systemOrange : .label
+            lockBtn.accessibilityLabel = textLocked ? "解锁文本框" : "锁定文本框"
+        }
+        editor.layer.borderColor = (textLocked ? UIColor.systemOrange : selectionTint).cgColor
+        for control in editorControls {
+            control.isHidden = textLocked
+            control.isUserInteractionEnabled = !textLocked
+        }
+    }
+
+    private func rebuildBoxStyleMenu() {
+        guard let box = inlineText as? BoxEditor, let styleBtn = textStyleButton else { return }
+        let curBorder = box.paper.effectiveBorderStyle
+        let curBorderColor = (box.paper.borderColor?.isEmpty == false) ? box.paper.borderColor! : "#2F7D8C"
+        let curFill = box.paper.color ?? ""
+        let curPattern = box.paper.pattern
+        let curSpacing = box.paper.spacing
+
+        let borderMenu = UIMenu(title: "边框样式", children: [
+            ("无边框", "无"), ("细实线", "实线"), ("虚线框", "虚线"), ("圆角卡片", "圆角"), ("左侧强调线", "强调线")
+        ].map { item in
+            UIAction(title: item.0, state: curBorder == item.1 ? .on : .off) { [weak self] _ in
+                guard let self, let ed = self.inlineText as? BoxEditor else { return }
+                ed.paper.borderStyle = item.1 == "无" ? nil : item.1
+                if item.1 != "无" && (ed.paper.borderColor?.isEmpty ?? true) {
+                    ed.paper.borderColor = "#2F7D8C"
+                }
+                self.rebuildBoxStyleMenu()
+                self.positionText(ed)
             }
         })
-        let format = UIBarButtonItem(title:"格式",style:.plain,target:nil,action:nil)
-        format.menu = (editor as? BoxEditor)?.tools()
-        bar.items = [
-            format, palette,
-            UIBarButtonItem(title: "A−", style: .plain, target: self, action: #selector(smallerType)),
-            fontReadout,
-            UIBarButtonItem(title: "A+", style: .plain, target: self, action: #selector(largerType)),
-            UIBarButtonItem(image: UIImage(systemName: "bold"), style: .plain, target: self, action: #selector(boldType)),
-            UIBarButtonItem(image: UIImage(systemName: "italic"), style: .plain, target: self, action: #selector(italicType)),
-            UIBarButtonItem(image: UIImage(systemName: "underline"), style: .plain, target: self, action: #selector(underlineType)),
-            UIBarButtonItem(barButtonSystemItem: .flexibleSpace, target: nil, action: nil),
-            UIBarButtonItem(title: "完成", style: .done, target: self, action: #selector(closeType))
+
+        let borderColors: [(String, String)] = [
+            ("青墨", "#2F7D8C"), ("炭黑", "#1C1C1E"), ("钴蓝", "#0A5CFF"),
+            ("琥珀", "#D97706"), ("绯红", "#DC2626"), ("松绿", "#15803D")
         ]
-        editor.inputAccessoryView = bar
+        let borderColorMenu = UIMenu(title: "边框颜色", children: borderColors.map { pair in
+            UIAction(title: pair.0, image: InkBoxIcons.colorSwatch(UIColor(hex: pair.1), size: 16),
+                     state: curBorderColor.caseInsensitiveCompare(pair.1) == .orderedSame ? .on : .off) { [weak self] _ in
+                guard let self, let ed = self.inlineText as? BoxEditor else { return }
+                ed.paper.borderColor = pair.1
+                if ed.paper.effectiveBorderStyle == "无" { ed.paper.borderStyle = "圆角" }
+                self.rebuildBoxStyleMenu()
+                self.positionText(ed)
+            }
+        })
+
+        let fills: [(String, String)] = [
+            ("透明背景", ""), ("纯白卡片", "#FFFFFF"), ("暖米便签", "#FFF7D6"),
+            ("晴蓝便签", "#E3F2FD"), ("浅粉便签", "#FCE7F3"), ("薄荷便签", "#DCFCE7"), ("淡紫便签", "#F3E8FF")
+        ]
+        let fillMenu = UIMenu(title: "背景底色", children: fills.map { pair in
+            let swatch = pair.1.isEmpty
+                ? InkBoxIcons.colorSwatch(.clear, size: 16, hasSlash: true)
+                : InkBoxIcons.colorSwatch(UIColor(hex: pair.1), size: 16)
+            return UIAction(title: pair.0, image: swatch,
+                            state: curFill.caseInsensitiveCompare(pair.1) == .orderedSame ? .on : .off) { [weak self] _ in
+                guard let self, let ed = self.inlineText as? BoxEditor else { return }
+                ed.paper.color = pair.1.isEmpty ? nil : pair.1
+                self.rebuildBoxStyleMenu()
+                self.positionText(ed)
+            }
+        })
+
+        let patternMenu = UIMenu(title: "底纸纹理", children: ["空白", "横线", "方格", "点阵"].map { pat in
+            UIAction(title: pat, state: curPattern == pat ? .on : .off) { [weak self] _ in
+                guard let self, let ed = self.inlineText as? BoxEditor else { return }
+                ed.paper.pattern = pat
+                self.rebuildBoxStyleMenu()
+                self.positionText(ed)
+            }
+        })
+
+        let spacingMenu = UIMenu(title: "纹理间距", children: [("紧凑 16pt", 16.0), ("标准 22pt", 22.0), ("宽松 30pt", 30.0)].map { item in
+            UIAction(title: item.0, state: abs(curSpacing - item.1) < 1 ? .on : .off) { [weak self] _ in
+                guard let self, let ed = self.inlineText as? BoxEditor else { return }
+                ed.paper.spacing = item.1
+                self.rebuildBoxStyleMenu()
+                self.positionText(ed)
+            }
+        })
+
+        let clearStyle = UIAction(title: "清除边框与底纸", attributes: .destructive) { [weak self] _ in
+            guard let self, let ed = self.inlineText as? BoxEditor else { return }
+            ed.paper = BoxPaper(color: nil, pattern: "空白", spacing: 22, borderStyle: nil, borderColor: nil, cornerRadius: nil)
+            self.rebuildBoxStyleMenu()
+            self.positionText(ed)
+        }
+
+        styleBtn.menu = UIMenu(title: "文本框样式", children: [
+            borderMenu, borderColorMenu, fillMenu, patternMenu, spacingMenu, clearStyle
+        ])
+        styleBtn.tintColor = box.paper.hasVisibleDecoration ? selectionTint : .label
+    }
+
+    private func rebuildBoxMoreMenu() {
+        guard let moreBtn = textMoreButton else { return }
+        let pasteAction = UIAction(title: "粘贴文本") { [weak self] _ in
+            guard let self, let ed = self.inlineText as? BoxEditor, !self.textLocked,
+                  let str = UIPasteboard.general.string, !str.isEmpty else { return }
+            ed.insertText(str)
+            self.positionText(ed)
+        }
+        let copyPlain = UIAction(title: "拷贝纯文本") { [weak self] _ in
+            guard let text = self?.inlineText?.text, !text.isEmpty else { return }
+            UIPasteboard.general.string = text
+        }
+        let stackMenu = UIMenu(title: "层级位置", children: [
+            UIAction(title: "置于顶层") { [weak self] _ in self?.commitTextAction(6) },
+            UIAction(title: "置于底层") { [weak self] _ in self?.commitTextAction(7) }
+        ])
+        let autoFit = UIAction(title: "自适应宽度") { [weak self] _ in
+            guard let self, let ed = self.inlineText as? BoxEditor, !self.textLocked else { return }
+            let unit = max(0.001, self.scaleX * max(1, self.zoomRenderScale))
+            if ed.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                self.textWidth = 220
+            } else {
+                let singleLine = ed.sizeThatFits(CGSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude))
+                self.textWidth = min(460, max(96, ceil(singleLine.width / unit) + 18))
+            }
+            self.boxHeight = 0
+            self.positionText(ed)
+        }
+        let clearFmt = UIAction(title: "清除文字格式") { [weak self] _ in
+            guard let self, let ed = self.inlineText as? BoxEditor, !self.textLocked, let model = self.textModel else { return }
+            ed.clearFormatting(defaultSize: model.settings.width(for: .text), defaultColor: UIColor(hex: model.settings.colorHex(for: .text)))
+            self.syncTextFormattingBar()
+        }
+        let speakAction = UIAction(title: "朗读 / 停止朗读") { [weak self] _ in
+            (self?.inlineText as? BoxEditor)?.speak()
+        }
+        let saveDefault = UIAction(title: "设为新建文本框默认样式") { [weak self] _ in
+            guard let self, let ed = self.inlineText as? BoxEditor, let model = self.textModel else { return }
+            let d = UserDefaults.standard
+            d.set(ed.paper.color ?? "", forKey: "box.fill")
+            d.set(ed.paper.pattern, forKey: "box.pattern")
+            d.set(ed.paper.spacing, forKey: "box.spacing")
+            d.set(ed.paper.borderStyle ?? "", forKey: "box.borderStyle")
+            d.set(ed.paper.borderColor ?? "", forKey: "box.borderColor")
+            let pt = max(10, min(48, Double((ed.currentFont.pointSize / max(0.01, ed.unitScale)).rounded())))
+            model.settings.setWidth(pt, for: .text)
+            model.settings.setColorHex(ed.currentTextColor.hexString, for: .text)
+            model.settings.textBold = ed.isBold
+        }
+        let savedPresets = UIMenu(title: "常用文字样式", children: (1...3).map { i -> UIMenu in
+            let key = "box.font.\(i)"
+            return UIMenu(title: "样式槽位 \(i)", children: [
+                UIAction(title: "应用样式 \(i)") { [weak self] _ in
+                    guard let self, let ed = self.inlineText as? BoxEditor, !self.textLocked,
+                          let data = UserDefaults.standard.data(forKey: key),
+                          let run = try? JSONDecoder().decode(BoxRun.self, from: data) else { return }
+                    ed.apply { $0 = run.attributes(ed.unitScale) }
+                    self.syncTextFormattingBar()
+                },
+                UIAction(title: "保存到样式 \(i)") { [weak self] _ in
+                    guard let ed = self?.inlineText as? BoxEditor else { return }
+                    var run = BoxRun(ed.activeAttributes, range: NSRange(location: 0, length: 0), base: ed.unitScale)
+                    run.link = nil
+                    UserDefaults.standard.set(try? JSONEncoder().encode(run), forKey: key)
+                },
+                UIAction(title: "清空样式 \(i)", attributes: .destructive) { _ in
+                    UserDefaults.standard.removeObject(forKey: key)
+                }
+            ])
+        })
+
+        moreBtn.menu = UIMenu(children: [
+            pasteAction, copyPlain, stackMenu, autoFit, clearFmt, speakAction, savedPresets, saveDefault
+        ])
+    }
+
+    private func presentLinkDialog() {
+        guard let ed = inlineText as? BoxEditor, !textLocked, let vc = nearestViewController() else { return }
+        let existingURL = (ed.activeAttributes[.link] as? URL)?.absoluteString ?? (ed.activeAttributes[.link] as? String) ?? ""
+        let alert = UIAlertController(title: "插入或编辑链接", message: "留空并确定可移除当前选中文本的链接", preferredStyle: .alert)
+        alert.addTextField { tf in
+            tf.placeholder = "https://example.com"
+            tf.text = existingURL
+            tf.keyboardType = .URL
+            tf.autocapitalizationType = .none
+            tf.clearButtonMode = .whileEditing
+        }
+        if ed.selectedRange.length == 0 {
+            alert.addTextField { tf in
+                tf.placeholder = "显示文字（可选）"
+            }
+        }
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+        alert.addAction(UIAlertAction(title: "确定", style: .default) { [weak self, weak ed] _ in
+            guard let ed else { return }
+            let urlStr = alert.textFields?.first?.text ?? ""
+            let titleStr = (alert.textFields?.count ?? 0) > 1 ? alert.textFields?[1].text : nil
+            ed.applyLink(urlStr, title: titleStr)
+            self?.syncTextFormattingBar()
+        })
+        vc.present(alert, animated: true)
+    }
+
+    private func makePillAccessoryButton(title: String? = nil, image: UIImage? = nil, minWidth: CGFloat = 34) -> UIButton {
+        let btn = UIButton(type: .system)
+        var cfg = UIButton.Configuration.plain()
+        cfg.contentInsets = NSDirectionalEdgeInsets(top: 5, leading: title != nil ? 9 : 6, bottom: 5, trailing: title != nil ? 9 : 6)
+        cfg.cornerStyle = .medium
+        cfg.title = title
+        cfg.image = image
+        cfg.imagePadding = 4
+        if title != nil {
+            cfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+                var out = incoming
+                out.font = .systemFont(ofSize: 13.5, weight: .medium)
+                return out
+            }
+        }
+        btn.configuration = cfg
+        btn.tintColor = .label
+        btn.translatesAutoresizingMaskIntoConstraints = false
+        btn.heightAnchor.constraint(equalToConstant: 34).isActive = true
+        btn.widthAnchor.constraint(greaterThanOrEqualToConstant: minWidth).isActive = true
+        btn.isPointerInteractionEnabled = true
+        return btn
+    }
+
+    private func makeAccessoryDivider() -> UIView {
+        let v = UIView()
+        v.backgroundColor = UIColor.separator.withAlphaComponent(0.45)
+        v.translatesAutoresizingMaskIntoConstraints = false
+        v.widthAnchor.constraint(equalToConstant: 1).isActive = true
+        v.heightAnchor.constraint(equalToConstant: 20).isActive = true
+        return v
+    }
+
+    private func syncTextFormattingBar() {
+        guard let box = inlineText as? BoxEditor else { return }
+        if let presetBtn = kbPresetButton {
+            var cfg = presetBtn.configuration ?? .plain()
+            cfg.title = "\(box.currentPresetTitle) ▾"
+            cfg.background.backgroundColor = UIColor.secondarySystemFill
+            presetBtn.configuration = cfg
+        }
+        if let fontBtn = kbFontButton {
+            var cfg = fontBtn.configuration ?? .plain()
+            cfg.title = "\(box.currentFontDisplayName) ▾"
+            cfg.background.backgroundColor = UIColor.secondarySystemFill
+            fontBtn.configuration = cfg
+        }
+        if let sizeBtn = kbSizeButton {
+            let pt = Int((box.currentFont.pointSize / max(0.01, box.unitScale)).rounded())
+            var cfg = sizeBtn.configuration ?? .plain()
+            cfg.title = "\(pt)"
+            sizeBtn.configuration = cfg
+        }
+        if let colorBtn = kbColorButton {
+            var cfg = colorBtn.configuration ?? .plain()
+            cfg.image = InkBoxIcons.colorSwatch(box.currentTextColor, size: 19)
+            colorBtn.configuration = cfg
+        }
+        func markToggle(_ btn: UIButton?, active: Bool) {
+            guard let btn else { return }
+            var cfg = btn.configuration ?? .plain()
+            cfg.background.backgroundColor = active ? selectionTint.withAlphaComponent(0.18) : .clear
+            btn.configuration = cfg
+            btn.tintColor = active ? selectionTint : .label
+        }
+        markToggle(kbBoldButton, active: box.isBold)
+        markToggle(kbItalicButton, active: box.isItalic)
+        markToggle(kbUnderlineButton, active: box.isUnderlined)
+        markToggle(kbStrikeButton, active: box.isStrikethrough)
+        if let hlBtn = kbHighlightButton {
+            let hasHL = box.currentHighlightHex != nil
+            var cfg = hlBtn.configuration ?? .plain()
+            cfg.background.backgroundColor = hasHL ? UIColor.systemYellow.withAlphaComponent(0.28) : .clear
+            hlBtn.configuration = cfg
+            hlBtn.tintColor = hasHL ? UIColor.systemOrange : .label
+        }
+        if let alignBtn = kbAlignButton {
+            let glyph: InkBoxIcons.Glyph = box.currentAlignment == .center ? .alignCenter : (box.currentAlignment == .right ? .alignRight : .alignLeft)
+            var cfg = alignBtn.configuration ?? .plain()
+            cfg.image = InkBoxIcons.icon(glyph, size: 19)
+            alignBtn.configuration = cfg
+        }
+    }
+
+    private func installTextTools(_ editor: UITextView) {
+        // 1. Complete scrollable Keyboard Formatting Accessory Bar with original InkBoxIcons
+        let accessory = UIInputView(frame: CGRect(x: 0, y: 0, width: max(320, bounds.width), height: 48), inputViewStyle: .keyboard)
+        accessory.allowsSelfSizing = false
+        let scroll = UIScrollView()
+        scroll.showsHorizontalScrollIndicator = false
+        scroll.alwaysBounceHorizontal = true
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+
+        let row = UIStackView()
+        row.axis = .horizontal
+        row.alignment = .center
+        row.spacing = 4
+        row.translatesAutoresizingMaskIntoConstraints = false
+        scroll.addSubview(row)
+
+        // Preset selector
+        let presetBtn = makePillAccessoryButton(title: "正文 ▾", minWidth: 64)
+        presetBtn.showsMenuAsPrimaryAction = true
+        presetBtn.menu = UIMenu(title: "段落样式", children: BoxTextPreset.allCases.map { preset in
+            UIAction(title: preset.rawValue) { [weak self] _ in
+                guard let self, let ed = self.inlineText as? BoxEditor, !self.textLocked else { return }
+                ed.applyPreset(preset)
+                self.syncTextFormattingBar()
+            }
+        })
+        kbPresetButton = presetBtn
+
+        // Font selector
+        let fontBtn = makePillAccessoryButton(title: "系统字体 ▾", minWidth: 82)
+        fontBtn.showsMenuAsPrimaryAction = true
+        let fontChoices: [(String, String)] = [
+            ("系统字体", "系统字体"), ("苹方", "PingFangSC-Regular"), ("宋体", "STSongti-SC-Regular"),
+            ("Georgia", "Georgia"), ("Helvetica Neue", "HelveticaNeue"), ("Avenir Next", "AvenirNext-Regular"),
+            ("Menlo 等宽", "Menlo-Regular"), ("Courier New", "CourierNewPSMT")
+        ]
+        fontBtn.menu = UIMenu(title: "选择字体", children: fontChoices.map { item in
+            UIAction(title: item.0) { [weak self] _ in
+                guard let self, let ed = self.inlineText as? BoxEditor, !self.textLocked else { return }
+                ed.setFontFace(item.1)
+                self.syncTextFormattingBar()
+            }
+        })
+        kbFontButton = fontBtn
+
+        // Size stepper: [-] [18] [+]
+        let minusBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.minus, size: 18), minWidth: 32)
+        minusBtn.accessibilityLabel = "减小字号"
+        minusBtn.addTarget(self, action: #selector(smallerType), for: .touchUpInside)
+
+        let sizeBtn = makePillAccessoryButton(title: "18", minWidth: 38)
+        sizeBtn.showsMenuAsPrimaryAction = true
+        sizeBtn.menu = UIMenu(title: "字号", children: [12, 14, 16, 18, 20, 24, 28, 36, 48].map { pt in
+            UIAction(title: "\(pt) pt") { [weak self] _ in
+                guard let self, let ed = self.inlineText as? BoxEditor, !self.textLocked else { return }
+                ed.fontChange { $0.withSize(CGFloat(pt) * ed.unitScale) }
+                self.syncTextFormattingBar()
+            }
+        })
+        kbSizeButton = sizeBtn
+
+        let plusBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.plus, size: 18), minWidth: 32)
+        plusBtn.accessibilityLabel = "增大字号"
+        plusBtn.addTarget(self, action: #selector(largerType), for: .touchUpInside)
+
+        // Color swatch picker
+        let colorBtn = makePillAccessoryButton(image: InkBoxIcons.colorSwatch(.label, size: 19), minWidth: 34)
+        colorBtn.accessibilityLabel = "文字颜色"
+        colorBtn.showsMenuAsPrimaryAction = true
+        let inkColors: [(String, String)] = [
+            ("炭黑", "#1C1C1E"), ("石墨灰", "#52525B"), ("钴蓝", "#0A5CFF"), ("黛青", "#2F7D8C"),
+            ("绯红", "#DC2626"), ("琥珀橙", "#D97706"), ("松绿", "#15803D"), ("紫罗兰", "#7C3AED"),
+            ("玫红", "#DB2777"), ("纯白", "#FFFFFF")
+        ]
+        colorBtn.menu = UIMenu(title: "文字颜色", children: inkColors.map { pair in
+            UIAction(title: pair.0, image: InkBoxIcons.colorSwatch(UIColor(hex: pair.1), size: 16)) { [weak self] _ in
+                guard let self, let ed = self.inlineText as? BoxEditor, !self.textLocked else { return }
+                ed.apply { $0[.foregroundColor] = UIColor(hex: pair.1) }
+                self.syncTextFormattingBar()
+            }
+        })
+        kbColorButton = colorBtn
+
+        // B / I / U / S toggles
+        let boldBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.bold, size: 18), minWidth: 32)
+        boldBtn.accessibilityLabel = "粗体"
+        boldBtn.addTarget(self, action: #selector(boldType), for: .touchUpInside)
+        kbBoldButton = boldBtn
+
+        let italicBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.italic, size: 18), minWidth: 32)
+        italicBtn.accessibilityLabel = "斜体"
+        italicBtn.addTarget(self, action: #selector(italicType), for: .touchUpInside)
+        kbItalicButton = italicBtn
+
+        let underlineBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.underline, size: 18), minWidth: 32)
+        underlineBtn.accessibilityLabel = "下划线"
+        underlineBtn.addTarget(self, action: #selector(underlineType), for: .touchUpInside)
+        kbUnderlineButton = underlineBtn
+
+        let strikeBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.strikethrough, size: 18), minWidth: 32)
+        strikeBtn.accessibilityLabel = "删除线"
+        strikeBtn.addTarget(self, action: #selector(strikeType), for: .touchUpInside)
+        kbStrikeButton = strikeBtn
+
+        // Text background highlight menu
+        let hlBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.textHighlight, size: 18), minWidth: 34)
+        hlBtn.accessibilityLabel = "文字高亮"
+        hlBtn.showsMenuAsPrimaryAction = true
+        let hlColors: [(String, String?)] = [
+            ("无高亮", nil), ("柔黄", "#FFF099"), ("浅绿", "#BBF7D0"),
+            ("晴蓝", "#BFDBFE"), ("浅粉", "#FBCFE8"), ("淡紫", "#E9D5FF")
+        ]
+        hlBtn.menu = UIMenu(title: "文字高亮底色", children: hlColors.map { pair in
+            let img = pair.1.map { InkBoxIcons.colorSwatch(UIColor(hex: $0), size: 16) }
+                ?? InkBoxIcons.colorSwatch(.clear, size: 16, hasSlash: true)
+            return UIAction(title: pair.0, image: img) { [weak self] _ in
+                guard let self, let ed = self.inlineText as? BoxEditor, !self.textLocked else { return }
+                ed.setTextHighlight(pair.1)
+                self.syncTextFormattingBar()
+            }
+        })
+        kbHighlightButton = hlBtn
+
+        // Link insertion
+        let linkBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.link, size: 18), minWidth: 34)
+        linkBtn.accessibilityLabel = "插入链接"
+        linkBtn.addAction(UIAction { [weak self] _ in self?.presentLinkDialog() }, for: .touchUpInside)
+
+        // List buttons: checklist, bullet, numbered
+        let checkBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.checklist, size: 18), minWidth: 34)
+        checkBtn.accessibilityLabel = "待办清单"
+        checkBtn.addAction(UIAction { [weak self] _ in
+            guard let self, let ed = self.inlineText as? BoxEditor, !self.textLocked else { return }
+            ed.toggleListPrefix("check")
+        }, for: .touchUpInside)
+
+        let bulletBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.bulletList, size: 18), minWidth: 34)
+        bulletBtn.accessibilityLabel = "无序列表"
+        bulletBtn.addAction(UIAction { [weak self] _ in
+            guard let self, let ed = self.inlineText as? BoxEditor, !self.textLocked else { return }
+            ed.toggleListPrefix("bullet")
+        }, for: .touchUpInside)
+
+        let numBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.numberedList, size: 18), minWidth: 34)
+        numBtn.accessibilityLabel = "有序列表"
+        numBtn.addAction(UIAction { [weak self] _ in
+            guard let self, let ed = self.inlineText as? BoxEditor, !self.textLocked else { return }
+            ed.toggleListPrefix("number")
+        }, for: .touchUpInside)
+
+        // Indent / Outdent
+        let outdentBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.outdent, size: 18), minWidth: 34)
+        outdentBtn.accessibilityLabel = "减少缩进"
+        outdentBtn.addAction(UIAction { [weak self] _ in
+            guard let self, let ed = self.inlineText as? BoxEditor, !self.textLocked else { return }
+            ed.paragraph(shift: -16)
+        }, for: .touchUpInside)
+
+        let indentBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.indent, size: 18), minWidth: 34)
+        indentBtn.accessibilityLabel = "增加缩进"
+        indentBtn.addAction(UIAction { [weak self] _ in
+            guard let self, let ed = self.inlineText as? BoxEditor, !self.textLocked else { return }
+            ed.paragraph(shift: 16)
+        }, for: .touchUpInside)
+
+        // Alignment + Line spacing menu
+        let alignBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.alignLeft, size: 18), minWidth: 34)
+        alignBtn.accessibilityLabel = "对齐与行距"
+        alignBtn.showsMenuAsPrimaryAction = true
+        alignBtn.menu = UIMenu(children: [
+            UIMenu(title: "对齐方式", options: .displayInline, children: [
+                UIAction(title: "左对齐", image: InkBoxIcons.icon(.alignLeft, size: 16)) { [weak self] _ in
+                    guard let self, let ed = self.inlineText as? BoxEditor, !self.textLocked else { return }
+                    ed.paragraph(.left); self.syncTextFormattingBar()
+                },
+                UIAction(title: "居中对齐", image: InkBoxIcons.icon(.alignCenter, size: 16)) { [weak self] _ in
+                    guard let self, let ed = self.inlineText as? BoxEditor, !self.textLocked else { return }
+                    ed.paragraph(.center); self.syncTextFormattingBar()
+                },
+                UIAction(title: "右对齐", image: InkBoxIcons.icon(.alignRight, size: 16)) { [weak self] _ in
+                    guard let self, let ed = self.inlineText as? BoxEditor, !self.textLocked else { return }
+                    ed.paragraph(.right); self.syncTextFormattingBar()
+                }
+            ]),
+            UIMenu(title: "行距", children: [1.0, 1.25, 1.5, 2.0].map { mult in
+                UIAction(title: "\(mult)× 行距") { [weak self] _ in
+                    guard let self, let ed = self.inlineText as? BoxEditor, !self.textLocked else { return }
+                    ed.setLineHeightMultiple(mult)
+                }
+            })
+        ])
+        kbAlignButton = alignBtn
+
+        // Speak button
+        let speakBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.speak, size: 18), minWidth: 34)
+        speakBtn.accessibilityLabel = "朗读文本"
+        speakBtn.addAction(UIAction { [weak self] _ in
+            (self?.inlineText as? BoxEditor)?.speak()
+        }, for: .touchUpInside)
+
+        for view: UIView in [
+            presetBtn, fontBtn, makeAccessoryDivider(),
+            minusBtn, sizeBtn, plusBtn, makeAccessoryDivider(),
+            colorBtn, boldBtn, italicBtn, underlineBtn, strikeBtn, makeAccessoryDivider(),
+            hlBtn, linkBtn, makeAccessoryDivider(),
+            checkBtn, bulletBtn, numBtn, makeAccessoryDivider(),
+            outdentBtn, indentBtn, alignBtn, speakBtn
+        ] {
+            row.addArrangedSubview(view)
+        }
+
+        // Pinned right Done / Dismiss keyboard button
+        let doneBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.dismissKeyboard, size: 20), minWidth: 42)
+        doneBtn.accessibilityLabel = "完成编辑"
+        doneBtn.tintColor = selectionTint
+        doneBtn.addTarget(self, action: #selector(closeType), for: .touchUpInside)
+
+        let rightSep = makeAccessoryDivider()
+        accessory.addSubview(scroll)
+        accessory.addSubview(rightSep)
+        accessory.addSubview(doneBtn)
+
+        NSLayoutConstraint.activate([
+            scroll.leadingAnchor.constraint(equalTo: accessory.safeAreaLayoutGuide.leadingAnchor, constant: 6),
+            scroll.topAnchor.constraint(equalTo: accessory.topAnchor),
+            scroll.bottomAnchor.constraint(equalTo: accessory.bottomAnchor),
+            scroll.trailingAnchor.constraint(equalTo: rightSep.leadingAnchor, constant: -6),
+            row.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor, constant: 4),
+            row.trailingAnchor.constraint(equalTo: scroll.contentLayoutGuide.trailingAnchor, constant: -4),
+            row.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor),
+            row.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor),
+            row.heightAnchor.constraint(equalTo: scroll.frameLayoutGuide.heightAnchor),
+            rightSep.centerYAnchor.constraint(equalTo: accessory.centerYAnchor),
+            rightSep.trailingAnchor.constraint(equalTo: doneBtn.leadingAnchor, constant: -4),
+            doneBtn.centerYAnchor.constraint(equalTo: accessory.centerYAnchor),
+            doneBtn.trailingAnchor.constraint(equalTo: accessory.safeAreaLayoutGuide.trailingAnchor, constant: -8)
+        ])
+        editor.inputAccessoryView = accessory
+
+        // 2. Floating Text Box Action Bar above box (ALWAYS clickable immediately on creation, original InkBoxIcons!)
         let actions = UIStackView()
         actions.axis = .horizontal
         actions.distribution = .fillEqually
-        let names = ["复制","剪切","拷贝","上移一层","下移一层","删除","更多"]
-        for (i,symbol) in ["plus.square.on.square","scissors","doc.on.doc","arrow.up","arrow.down","trash","ellipsis.circle"].enumerated() {
+        actions.spacing = 1
+
+        func makeFloatingButton(glyph: InkBoxIcons.Glyph, label: String, tint: UIColor = .label) -> UIButton {
             let button = UIButton(type: .system)
             var config = UIButton.Configuration.plain()
             config.contentInsets = .zero
-            config.image = UIImage(systemName:symbol)
+            config.image = InkBoxIcons.icon(glyph, size: 19)
             config.cornerStyle = .capsule
             button.configuration = config
-            button.configurationUpdateHandler = { control in
-                control.configuration?.background.backgroundColor = control.isHighlighted ? .tertiarySystemFill : .clear
+            button.configurationUpdateHandler = { [weak self] control in
+                guard let self else { return }
+                if control.isHighlighted {
+                    control.configuration?.background.backgroundColor = .tertiarySystemFill
+                } else if control !== self.textLockButton || !self.textLocked {
+                    control.configuration?.background.backgroundColor = .clear
+                }
             }
             button.isPointerInteractionEnabled = true
-            button.accessibilityLabel = names[i]
-            button.tintColor = i == 5 ? .systemRed : .label
-            button.addAction(UIAction { [weak self] _ in self?.commitTextAction(i) }, for: .touchUpInside)
-            actions.addArrangedSubview(button)
+            button.accessibilityLabel = label
+            button.tintColor = tint
+            return button
         }
+
+        let styleBtn = makeFloatingButton(glyph: .boxStyle, label: "边框与底纸样式")
+        styleBtn.showsMenuAsPrimaryAction = true
+        textStyleButton = styleBtn
+
+        let dupBtn = makeFloatingButton(glyph: .duplicate, label: "复制一份")
+        dupBtn.addAction(UIAction { [weak self] _ in self?.commitTextAction(0) }, for: .touchUpInside)
+
+        let cutBtn = makeFloatingButton(glyph: .cut, label: "剪切")
+        cutBtn.addAction(UIAction { [weak self] _ in self?.commitTextAction(1) }, for: .touchUpInside)
+
+        let copyBtn = makeFloatingButton(glyph: .copy, label: "拷贝")
+        copyBtn.addAction(UIAction { [weak self] _ in self?.commitTextAction(2) }, for: .touchUpInside)
+
+        let lockBtn = makeFloatingButton(glyph: textLocked ? .lock : .unlock, label: "锁定文本框")
+        lockBtn.addAction(UIAction { [weak self] _ in self?.toggleTextLock() }, for: .touchUpInside)
+        textLockButton = lockBtn
+
+        let upBtn = makeFloatingButton(glyph: .layerUp, label: "上移一层")
+        upBtn.addAction(UIAction { [weak self] _ in self?.commitTextAction(3) }, for: .touchUpInside)
+
+        let downBtn = makeFloatingButton(glyph: .layerDown, label: "下移一层")
+        downBtn.addAction(UIAction { [weak self] _ in self?.commitTextAction(4) }, for: .touchUpInside)
+
+        let delBtn = makeFloatingButton(glyph: .delete, label: "删除文本框", tint: .systemRed)
+        delBtn.addAction(UIAction { [weak self] _ in self?.commitTextAction(5) }, for: .touchUpInside)
+
+        let moreBtn = makeFloatingButton(glyph: .more, label: "更多操作")
+        moreBtn.showsMenuAsPrimaryAction = true
+        textMoreButton = moreBtn
+
+        for btn in [styleBtn, dupBtn, cutBtn, copyBtn, lockBtn, upBtn, downBtn, delBtn, moreBtn] {
+            actions.addArrangedSubview(btn)
+        }
+
+        rebuildBoxStyleMenu()
+        rebuildBoxMoreMenu()
+
         let material: UIVisualEffectView
         if #available(iOS 26.0, *) { material = UIVisualEffectView(effect: UIGlassEffect(style: .regular)) }
         else { material = UIVisualEffectView(effect: UIBlurEffect(style: .systemMaterial)) }
@@ -1051,59 +1651,85 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         addSubview(material)
         textActions = actions
         textBackdrop = material
-        editor.layer.borderWidth = 0.7 / zoomRenderScale
-        editor.layer.borderColor = selectionTint.cgColor
-        for (index, symbol) in ["line.3.horizontal","circle.fill","circle.fill","circle.fill","circle.fill"].enumerated() {
+
+        editor.layer.borderWidth = 0.85 / zoomRenderScale
+        editor.layer.borderColor = (textLocked ? UIColor.systemOrange : selectionTint).cgColor
+
+        // Move grip (custom 6-dot InkPage grip) + 4 subtle corner resize handles
+        for index in 0..<5 {
             let control = UIButton(type: .system)
-            control.setImage(UIImage(systemName: symbol), for: .normal)
-            control.backgroundColor = index == 0 ? .secondarySystemBackground : .clear
+            if index == 0 {
+                control.setImage(InkBoxIcons.icon(.dragGrip, size: 15), for: .normal)
+                control.backgroundColor = .secondarySystemBackground
+                control.layer.borderWidth = 0.6
+                control.layer.borderColor = UIColor.separator.withAlphaComponent(0.5).cgColor
+                control.accessibilityLabel = "拖动文本框"
+            } else {
+                let dot = UIGraphicsImageRenderer(size: CGSize(width: 11, height: 11)).image { _ in
+                    UIColor.white.setFill()
+                    UIBezierPath(ovalIn: CGRect(x: 1, y: 1, width: 9, height: 9)).fill()
+                    self.selectionTint.setStroke()
+                    let ring = UIBezierPath(ovalIn: CGRect(x: 1.5, y: 1.5, width: 8, height: 8))
+                    ring.lineWidth = 2.2
+                    ring.stroke()
+                }.withRenderingMode(.alwaysOriginal)
+                control.setImage(dot, for: .normal)
+                control.backgroundColor = .clear
+                control.accessibilityLabel = "调整文本框大小"
+            }
             control.tintColor = selectionTint
             control.tag = index
             control.addGestureRecognizer(UIPanGestureRecognizer(target: self, action: #selector(adjustText(_:))))
             addSubview(control)
             editorControls.append(control)
         }
+        syncTextLockAppearance(editor)
+        syncTextFormattingBar()
     }
 
-    @objc private func smallerType() { changeSize(-1) }
-    @objc private func largerType() { changeSize(1) }
+    @objc private func smallerType() { guard !textLocked else { return }; changeSize(-1) }
+    @objc private func largerType() { guard !textLocked else { return }; changeSize(1) }
     @objc private func closeType() { inlineText?.resignFirstResponder() }
-    @objc private func boldType() { (inlineText as? BoxEditor)?.toggle(.traitBold) }
+    @objc private func boldType() { guard !textLocked else { return }; (inlineText as? BoxEditor)?.toggle(.traitBold); syncTextFormattingBar() }
+    @objc private func italicType() { guard !textLocked else { return }; (inlineText as? BoxEditor)?.toggle(.traitItalic); syncTextFormattingBar() }
+    @objc private func underlineType() { guard !textLocked else { return }; (inlineText as? BoxEditor)?.toggleUnderline(); syncTextFormattingBar() }
+    @objc private func strikeType() { guard !textLocked else { return }; (inlineText as? BoxEditor)?.toggleStrikethrough(); syncTextFormattingBar() }
     private func changeSize(_ delta: Double) {
         guard let editor = inlineText as? BoxEditor else { return }
         editor.fontChange { font in
-            font.withSize(min(144,max(6,font.pointSize/editor.unitScale+delta))*editor.unitScale)
+            font.withSize(min(144, max(6, font.pointSize / editor.unitScale + delta)) * editor.unitScale)
         }
+        syncTextFormattingBar()
     }
 
     private var dragBox: CGRect?
     @objc private func adjustText(_ pan: UIPanGestureRecognizer) {
-        guard let editor = inlineText else { return }
+        guard !textLocked, let editor = inlineText else { return }
         if pan.state == .began {
-            let unit = max(0.001,scaleX * max(1,zoomRenderScale))
-            dragBox = CGRect(origin:textOrigin,size:CGSize(width:textWidth,height:editor.bounds.height/unit))
+            let unit = max(0.001, scaleX * max(1, zoomRenderScale))
+            dragBox = CGRect(origin: textOrigin, size: CGSize(width: textWidth, height: editor.bounds.height / unit))
         }
         guard let start = dragBox else { return }
         defer {
-            if [.ended,.failed,.cancelled].contains(pan.state) { dragBox = nil }
+            if [.ended, .failed, .cancelled].contains(pan.state) { dragBox = nil }
         }
         guard pan.state == .changed || pan.state == .ended else { return }
-        let delta = pan.translation(in:self)
-        let x = delta.x/scaleX, y = delta.y/scaleY
+        let delta = pan.translation(in: self)
+        let x = delta.x / scaleX, y = delta.y / scaleY
         let tag = pan.view?.tag ?? 0
         if tag == 0 {
-            textOrigin = CGPoint(x:start.minX+x,y:start.minY+y)
+            textOrigin = CGPoint(x: start.minX + x, y: start.minY + y)
         } else {
             let left = tag == 1 || tag == 3, top = tag <= 2
             let c = cos(textAngle), d = sin(textAngle)
-            let dx = x*c+y*d, dy = y*c-x*d
-            textWidth = max(48,start.width + (left ? -dx : dx))
-            let unit = max(0.001,scaleX * max(1,zoomRenderScale))
-            let fit = editor.sizeThatFits(CGSize(width:textWidth*unit,height:.greatestFiniteMagnitude))
-            boxHeight = max(24,fit.height/unit,start.height + (top ? -dy : dy))
-            let u = left ? start.width-textWidth : 0
-            let v = top ? start.height-boxHeight : 0
-            textOrigin = CGPoint(x:start.minX+u*c-v*d,y:start.minY+u*d+v*c)
+            let dx = x * c + y * d, dy = y * c - x * d
+            textWidth = max(48, start.width + (left ? -dx : dx))
+            let unit = max(0.001, scaleX * max(1, zoomRenderScale))
+            let fit = editor.sizeThatFits(CGSize(width: textWidth * unit, height: .greatestFiniteMagnitude))
+            boxHeight = max(24, fit.height / unit, start.height + (top ? -dy : dy))
+            let u = left ? start.width - textWidth : 0
+            let v = top ? start.height - boxHeight : 0
+            textOrigin = CGPoint(x: start.minX + u * c - v * d, y: start.minY + u * d + v * c)
         }
         positionText(editor)
     }
@@ -1129,7 +1755,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         guard let model = textModel, let id = model.selection?.textIDs.first,
               let text = content.texts.first(where: { $0.id == id }) else { return }
         model.clearSelection()
-        beginText(at: CGPoint(x: text.x,y: text.y), target: id)
+        beginText(at: CGPoint(x: text.x, y: text.y), target: id)
     }
 
     private var enclosingPDFViewForZoom:PDFView? {
@@ -1183,35 +1809,45 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         textWidth = existing?.width ?? box?.width ?? 180
         boxHeight = existing?.minimumHeight ?? box?.height ?? 0
         textAngle = existing?.rotation ?? 0
+        textLocked = existing?.locked == true
+        forceKeepEmptyText = false
+        forceDeleteActiveText = false
         let editor = BoxEditor()
         editor.paper = existing?.paper ?? BoxPaper.current
-        editor.spellCheckingType = UserDefaults.standard.bool(forKey:"box.noSpell") ? .no : .yes
-        editor.refresh = { [weak self,weak editor] in
-            if let self, let editor { self.positionText(editor) }
+        editor.spellCheckingType = UserDefaults.standard.bool(forKey: "box.noSpell") ? .no : .yes
+        editor.refresh = { [weak self, weak editor] in
+            if let self, let editor {
+                self.positionText(editor)
+                self.syncTextFormattingBar()
+            }
         }
         editor.backgroundColor = .clear
-        editor.textContainerInset = .zero
         editor.textContainer.lineFragmentPadding = 0
         editor.isScrollEnabled = false
         editor.contentInsetAdjustmentBehavior = .never
         if let existing {
             editor.attributedText = StrokeRenderer.styledText(existing)
         } else {
-            let size = model.settings.width(for:.text)
-            let face = UserDefaults.standard.string(forKey:"box.face") ?? ""
-            let font = UIFont(name:face,size:size) ?? StrokeRenderer.annotationFont(size:size,bold:model.settings.textBold,italic:false)
-            editor.typingAttributes = [.font:font,.foregroundColor:UIColor(hex:model.settings.colorHex(for:.text))]
+            let size = model.settings.width(for: .text)
+            let face = UserDefaults.standard.string(forKey: "box.face") ?? ""
+            let font = UIFont(name: face, size: size) ?? StrokeRenderer.annotationFont(size: size, bold: model.settings.textBold, italic: false)
+            editor.typingAttributes = [.font: font, .foregroundColor: UIColor(hex: model.settings.colorHex(for: .text))]
         }
         editor.delegate = self
+        if textLocked {
+            editor.inputView = UIView(frame: .zero)
+        }
         inlineText = editor
         addSubview(editor)
         installTextTools(editor)
         positionText(editor)
         if existing != nil { invalidateCache() }
         editor.becomeFirstResponder()
-        if existing != nil, let caret = editor.closestPosition(to: editor.convert(viewPoint(fromPage: point), from: self)) {
+        if existing != nil, !textLocked,
+           let caret = editor.closestPosition(to: editor.convert(viewPoint(fromPage: point), from: self)) {
             editor.selectedTextRange = editor.textRange(from: caret, to: caret)
         }
+        syncTextFormattingBar()
     }
 
     private var editorLayoutScale: CGFloat = 1
@@ -1221,46 +1857,75 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
-        let density = max(1,zoomRenderScale)
+        let density = max(1, zoomRenderScale)
         guard let box = editor as? BoxEditor else { return }
-        box.resize(to:scaleX*density)
+        box.resize(to: scaleX * density)
+        box.applyPaperInsets()
         let font = box.currentFont
-        let readout = String(Int((font.pointSize/box.unitScale).rounded()))
-        if fontReadout.title != readout { fontReadout.title = readout }
         let width = max(1, textWidth * scaleX * density)
         let height = editor.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
+        let ins = box.paper.contentInsets
         editor.layer.anchorPoint = .zero
-        editor.layer.borderWidth = 0.7 * density / zoomRenderScale
-        editor.bounds = CGRect(x: 0,y: 0,width: width,height: max(boxHeight*box.unitScale,font.lineHeight + 3, height))
+        editor.layer.borderWidth = (textLocked ? 1.1 : 0.8) * density / zoomRenderScale
+        editor.layer.borderColor = (textLocked ? UIColor.systemOrange : selectionTint).cgColor
+        editor.bounds = CGRect(
+            x: 0, y: 0, width: width,
+            height: max(boxHeight * box.unitScale, font.lineHeight + 4 + (ins.top + ins.bottom) * box.unitScale, height)
+        )
         editor.layer.position = viewPoint(fromPage: textOrigin)
-        editor.transform = CGAffineTransform(rotationAngle: textAngle).scaledBy(x: 1/density,y: 1/density)
+        editor.transform = CGAffineTransform(rotationAngle: textAngle).scaledBy(x: 1 / density, y: 1 / density)
         if editor.contentOffset != .zero { editor.setContentOffset(.zero, animated: false) }
         let unit = 1 / zoomRenderScale
         if let panel = textBackdrop {
-            let area = window.map { convert($0.bounds,from:$0).intersection(bounds) } ?? bounds
-            let w = min(320,max(1,area.width/unit-12))
-            panel.bounds = CGRect(x:0,y:0,width:w,height:44)
-            panel.transform = CGAffineTransform(scaleX:unit,y:unit)
-            let center = editor.convert(CGPoint(x:width/2,y:0),to:self)
-            let y = center.y-68*unit
-            panel.center = CGPoint(x:min(area.maxX-w*unit/2,max(area.minX+w*unit/2,center.x)),
-                                   y:y > area.minY+90*unit ? y : editor.frame.maxY+32*unit)
-            textActions?.frame = panel.bounds.insetBy(dx:6,dy:0)
-            textActions?.isUserInteractionEnabled = !editor.text.isEmpty
-            textActions?.alpha = editor.text.isEmpty ? 0.45 : 1
+            let area = window.map { convert($0.bounds, from: $0).intersection(bounds) } ?? bounds
+            let w = min(388, max(1, area.width / unit - 12))
+            panel.bounds = CGRect(x: 0, y: 0, width: w, height: 44)
+            panel.transform = CGAffineTransform(scaleX: unit, y: unit)
+            let center = editor.convert(CGPoint(x: width / 2, y: 0), to: self)
+            let y = center.y - 68 * unit
+            panel.center = CGPoint(
+                x: min(area.maxX - w * unit / 2, max(area.minX + w * unit / 2, center.x)),
+                y: y > area.minY + 90 * unit ? y : editor.frame.maxY + 34 * unit
+            )
+            textActions?.frame = panel.bounds.insetBy(dx: 6, dy: 2)
+            // Always interactive and full opacity immediately upon creating the text box (even when empty)!
+            textActions?.isUserInteractionEnabled = true
+            textActions?.alpha = 1
         }
         for control in editorControls {
             let x = control.tag == 0 ? width * 0.5 : (control.tag % 2 == 0 ? width : 0)
-            control.bounds = CGRect(x: 0, y: 0, width: 30, height: 30)
-            control.layer.cornerRadius = 15
+            if control.tag == 0 {
+                control.bounds = CGRect(x: 0, y: 0, width: 38, height: 18)
+                control.layer.cornerRadius = 9
+            } else {
+                control.bounds = CGRect(x: 0, y: 0, width: 28, height: 28)
+                control.layer.cornerRadius = 14
+            }
             control.transform = CGAffineTransform(scaleX: unit, y: unit)
-            let p = editor.convert(CGPoint(x: x, y: control.tag == 0 ? -20 * unit * density : (control.tag >= 3 ? editor.bounds.height : 0)), to: self)
-            control.center = CGPoint(x: min(bounds.maxX-16*unit,max(16*unit,p.x)),
-                                     y: min(bounds.maxY-16*unit,max(16*unit,p.y)))
+            let p = editor.convert(
+                CGPoint(x: x, y: control.tag == 0 ? -18 * unit * density : (control.tag >= 3 ? editor.bounds.height : 0)),
+                to: self
+            )
+            control.center = CGPoint(
+                x: min(bounds.maxX - 16 * unit, max(16 * unit, p.x)),
+                y: min(bounds.maxY - 16 * unit, max(16 * unit, p.y))
+            )
+            control.isHidden = textLocked
         }
     }
 
-    func textViewDidChange(_ textView: UITextView) { positionText(textView) }
+    func textView(_ textView: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String) -> Bool {
+        !textLocked
+    }
+
+    func textViewDidChange(_ textView: UITextView) {
+        positionText(textView)
+        syncTextFormattingBar()
+    }
+
+    func textViewDidChangeSelection(_ textView: UITextView) {
+        syncTextFormattingBar()
+    }
 
     func textViewDidEndEditing(_ textView: UITextView) {
         guard inlineText === textView else { return }
@@ -1270,11 +1935,25 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         inlineText = nil
         if let model = textModel {
             let box = textView as? BoxEditor
-            let base = model.settings.width(for:.text) * (box?.unitScale ?? 1)
-            let runs = BoxRun.capture(textView.textStorage,base:base)
-            model.saveText(textView.text, origin:textOrigin,width:textWidth,rotation:textAngle,runs:runs,paper:box?.paper,minimumHeight:boxHeight)
+            let base = model.settings.width(for: .text) * (box?.unitScale ?? 1)
+            let runs = BoxRun.capture(textView.textStorage, base: base)
+            let deleting = forceDeleteActiveText
+            lastSavedTextID = model.saveText(
+                deleting ? "" : textView.text,
+                origin: textOrigin,
+                width: textWidth,
+                rotation: textAngle,
+                runs: runs,
+                paper: deleting ? nil : box?.paper,
+                minimumHeight: boxHeight,
+                locked: deleting ? false : textLocked,
+                preserveEmpty: deleting ? false : forceKeepEmptyText
+            )
             content = model.ink.content(for: pageIndex)
         }
+        forceKeepEmptyText = false
+        forceDeleteActiveText = false
+        textLocked = false
         invalidateCache()
         surface.layer.displayIfNeeded()
         textView.removeFromSuperview()
@@ -1283,6 +1962,19 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         textBackdrop?.removeFromSuperview()
         textBackdrop = nil
         textActions = nil
+        textStyleButton = nil
+        textLockButton = nil
+        textMoreButton = nil
+        kbPresetButton = nil
+        kbFontButton = nil
+        kbSizeButton = nil
+        kbColorButton = nil
+        kbBoldButton = nil
+        kbItalicButton = nil
+        kbUnderlineButton = nil
+        kbStrikeButton = nil
+        kbHighlightButton = nil
+        kbAlignButton = nil
     }
 
     override func willMove(toWindow newWindow: UIWindow?) {
@@ -1550,6 +2242,12 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
 
     override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        // Never let canvas tap/hold gestures intercept touches on floating text box bar or handles.
+        if inlineText != nil {
+            let loc = gestureRecognizer.location(in: self)
+            if let panel = textBackdrop, !panel.isHidden, panel.frame.insetBy(dx: -4, dy: -4).contains(loc) { return false }
+            if editorControls.contains(where: { !$0.isHidden && $0.frame.insetBy(dx: -6, dy: -6).contains(loc) }) { return false }
+        }
         // A tap on Paste must be delivered only to the button. Its action
         // replaces the selection before the enclosing canvas tap could run.
         if gestureRecognizer is UITapGestureRecognizer, let button = pasteButton,
@@ -1621,8 +2319,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             model.clearSelection()
             return
         }
-        // Single finger tap on an existing native PDF text highlight/markup -> evoke color/style/delete bar (Screenshot 1)!
-        if !pencil, let hitMarkup = content.pdfMarkups.last(where: { m in
+        // Single tap (finger in any tool, or Apple Pencil in Text tool) on an existing native PDF text markup -> evoke color/style/delete bar!
+        if (!pencil || settingsProvider().selectedTool == .text), let hitMarkup = content.pdfMarkups.last(where: { m in
             isEditable(m.layerID) && m.rects.contains(where: { $0.insetBy(dx: -3, dy: -3).contains(point) })
         }) {
             clearPDFSelectionOverlay()
@@ -1645,8 +2343,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }
         guard CACurrentMediaTime() - dismissedTextAt > 0.32 else { return }
         if settingsProvider().selectedTool == .text {
-            // Finger tap on native PDF text in Text tool -> select PDF text and evoke PDF markup bar (Screenshot 2)!
-            if !pencil, let word = pdfWordAt(point) {
+            // Both Finger and Apple Pencil tap on native PDF text in Text tool -> select PDF text & show teal grab handles + action bar!
+            if let word = pdfWordAt(point) {
                 pdfSelAnchorStart = word.startPt
                 pdfSelAnchorEnd = word.endPt
                 pdfSelectedString = word.text
@@ -2553,6 +3251,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         onPaneActivated?()
         if let editor = inlineText {
+            if let loc = touches.first?.location(in: self) {
+                if let panel = textBackdrop, !panel.isHidden, panel.frame.insetBy(dx: -4, dy: -4).contains(loc) { return }
+                if editorControls.contains(where: { !$0.isHidden && $0.frame.insetBy(dx: -6, dy: -6).contains(loc) }) { return }
+                if editor.frame.contains(loc) { return }
+            }
             dismissedTextAt = CACurrentMediaTime()
             editor.resignFirstResponder()
             return
@@ -2560,12 +3263,16 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let settings = settingsProvider()
         guard activeTouch == nil else { return }
 
-        // Intercept finger drag on active native PDF text selection grab handles (Screenshot 2)!
-        if let directTouch = touches.first(where: { $0.type == .direct }),
-           let handleIdx = hitPDFSelectionHandle(at: directTouch.location(in: self)) {
-            activeTouch = directTouch
+        // Intercept finger or Apple Pencil (in Text tool) drag on active native PDF text selection grab handles!
+        if let handleTouch = touches.first(where: { $0.type == .direct || (settings.selectedTool == .text && $0.type == .pencil) }),
+           let handleIdx = hitPDFSelectionHandle(at: handleTouch.location(in: self)) {
+            activeTouch = handleTouch
             lockedTool = .text
             activePDFTextDragMode = handleIdx
+            if handleTouch.type == .pencil {
+                recordPencilStartIfNeeded(handleTouch)
+                onTouchActiveChanged?(true)
+            }
             onSelectionDragActiveChanged?(true)
             return
         }
@@ -2992,9 +3699,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     updatePDFSelectionOverlay()
                     publishPDFTextSelection()
                 }
-                return
-            }
-            if let origin = drawOrigin {
+            } else if let origin = drawOrigin {
                 let box = InkGeometry.bounds(of:[origin,point])
                 if box.width*scaleX*zoomRenderScale > 20 && box.height*scaleX*zoomRenderScale > 8 {
                     beginText(at:box.origin,box:box)
@@ -3240,7 +3945,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 boxes.append(InkGeometry.strokeBounds(stroke))
             }
         }
-        for text in content.texts where !excluded.contains("文本框") && isEditable(text.layerID) {
+        for text in content.texts where !excluded.contains("文本框") && isEditable(text.layerID) && text.locked != true {
             let rect = StrokeRenderer.actualTextRect(text)
             if let hit = InkGeometry.polygonSelectsRect(lassoPolygon, rect: rect) {
                 hits.append(DiagnosticHit(kind: "text", id: text.id, point: hit))

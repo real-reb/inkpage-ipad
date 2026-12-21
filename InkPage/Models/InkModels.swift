@@ -298,6 +298,7 @@ struct TextAnnotation: Codable, Identifiable, Equatable {
     var runs: [BoxRun]? = nil
     var paper: BoxPaper? = nil
     var minimumHeight: Double? = nil
+    var locked: Bool? = nil
     var layerID: UUID?
 }
 
@@ -439,6 +440,9 @@ struct DocumentInkData: Codable, Equatable {
     var activeLayerID: UUID?
     var bookmarks: [PageBookmark] = []
     var outline: [OutlineItem] = []
+    /// World-space bounding box of the most recent editing session on an infinite whiteboard.
+    /// Preserved across view-only visits; used for consistent Library & Recently Deleted thumbnails.
+    var lastEditedWorldRect: CGRect? = nil
 
     init() {}
 
@@ -447,7 +451,7 @@ struct DocumentInkData: Codable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case version, template, pages, textPages, imagePages, tapePages, markupPages, layers, activeLayerID, bookmarks, outline
+        case version, template, pages, textPages, imagePages, tapePages, markupPages, layers, activeLayerID, bookmarks, outline, lastEditedWorldRect
     }
 
     init(from decoder: Decoder) throws {
@@ -465,6 +469,7 @@ struct DocumentInkData: Codable, Equatable {
         activeLayerID = try container.decodeIfPresent(UUID.self, forKey: .activeLayerID)
         bookmarks = try container.decodeIfPresent([PageBookmark].self, forKey: .bookmarks) ?? []
         outline = try container.decodeIfPresent([OutlineItem].self, forKey: .outline) ?? []
+        lastEditedWorldRect = try container.decodeIfPresent(CGRect.self, forKey: .lastEditedWorldRect)
     }
 
     var activeLayer: InkLayer {

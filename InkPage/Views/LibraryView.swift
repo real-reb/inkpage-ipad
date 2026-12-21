@@ -971,9 +971,9 @@ struct LibraryView: View {
                 ForEach(visibleItems) { item in
                     noteLink(item) {
                         HStack(spacing: 16) {
-                            LibraryCover(item: item).frame(width: 70,height: 70)
+                            LibraryCover(item: item).frame(width: 84, height: 68)
                                 .clipShape(RoundedRectangle(cornerRadius: 9))
-                                .shadow(color: .black.opacity(0.10), radius: 6,y: 2)
+                                .shadow(color: .black.opacity(0.10), radius: 6, y: 2)
                             VStack(alignment:.leading,spacing:5) {
                                 Text(item.title).font(.headline).lineLimit(2)
                                 FolderChip(path:item.folder)
