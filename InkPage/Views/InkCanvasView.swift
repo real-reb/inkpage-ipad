@@ -636,18 +636,18 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let now = CACurrentMediaTime()
         if moving {
             guard let previous = lastPulse else { lastPulse = p; return }
-            // ~30% richer haptic cadence during movement (0.075s / 24pt vs 0.10s / 32pt)
-            guard now - lastPulseTime >= 0.075, hypot(p.x - previous.x, p.y - previous.y) * zoomRenderScale >= 24 else { return }
+            // Calibrated haptic cadence (-15% gentler than +30% boost: 0.088s / 28pt)
+            guard now - lastPulseTime >= 0.088, hypot(p.x - previous.x, p.y - previous.y) * zoomRenderScale >= 28 else { return }
         }
         lastPulseTime = now
         lastPulse = p
         let feedback = (feedbackObject as? UICanvasFeedbackGenerator) ?? UICanvasFeedbackGenerator(view:self)
         feedbackObject = feedback
         if completed { feedback.pathCompleted(at:p) } else { feedback.alignmentOccurred(at:p) }
-        // Boost Apple Pencil Pro haptic amplitude by ~30% using targeted UIImpactFeedbackGenerator at touch point.
-        let impact = (impactFeedbackObject as? UIImpactFeedbackGenerator) ?? UIImpactFeedbackGenerator(style: .medium, view: self)
+        // Calibrated Apple Pencil Pro haptic amplitude (-15% softer than previous +30% boost).
+        let impact = (impactFeedbackObject as? UIImpactFeedbackGenerator) ?? UIImpactFeedbackGenerator(style: .light, view: self)
         impactFeedbackObject = impact
-        impact.impactOccurred(intensity: completed ? 1.0 : 0.72, at: p)
+        impact.impactOccurred(intensity: completed ? 0.75 : 0.52, at: p)
     }
     private var isDrawingLasso = false
     private var isPendingOutsideLasso = false
@@ -4068,7 +4068,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         InkDiagnostics.shared.sampled(active.timestamp)
         let point = pagePoint(from: active.location(in: self))
 
-        if currentTool == .lasso && (isDrawingLasso || isMovingSelection) { pencilPulse(moving:true) }
+        if currentTool == .lasso && isDrawingLasso { pencilPulse(moving:true) }
         switch currentTool {
         case .eraser:
             let coalesced = event?.coalescedTouches(for: active) ?? [active]
