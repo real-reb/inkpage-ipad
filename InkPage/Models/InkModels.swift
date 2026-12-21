@@ -338,13 +338,75 @@ struct InkLayer: Codable, Identifiable, Equatable {
     var opacity: Double = 1
 }
 
+/// Native PDF text markup types (Notability Smart Highlighter & Adobe Acrobat PDF text tools).
+enum PDFMarkupKind: String, Codable, CaseIterable, Identifiable {
+    case highlight      // 荧光高亮
+    case underline      // 下划线
+    case strikethrough  // 删除线
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .highlight: return "高亮"
+        case .underline: return "下划线"
+        case .strikethrough: return "删除线"
+        }
+    }
+    var systemImage: String {
+        switch self {
+        case .highlight: return "highlighter"
+        case .underline: return "underline"
+        case .strikethrough: return "strikethrough"
+        }
+    }
+}
+
+/// Native PDF text annotation snapped to PDF character line rects.
+/// Erasable by the Eraser tool, recolorable by single finger tap, and ignored by Lasso selection.
+struct PDFTextMarkup: Codable, Identifiable, Equatable {
+    var id: UUID = UUID()
+    var kind: PDFMarkupKind
+    var rects: [CGRect]
+    var colorHex: String
+    var opacity: Double
+    var text: String = ""
+    var layerID: UUID? = nil
+
+    var unionBounds: CGRect {
+        rects.reduce(CGRect.null) { $0.union($1) }
+    }
+}
+
 /// Everything drawn on one page.
 struct PageContent: Equatable, Codable {
     var strokes: [InkStroke] = []
     var texts: [TextAnnotation] = []
     var images: [ImageAnnotation] = []
     var tapes: [TapeAnnotation] = []
-    var isEmpty: Bool { strokes.isEmpty && texts.isEmpty && images.isEmpty && tapes.isEmpty }
+    var pdfMarkups: [PDFTextMarkup] = []
+    var isEmpty: Bool { strokes.isEmpty && texts.isEmpty && images.isEmpty && tapes.isEmpty && pdfMarkups.isEmpty }
+
+    init(strokes: [InkStroke] = [], texts: [TextAnnotation] = [],
+         images: [ImageAnnotation] = [], tapes: [TapeAnnotation] = [],
+         pdfMarkups: [PDFTextMarkup] = []) {
+        self.strokes = strokes
+        self.texts = texts
+        self.images = images
+        self.tapes = tapes
+        self.pdfMarkups = pdfMarkups
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case strokes, texts, images, tapes, pdfMarkups
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        strokes = try c.decodeIfPresent([InkStroke].self, forKey: .strokes) ?? []
+        texts = try c.decodeIfPresent([TextAnnotation].self, forKey: .texts) ?? []
+        images = try c.decodeIfPresent([ImageAnnotation].self, forKey: .images) ?? []
+        tapes = try c.decodeIfPresent([TapeAnnotation].self, forKey: .tapes) ?? []
+        pdfMarkups = try c.decodeIfPresent([PDFTextMarkup].self, forKey: .pdfMarkups) ?? []
+    }
 }
 
 struct PageBookmark: Codable, Equatable, Identifiable {
@@ -369,6 +431,7 @@ struct DocumentInkData: Codable, Equatable {
     var textPages: [String: [TextAnnotation]] = [:]
     var imagePages: [String: [ImageAnnotation]] = [:]
     var tapePages: [String: [TapeAnnotation]] = [:]
+    var markupPages: [String: [PDFTextMarkup]] = [:]
     var layers: [InkLayer] = [InkLayer(name: "图层 1")]
     var activeLayerID: UUID?
     var bookmarks: [PageBookmark] = []
@@ -381,7 +444,7 @@ struct DocumentInkData: Codable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case version, template, pages, textPages, imagePages, tapePages, layers, activeLayerID, bookmarks, outline
+        case version, template, pages, textPages, imagePages, tapePages, markupPages, layers, activeLayerID, bookmarks, outline
     }
 
     init(from decoder: Decoder) throws {
@@ -392,6 +455,7 @@ struct DocumentInkData: Codable, Equatable {
         textPages = try container.decodeIfPresent([String: [TextAnnotation]].self, forKey: .textPages) ?? [:]
         imagePages = try container.decodeIfPresent([String: [ImageAnnotation]].self, forKey: .imagePages) ?? [:]
         tapePages = try container.decodeIfPresent([String: [TapeAnnotation]].self, forKey: .tapePages) ?? [:]
+        markupPages = try container.decodeIfPresent([String: [PDFTextMarkup]].self, forKey: .markupPages) ?? [:]
         layers = try container.decodeIfPresent([InkLayer].self, forKey: .layers)
             ?? [InkLayer(name: "图层 1")]
         if layers.isEmpty { layers = [InkLayer(name: "图层 1")] }
@@ -418,10 +482,12 @@ struct DocumentInkData: Codable, Equatable {
     func texts(for page: Int) -> [TextAnnotation] { textPages[String(page)] ?? [] }
     func images(for page: Int) -> [ImageAnnotation] { imagePages[String(page)] ?? [] }
     func tapes(for page: Int) -> [TapeAnnotation] { tapePages[String(page)] ?? [] }
+    func pdfMarkups(for page: Int) -> [PDFTextMarkup] { markupPages[String(page)] ?? [] }
 
     func content(for page: Int) -> PageContent {
         PageContent(strokes: strokes(for: page), texts: texts(for: page),
-                    images: images(for: page), tapes: tapes(for: page))
+                    images: images(for: page), tapes: tapes(for: page),
+                    pdfMarkups: pdfMarkups(for: page))
     }
 
     mutating func setStrokes(_ strokes: [InkStroke], for page: Int) {
@@ -437,6 +503,8 @@ struct DocumentInkData: Codable, Equatable {
         else { imagePages[String(page)] = content.images }
         if content.tapes.isEmpty { tapePages.removeValue(forKey: String(page)) }
         else { tapePages[String(page)] = content.tapes }
+        if content.pdfMarkups.isEmpty { markupPages.removeValue(forKey: String(page)) }
+        else { markupPages[String(page)] = content.pdfMarkups }
     }
 
     private static func shifted<T>(_ dict: [String: [T]], insertAt index: Int) -> [String: [T]] {
@@ -462,6 +530,7 @@ struct DocumentInkData: Codable, Equatable {
         textPages = Self.shifted(textPages, insertAt: index)
         imagePages = Self.shifted(imagePages, insertAt: index)
         tapePages = Self.shifted(tapePages, insertAt: index)
+        markupPages = Self.shifted(markupPages, insertAt: index)
         bookmarks = bookmarks.map { var b = $0; if b.page >= index { b.page += 1 }; return b }
         outline = outline.map { var o = $0; if o.page >= index { o.page += 1 }; return o }
     }
@@ -471,6 +540,7 @@ struct DocumentInkData: Codable, Equatable {
         textPages = Self.shifted(textPages, removeAt: index)
         imagePages = Self.shifted(imagePages, removeAt: index)
         tapePages = Self.shifted(tapePages, removeAt: index)
+        markupPages = Self.shifted(markupPages, removeAt: index)
         bookmarks = bookmarks.filter { $0.page != index }
             .map { var b = $0; if b.page > index { b.page -= 1 }; return b }
         outline = outline.filter { $0.page != index }
@@ -486,6 +556,7 @@ struct DocumentInkData: Codable, Equatable {
         copy.texts = content.texts.map { var t = $0; t.id = UUID(); return t }
         copy.images = content.images.map { var i = $0; i.id = UUID(); return i }
         copy.tapes = content.tapes.map { var t = $0; t.id = UUID(); return t }
+        copy.pdfMarkups = content.pdfMarkups.map { var m = $0; m.id = UUID(); return m }
         setContent(copy, for: destination)
     }
 

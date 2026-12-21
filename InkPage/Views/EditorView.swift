@@ -16,6 +16,13 @@ final class SecondaryNoteSession: Identifiable {
     let viewModel: EditorViewModel
     let audio: AudioService
 
+    init(shared:EditorViewModel,audio:AudioService) {
+        id = UUID()
+        item = shared.item
+        viewModel = shared
+        self.audio = audio
+    }
+
     init(item: LibraryItem, store: DocumentStore, initialSettings: ToolSettings) {
         self.id = UUID()
         self.item = item
@@ -30,8 +37,12 @@ final class SecondaryNoteSession: Identifiable {
 /// Top-level Editor container managing single-note and dual-note split view
 /// with a SINGLE unified navigation bar & toolbox that operates on whichever side is active.
 struct EditorView: View {
-    @StateObject private var primaryViewModel: EditorViewModel
-    @StateObject private var primaryAudio: AudioService
+    @State private var promoted: SecondaryNoteSession?
+    @State private var recorded = false
+    private var primaryViewModel:EditorViewModel { promoted?.viewModel ?? initialModel }
+    private var primaryAudio:AudioService { promoted?.audio ?? initialAudio }
+    @StateObject private var initialModel: EditorViewModel
+    @StateObject private var initialAudio: AudioService
     @State private var secondarySession: SecondaryNoteSession?
     @State private var activeSide: SplitPaneSide = .primary
 
@@ -41,8 +52,8 @@ struct EditorView: View {
     init(item: LibraryItem, store: DocumentStore, startRecording: Bool = false) {
         _beginRecording = State(initialValue: startRecording)
         self.store = store
-        _primaryViewModel = StateObject(wrappedValue: EditorViewModel(item: item, store: store))
-        _primaryAudio = StateObject(wrappedValue: AudioService(folder: store.audioFolderURL(for: item)))
+        _initialModel = StateObject(wrappedValue: EditorViewModel(item: item, store: store))
+        _initialAudio = StateObject(wrappedValue: AudioService(folder: store.audioFolderURL(for: item)))
     }
 
     private var activeViewModel: EditorViewModel {
@@ -69,7 +80,13 @@ struct EditorView: View {
             activeSide: $activeSide,
             store: store,
             onOpenSplit: { splitTarget in
-                let session = SecondaryNoteSession(
+                primaryViewModel.flushPendingSave()
+                if splitTarget.id != primaryViewModel.item.id {
+                    store.recordOpening(splitTarget)
+                }
+                let session = splitTarget.id == primaryViewModel.item.id
+                    ? SecondaryNoteSession(shared:primaryViewModel,audio:primaryAudio)
+                    : SecondaryNoteSession(
                     item: splitTarget,
                     store: store,
                     initialSettings: primaryViewModel.settings
@@ -80,13 +97,34 @@ struct EditorView: View {
             },
             onCloseSplit: {
                 secondarySession?.viewModel.flushPendingSave()
-                secondarySession?.audio.stopRecording()
-                secondarySession?.audio.stopPlayback()
+                if secondarySession?.audio !== primaryAudio {
+                    secondarySession?.audio.stopRecording()
+                    secondarySession?.audio.stopPlayback()
+                }
+                primaryViewModel.onSettingsChanged = nil
+                secondarySession = nil
+                activeSide = .primary
+            },
+            onClosePrimary: {
+                guard let session = secondarySession else { return }
+                if session.viewModel !== primaryViewModel {
+                    primaryViewModel.flushPendingSave()
+                    primaryAudio.stopRecording()
+                    primaryAudio.stopPlayback()
+                    primaryViewModel.onSettingsChanged = nil
+                    session.viewModel.onSettingsChanged = nil
+                    promoted = session
+                }
                 secondarySession = nil
                 activeSide = .primary
             }
         )
+        .id(primaryViewModel.item.id)
         .onAppear {
+            if !recorded {
+                recorded = true
+                store.recordOpening(primaryViewModel.item)
+            }
             primaryViewModel.replayAudio = primaryAudio
             if beginRecording {
                 beginRecording = false
@@ -111,6 +149,7 @@ struct EditorView: View {
     }
 
     private func wireSettingsSync(secondary: EditorViewModel) {
+        guard secondary !== primaryViewModel else { return }
         primaryViewModel.onSettingsChanged = { [weak secondary] updated in
             secondary?.receiveSyncedSettings(updated)
         }
@@ -132,9 +171,16 @@ private struct SelectionAnchor<Content: View>: View {
             if let anchor { content(anchor) }
             TimelineView(.animation(minimumInterval: 1.0/24)) { tick in
                 Color.clear.frame(width: 1,height: 1).allowsHitTesting(false)
+                    .onAppear {
+                        if let initial = model.selectionCanvas?.toolbarRect, !initial.isEmpty {
+                            anchor = initial
+                        }
+                    }
                     .onChange(of: tick.date) { _ in
-                        let next = model.selectionCanvas?.toolbarRect
-                        if next != anchor { anchor = next }
+                        // Never overwrite `anchor` with nil or .zero so dismissing/deleting never drifts to top-left (0,0)!
+                        if let next = model.selectionCanvas?.toolbarRect, !next.isEmpty, next != anchor {
+                            anchor = next
+                        }
                     }
             }
         }
@@ -153,6 +199,15 @@ private struct EditorWorkspaceView: View {
     let store: DocumentStore
     let onOpenSplit: (LibraryItem) -> Void
     let onCloseSplit: () -> Void
+    let onClosePrimary: () -> Void
+    @State private var ratio:CGFloat = 0.5
+    @State private var dragOrigin:CGFloat?
+    @State private var reversed = false
+    @State private var details = false
+    @State private var history = false
+    @State private var showingPDFMarkupColors = false
+    @State private var lookupTerm: String?
+    @State private var translateShareText: String?
 
     @Environment(\.dismiss) private var dismiss
     @State private var showingBoxDefaults = false
@@ -211,53 +266,13 @@ private struct EditorWorkspaceView: View {
             ZStack {
                 // Canvas area: single note or side-by-side / top-bottom split notes under ONE top bar.
                 Group {
-                    if let secondary = secondarySession, splitVertical {
-                        VStack(spacing: 0) {
-                            notePane(
-                                viewModel: primaryViewModel,
-                                side: .primary,
-                                isSplit: true,
-                                isActive: activeSide == .primary,
-                                onClosePane: nil
-                            )
-                            Rectangle()
-                                .fill(Color.secondary.opacity(0.28))
-                                .frame(height: 1.5)
-                            notePane(
-                                viewModel: secondary.viewModel,
-                                side: .secondary,
-                                isSplit: true,
-                                isActive: activeSide == .secondary,
-                                onClosePane: onCloseSplit
-                            )
-                            .id(secondary.id)
-                        }
+                    if let secondary = secondarySession {
+                        splitCanvas(secondary)
                     } else {
-                        HStack(spacing: 0) {
-                            notePane(
-                                viewModel: primaryViewModel,
-                                side: .primary,
-                                isSplit: isSplit,
-                                isActive: !isSplit || activeSide == .primary,
-                                onClosePane: nil
-                            )
-                            if let secondary = secondarySession {
-                                Rectangle()
-                                    .fill(Color.secondary.opacity(0.28))
-                                    .frame(width: 1.5)
-                                    .ignoresSafeArea()
-                                notePane(
-                                    viewModel: secondary.viewModel,
-                                    side: .secondary,
-                                    isSplit: true,
-                                    isActive: activeSide == .secondary,
-                                    onClosePane: onCloseSplit
-                                )
-                                .id(secondary.id)
-                            }
-                        }
+                        notePane(viewModel:primaryViewModel,side:.primary,isSplit:false,isActive:true,onClosePane:nil)
                     }
                 }
+                .onChange(of:secondarySession?.id) { _ in ratio = 0.5; reversed = false; dragOrigin = nil }
                 .ignoresSafeArea(edges: .bottom)
 
                 // Single unified top chrome, floating audio bar, zoom indicator, gesture toast, and page pill.
@@ -316,10 +331,35 @@ private struct EditorWorkspaceView: View {
                                         }
                                     }
                                     #endif
-                                    .frame(width: max(1, half * 2 - 8))
-                                    .position(x: min(max(half, x), geo.size.width - half),
-                                              y: min(max(40, y), geo.size.height - 38))
+                    .frame(width: max(1, half * 2 - 8))
+                    .position(x: min(max(half, x), geo.size.width - half),
+                              y: min(max(40, y), geo.size.height - 38))
                         }
+                    }
+                }
+                if let pdfSel = activeViewModel.activePDFTextSelection {
+                    GeometryReader { geo in
+                        let origin = geo.frame(in: .global).origin
+                        let x = pdfSel.screenBounds.midX - origin.x
+                        let top = pdfSel.screenBounds.minY - origin.y
+                        let bottom = pdfSel.screenBounds.maxY - origin.y
+                        let y = bottom + 72 < geo.size.height ? bottom + 34 : max(44, top - 34)
+                        pdfTextSelectionActionBar(pdfSel)
+                            .position(x: min(max(190, x), max(190, geo.size.width - 190)),
+                                      y: min(max(44, y), geo.size.height - 40))
+                    }
+                }
+                if let markupSel = activeViewModel.selectedPDFMarkup,
+                   let markup = activeViewModel.currentSelectedMarkup() {
+                    GeometryReader { geo in
+                        let origin = geo.frame(in: .global).origin
+                        let x = markupSel.screenBounds.midX - origin.x
+                        let top = markupSel.screenBounds.minY - origin.y
+                        let bottom = markupSel.screenBounds.maxY - origin.y
+                        let y = top > 96 ? top - 36 : min(geo.size.height - 44, bottom + 36)
+                        pdfMarkupEditBar(markup)
+                            .position(x: min(max(165, x), max(165, geo.size.width - 165)),
+                                      y: min(max(44, y), geo.size.height - 40))
                     }
                 }
             }
@@ -343,12 +383,29 @@ private struct EditorWorkspaceView: View {
         #endif
         .environment(\.glassSurfaceOpacity, settings.glassOpacity)
         .animation(.easeOut(duration: 0.24), value: showingThumbnails)
-        .animation(.easeOut(duration: 0.20), value: activeViewModel.isSelectionToolbarVisible)
+        // NOTE: Do NOT attach `.animation(..., value: isSelectionToolbarVisible)` on the outer workspace view,
+        // because SwiftUI propagates that transaction into UIViewRepresentable.updateUIView causing deleted items to drift!
         .animation(.easeOut(duration: 0.18), value: activeViewModel.isShowingZoomBadge)
         .navigationBarHidden(true)
         .statusBarHidden(hideStatusBar)
         .sheet(item: $exportPayload) { payload in
             ActivityView(items: payload.urls, cleanup: payload.temporary ? payload.urls.first : nil)
+        }
+        .sheet(isPresented:$details) { NoteDetails(item:store.items.first(where:{ $0.id == activeViewModel.item.id }) ?? activeViewModel.item,store:store,history:false) }
+        .sheet(isPresented:$history) {
+            NoteDetails(item:activeViewModel.item,store:store,history:true) {
+                activeViewModel.reloadFromDisk()
+            }
+        }
+        .sheet(isPresented: Binding(get: { lookupTerm != nil }, set: { if !$0 { lookupTerm = nil } })) {
+            if let term = lookupTerm {
+                DictionaryLookupSheet(term: term)
+            }
+        }
+        .sheet(isPresented: Binding(get: { translateShareText != nil }, set: { if !$0 { translateShareText = nil } })) {
+            if let txt = translateShareText {
+                ActivityView(items: [txt])
+            }
         }
         .sheet(isPresented: $showingSplitPicker) {
             splitPicker
@@ -429,6 +486,216 @@ private struct EditorWorkspaceView: View {
     // MARK: - Note Pane (Single or Split Half)
 
     @ViewBuilder
+    private func splitCanvas(_ secondary:SecondaryNoteSession) -> some View {
+        GeometryReader { proxy in
+            let vertical = splitVertical
+            let w = proxy.size.width, h = proxy.size.height
+            let length = max(1,vertical ? h : w)
+            let cut = length * ratio
+            let dividerDrag = DragGesture(minimumDistance: 4, coordinateSpace: .global)
+                .onChanged { value in
+                    let initial = dragOrigin ?? ratio
+                    dragOrigin = initial
+                    let delta = vertical ? value.translation.height : value.translation.width
+                    ratio = min(0.75, max(0.25, initial + delta / length))
+                }
+                .onEnded { value in
+                    let delta = vertical ? value.translation.height : value.translation.width
+                    let proposed = (dragOrigin ?? ratio) + delta / length
+                    dragOrigin = nil
+                    // Minimum ratio is 1/4 (0.25); dragging further past 1/4 closes that side's note!
+                    if proposed < 0.22 || proposed > 0.78 {
+                        if (proposed < 0.22) == reversed { onCloseSplit() } else { onClosePrimary() }
+                    }
+                }
+            ZStack(alignment:.topLeading) {
+                ForEach([false,true],id:\.self) { second in
+                    let leading = second == reversed
+                    let size = leading ? cut : length-cut
+                    let side:SplitPaneSide = second ? .secondary : .primary
+                    notePane(viewModel:second ? secondary.viewModel : primaryViewModel,
+                             side:side,isSplit:true,isActive:activeSide == side,
+                             onClosePane:second ? onCloseSplit : onClosePrimary)
+                        .frame(width:vertical ? w : size,height:vertical ? size : h)
+                        .clipped()
+                        .offset(x:vertical || leading ? 0 : cut,y:vertical && !leading ? cut : 0)
+                }
+                Rectangle().fill(Color.secondary.opacity(0.42))
+                    .frame(width:vertical ? w : 2,height:vertical ? 2 : h)
+                    .frame(width:vertical ? w : 28,height:vertical ? 28 : h)
+                    .contentShape(Rectangle())
+                    .gesture(dividerDrag)
+                    .position(x:vertical ? w/2 : cut,y:vertical ? cut : h/2)
+                Button {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        reversed.toggle()
+                        ratio = 1 - ratio
+                    }
+                } label: {
+                    Image(systemName:vertical ? "arrow.up.arrow.down" : "arrow.left.arrow.right")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(Color.primary)
+                        .frame(width:38,height:38)
+                        .background(.regularMaterial,in:Circle())
+                        .overlay(Circle().strokeBorder(Color.primary.opacity(0.14), lineWidth: 1))
+                        .shadow(color: .black.opacity(0.12), radius: 4, y: 1)
+                }
+                .buttonStyle(.plain)
+                .simultaneousGesture(dividerDrag)
+                .accessibilityLabel("交换两侧笔记（可拖动分割线调节比例）")
+                .position(x:vertical ? w/2 : cut,y:vertical ? cut : h/2)
+            }
+        }
+    }
+
+    // MARK: - Native PDF Text Floating Action Bars (Screenshots 1 & 2, Notability + Adobe Acrobat style)
+
+    private func pdfTextSelectionActionBar(_ pdfSel: ActivePDFTextSelection) -> some View {
+        HStack(spacing: 2) {
+            Button {
+                activeViewModel.addPDFMarkup(page: pdfSel.pageIndex, kind: .highlight, rects: pdfSel.lineRects, text: pdfSel.text)
+            } label: {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(Color(hex: settings.colorHex(for: .highlighter)).opacity(max(0.45, settings.highlighterOpacity)))
+                        .frame(width: 12, height: 12)
+                    Text("添加高亮")
+                }
+            }
+            .buttonStyle(SelectionActionStyle())
+
+            Divider().frame(height: 18)
+
+            Button {
+                activeViewModel.addPDFMarkup(page: pdfSel.pageIndex, kind: .underline, rects: pdfSel.lineRects, text: pdfSel.text)
+            } label: {
+                Text("下划线")
+            }
+            .buttonStyle(SelectionActionStyle())
+
+            Divider().frame(height: 18)
+
+            Button {
+                activeViewModel.addPDFMarkup(page: pdfSel.pageIndex, kind: .strikethrough, rects: pdfSel.lineRects, text: pdfSel.text)
+            } label: {
+                Text("删除线")
+            }
+            .buttonStyle(SelectionActionStyle())
+
+            Divider().frame(height: 18)
+
+            Button {
+                UIPasteboard.general.string = pdfSel.text
+                activeViewModel.clearPDFTextOverlays()
+            } label: {
+                Text("拷贝")
+            }
+            .buttonStyle(SelectionActionStyle())
+
+            Divider().frame(height: 18)
+
+            Button {
+                let term = pdfSel.text
+                activeViewModel.clearPDFTextOverlays()
+                lookupTerm = term
+            } label: {
+                Text("查询")
+            }
+            .buttonStyle(SelectionActionStyle())
+
+            Divider().frame(height: 18)
+
+            Button {
+                let txt = pdfSel.text
+                activeViewModel.clearPDFTextOverlays()
+                translateShareText = txt
+            } label: {
+                Text("翻译")
+            }
+            .buttonStyle(SelectionActionStyle())
+        }
+        .foregroundStyle(Color.primary)
+        .padding(.horizontal, 8)
+        .frame(height: 44)
+        .liquidGlass(cornerRadius: 22, interactive: true)
+    }
+
+    private func pdfMarkupEditBar(_ markup: PDFTextMarkup) -> some View {
+        HStack(spacing: 4) {
+            // Leftmost circular color swatch button matching Screenshot 1
+            Button {
+                showingPDFMarkupColors.toggle()
+            } label: {
+                Circle()
+                    .fill(Color(hex: markup.colorHex).opacity(markup.kind == .highlight ? max(0.45, markup.opacity) : 0.92))
+                    .frame(width: 28, height: 28)
+                    .overlay(Circle().strokeBorder(Color.primary.opacity(0.22), lineWidth: 1))
+                    .frame(width: 42, height: 42)
+            }
+            .buttonStyle(.plain)
+            .popover(isPresented: $showingPDFMarkupColors, arrowEdge: .bottom) {
+                HStack(spacing: 11) {
+                    ForEach(["#FFD60A", "#FF9F0A", "#FF6B6B", "#FF99C8", "#34C759", "#32ADE6", "#AF52DE", "#0A5CFF"], id: \.self) { hex in
+                        Button {
+                            activeViewModel.recolorSelectedPDFMarkup(colorHex: hex)
+                            showingPDFMarkupColors = false
+                        } label: {
+                            Circle()
+                                .fill(Color(hex: hex))
+                                .frame(width: 28, height: 28)
+                                .overlay(
+                                    Circle().strokeBorder(
+                                        markup.colorHex.uppercased() == hex.uppercased() ? Color.primary : Color.primary.opacity(0.14),
+                                        lineWidth: markup.colorHex.uppercased() == hex.uppercased() ? 2 : 1
+                                    )
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+            }
+            .accessibilityLabel("修改标记颜色")
+
+            ForEach(PDFMarkupKind.allCases) { kind in
+                Button {
+                    activeViewModel.restyleSelectedPDFMarkup(kind: kind)
+                } label: {
+                    Image(systemName: kind.systemImage)
+                        .foregroundStyle(markup.kind == kind ? Color.markAccent : Color.primary)
+                        .frame(width: 40, height: 42)
+                }
+                .accessibilityLabel(kind.title)
+            }
+
+            if !markup.text.isEmpty {
+                Button {
+                    UIPasteboard.general.string = markup.text
+                    activeViewModel.selectedPDFMarkup = nil
+                } label: {
+                    Image(systemName: "doc.on.doc")
+                        .frame(width: 40, height: 42)
+                }
+                .accessibilityLabel("拷贝文字")
+            }
+
+            Button {
+                activeViewModel.deleteSelectedPDFMarkup()
+            } label: {
+                Image(systemName: "trash")
+                    .foregroundStyle(.red)
+                    .frame(width: 40, height: 42)
+            }
+            .accessibilityLabel("删除标记")
+        }
+        .buttonStyle(SelectionIconStyle())
+        .foregroundStyle(Color.primary)
+        .padding(.horizontal, 6)
+        .frame(height: 44)
+        .liquidGlass(cornerRadius: 22, interactive: true)
+    }
+
     private func notePane(
         viewModel: EditorViewModel,
         side: SplitPaneSide,
@@ -596,10 +863,8 @@ private struct EditorWorkspaceView: View {
                 }
                 Section {
                     Button { showingGlobalSettings = true } label: { Label("笔记设置",systemImage: "gearshape") }
-                    Menu {
-                        Text(activeViewModel.item.title)
-                        Text("创建于 " + activeViewModel.item.createdAt.formatted())
-                    } label: { Label("笔记信息",systemImage: "info.circle") }
+                    Button { details = true } label: { Label("笔记信息",systemImage:"info.circle") }
+                    Button { history = true } label: { Label("版本历史",systemImage:"clock.arrow.circlepath") }
                 }
                 Divider()
                 if !activeViewModel.item.isWhiteboard {
@@ -1943,7 +2208,7 @@ private struct EditorWorkspaceView: View {
                         .pickerStyle(.segmented)
                     }
                 }
-                Section("选择要在右侧打开的笔记或白板") {
+                Section("选择要在分屏打开的笔记（可选当前笔记实现同步双开）") {
                     ForEach(store.items) { candidate in
                         Button {
                             showingSplitPicker = false
@@ -1955,7 +2220,17 @@ private struct EditorWorkspaceView: View {
                                       : (candidate.isNotebook ? "note.text" : "doc.richtext"))
                                     .foregroundStyle(Color.markAccent)
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text(candidate.title).foregroundStyle(.primary)
+                                    HStack(spacing: 6) {
+                                        Text(candidate.title).foregroundStyle(.primary)
+                                        if candidate.id == primaryViewModel.item.id {
+                                            Text("当前笔记 · 进度同步")
+                                                .font(.caption2.weight(.semibold))
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 2)
+                                                .background(Color.markAccent.opacity(0.14), in: Capsule())
+                                                .foregroundStyle(Color.markAccent)
+                                        }
+                                    }
                                     Text(candidate.folder)
                                         .font(.caption).foregroundStyle(.secondary)
                                 }
@@ -3697,4 +3972,12 @@ struct ExportOptionsView: View {
         }
         return result
     }
+}
+
+struct DictionaryLookupSheet: UIViewControllerRepresentable {
+    let term: String
+    func makeUIViewController(context: Context) -> UIReferenceLibraryViewController {
+        UIReferenceLibraryViewController(term: term)
+    }
+    func updateUIViewController(_ uiViewController: UIReferenceLibraryViewController, context: Context) {}
 }

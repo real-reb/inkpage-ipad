@@ -5,6 +5,7 @@ import MLKitDigitalInkRecognition
 /// Feeds stroke trajectories (not images) to the zh-Hani model, which is
 /// seeded in the app bundle (or downloaded on first use) and works offline.
 final class DigitalInkService {
+    static let english = DigitalInkService()
     static let shared = DigitalInkService()
 
     private var recognizer: DigitalInkRecognizer?
@@ -71,7 +72,7 @@ final class DigitalInkService {
             }
         }
         return lines.map { line in
-            line.sorted { boxes[$0].minX < boxes[$1].minX }.map { strokes[$0] }
+            line.sorted { strokes[$0].createdAt < strokes[$1].createdAt }.map { strokes[$0] }
         }
     }
 
@@ -82,7 +83,7 @@ final class DigitalInkService {
 
     private func makeModel() -> DigitalInkRecognitionModel? {
         if let model { return model }
-        for tag in ["zh-Hani-CN", "zh-Hani", "zh-CN"] {
+        for tag in (self === Self.english ? ["en-US","en"] : ["zh-Hani-CN", "zh-Hani", "zh-CN"]) {
             if let identifier = DigitalInkRecognitionModelIdentifier(
                 forLanguageTag: tag) {
                 let created = DigitalInkRecognitionModel(
@@ -94,17 +95,23 @@ final class DigitalInkService {
         return nil
     }
 
-    func ensureModelDownloaded() async -> Bool {
+    var isModelReady: Bool {
+        guard let model = makeModel() else { return false }
+        return ModelManager.modelManager().isModelDownloaded(model)
+    }
+
+    @MainActor func ensureModelDownloaded() async -> Bool {
         guard let model = makeModel() else { return false }
         let manager = ModelManager.modelManager()
         if manager.isModelDownloaded(model) { return true }
+        if downloadContinuation != nil { return false }
         return await withCheckedContinuation { continuation in
             downloadContinuation = continuation
             let center = NotificationCenter.default
             let success = center.addObserver(
                 forName: Notification.Name("MLKModelDownloadDidSucceedNotification"),
                 object: nil, queue: .main) { [weak self] _ in
-                self?.finishDownload(true)
+                if ModelManager.modelManager().isModelDownloaded(model) { self?.finishDownload(true) }
             }
             let failure = center.addObserver(
                 forName: Notification.Name("MLKModelDownloadDidFailNotification"),
@@ -116,7 +123,8 @@ final class DigitalInkService {
                 allowsCellularAccess: true,
                 allowsBackgroundDownloading: true)
             manager.download(model, conditions: conditions)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 90) { [weak self] in
+            let timeout: Double = (self === Self.english) ? 6.0 : 15.0
+            DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self] in
                 self?.finishDownload(
                     ModelManager.modelManager().isModelDownloaded(model))
             }
@@ -144,29 +152,36 @@ final class DigitalInkService {
 
     /// Recognize one line of strokes. Normalizes coordinates relative to `lineBounds`
     /// so recognition works identically even at negative or huge infinite-whiteboard coordinates.
-    func recognizeLine(_ strokes: [InkStroke]) async -> String? {
+    func recognizeLine(_ strokes: [InkStroke], math: Bool = false) async -> String? {
         guard await ensureModelDownloaded(),
               let recognizer = makeRecognizer() else { return nil }
         let bounds = Self.lineBounds(strokes)
         let originX = bounds.isNull ? 0 : bounds.minX - 20
         let originY = bounds.isNull ? 0 : bounds.minY - 20
+        var lastTime = -1
         let inkStrokes = strokes.compactMap { stroke -> Stroke? in
             guard !stroke.points.isEmpty else { return nil }
+            let base = lastTime + 25
             return Stroke(points: stroke.points.map { point in
-                StrokePoint(x: Float(point.x - originX),
+                lastTime = max(lastTime + 1,base + Int(max(0,point.time)*1000))
+                return StrokePoint(x: Float(point.x - originX),
                             y: Float(point.y - originY),
-                            t: Int(point.time * 1000))
+                            t: lastTime)
             })
         }
         guard !inkStrokes.isEmpty else { return nil }
         let ink = Ink(strokes: inkStrokes)
         let context = DigitalInkRecognitionContext(
-            preContext: "",
+            preContext: math ? "0123456789+-=()xy" : "",
             writingArea: WritingArea(width: Float(max(40, bounds.width) + 40),
                                      height: Float(max(40, bounds.height) + 40)))
         return await withCheckedContinuation { continuation in
             recognizer.recognize(ink: ink, context: context) { result, _ in
-                continuation.resume(returning: result?.candidates.first?.text)
+                let options = result?.candidates.prefix(5).map(\.text) ?? []
+                let formula = math ? options.first {
+                    !$0.isEmpty && $0.range(of: "[一-鿿]",options:.regularExpression) == nil
+                } : nil
+                continuation.resume(returning: formula ?? options.first)
             }
         }
     }

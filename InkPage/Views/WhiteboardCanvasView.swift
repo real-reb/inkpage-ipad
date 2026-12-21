@@ -46,6 +46,25 @@ struct WhiteboardCanvasView: UIViewRepresentable {
         ])
         context.coordinator.attachGestures(to: canvas)
         context.coordinator.bindCallbacks(to: canvas)
+        let existingPeer = viewModel.linkedBoards.allObjects.first { $0 !== canvas && $0.window != nil }
+        viewModel.linkedBoards.add(canvas)
+        if let peer = existingPeer {
+            DispatchQueue.main.async { [weak canvas, weak peer] in
+                guard let canvas, let peer else { return }
+                let r = peer.visibleWorldRect, z = peer.whiteboardZoom
+                canvas.setCamera(zoom: z, offset: CGPoint(x: canvas.bounds.midX - r.midX * z, y: canvas.bounds.midY - r.midY * z))
+            }
+        }
+        canvas.onBoardCamera = { [weak model = viewModel] source in
+            guard let model, !model.syncingViewport, model.linkedBoards.count > 1 else { return }
+            model.syncingViewport = true
+            defer { model.syncingViewport = false }
+            let r = source.visibleWorldRect, z = source.whiteboardZoom
+            for other in model.linkedBoards.allObjects where other !== source && other.window != nil {
+                other.isNavigatingWhiteboard = source.isNavigatingWhiteboard
+                other.setCamera(zoom:z,offset:CGPoint(x:other.bounds.midX-r.midX*z,y:other.bounds.midY-r.midY*z))
+            }
+        }
         return canvas
     }
 

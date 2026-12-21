@@ -149,6 +149,11 @@ enum StrokeRenderer {
                     || (id != nil && !effectiveLayers.contains { $0.id == id }
                         && layer.id == effectiveLayers.first?.id)
             }
+            for markup in content.pdfMarkups where inLayer(markup.layerID) {
+                let box = markup.unionBounds
+                if let visibleRect, !box.isNull, !box.intersects(visibleRect) { continue }
+                drawPDFMarkup(markup, context: context)
+            }
             if content.ranked {
                 var order: [UUID:Int] = [:]
                 for (i,id) in content.stackOrder(inLayer).enumerated() { order[id] = i }
@@ -319,6 +324,47 @@ enum StrokeRenderer {
                                            options: [.usesLineFragmentOrigin, .usesFontLeading],
                                            context: nil)
         UIGraphicsPopContext()
+    }
+
+    static func drawPDFMarkup(_ markup: PDFTextMarkup, context: CGContext) {
+        guard !markup.rects.isEmpty else { return }
+        let baseColor = UIColor(hex: markup.colorHex)
+        context.saveGState()
+        defer { context.restoreGState() }
+        switch markup.kind {
+        case .highlight:
+            context.setFillColor(baseColor.withAlphaComponent(CGFloat(BrushMath.clamp(markup.opacity, 0.05, 1.0))).cgColor)
+            for rect in markup.rects where !rect.isEmpty {
+                let padded = rect.insetBy(dx: -1.0, dy: -0.8)
+                let path = UIBezierPath(roundedRect: padded, cornerRadius: 2.2)
+                context.addPath(path.cgPath)
+                context.fillPath()
+            }
+        case .underline:
+            context.setStrokeColor(baseColor.withAlphaComponent(0.92).cgColor)
+            context.setLineCap(.round)
+            for rect in markup.rects where !rect.isEmpty {
+                let lw = max(1.4, rect.height * 0.085)
+                context.setLineWidth(lw)
+                let y = rect.maxY - 0.3
+                context.beginPath()
+                context.move(to: CGPoint(x: rect.minX, y: y))
+                context.addLine(to: CGPoint(x: rect.maxX, y: y))
+                context.strokePath()
+            }
+        case .strikethrough:
+            context.setStrokeColor(baseColor.withAlphaComponent(0.92).cgColor)
+            context.setLineCap(.round)
+            for rect in markup.rects where !rect.isEmpty {
+                let lw = max(1.4, rect.height * 0.085)
+                context.setLineWidth(lw)
+                let y = rect.midY + rect.height * 0.04
+                context.beginPath()
+                context.move(to: CGPoint(x: rect.minX, y: y))
+                context.addLine(to: CGPoint(x: rect.maxX, y: y))
+                context.strokePath()
+            }
+        }
     }
 
     static func drawTape(_ tape: TapeAnnotation, context: CGContext) {

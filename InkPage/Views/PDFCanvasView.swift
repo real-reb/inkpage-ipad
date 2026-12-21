@@ -35,7 +35,16 @@ struct PDFCanvasView: UIViewRepresentable {
         pdfView.backgroundColor = .secondarySystemBackground
         pdfView.minScaleFactor = 0.4
         pdfView.maxScaleFactor = 6.0
-        pdfView.document = viewModel.document
+        let usesIndependentDoc = viewModel.linkedPDFs.allObjects.contains { $0.window != nil && $0.document === viewModel.document }
+        if usesIndependentDoc, let independent = PDFDocument(url: viewModel.store.pdfURL(for: viewModel.item)) {
+            context.coordinator.usesIndependentDocument = true
+            context.coordinator.lastPageSession = viewModel.pageSession
+            pdfView.document = independent
+        } else {
+            context.coordinator.usesIndependentDocument = false
+            context.coordinator.lastPageSession = viewModel.pageSession
+            pdfView.document = viewModel.document
+        }
         pdfView.layoutDocumentView()
         context.coordinator.pdfView = pdfView
         context.coordinator.captureBaselineScaleIfNeeded(pdfView)
@@ -82,7 +91,22 @@ struct PDFCanvasView: UIViewRepresentable {
         let pencilInteraction = UIPencilInteraction()
         pencilInteraction.delegate = context.coordinator
         pdfView.addInteraction(pencilInteraction)
-        if let a = UserDefaults.standard.array(forKey:"reader."+viewModel.item.id.uuidString) as? [Double], a.count == 4,
+        let existingPeer = viewModel.linkedPDFs.allObjects.first { $0 !== pdfView && $0.window != nil }
+        viewModel.linkedPDFs.add(pdfView)
+        if let peer = existingPeer {
+            DispatchQueue.main.async { [weak pdfView, weak peer] in
+                guard let v = pdfView, let peer,
+                      let sv = Coordinator.findScrollView(in: v),
+                      let peerSV = Coordinator.findScrollView(in: peer) else { return }
+                v.scaleFactor = peer.scaleFactor
+                v.layoutDocumentView()
+                let b = peerSV.bounds, s = peerSV.contentSize, t = sv.contentSize
+                let i = sv.adjustedContentInset
+                let cx = max(-i.left, min(t.width - sv.bounds.width + i.right, b.midX / max(1, s.width) * t.width - sv.bounds.width / 2))
+                let cy = max(-i.top, min(t.height - sv.bounds.height + i.bottom, b.midY / max(1, s.height) * t.height - sv.bounds.height / 2))
+                sv.setContentOffset(CGPoint(x: cx, y: cy), animated: false)
+            }
+        } else if let a = UserDefaults.standard.array(forKey:"reader."+viewModel.item.id.uuidString) as? [Double], a.count == 4,
            viewModel.requestedPage == nil, let page = pdfView.document?.page(at:Int(a[0])) {
             DispatchQueue.main.async { [weak pdfView] in
                 guard let v = pdfView else { return }
@@ -100,11 +124,20 @@ struct PDFCanvasView: UIViewRepresentable {
         context.coordinator.viewModel = viewModel
         context.coordinator.onActivate = onActivate
 
-        if pdfView.document !== viewModel.document {
+        let docNeedsReload = context.coordinator.usesIndependentDocument
+            ? (context.coordinator.lastPageSession != viewModel.pageSession)
+            : (pdfView.document !== viewModel.document)
+        if docNeedsReload {
+            context.coordinator.lastPageSession = viewModel.pageSession
+            context.coordinator.clearPageCache()
             let oldScale = pdfView.scaleFactor
             let oldOffset = Coordinator.findScrollView(in:pdfView)?.contentOffset
-            let preserve = viewModel.requestedPage == nil && (pdfView.document?.pageCount ?? 0) + 1 == viewModel.pageCount
-            pdfView.document = viewModel.document
+            let preserve = viewModel.requestedPage == nil && abs((pdfView.document?.pageCount ?? 0) - viewModel.pageCount) <= 1
+            if context.coordinator.usesIndependentDocument {
+                pdfView.document = PDFDocument(url: viewModel.store.pdfURL(for: viewModel.item)) ?? viewModel.document
+            } else {
+                pdfView.document = viewModel.document
+            }
             pdfView.layoutDocumentView()
             if preserve, let oldOffset {
                 pdfView.scaleFactor = oldScale
@@ -315,6 +348,7 @@ struct PDFCanvasView: UIViewRepresentable {
             canvases[index] = canvas
             canvas.isInfiniteWhiteboard = false
             canvas.pageIndex = index
+            canvas.pdfPage = page
             canvas.pageSize = page.bounds(for: .cropBox).size
             canvas.applyPaper(night, page:page)
             canvas.template = viewModel.ink.template
@@ -398,42 +432,57 @@ struct PDFCanvasView: UIViewRepresentable {
             }
         }
 
+        var usesIndependentDocument = false
+        var lastPageSession = UUID()
+
+        func clearPageCache() {
+            pageCache.removeAllObjects()
+        }
+
         private var lastSelectionClearToken = 0
         private var lastSelectionScaleToken = 0
 
         func refreshCanvases() {
             guard let viewModel else { return }
-            let clearSelection = viewModel.selectionClearToken != lastSelectionClearToken
-            lastSelectionClearToken = viewModel.selectionClearToken
+            UIView.performWithoutAnimation {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                defer { CATransaction.commit() }
 
-            let scaleEvent = viewModel.selectionScaleEvent
-            let shouldScaleLasso = scaleEvent != nil && scaleEvent!.token != lastSelectionScaleToken
-            if let scaleEvent { lastSelectionScaleToken = scaleEvent.token }
+                let clearSelection = viewModel.selectionClearToken != lastSelectionClearToken
+                lastSelectionClearToken = viewModel.selectionClearToken
 
-            for (index, canvas) in canvases {
-                canvas.applyPaper(night, page:viewModel.document?.page(at:index))
-                canvas.template = viewModel.ink.template
-                canvas.layers = viewModel.ink.layers
-                canvas.activeLayerID = viewModel.ink.activeLayer.id
+                let scaleEvent = viewModel.selectionScaleEvent
+                let shouldScaleLasso = scaleEvent != nil && scaleEvent!.token != lastSelectionScaleToken
+                if let scaleEvent { lastSelectionScaleToken = scaleEvent.token }
 
-                // NEVER overwrite canvas.content while an active touch (e.g. squeeze-to-eraser or drawing) is in progress!
-                if !canvas.hasActiveTouch {
-                    let content = viewModel.ink.content(for: index)
-                    if canvas.content != content {
-                        canvas.content = content
+                for (index, canvas) in canvases {
+                    let activePage = pdfView?.document?.page(at: index) ?? viewModel.document?.page(at: index)
+                    canvas.pdfPage = activePage
+                    canvas.applyPaper(night, page: activePage)
+                    canvas.template = viewModel.ink.template
+                    canvas.layers = viewModel.ink.layers
+                    canvas.activeLayerID = viewModel.ink.activeLayer.id
+
+                    // NEVER overwrite canvas.content while an active touch (e.g. squeeze-to-eraser or drawing) is in progress!
+                    if !canvas.hasActiveTouch {
+                        let content = viewModel.ink.content(for: index)
+                        if canvas.content != content {
+                            canvas.content = content
+                        }
+                        if shouldScaleLasso, let scaleEvent, viewModel.selection?.pageIndex == index {
+                            canvas.applyScaleToLasso(factor: scaleEvent.factor, center: scaleEvent.center)
+                        }
+                        if clearSelection || viewModel.settings.selectedTool != .lasso {
+                            canvas.clearSelection()
+                        }
                     }
-                    if shouldScaleLasso, let scaleEvent, viewModel.selection?.pageIndex == index {
-                        canvas.applyScaleToLasso(factor: scaleEvent.factor, center: scaleEvent.center)
-                    }
-                    if clearSelection || viewModel.settings.selectedTool != .lasso {
-                        canvas.clearSelection()
-                    }
+
+                    canvas.replayAudio = viewModel.replayAudio
+                    canvas.syncTextEditor(viewModel)
+                    canvas.searchHighlightRects = viewModel.searchHighlights[index] ?? []
+                    canvas.isUserInteractionEnabled = true
                 }
-
-                canvas.replayAudio = viewModel.replayAudio
-                canvas.syncTextEditor(viewModel)
-                canvas.searchHighlightRects = viewModel.searchHighlights[index] ?? []
-                canvas.isUserInteractionEnabled = true
             }
         }
 
@@ -530,8 +579,30 @@ struct PDFCanvasView: UIViewRepresentable {
                 scroll?.panGestureRecognizer.addTarget(self,action: #selector(updateGlide(_:)))
                 viewportObservation = scroll?.observe(\.bounds, options: [.new]) { [weak self] scrollView, _ in
                     guard let self else { return }
-                    if (scrollView.isDragging || scrollView.isZooming || scrollView.isDecelerating), self.viewModel?.isSelectionToolbarVisible == true {
-                        self.viewModel?.isSelectionToolbarVisible = false
+                    if scrollView.isDragging || scrollView.isZooming || scrollView.isDecelerating,
+                       let pdf = self.pdfView, let model = self.viewModel, !model.syncingViewport, model.linkedPDFs.count > 1 {
+                        model.syncingViewport = true
+                        defer { model.syncingViewport = false }
+                        for other in model.linkedPDFs.allObjects where other !== pdf && other.window != nil {
+                            guard let peer = Self.findScrollView(in:other) else { continue }
+                            if scrollView.isZooming { other.scaleFactor = pdf.scaleFactor }
+                            func center(_ mid:CGFloat,_ extent:CGFloat,_ target:CGFloat,_ size:CGFloat,_ before:CGFloat,_ after:CGFloat) -> CGFloat {
+                                max(-before,min(target-size+after,mid/max(1,extent)*target-size/2))
+                            }
+                            let b = scrollView.bounds, s = scrollView.contentSize, t = peer.contentSize
+                            let i = peer.adjustedContentInset
+                            peer.contentOffset = CGPoint(
+                                x:center(b.midX,s.width,t.width,peer.bounds.width,i.left,i.right),
+                                y:center(b.midY,s.height,t.height,peer.bounds.height,i.top,i.bottom))
+                        }
+                    }
+                    if (scrollView.isDragging || scrollView.isZooming || scrollView.isDecelerating) {
+                        if self.viewModel?.isSelectionToolbarVisible == true {
+                            self.viewModel?.isSelectionToolbarVisible = false
+                        }
+                        if self.viewModel?.activePDFTextSelection != nil || self.viewModel?.selectedPDFMarkup != nil {
+                            self.viewModel?.clearPDFTextOverlays()
+                        }
                     }
                     if let screen = scrollView.window?.screen,
                        scrollView.isDragging || scrollView.isDecelerating || scrollView.isZooming {
@@ -589,9 +660,9 @@ struct PDFCanvasView: UIViewRepresentable {
                         // Disable double-tap-to-zoom completely in drawing mode when palm rejection is on,
                         // and always block it while Pencil is active.
                         tap.isEnabled = !(drawingMode && (palmRejection || palmBlocking))
-                    } else if recognizer is UILongPressGestureRecognizer, drawingMode {
-                        // Prevent accidental palm long-press PDF text selection while writing.
-                        recognizer.isEnabled = !palmBlocking
+                    } else if recognizer is UILongPressGestureRecognizer {
+                        // Disable PDFView's built-in text selection loupe so our InkCanvasView Smart Highlighter & Text Tool PDF action bar handle native PDF text cleanly!
+                        recognizer.isEnabled = false
                     }
                 }
             }

@@ -20,6 +20,7 @@ final class DocumentStore: ObservableObject {
     init() {
         try? fileManager.createDirectory(at: libraryURL, withIntermediateDirectories: true)
         loadIndex()
+        pruneHistory()
         loadFolders()
     }
 
@@ -190,6 +191,95 @@ final class DocumentStore: ObservableObject {
     }
     func inkURL(for item: LibraryItem) -> URL {
         folderURL(for: item).appendingPathComponent("ink.json")
+    }
+
+    struct Revision: Identifiable {
+        let id:URL
+        let date:Date
+    }
+    private var historyRoot:URL { libraryURL.appendingPathComponent("History",isDirectory:true) }
+    private func historyFolder(_ item:LibraryItem) -> URL {
+        historyRoot.appendingPathComponent(item.id.uuidString,isDirectory:true)
+    }
+    private func pruneHistory() {
+        let cutoff = Date().addingTimeInterval(-30*86400).timeIntervalSince1970
+        for folder in (try? fileManager.contentsOfDirectory(at:historyRoot,includingPropertiesForKeys:nil)) ?? [] {
+            guard UUID(uuidString:folder.lastPathComponent) != nil else { continue }
+            for url in (try? fileManager.contentsOfDirectory(at:folder,includingPropertiesForKeys:nil)) ?? [] {
+                if let time = Double(url.lastPathComponent), time < cutoff { try? fileManager.removeItem(at:url) }
+            }
+        }
+    }
+    func revisions(_ item:LibraryItem) -> [Revision] {
+        let cutoff = Date().addingTimeInterval(-30*86400)
+        return ((try? fileManager.contentsOfDirectory(at:historyFolder(item),includingPropertiesForKeys:nil)) ?? []).compactMap { url -> Revision? in
+            guard let time = Double(url.lastPathComponent), Date(timeIntervalSince1970:time) >= cutoff else { return nil }
+            return Revision(id:url,date:Date(timeIntervalSince1970:time))
+        }.sorted { $0.date > $1.date }
+    }
+    func recordOpening(_ item:LibraryItem) {
+        pruneHistory()
+        let parent = historyFolder(item)
+        let temp = parent.appendingPathComponent(UUID().uuidString)
+        let destination = parent.appendingPathComponent(String(Date().timeIntervalSince1970))
+        do {
+            try fileManager.createDirectory(at:parent,withIntermediateDirectories:true)
+            try fileManager.copyItem(at:folderURL(for:item),to:temp)
+            try JSONEncoder().encode(item).write(to:temp.appendingPathComponent("revision.json"),options:.atomic)
+            try fileManager.moveItem(at:temp,to:destination)
+        } catch {
+            try? fileManager.removeItem(at:temp)
+            errorMessage = "无法保存历史版本：\(error.localizedDescription)"
+        }
+    }
+    func recoverRevision(_ revision:Revision) throws -> String {
+        guard revision.date >= Date().addingTimeInterval(-30*86400) else { throw CocoaError(.fileNoSuchFile) }
+        var copy = try JSONDecoder().decode(LibraryItem.self,from:Data(contentsOf:revision.id.appendingPathComponent("revision.json")))
+        copy.id = UUID()
+        copy.title += "（恢复 " + revision.date.formatted(date:.numeric,time:.standard) + "）"
+        copy.createdAt = Date()
+        copy.modifiedAt = Date()
+        if !folders.contains(copy.folder) { copy.folder = "未分类" }
+        let target = folderURL(for:copy)
+        do {
+            try fileManager.copyItem(at:revision.id,to:target)
+            try? fileManager.removeItem(at:target.appendingPathComponent("revision.json"))
+            try JSONEncoder().encode([copy]+items+recentlyDeleted).write(to:indexURL,options:.atomic)
+            items.insert(copy,at:0)
+            return copy.title
+        } catch {
+            try? fileManager.removeItem(at:target)
+            throw error
+        }
+    }
+
+    /// Directly restores `revision` into `item` (automatically backing up the current state to Version History first).
+    func restoreRevisionInPlace(_ revision: Revision, for item: LibraryItem) throws {
+        guard revision.date >= Date().addingTimeInterval(-30 * 86400) else { throw CocoaError(.fileNoSuchFile) }
+        // Snapshot current state into history first so restoring is 100% reversible
+        recordOpening(item)
+        let currentFolder = folderURL(for: item)
+        let staging = libraryURL.appendingPathComponent("RestoreStaging-" + UUID().uuidString, isDirectory: true)
+        do {
+            try fileManager.copyItem(at: revision.id, to: staging)
+            try? fileManager.removeItem(at: staging.appendingPathComponent("revision.json"))
+            var restoredMeta = (try? JSONDecoder().decode(
+                LibraryItem.self,
+                from: Data(contentsOf: revision.id.appendingPathComponent("revision.json"))
+            )) ?? item
+            restoredMeta.id = item.id
+            restoredMeta.title = item.title
+            restoredMeta.folder = folders.contains(item.folder) ? item.folder : "未分类"
+            restoredMeta.modifiedAt = Date()
+            if fileManager.fileExists(atPath: currentFolder.path) {
+                try fileManager.removeItem(at: currentFolder)
+            }
+            try fileManager.moveItem(at: staging, to: currentFolder)
+            upsert(restoredMeta)
+        } catch {
+            try? fileManager.removeItem(at: staging)
+            throw error
+        }
     }
 
     // MARK: Index
@@ -692,7 +782,7 @@ final class DocumentStore: ObservableObject {
                                         options: ExportOptions) -> [URL] {
         var filtered = ink
         if !options.includeNotes {
-            filtered.pages = [:]; filtered.textPages = [:]; filtered.imagePages = [:]
+            filtered.pages = [:]; filtered.textPages = [:]; filtered.imagePages = [:]; filtered.markupPages = [:]
         }
         if !options.includeTape { filtered.tapePages = [:] }
         if !options.includeBackground { filtered.template = .none }

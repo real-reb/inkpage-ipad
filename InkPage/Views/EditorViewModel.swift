@@ -9,7 +9,27 @@ struct SelectionScaleEvent: Equatable {
     var center: CGPoint
 }
 
+/// Live native PDF text selection state (Text tool tap/drag on PDF text, matching Screenshot 2).
+struct ActivePDFTextSelection: Equatable {
+    let pageIndex: Int
+    var text: String
+    var lineRects: [CGRect]      // page coordinates (top-left origin)
+    var screenBounds: CGRect     // global window coordinates for floating action bar positioning
+}
+
+/// Selected existing PDF text highlight/markup (single finger tap on existing markup, matching Screenshot 1).
+struct SelectedPDFMarkupState: Equatable {
+    let pageIndex: Int
+    let markupID: UUID
+    var screenBounds: CGRect     // global window coordinates for floating recolor/delete pill
+}
+
 final class EditorViewModel: ObservableObject {
+    let linkedPDFs = NSHashTable<PDFView>.weakObjects()
+    let linkedBoards = NSHashTable<InkCanvasView>.weakObjects()
+    var syncingViewport = false
+    @Published var activePDFTextSelection: ActivePDFTextSelection?
+    @Published var selectedPDFMarkup: SelectedPDFMarkupState?
     @Published var item: LibraryItem
     @Published var document: PDFDocument? {
         didSet {
@@ -1602,30 +1622,51 @@ final class EditorViewModel: ObservableObject {
         return true
     }
 
-    static func recognizeWriting(_ strokes: [InkStroke]) async -> String {
-        if let text = await DigitalInkService.shared.recognize(strokes: strokes), !text.isEmpty { return text }
+    static func recognizeWriting(_ strokes: [InkStroke], english: Bool = false, math: Bool = false) async -> String {
+        let useEnglishModel = english || math
+        let service = useEnglishModel ? DigitalInkService.english : DigitalInkService.shared
+        // If offline and the English MLKit model isn't downloaded yet, kick off background download
+        // and immediately use Apple's on-device Neural Engine Vision recognizer with zero delay!
+        if service.isModelReady {
+            let value: String?
+            if math { value = await service.recognizeLine(strokes, math: true) }
+            else { value = await service.recognize(strokes: strokes) }
+            if let value, !value.isEmpty { return value }
+        } else if useEnglishModel {
+            Task { @MainActor in _ = await service.ensureModelDownloaded() }
+        } else {
+            if let value = await service.recognize(strokes: strokes), !value.isEmpty { return value }
+        }
         guard !Task.isCancelled else { return "" }
         let bounds = MathInk.bounds(strokes).insetBy(dx: -24, dy: -24)
-        let scale: CGFloat = min(3,1800/max(bounds.width,bounds.height))
-        let size = CGSize(width: max(20, bounds.width * scale), height: max(20, bounds.height * scale))
+        let scale: CGFloat = min(3.2, 2000 / max(1, max(bounds.width, bounds.height)))
+        let size = CGSize(width: max(24, bounds.width * scale), height: max(24, bounds.height * scale))
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         format.opaque = true
+        let optimalWidth = Double(max(1.8, min(4.2, max(bounds.height * 0.068, 2.2))))
         let image = UIGraphicsImageRenderer(size: size, format: format).image { ctx in
             let cg = ctx.cgContext
             UIColor.white.setFill()
             cg.fill(CGRect(origin: .zero, size: size))
             cg.scaleBy(x: scale, y: scale)
             cg.translateBy(x: -bounds.minX, y: -bounds.minY)
-            for stroke in strokes {
-                StrokeRenderer.draw(stroke, context: cg, includeGrain: false)
+            for var stroke in strokes {
+                stroke.colorHex = "#000000"
+                // Normalize brush width & grain so Vision OCR sees crisp, high-contrast strokes
+                if stroke.shapeKind == nil {
+                    stroke.tool = .ballpoint
+                    stroke.lineStyle = .uniform
+                    stroke.baseWidth = min(max(stroke.baseWidth, 1.8), optimalWidth * 1.35)
+                }
+                StrokeRenderer.draw(stroke, context: cg, includeGrain: false, cacheGeometry: false)
             }
         }
         guard let cgImage = image.cgImage else { return "" }
-        return await Self.recognizeHandwriting(in: cgImage)
+        return await Self.recognizeHandwriting(in: cgImage, english: english, math: math)
     }
 
-    static func recognizeHandwriting(in cgImage: CGImage) async -> String {
+    static func recognizeHandwriting(in cgImage: CGImage, english:Bool = false, math:Bool = false) async -> String {
         await withCheckedContinuation { continuation in
             var resumed = false
             let lock = NSLock()
@@ -1645,14 +1686,104 @@ final class EditorViewModel: ObservableObject {
                     .joined(separator: "\n"))
             }
             request.recognitionLevel = .accurate
-            request.recognitionLanguages = ["zh-Hans", "en-US"]
-            request.usesLanguageCorrection = false
+            request.recognitionLanguages = english || math ? ["en-US"] : ["zh-Hans", "en-US"]
+            request.usesLanguageCorrection = !math
             request.minimumTextHeight = 0.01
             let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
             DispatchQueue.global(qos: .userInitiated).async {
                 do { try handler.perform([request]) } catch { finish("") }
             }
         }
+    }
+
+    // MARK: - Reload from disk (after Version History in-place restore) & PDF Native Text Markups
+
+    func reloadFromDisk() {
+        clearSelection()
+        activePDFTextSelection = nil
+        selectedPDFMarkup = nil
+        if let refreshed = store.items.first(where: { $0.id == item.id }) {
+            item = refreshed
+        }
+        ink = store.loadInk(for: item)
+        if !item.isWhiteboard, let reloadedDoc = PDFDocument(url: store.pdfURL(for: item)) {
+            document = reloadedDoc
+            pageCount = reloadedDoc.pageCount
+            currentPage = min(currentPage, max(0, pageCount - 1))
+        }
+        undoStack.removeAll()
+        redoStack.removeAll()
+        updateUndoFlags()
+        inkVersion += 1
+    }
+
+    func clearPDFTextOverlays() {
+        if activePDFTextSelection != nil { activePDFTextSelection = nil }
+        if selectedPDFMarkup != nil { selectedPDFMarkup = nil }
+    }
+
+    func addPDFMarkup(page: Int, kind: PDFMarkupKind, rects: [CGRect], text: String) {
+        let validRects = rects.filter { !$0.isNull && !$0.isEmpty }
+        guard !validRects.isEmpty else { return }
+        let finishTrace = traceMutation()
+        defer { finishTrace() }
+        // Highlighter color & opacity always follow the Highlighter brush!
+        let colorHex = settings.colorHex(for: .highlighter)
+        let opacity = kind == .highlight ? settings.highlighterOpacity : 0.92
+        let markup = PDFTextMarkup(
+            kind: kind,
+            rects: validRects,
+            colorHex: colorHex,
+            opacity: opacity,
+            text: text,
+            layerID: ink.activeLayer.id
+        )
+        mutateContent(page: page) { content in
+            content.pdfMarkups.append(markup)
+        }
+        activePDFTextSelection = nil
+    }
+
+    func currentSelectedMarkup() -> PDFTextMarkup? {
+        guard let sel = selectedPDFMarkup else { return nil }
+        return ink.content(for: sel.pageIndex).pdfMarkups.first { $0.id == sel.markupID }
+    }
+
+    func recolorSelectedPDFMarkup(colorHex: String) {
+        guard let sel = selectedPDFMarkup else { return }
+        let finishTrace = traceMutation()
+        defer { finishTrace() }
+        settings.setColorHex(colorHex, for: .highlighter)
+        let opacity = settings.highlighterOpacity
+        mutateContent(page: sel.pageIndex) { content in
+            guard let idx = content.pdfMarkups.firstIndex(where: { $0.id == sel.markupID }) else { return }
+            content.pdfMarkups[idx].colorHex = colorHex
+            if content.pdfMarkups[idx].kind == .highlight {
+                content.pdfMarkups[idx].opacity = opacity
+            }
+        }
+    }
+
+    func restyleSelectedPDFMarkup(kind: PDFMarkupKind) {
+        guard let sel = selectedPDFMarkup else { return }
+        let finishTrace = traceMutation()
+        defer { finishTrace() }
+        let opacity = kind == .highlight ? settings.highlighterOpacity : 0.92
+        mutateContent(page: sel.pageIndex) { content in
+            guard let idx = content.pdfMarkups.firstIndex(where: { $0.id == sel.markupID }) else { return }
+            content.pdfMarkups[idx].kind = kind
+            content.pdfMarkups[idx].opacity = opacity
+        }
+    }
+
+    func deleteSelectedPDFMarkup() {
+        guard let sel = selectedPDFMarkup else { return }
+        let finishTrace = traceMutation()
+        defer { finishTrace() }
+        mutateContent(page: sel.pageIndex) { content in
+            content.pdfMarkups.removeAll { $0.id == sel.markupID }
+        }
+        selectedPDFMarkup = nil
     }
 
     // MARK: Favorites (apply / save / delete on long press)

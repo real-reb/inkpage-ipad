@@ -51,7 +51,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
 
     var pageIndex: Int = 0
-    var canCachePage: Bool { selection == nil && inlineText == nil }
+    weak var pdfPage: PDFPage?
+    var canCachePage: Bool { selection == nil && inlineText == nil && pdfSelectedLineRects.isEmpty }
     var pageSize: CGSize = CGSize(width: 595, height: 842)
 
     // Infinite whiteboard camera parameters (viewPoint = worldPoint * whiteboardZoom + cameraOffset).
@@ -108,7 +109,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         return true
     }
 
+    var onBoardCamera: ((InkCanvasView) -> Void)?
     private func cameraChanged() {
+        onBoardCamera?(self)
         syncTrails()
         updateCenterButton()
         dismissPaste()
@@ -133,6 +136,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     var isNavigatingWhiteboard: Bool = false {
         didSet {
             guard oldValue != isNavigatingWhiteboard else { return }
+            onBoardCamera?(self)
             if isNavigatingWhiteboard { stopPencilUpdates(); textModel?.isSelectionToolbarVisible = false }
             editorControls.forEach { $0.isHidden = isNavigatingWhiteboard }
             textBackdrop?.isHidden = isNavigatingWhiteboard
@@ -420,6 +424,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         shapePreviewLayer.lineCap = .round
         shapePreviewLayer.lineJoin = .round
         layer.addSublayer(shapePreviewLayer)
+        for pdfLayer in [pdfSmartHighlightPreviewLayer, pdfTextSelectionFillLayer, pdfTextSelectionHandlesLayer] {
+            layer.addSublayer(pdfLayer)
+        }
 
         outline.strokeColor = UIColor.systemBlue.cgColor
         outline.lineJoin = .round
@@ -427,6 +434,218 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
 
     private let shapePreviewLayer = CAShapeLayer()
+    private let pdfSmartHighlightPreviewLayer = CAShapeLayer()
+    private let pdfTextSelectionFillLayer = CAShapeLayer()
+    private let pdfTextSelectionHandlesLayer = CAShapeLayer()
+
+    // Native PDF text smart-highlight & text-tool selection state
+    private var smartHighlightTimer: Timer?
+    private var smartHighlightStartPoint: CGPoint = .zero
+    private var smartHighlightStartView: CGPoint = .zero
+    private var isSmartHighlightingPDF = false
+    private var smartHighlightRects: [CGRect] = []
+    private var smartHighlightText: String = ""
+
+    private var pdfSelAnchorStart: CGPoint = .zero
+    private var pdfSelAnchorEnd: CGPoint = .zero
+    private var pdfSelectedLineRects: [CGRect] = []
+    private var pdfSelectedString: String = ""
+    /// `0` = dragging start grab handle, `1` = dragging end grab handle
+    private var activePDFTextDragMode: Int?
+
+    // MARK: - Native PDF Text Hit-Testing & Selection Helpers
+
+    private func pdfCoord(fromPage pt: CGPoint) -> CGPoint? {
+        guard !isInfiniteWhiteboard, let pdfPage else { return nil }
+        let crop = pdfPage.bounds(for: .cropBox)
+        return CGPoint(x: crop.minX + pt.x, y: crop.minY + (crop.height - pt.y))
+    }
+
+    private func pageCoordRect(fromPDF r: CGRect) -> CGRect? {
+        guard !isInfiniteWhiteboard, let pdfPage, !r.isNull, !r.isEmpty else { return nil }
+        let crop = pdfPage.bounds(for: .cropBox)
+        return CGRect(x: r.minX - crop.minX,
+                      y: crop.height - (r.maxY - crop.minY),
+                      width: r.width,
+                      height: r.height)
+    }
+
+    private func extractPDFSelection(_ sel: PDFSelection?) -> (text: String, rects: [CGRect], startPt: CGPoint, endPt: CGPoint)? {
+        guard let pdfPage, let sel,
+              let raw = sel.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else { return nil }
+        let lines = sel.selectionsByLine()
+        let source = lines.isEmpty ? [sel] : lines
+        let rects = source.compactMap { line -> CGRect? in
+            let b = line.bounds(for: pdfPage)
+            guard let pr = pageCoordRect(fromPDF: b), pr.width > 0.5, pr.height > 0.5 else { return nil }
+            return pr
+        }
+        guard let first = rects.first, let last = rects.last else { return nil }
+        return (raw, rects, CGPoint(x: first.minX, y: first.midY), CGPoint(x: last.maxX, y: last.midY))
+    }
+
+    private func pdfWordAt(_ pagePt: CGPoint) -> (text: String, rects: [CGRect], startPt: CGPoint, endPt: CGPoint)? {
+        guard let pdfPage, let p = pdfCoord(fromPage: pagePt) else { return nil }
+        if let word = pdfPage.selectionForWord(at: p), let res = extractPDFSelection(word) {
+            let union = res.rects.reduce(CGRect.null) { $0.union($1) }
+            if union.insetBy(dx: -12, dy: -10).contains(pagePt) {
+                return res
+            }
+        }
+        for offset in [CGPoint(x: -4, y: 0), CGPoint(x: 4, y: 0), CGPoint(x: 0, y: -4), CGPoint(x: 0, y: 4)] {
+            let q = CGPoint(x: p.x + offset.x, y: p.y + offset.y)
+            if let word = pdfPage.selectionForWord(at: q), let res = extractPDFSelection(word) {
+                let union = res.rects.reduce(CGRect.null) { $0.union($1) }
+                if union.insetBy(dx: -12, dy: -10).contains(pagePt) {
+                    return res
+                }
+            }
+        }
+        return nil
+    }
+
+    private func pdfRange(from aPage: CGPoint, to bPage: CGPoint) -> (text: String, rects: [CGRect], startPt: CGPoint, endPt: CGPoint)? {
+        guard let pdfPage, let pa = pdfCoord(fromPage: aPage), let pb = pdfCoord(fromPage: bPage) else { return nil }
+        if hypot(aPage.x - bPage.x, aPage.y - bPage.y) < 4 {
+            return pdfWordAt(aPage)
+        }
+        if let sel = pdfPage.selection(from: pa, to: pb), let res = extractPDFSelection(sel) {
+            return res
+        }
+        return pdfWordAt(bPage) ?? pdfWordAt(aPage)
+    }
+
+    private func globalScreenRect(forPageRect pageRect: CGRect) -> CGRect {
+        let vr = viewRect(fromPage: pageRect)
+        return convert(vr, to: nil)
+    }
+
+    private func renderSmartHighlightPreview() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        guard isSmartHighlightingPDF, !smartHighlightRects.isEmpty else {
+            pdfSmartHighlightPreviewLayer.path = nil
+            return
+        }
+        let settings = settingsProvider()
+        let path = CGMutablePath()
+        for r in smartHighlightRects {
+            let vr = viewRect(fromPage: r.insetBy(dx: -1.0, dy: -0.8))
+            path.addPath(UIBezierPath(roundedRect: vr, cornerRadius: 2.2 * scaleX).cgPath)
+        }
+        pdfSmartHighlightPreviewLayer.path = path
+        pdfSmartHighlightPreviewLayer.fillColor = UIColor(hex: settings.colorHex(for: .highlighter))
+            .withAlphaComponent(CGFloat(settings.highlighterOpacity)).cgColor
+    }
+
+    func clearPDFSelectionOverlay() {
+        guard !pdfSelectedLineRects.isEmpty || pdfTextSelectionFillLayer.path != nil else { return }
+        pdfSelectedLineRects = []
+        pdfSelectedString = ""
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        pdfTextSelectionFillLayer.path = nil
+        pdfTextSelectionHandlesLayer.path = nil
+        CATransaction.commit()
+    }
+
+    private func updatePDFSelectionOverlay() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        guard !pdfSelectedLineRects.isEmpty,
+              let first = pdfSelectedLineRects.first,
+              let last = pdfSelectedLineRects.last else {
+            pdfTextSelectionFillLayer.path = nil
+            pdfTextSelectionHandlesLayer.path = nil
+            return
+        }
+        let fillPath = CGMutablePath()
+        for r in pdfSelectedLineRects {
+            fillPath.addRect(viewRect(fromPage: r.insetBy(dx: -0.8, dy: -0.6)))
+        }
+        pdfTextSelectionFillLayer.path = fillPath
+        pdfTextSelectionFillLayer.fillColor = selectionTint.withAlphaComponent(0.22).cgColor
+
+        let invZoom = 1.0 / max(zoomRenderScale, 0.5)
+        let knobR: CGFloat = 5.6 * invZoom
+        let firstV = viewRect(fromPage: first)
+        let lastV = viewRect(fromPage: last)
+
+        let handlePath = CGMutablePath()
+        let stemW = max(1.6 * invZoom, 1.0)
+        handlePath.addRect(CGRect(x: firstV.minX - stemW / 2, y: firstV.minY, width: stemW, height: firstV.height))
+        handlePath.addEllipse(in: CGRect(x: firstV.minX - knobR, y: firstV.minY - knobR * 2, width: knobR * 2, height: knobR * 2))
+
+        handlePath.addRect(CGRect(x: lastV.maxX - stemW / 2, y: lastV.minY, width: stemW, height: lastV.height))
+        handlePath.addEllipse(in: CGRect(x: lastV.maxX - knobR, y: lastV.maxY, width: knobR * 2, height: knobR * 2))
+
+        pdfTextSelectionHandlesLayer.path = handlePath
+        pdfTextSelectionHandlesLayer.fillColor = selectionTint.cgColor
+    }
+
+    private func hitPDFSelectionHandle(at viewPt: CGPoint) -> Int? {
+        guard !pdfSelectedLineRects.isEmpty,
+              let first = pdfSelectedLineRects.first,
+              let last = pdfSelectedLineRects.last else { return nil }
+        let firstV = viewRect(fromPage: first)
+        let lastV = viewRect(fromPage: last)
+        let startKnob = CGPoint(x: firstV.minX, y: firstV.minY - 6 / max(zoomRenderScale, 0.5))
+        let endKnob = CGPoint(x: lastV.maxX, y: lastV.maxY + 6 / max(zoomRenderScale, 0.5))
+        let hitRadius = 26 / max(zoomRenderScale, 0.5)
+        if hypot(viewPt.x - startKnob.x, viewPt.y - startKnob.y) <= hitRadius { return 0 }
+        if hypot(viewPt.x - endKnob.x, viewPt.y - endKnob.y) <= hitRadius { return 1 }
+        return nil
+    }
+
+    private func publishPDFTextSelection() {
+        guard let model = textModel else { return }
+        if pdfSelectedLineRects.isEmpty {
+            if model.activePDFTextSelection?.pageIndex == pageIndex {
+                model.activePDFTextSelection = nil
+            }
+            return
+        }
+        let union = pdfSelectedLineRects.reduce(CGRect.null) { $0.union($1) }
+        model.activePDFTextSelection = ActivePDFTextSelection(
+            pageIndex: pageIndex,
+            text: pdfSelectedString,
+            lineRects: pdfSelectedLineRects,
+            screenBounds: globalScreenRect(forPageRect: union)
+        )
+    }
+
+    private func armSmartHighlight(at point: CGPoint, viewLoc: CGPoint) {
+        smartHighlightTimer?.invalidate()
+        smartHighlightTimer = nil
+        guard !isInfiniteWhiteboard, pdfPage != nil, pdfWordAt(point) != nil else { return }
+        smartHighlightStartPoint = point
+        smartHighlightStartView = viewLoc
+        let timer = Timer(timeInterval: 0.34, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.activeTouch != nil,
+                      (self.lockedTool ?? self.settingsProvider().selectedTool) == .highlighter,
+                      let hit = self.pdfWordAt(self.smartHighlightStartPoint) else { return }
+                self.smartHighlightTimer = nil
+                self.isSmartHighlightingPDF = true
+                self.livePoints.removeAll()
+                self.predictions.removeAll()
+                if self.usingGPU {
+                    self.gpuInk?.clear()
+                    self.usingGPU = false
+                }
+                self.smartHighlightText = hit.text
+                self.smartHighlightRects = hit.rects
+                self.renderSmartHighlightPreview()
+                self.requestInkDisplay()
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        smartHighlightTimer = timer
+    }
 
     private var activeShapeVertexIndex: Int?
     private var editingShapeBase: InkStroke?
@@ -705,7 +924,17 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private var textBackdrop: UIVisualEffectView?
 
     private func commitTextAction(_ action: Int) {
-        guard let editor = inlineText, let model = textModel, !editor.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        guard let editor = inlineText, let model = textModel else { return }
+        if action == 5 {
+            // Directly clear & delete the active text box without intermediate select-then-delete drift!
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            editor.text = ""
+            _ = editor.resignFirstResponder()
+            CATransaction.commit()
+            return
+        }
+        guard !editor.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         let existing = model.editingText?.id
         guard editor.resignFirstResponder() else { return }
         let page = model.ink.content(for: pageIndex)
@@ -717,7 +946,6 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         case 2: model.copyInk()
         case 3: model.reorderSelection(.up)
         case 4: model.reorderSelection(.down)
-        case 5: model.deleteSelection()
         default: break
         }
     }
@@ -834,6 +1062,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
     func syncTextEditor(_ model: EditorViewModel) {
         textModel = model
+        if model.activePDFTextSelection?.pageIndex != pageIndex && !pdfSelectedLineRects.isEmpty {
+            clearPDFSelectionOverlay()
+        }
         if !hasActiveTouch, model.settings.selectedTool == .lasso {
             if let target = model.selection, target.pageIndex == pageIndex {
                 model.selectionCanvas = self
@@ -1167,27 +1398,46 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
 
     func clearSelection() {
-        guard selection != nil || !lassoPolygon.isEmpty else { return }
-        selection = nil
-        lassoPolygon = []
-        updateOutline()
-        if cacheExcludingSelection {
-            cacheExcludingSelection = false
-            invalidateCache()
+        clearPDFSelectionOverlay()
+        guard selection != nil || !lassoPolygon.isEmpty || dragLayer.contents != nil else { return }
+        UIView.performWithoutAnimation {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            selection = nil
+            lassoPolygon = []
+            dragLayer.contents = nil
+            for part in [outline, selectionFrame, knobs, rotationIcon, dragLayer] as [CALayer] {
+                part.setAffineTransform(.identity)
+            }
+            updateOutline()
+            if cacheExcludingSelection {
+                cacheExcludingSelection = false
+                invalidateCache()
+            }
+            CATransaction.commit()
         }
         onSelectionChanged?(nil)
     }
 
     func adoptSelection(_ newSelection: LassoSelection?) {
-        selection = newSelection
-        if let newSelection {
-            rectangleOutline = true
-            lassoPolygon = controls(newSelection.bounds)
-        } else {
-            lassoPolygon = []
+        UIView.performWithoutAnimation {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            selection = newSelection
+            dragLayer.contents = nil
+            for part in [outline, selectionFrame, knobs, rotationIcon, dragLayer] as [CALayer] {
+                part.setAffineTransform(.identity)
+            }
+            if let newSelection {
+                rectangleOutline = true
+                lassoPolygon = controls(newSelection.bounds)
+            } else {
+                lassoPolygon = []
+            }
+            updateOutline()
+            invalidateCache()
+            CATransaction.commit()
         }
-        updateOutline()
-        invalidateCache()
     }
 
     override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
@@ -1262,8 +1512,40 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             model.clearSelection()
             return
         }
+        // Single finger tap on an existing native PDF text highlight/markup -> evoke color/style/delete bar (Screenshot 1)!
+        if !pencil, let hitMarkup = content.pdfMarkups.last(where: { m in
+            isEditable(m.layerID) && m.rects.contains(where: { $0.insetBy(dx: -3, dy: -3).contains(point) })
+        }) {
+            clearPDFSelectionOverlay()
+            model.activePDFTextSelection = nil
+            model.selectedPDFMarkup = SelectedPDFMarkupState(
+                pageIndex: pageIndex,
+                markupID: hitMarkup.id,
+                screenBounds: globalScreenRect(forPageRect: hitMarkup.unionBounds)
+            )
+            return
+        }
+        if model.selectedPDFMarkup != nil {
+            model.selectedPDFMarkup = nil
+            return
+        }
+        if !pdfSelectedLineRects.isEmpty || model.activePDFTextSelection != nil {
+            clearPDFSelectionOverlay()
+            model.activePDFTextSelection = nil
+            return
+        }
         guard CACurrentMediaTime() - dismissedTextAt > 0.32 else { return }
         if settingsProvider().selectedTool == .text {
+            // Finger tap on native PDF text in Text tool -> select PDF text and evoke PDF markup bar (Screenshot 2)!
+            if !pencil, let word = pdfWordAt(point) {
+                pdfSelAnchorStart = word.startPt
+                pdfSelAnchorEnd = word.endPt
+                pdfSelectedString = word.text
+                pdfSelectedLineRects = word.rects
+                updatePDFSelectionOverlay()
+                publishPDFTextSelection()
+                return
+            }
             beginText(at: point)
             return
         }
@@ -2138,6 +2420,16 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let settings = settingsProvider()
         guard activeTouch == nil else { return }
 
+        // Intercept finger drag on active native PDF text selection grab handles (Screenshot 2)!
+        if let directTouch = touches.first(where: { $0.type == .direct }),
+           let handleIdx = hitPDFSelectionHandle(at: directTouch.location(in: self)) {
+            activeTouch = directTouch
+            lockedTool = .text
+            activePDFTextDragMode = handleIdx
+            onSelectionDragActiveChanged?(true)
+            return
+        }
+
         // Intercept touches on an active selection's vertex handle / rotation handle / body
         // even when the current tool is .hand, .shape, or .text (Notability-style direct object editing).
         let touchCandidate = touches.first(where: { accepts($0, settings: settings) })
@@ -2287,6 +2579,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             drawBeam([touch],settings:settings)
             return
         default:
+            textModel?.clearPDFTextOverlays()
+            clearPDFSelectionOverlay()
+            if currentTool == .highlighter {
+                armSmartHighlight(at: point, viewLoc: touch.location(in: self))
+            }
             let start = max(0, livePoints.count - (currentTool == .pencil ? 1 : 20))
             append(touch: touch, event: event, settings: settings)
             let previous = previewDamage
@@ -2402,6 +2699,20 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             drawBeam(event?.coalescedTouches(for:active) ?? [active],settings:settings)
             return
         case .text:
+            if let dragMode = activePDFTextDragMode {
+                if dragMode == 0 {
+                    pdfSelAnchorStart = point
+                } else {
+                    pdfSelAnchorEnd = point
+                }
+                if let res = pdfRange(from: pdfSelAnchorStart, to: pdfSelAnchorEnd) {
+                    pdfSelectedString = res.text
+                    pdfSelectedLineRects = res.rects
+                    updatePDFSelectionOverlay()
+                    publishPDFTextSelection()
+                }
+                return
+            }
             if let origin = drawOrigin {
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
@@ -2416,6 +2727,21 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         case .hand:
             break
         default:
+            if isSmartHighlightingPDF {
+                if let res = pdfRange(from: smartHighlightStartPoint, to: point) {
+                    smartHighlightText = res.text
+                    smartHighlightRects = res.rects
+                    renderSmartHighlightPreview()
+                }
+                return
+            }
+            if smartHighlightTimer != nil {
+                let viewLoc = active.location(in: self)
+                if hypot(viewLoc.x - smartHighlightStartView.x, viewLoc.y - smartHighlightStartView.y) > 7 {
+                    smartHighlightTimer?.invalidate()
+                    smartHighlightTimer = nil
+                }
+            }
             let start = max(0, livePoints.count - (currentTool == .pencil ? 1 : 20))
             if snapPreview != nil {
                 resizeSnap(to: point)
@@ -2513,6 +2839,20 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 }
             }
         case .text:
+            if let dragMode = activePDFTextDragMode {
+                if dragMode == 0 {
+                    pdfSelAnchorStart = point
+                } else {
+                    pdfSelAnchorEnd = point
+                }
+                if let res = pdfRange(from: pdfSelAnchorStart, to: pdfSelAnchorEnd) {
+                    pdfSelectedString = res.text
+                    pdfSelectedLineRects = res.rects
+                    updatePDFSelectionOverlay()
+                    publishPDFTextSelection()
+                }
+                return
+            }
             if let origin = drawOrigin {
                 let box = InkGeometry.bounds(of:[origin,point])
                 if box.width*scaleX*zoomRenderScale > 20 && box.height*scaleX*zoomRenderScale > 8 {
@@ -2556,6 +2896,28 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         case .hand:
             break
         default:
+            smartHighlightTimer?.invalidate()
+            smartHighlightTimer = nil
+            if isSmartHighlightingPDF {
+                if let res = pdfRange(from: smartHighlightStartPoint, to: point) {
+                    smartHighlightText = res.text
+                    smartHighlightRects = res.rects
+                }
+                isSmartHighlightingPDF = false
+                renderSmartHighlightPreview()
+                if !smartHighlightRects.isEmpty {
+                    textModel?.addPDFMarkup(
+                        page: pageIndex,
+                        kind: .highlight,
+                        rects: smartHighlightRects,
+                        text: smartHighlightText
+                    )
+                }
+                smartHighlightRects = []
+                smartHighlightText = ""
+                finishTouchSession()
+                return
+            }
             let preview = predictions.last?.cgPoint
             append(touch: active, event: event, settings: settings)
             if !livePoints.isEmpty {
@@ -2624,6 +2986,18 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         boxGuide.removeFromSuperlayer()
         snapTimer?.invalidate()
         snapTimer = nil
+        smartHighlightTimer?.invalidate()
+        smartHighlightTimer = nil
+        if isSmartHighlightingPDF {
+            isSmartHighlightingPDF = false
+            renderSmartHighlightPreview()
+        }
+        smartHighlightRects = []
+        smartHighlightText = ""
+        if activePDFTextDragMode != nil {
+            activePDFTextDragMode = nil
+            onSelectionDragActiveChanged?(false)
+        }
         snapAnchor = nil
         snapPreview = nil
         snapOriginal = []
@@ -3069,9 +3443,38 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             }
         }
         let tapeRemoved = next.tapes.count != content.tapes.count
-        if tapeRemoved { content = next }
-        if tapeRemoved { requestInkDisplay() }
-        else { requestInkDisplay(viewRect(fromPage: damage).insetBy(dx: -4, dy: -4)) }
+        var markupRemoved = false
+        if !next.pdfMarkups.isEmpty {
+            let start = prev ?? center
+            let beforeCount = next.pdfMarkups.count
+            next.pdfMarkups.removeAll { markup in
+                guard isEditable(markup.layerID) else { return false }
+                if settings.eraserHighlighterOnly && markup.kind != .highlight { return false }
+                return markup.rects.contains { r in
+                    let expanded = r.insetBy(dx: -radius, dy: -radius)
+                    if expanded.contains(center) || expanded.contains(start) { return true }
+                    let corners = [
+                        CGPoint(x: r.minX, y: r.minY), CGPoint(x: r.maxX, y: r.minY),
+                        CGPoint(x: r.maxX, y: r.maxY), CGPoint(x: r.minX, y: r.maxY)
+                    ]
+                    for i in 0..<4 {
+                        let a = corners[i], b = corners[(i + 1) % 4]
+                        if InkGeometry.segmentsIntersect(start, center, a, b)
+                            || BrushMath.distance(from: center, toSegment: a, b) <= radius {
+                            return true
+                        }
+                    }
+                    return false
+                }
+            }
+            markupRemoved = next.pdfMarkups.count != beforeCount
+        }
+        if tapeRemoved || markupRemoved {
+            content = next
+            requestInkDisplay()
+        } else {
+            requestInkDisplay(viewRect(fromPage: damage).insetBy(dx: -4, dy: -4))
+        }
     }
 }
 

@@ -107,6 +107,8 @@ struct LibraryView: View {
     @State private var selectedItemIDs: Set<UUID> = []
     @State private var confirmingBatchDelete = false
 
+    @State private var libraryInfoTarget: LibraryItem?
+    @State private var libraryHistoryTarget: LibraryItem?
     @State private var renameTarget: LibraryItem?
     @State private var renameText = ""
     @State private var deleteTarget: LibraryItem?
@@ -292,6 +294,12 @@ struct LibraryView: View {
             }
             .sheet(isPresented: $showingSettings) {
                 LibrarySettingsSheet()
+            }
+            .sheet(item: $libraryInfoTarget) { target in
+                NoteDetails(item: target, store: store, history: false)
+            }
+            .sheet(item: $libraryHistoryTarget) { target in
+                NoteDetails(item: target, store: store, history: true)
             }
             .alert("重命名", isPresented: Binding(
                 get: { renameTarget != nil },
@@ -1011,6 +1019,16 @@ struct LibraryView: View {
             }
         } label: {
             Label("移动到主题", systemImage: "folder")
+        }
+        Button {
+            libraryInfoTarget = item
+        } label: {
+            Label("笔记信息", systemImage: "info.circle")
+        }
+        Button {
+            libraryHistoryTarget = item
+        } label: {
+            Label("版本历史", systemImage: "clock.arrow.circlepath")
         }
         Button(role: .destructive) {
             deleteTarget = item
