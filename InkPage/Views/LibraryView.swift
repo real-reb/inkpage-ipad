@@ -94,6 +94,8 @@ struct LibraryView: View {
     @AppStorage("hideStatusBar") private var hideStatusBar = false
     @EnvironmentObject private var store: DocumentStore
     @State private var showingImporter = false
+    @State private var pendingImportRequest: ImportRequest?
+    @State private var showingSidebar = true
     @State private var showingPhotoImporter = false
     @State private var showingScanner = false
     @State private var showingSettings = false
@@ -231,14 +233,30 @@ struct LibraryView: View {
     var body: some View {
         NavigationStack {
             HStack(spacing: 0) {
-                sidebar
-                    .frame(width: 310)
-                Divider()
+                if showingSidebar {
+                    sidebar
+                        .frame(width: 310)
+                        .transition(.asymmetric(
+                            insertion: .move(edge: .leading).combined(with: .opacity),
+                            removal: .move(edge: .leading).combined(with: .opacity)
+                        ))
+                    Divider()
+                        .transition(.opacity)
+                }
                 mainContent
             }
+            .clipped()
+            .animation(.spring(response: 0.36, dampingFraction: 0.86, blendDuration: 0.12), value: showingSidebar)
             .background(Color(uiColor: .systemBackground))
             .navigationBarHidden(true)
             .statusBarHidden(hideStatusBar)
+            .onChange(of: store.pendingOpenItemID) { id in
+                guard let id, let target = store.items.first(where: { $0.id == id }) else { return }
+                store.pendingOpenItemID = nil
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                    openNew(target)
+                }
+            }
             #if targetEnvironment(simulator)
             .onAppear {
                 if CommandLine.arguments.contains("-InkPageListCheck") {
@@ -260,20 +278,30 @@ struct LibraryView: View {
                           allowsMultipleSelection: true) { result in
                 switch result {
                 case .success(let urls):
-                    var lastImported: LibraryItem?
-                    for url in urls {
-                        if let imported = store.importPDF(from: url,
-                                                          folder: selectedFolder ?? "未分类") {
-                            lastImported = imported
-                        }
-                    }
-                    if let imported = lastImported {
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                            openNew(imported)
-                        }
+                    let staged = DocumentStore.stageIncomingURLs(urls)
+                    if !staged.isEmpty {
+                        pendingImportRequest = ImportRequest(
+                            urls: staged,
+                            currentNote: nil,
+                            defaultFolder: selectedFolder ?? "未分类"
+                        )
                     }
                 case .failure(let error):
                     store.errorMessage = "导入失败：\(error.localizedDescription)"
+                }
+            }
+            .sheet(item: $pendingImportRequest) { req in
+                ImportSheetView(store: store, request: req) { result in
+                    switch result {
+                    case .createdNew(let imported):
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                            openNew(imported)
+                        }
+                    case .appendedToNote(let item, _, _):
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                            openNew(item)
+                        }
+                    }
                 }
             }
             .sheet(isPresented: $showingPhotoImporter) {
@@ -532,8 +560,13 @@ struct LibraryView: View {
                                   color: libraryTint(path),
                                   indent: CGFloat(min(5,parts.count-1))*24, count: store.count(in: path),
                                   expandable: !subfolders(of: path).isEmpty)
+                            .transition(.asymmetric(
+                                insertion: .opacity.combined(with: .move(edge: .top)).combined(with: .scale(scale: 0.97, anchor: .top)),
+                                removal: .opacity.combined(with: .move(edge: .top))
+                            ))
                     }
                 }
+                .animation(.spring(response: 0.34, dampingFraction: 0.84), value: expandedFolders)
                 .padding(.horizontal, 10)
                 .padding(.bottom, 24)
             }
@@ -643,17 +676,21 @@ struct LibraryView: View {
                     .foregroundStyle(.secondary)
             }
             if expandable, let path {
+                let isExpanded = expandedFolders.contains(path)
                 Button {
-                    if expandedFolders.contains(path) {
-                        expandedFolders.remove(path)
-                    } else {
-                        expandedFolders.insert(path)
+                    withAnimation(.spring(response: 0.34, dampingFraction: 0.84)) {
+                        if isExpanded {
+                            expandedFolders.remove(path)
+                        } else {
+                            expandedFolders.insert(path)
+                        }
                     }
                 } label: {
-                    Image(systemName: expandedFolders.contains(path)
-                          ? "chevron.down" : "chevron.right")
+                    Image(systemName: "chevron.right")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
+                        .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                        .animation(.spring(response: 0.30, dampingFraction: 0.82), value: isExpanded)
                         .frame(width: 24, height: 24)
                 }
                 .buttonStyle(.plain)
@@ -686,7 +723,9 @@ struct LibraryView: View {
             isHome = false
             selectedFolder = path
             if expandable, let path, !expandedFolders.contains(path) {
-                expandedFolders.insert(path)
+                withAnimation(.spring(response: 0.34, dampingFraction: 0.84)) {
+                    expandedFolders.insert(path)
+                }
             }
         }
         .contextMenu {
@@ -738,6 +777,20 @@ struct LibraryView: View {
     private var mainContent: some View {
         VStack(spacing: 0) {
             HStack(alignment: .center, spacing: 10) {
+                Button {
+                    withAnimation(.spring(response: 0.36, dampingFraction: 0.86, blendDuration: 0.12)) {
+                        showingSidebar.toggle()
+                    }
+                } label: {
+                    Image(systemName: "sidebar.left")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(showingSidebar ? Color.markAccent : Color.primary)
+                        .frame(width: 40, height: 40)
+                        .liquidGlass(cornerRadius: 999, interactive: true)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(showingSidebar ? "收起侧栏" : "展开侧栏")
+
                 Text(home ? "" : selectedFolder?.components(separatedBy: "/").last ?? tab.rawValue)
                     .font(.system(size: 32, weight: .bold))
                     .lineLimit(1)
@@ -972,13 +1025,37 @@ struct LibraryView: View {
                     .buttonStyle(.plain).contextMenu { itemContextMenu(item) }
             }
         }.sweepItem(item.id,enabled:isSelecting).onDrag { provider(.notes(ids)) } preview: {
-            HStack {
-                Image(systemName:"doc.text")
-                Text(item.title).lineLimit(1)
-                if ids.count > 1 {
-                    Text(String(ids.count)).bold().padding(6).foregroundStyle(.white).background(Color.teal,in:Circle())
+            let ordered = [item] + visibleItems.filter { $0.id != item.id && ids.contains($0.id) }
+            StackedDragDeck(items: Array(ordered.prefix(3)), totalCount: ids.count, cardSize: CGSize(width: 158, height: 192)) { entry, isFront in
+                VStack(alignment: .leading, spacing: 0) {
+                    ZStack(alignment: .topLeading) {
+                        LibraryCover(item: entry)
+                            .frame(width: 158, height: 136)
+                            .clipped()
+                        if ids.count > 1 && isFront {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: 18))
+                                .foregroundStyle(.teal)
+                                .background(.white, in: Circle())
+                                .padding(7)
+                        }
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(entry.title)
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Text(entry.modifiedAt.formatted(.dateTime.year().month().day()))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 7)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color(uiColor: .systemBackground))
                 }
-            }.padding(12).frame(maxWidth:240).background(.regularMaterial,in:RoundedRectangle(cornerRadius:14))
+                .background(Color(uiColor: .secondarySystemBackground))
+            }
         }
     }
 

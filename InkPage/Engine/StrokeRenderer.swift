@@ -89,7 +89,10 @@ enum StrokeRenderer {
                          in rect: CGRect,
                          cullRect: CGRect? = nil,
                          context: CGContext, includeGrain: Bool = true, infiniteBoard: Bool = false,
-                         replay: InkReplay? = nil) {
+                         replay: InkReplay? = nil,
+                         dimmedStrokeIDs: Set<UUID> = [],
+                         dimmedTapeIDs: Set<UUID> = [],
+                         dimmedMarkupIDs: Set<UUID> = []) {
         drawTemplate(template, in: rect, context: context, infiniteBoard:infiniteBoard)
         let effectiveLayers = layers.isEmpty ? [InkLayer(name: "图层 1")] : layers
         let visibleRect = cullRect?.insetBy(dx: -80, dy: -80)
@@ -106,13 +109,20 @@ enum StrokeRenderer {
             context.saveGState()
             context.setAlpha(CGFloat(layer.opacity))
             func paint(_ stroke: InkStroke) {
+                let dimmed = dimmedStrokeIDs.contains(stroke.id)
+                if dimmed {
+                    context.saveGState()
+                    context.setAlpha(CGFloat(layer.opacity) * 0.20)
+                }
+                defer { if dimmed { context.restoreGState() } }
+                let effOpacity = CGFloat(layer.opacity) * (dimmed ? 0.20 : 1.0)
                 guard let replay, let onset = replay.offset(stroke),
                       replay.elapsed - onset < (stroke.points.last?.time ?? 0) else {
                     if stroke.tool == .pencil, [7,8,9].contains(stroke.inkVersion ?? 0), stroke.shapeKind == nil {
                         if infiniteBoard {
-                            drawDust(stroke,context:context,opacity:CGFloat(layer.opacity))
+                            drawDust(stroke,context:context,opacity:effOpacity)
                         } else {
-                            paintGraphite(stroke,context,CGFloat(layer.opacity))
+                            paintGraphite(stroke,context,effOpacity)
                         }
                         return
                     }
@@ -121,7 +131,7 @@ enum StrokeRenderer {
                 }
                 let cursor = replay.elapsed - onset
                 if stroke.tool == .pencil && (stroke.inkVersion == 7 || stroke.inkVersion == 8 || stroke.inkVersion == 9) && stroke.shapeKind == nil {
-                    drawDust(stroke, context: context, cursor: cursor, opacity: CGFloat(layer.opacity))
+                    drawDust(stroke, context: context, cursor: cursor, opacity: effOpacity)
                     return
                 }
                 var future = stroke
@@ -140,7 +150,7 @@ enum StrokeRenderer {
                     draw(past, context: context, includeGrain: includeGrain, cacheGeometry: false)
                 }
                 context.saveGState()
-                context.setAlpha(CGFloat(layer.opacity) * 0.22)
+                context.setAlpha(effOpacity * 0.22)
                 draw(future, context: context, includeGrain: includeGrain, cacheGeometry: cursor < 0)
                 context.restoreGState()
             }
@@ -152,7 +162,10 @@ enum StrokeRenderer {
             for markup in content.pdfMarkups where inLayer(markup.layerID) {
                 let box = markup.unionBounds
                 if let visibleRect, !box.isNull, !box.intersects(visibleRect) { continue }
+                let dimmed = dimmedMarkupIDs.contains(markup.id)
+                if dimmed { context.saveGState(); context.setAlpha(CGFloat(layer.opacity) * 0.20) }
                 drawPDFMarkup(markup, context: context)
+                if dimmed { context.restoreGState() }
             }
             if content.ranked {
                 var order: [UUID:Int] = [:]
@@ -172,7 +185,11 @@ enum StrokeRenderer {
                         if let visibleRect, !rotatedBounds(CGRect(x:v.x,y:v.y,width:v.width,height:v.height),v.rotation).intersects(visibleRect) { continue }
                         drawImage(v,context:context)
                     case .box(let v): drawText(v,context:context)
-                    case .tape(let v): drawTape(v,context:context)
+                    case .tape(let v):
+                        let dimmed = dimmedTapeIDs.contains(v.id)
+                        if dimmed { context.saveGState(); context.setAlpha(CGFloat(layer.opacity) * 0.20) }
+                        drawTape(v,context:context)
+                        if dimmed { context.restoreGState() }
                     }
                 }
                 context.restoreGState()
@@ -203,7 +220,10 @@ enum StrokeRenderer {
                         .insetBy(dx: -tape.width, dy: -tape.width)
                     if !tapeBounds.intersects(visibleRect) { continue }
                 }
+                let dimmed = dimmedTapeIDs.contains(tape.id)
+                if dimmed { context.saveGState(); context.setAlpha(CGFloat(layer.opacity) * 0.20) }
                 drawTape(tape, context: context)
+                if dimmed { context.restoreGState() }
             }
             for image in content.images where image.aboveContent == true && inLayer(image.layerID) {
                 let imgRect = rotatedBounds(CGRect(x: image.x, y: image.y, width: image.width, height: image.height), image.rotation)
@@ -1006,8 +1026,19 @@ enum StrokeRenderer {
         guard template != .none, rect.width > 0, rect.height > 0 else { return }
         let spacing: CGFloat = 28
         let lineColor = UIColor(red: 0.62, green: 0.74, blue: 0.92, alpha: 0.55)
-        let marginColor = UIColor(red: 0.95, green: 0.55, blue: 0.55, alpha: 0.5)
         let isPagedOrigin = !infiniteBoard && abs(rect.minX) < 0.01 && abs(rect.minY) < 0.01
+        // Notability-style Wide vs Narrow margins for paged notebooks (pure standard blank/lined/grid/dotted — no vertical margin bar).
+        let narrow = UserDefaults.standard.bool(forKey: "narrowMargins")
+        let insetX: CGFloat = isPagedOrigin ? (narrow ? 10 : 36) : 0
+        let insetTop: CGFloat = isPagedOrigin ? (narrow ? 14 : 44) : 0
+        let insetBottom: CGFloat = isPagedOrigin ? (narrow ? 12 : 36) : 0
+        let drawArea = CGRect(
+            x: rect.minX + insetX,
+            y: rect.minY + insetTop,
+            width: max(0, rect.width - insetX * 2),
+            height: max(0, rect.height - insetTop - insetBottom)
+        )
+        guard drawArea.width > 1, drawArea.height > 1 else { return }
         context.saveGState()
         context.setStrokeColor(lineColor.cgColor)
         context.setLineWidth(0.6)
@@ -1015,33 +1046,27 @@ enum StrokeRenderer {
         switch template {
         case .lined, .grid:
             let startY = isPagedOrigin
-                ? rect.minY + spacing * 2
+                ? drawArea.minY + spacing
                 : floor(rect.minY / spacing) * spacing
-            let endY = isPagedOrigin ? rect.maxY - spacing / 2 : rect.maxY
+            let endY = isPagedOrigin ? drawArea.maxY : rect.maxY
             var y = startY
             while y <= endY {
-                context.move(to: CGPoint(x: rect.minX, y: y))
-                context.addLine(to: CGPoint(x: rect.maxX, y: y))
+                context.move(to: CGPoint(x: drawArea.minX, y: y))
+                context.addLine(to: CGPoint(x: drawArea.maxX, y: y))
                 y += spacing
             }
             context.strokePath()
             if template == .grid {
                 let startX = isPagedOrigin
-                    ? rect.minX + spacing
+                    ? drawArea.minX
                     : floor(rect.minX / spacing) * spacing
-                let endX = isPagedOrigin ? rect.maxX - spacing / 2 : rect.maxX
+                let endX = isPagedOrigin ? drawArea.maxX : rect.maxX
                 var x = startX
                 while x <= endX {
-                    context.move(to: CGPoint(x: x, y: rect.minY))
-                    context.addLine(to: CGPoint(x: x, y: rect.maxY))
+                    context.move(to: CGPoint(x: x, y: isPagedOrigin ? drawArea.minY : rect.minY))
+                    context.addLine(to: CGPoint(x: x, y: endY))
                     x += spacing
                 }
-                context.strokePath()
-            } else if isPagedOrigin {
-                context.setStrokeColor(marginColor.cgColor)
-                let marginX = rect.minX + 64
-                context.move(to: CGPoint(x: marginX, y: rect.minY))
-                context.addLine(to: CGPoint(x: marginX, y: rect.maxY))
                 context.strokePath()
             }
         case .dotted:
@@ -1080,13 +1105,13 @@ enum StrokeRenderer {
             }
             context.setFillColor(lineColor.cgColor)
             let startY = isPagedOrigin
-                ? rect.minY + spacing
+                ? drawArea.minY + spacing * 0.5
                 : floor(rect.minY / spacing) * spacing
-            let endY = isPagedOrigin ? rect.maxY - spacing / 2 : rect.maxY
+            let endY = isPagedOrigin ? drawArea.maxY : rect.maxY
             let startX = isPagedOrigin
-                ? rect.minX + spacing
+                ? drawArea.minX + spacing * 0.5
                 : floor(rect.minX / spacing) * spacing
-            let endX = isPagedOrigin ? rect.maxX - spacing / 2 : rect.maxX
+            let endX = isPagedOrigin ? drawArea.maxX : rect.maxX
             var y = startY
             var dotCount = 0
             while y <= endY && dotCount < 25000 {

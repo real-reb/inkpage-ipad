@@ -61,9 +61,27 @@ struct InkPageApp: App {
                     }
                 }
                 .onOpenURL { url in
-                    // PDF shared from Files / other apps ("用 Markable 打开").
+                    // PDF shared from Files / other apps ("用 Markable 打开") -> present unified Import Sheet!
                     if url.pathExtension.lowercased() == "pdf" {
-                        _ = store.importPDF(from: url)
+                        let staged = DocumentStore.stageIncomingURLs([url])
+                        if !staged.isEmpty {
+                            store.pendingExternalImport = ImportRequest(
+                                urls: staged,
+                                currentNote: nil,
+                                defaultFolder: "未分类"
+                            )
+                        }
+                    }
+                }
+                .sheet(item: $store.pendingExternalImport) { req in
+                    ImportSheetView(store: store, request: req) { result in
+                        switch result {
+                        case .createdNew(let item):
+                            store.pendingOpenItemID = item.id
+                        case .appendedToNote(let item, let atBeginning, let count):
+                            let targetPage = atBeginning ? 0 : max(0, item.pageCount - count)
+                            store.externalReloadNoteID = (item.id, targetPage, UUID())
+                        }
                     }
                 }
         }

@@ -259,6 +259,8 @@ private struct EditorWorkspaceView: View {
     @State private var reversed = false
     @State private var details = false
     @State private var history = false
+    @State private var showingInNoteImporter = false
+    @State private var pendingInNoteImport: ImportRequest?
     @State private var showingPDFMarkupColors = false
     @State private var lookupTerm: String?
     @State private var translateShareText: String?
@@ -432,23 +434,79 @@ private struct EditorWorkspaceView: View {
 
             if showingSearch {
                 Divider()
+                    .transition(.opacity)
                 SearchView(viewModel: activeViewModel, showing: $showingSearch)
                     .id(activeViewModel.item.id)
                     .frame(width: 244)
-                    .transition(.move(edge: .trailing))
+                    .transition(.asymmetric(
+                        insertion: .move(edge: .trailing).combined(with: .opacity),
+                        removal: .move(edge: .trailing).combined(with: .opacity)
+                    ))
             } else if showingThumbnails {
                 Divider()
+                    .transition(.opacity)
                 thumbnailSidebar
-                    .transition(.move(edge: .trailing))
+                    .transition(.asymmetric(
+                        insertion: .move(edge: .trailing).combined(with: .opacity),
+                        removal: .move(edge: .trailing).combined(with: .opacity)
+                    ))
             }
         }
+        .clipped()
         #if targetEnvironment(simulator)
         .onAppear {
             if CommandLine.arguments.contains("-InkPageSearchPreview") { showingSearch = true }
         }
         #endif
         .environment(\.glassSurfaceOpacity, settings.glassOpacity)
-        .animation(.easeOut(duration: 0.24), value: showingThumbnails)
+        .animation(.spring(response: 0.36, dampingFraction: 0.86, blendDuration: 0.12), value: showingThumbnails)
+        .animation(.spring(response: 0.36, dampingFraction: 0.86, blendDuration: 0.12), value: showingSearch)
+        .fileImporter(isPresented: $showingInNoteImporter,
+                      allowedContentTypes: [.pdf],
+                      allowsMultipleSelection: true) { result in
+            switch result {
+            case .success(let urls):
+                let staged = DocumentStore.stageIncomingURLs(urls)
+                if !staged.isEmpty {
+                    pendingInNoteImport = ImportRequest(
+                        urls: staged,
+                        currentNote: activeViewModel.item,
+                        defaultFolder: activeViewModel.item.folder
+                    )
+                }
+            case .failure(let error):
+                activeViewModel.errorMessage = "导入失败：\(error.localizedDescription)"
+            }
+        }
+        .sheet(item: $pendingInNoteImport) { req in
+            ImportSheetView(store: store, request: req) { result in
+                switch result {
+                case .createdNew(let item):
+                    onSwitch(item)
+                case .appendedToNote(let item, let atBeginning, let count):
+                    let targetPage = atBeginning ? 0 : max(0, item.pageCount - count)
+                    if primaryViewModel.item.id == item.id {
+                        primaryViewModel.reloadFromDisk()
+                        primaryViewModel.goToPage(targetPage)
+                    } else if let sec = secondarySession, sec.viewModel.item.id == item.id {
+                        sec.viewModel.reloadFromDisk()
+                        sec.viewModel.goToPage(targetPage)
+                    } else {
+                        onSwitch(item)
+                    }
+                }
+            }
+        }
+        .onReceive(store.$externalReloadNoteID) { event in
+            guard let event else { return }
+            if primaryViewModel.item.id == event.id {
+                primaryViewModel.reloadFromDisk()
+                primaryViewModel.goToPage(event.targetPage)
+            } else if let sec = secondarySession, sec.viewModel.item.id == event.id {
+                sec.viewModel.reloadFromDisk()
+                sec.viewModel.goToPage(event.targetPage)
+            }
+        }
         // NOTE: Do NOT attach `.animation(..., value: isSelectionToolbarVisible)` or `isShowingZoomBadge`
         // on the outer workspace view, preventing SwiftUI transaction storms into UIViewRepresentable!
         .navigationBarHidden(true)
@@ -981,7 +1039,12 @@ private struct EditorWorkspaceView: View {
                           systemImage: "square.grid.3x3")
                 }
                 Button {
-                    withAnimation(.easeOut(duration: 0.22)) {
+                    showingInNoteImporter = true
+                } label: {
+                    Label("导入文件", systemImage: "square.and.arrow.down")
+                }
+                Button {
+                    withAnimation(.spring(response: 0.36, dampingFraction: 0.86, blendDuration: 0.12)) {
                         showingThumbnails = false
                         showingSearch.toggle()
                     }
@@ -1040,7 +1103,7 @@ private struct EditorWorkspaceView: View {
 
             // 5) Right sidebar (Pages / Bookmarks / Outline / Layers / Search)
             Button {
-                withAnimation(.easeOut(duration: 0.24)) {
+                withAnimation(.spring(response: 0.36, dampingFraction: 0.86, blendDuration: 0.12)) {
                     if showingSearch {
                         showingSearch = false
                         showingThumbnails = true
@@ -2709,6 +2772,7 @@ struct EditorSettingsSheet: View {
     @AppStorage("nightPaper") private var nightPaper = true
     @AppStorage("keepAwake") private var keepAwake = false
     @AppStorage("hideStatusBar") private var hideStatusBar = false
+    @AppStorage("narrowMargins") private var narrowMargins = false
     @Binding var settings: ToolSettings
     @Environment(\.dismiss) private var dismiss
     @Environment(\.horizontalSizeClass) private var sizeClass
@@ -2781,7 +2845,11 @@ struct EditorSettingsSheet: View {
                                 Text("无缝").tag(false)
                                 Text("单页").tag(true)
                             }
-                            Preference("窄边距","narrowMargins")
+                            Picker("页边距", selection: $narrowMargins) {
+                                Text("宽边距").tag(false)
+                                Text("窄边距").tag(true)
+                            }
+                            .pickerStyle(.menu)
                         }
                         Section("更多选项") {
                             NavigationLink("键入") { BoxDefaults(settings:$settings,paper:false) }
@@ -3848,6 +3916,10 @@ private struct PageDropReceiver: DropDelegate {
     }
 }
 
+private struct DragPageItem: Identifiable {
+    let id: Int
+}
+
 private struct PageReorder: ViewModifier {
     let model: EditorViewModel
     let page: Int
@@ -3877,16 +3949,22 @@ private struct PageReorder: ViewModifier {
                 }
                 return provider
             } preview: {
-                PagePreview(model: model, page: page)
-                    .frame(width: 126)
-                    .background(Color(uiColor: .secondarySystemBackground))
-                    .clipShape(RoundedRectangle(cornerRadius: 6))
-                    .overlay(alignment: .topTrailing) {
-                        if group.count > 1 {
-                            Text(String(group.count)).bold().padding(8)
-                                .foregroundStyle(.white).background(Color.teal, in: Circle())
+                let ordered = [page] + group.filter { $0 != page }
+                let deck = ordered.prefix(3).map { DragPageItem(id: $0) }
+                StackedDragDeck(items: deck, totalCount: group.count, cardSize: CGSize(width: 124, height: 162)) { entry, isFront in
+                    ZStack(alignment: .topLeading) {
+                        PagePreview(model: model, page: entry.id)
+                            .frame(width: 124, height: 162)
+                            .background(Color(uiColor: .secondarySystemBackground))
+                        if group.count > 1 && isFront {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: 16))
+                                .foregroundStyle(.teal)
+                                .background(.white, in: Circle())
+                                .padding(6)
                         }
                     }
+                }
             }
             .overlay {
                 if let placement {

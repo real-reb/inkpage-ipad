@@ -22,6 +22,8 @@ final class MetalWhiteboardView: UIView {
         var editingTextID: UUID?
         var excludedSelection: LassoSelection?
         var searchHighlights: [CGRect]
+        var dimmedStrokeIDs: Set<UUID> = []
+        var dimmedTapeIDs: Set<UUID> = []
     }
 
     private struct TemplateUniforms {
@@ -641,11 +643,12 @@ final class MetalWhiteboardView: UIView {
 
         func appendStroke(_ rawStroke: InkStroke, layerOpacity: CGFloat) {
             if let excluded, excluded.strokeIDs.contains(rawStroke.id) { return }
+            let effOpacity = scene.dimmedStrokeIDs.contains(rawStroke.id) ? layerOpacity * 0.20 : layerOpacity
             let s = NightPaper.stroke(rawStroke, scene.night)
             if Self.isDirectVectorStroke(s) {
                 guard let mesh = cachedStrokeMesh(for: s, device: res.device),
                       mesh.worldBounds.intersects(visibleWorld) else { return }
-                let rgba = MetalLiveInkView.resolvedRGBA(for: s, layerOpacity: layerOpacity)
+                let rgba = MetalLiveInkView.resolvedRGBA(for: s, layerOpacity: effOpacity)
                 if mesh.isTranslucent && unionJobs.count < maxScratchSlots {
                     // Merge adjacent translucent strokes that share the exact same color & alpha into one union pass!
                     if let lastCmd = commands.last,
@@ -671,7 +674,7 @@ final class MetalWhiteboardView: UIView {
                       let tex = cachedObjectTexture(for: item, screenScale: screenScale, zoom: zoom,
                                                     night: scene.night, isNavigating: scene.isNavigating,
                                                     device: res.device) else { return }
-                commands.append(.objectQuad(texture: tex.texture, rect: tex.worldRect, alpha: Float(layerOpacity)))
+                commands.append(.objectQuad(texture: tex.texture, rect: tex.worldRect, alpha: Float(effOpacity)))
             }
         }
 
@@ -698,12 +701,13 @@ final class MetalWhiteboardView: UIView {
 
         func appendTape(_ tape: TapeAnnotation, layerOpacity: CGFloat) {
             if let excluded, excluded.tapeIDs.contains(tape.id) { return }
+            let effOpacity = scene.dimmedTapeIDs.contains(tape.id) ? layerOpacity * 0.20 : layerOpacity
             let item = RasterItem.tape(tape)
             guard item.worldRect.intersects(visibleWorld),
                   let tex = cachedObjectTexture(for: item, screenScale: screenScale, zoom: zoom,
                                                 night: scene.night, isNavigating: scene.isNavigating,
                                                 device: res.device) else { return }
-            commands.append(.objectQuad(texture: tex.texture, rect: tex.worldRect, alpha: Float(layerOpacity)))
+            commands.append(.objectQuad(texture: tex.texture, rect: tex.worldRect, alpha: Float(effOpacity)))
         }
 
         for layer in effectiveLayers where layer.visible {

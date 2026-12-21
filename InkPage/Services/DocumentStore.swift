@@ -9,6 +9,9 @@ final class DocumentStore: ObservableObject {
     @Published var items: [LibraryItem] = []
     @Published var folders: [String] = []
     @Published var errorMessage: String?
+    @Published var pendingExternalImport: ImportRequest?
+    @Published var pendingOpenItemID: UUID?
+    @Published var externalReloadNoteID: (id: UUID, targetPage: Int, token: UUID)?
 
     private let fileManager = FileManager.default
     private var libraryURL: URL {
@@ -343,6 +346,205 @@ final class DocumentStore: ObservableObject {
         item.modifiedAt = Date()
         upsert(item)
         return item
+    }
+
+    /// Copies incoming security-scoped or external URLs into a short-lived staging folder
+    /// so user interaction inside the Import Sheet never loses file access permissions.
+    static func stageIncomingURLs(_ urls: [URL]) -> [URL] {
+        let fm = FileManager.default
+        let stagingDir = fm.temporaryDirectory.appendingPathComponent("InkPageImportStaging/\(UUID().uuidString)", isDirectory: true)
+        try? fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+        var staged: [URL] = []
+        for url in urls {
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            let dest = stagingDir.appendingPathComponent(url.lastPathComponent)
+            let uniqueDest: URL
+            if fm.fileExists(atPath: dest.path) {
+                let base = url.deletingPathExtension().lastPathComponent
+                let ext = url.pathExtension
+                uniqueDest = stagingDir.appendingPathComponent("\(base)-\(UUID().uuidString.prefix(4)).\(ext)")
+            } else {
+                uniqueDest = dest
+            }
+            if (try? fm.copyItem(at: url, to: uniqueDest)) != nil {
+                staged.append(uniqueDest)
+            } else if fm.isReadableFile(atPath: url.path) {
+                staged.append(url)
+            }
+        }
+        return staged
+    }
+
+    static func buildPreparedPDFDocument(
+        from url: URL,
+        selectedPages: [Int]?,
+        margin: ImportMarginPreset,
+        defaultTemplate: PageTemplate
+    ) -> PDFDocument? {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        guard let source = PDFDocument(url: url), source.pageCount > 0 else { return nil }
+        let indices: [Int]
+        if let selectedPages {
+            indices = selectedPages.filter { (0..<source.pageCount).contains($0) }
+        } else {
+            indices = Array(0..<source.pageCount)
+        }
+        guard !indices.isEmpty else { return nil }
+
+        if margin == .none && indices.count == source.pageCount && selectedPages == nil {
+            return source
+        }
+        if margin == .none {
+            let out = PDFDocument()
+            for (i, pageIdx) in indices.enumerated() {
+                if let page = source.page(at: pageIdx), let copy = page.copy() as? PDFPage {
+                    out.insert(copy, at: i)
+                }
+            }
+            return out.pageCount > 0 ? out : nil
+        }
+
+        // Apply layout margin (with optional subtle template lines in margin space) while keeping vector PDF quality!
+        let ins = margin.insets
+        let data = NSMutableData()
+        guard let consumer = CGDataConsumer(data: data as CFMutableData) else { return nil }
+        var mediaBox = CGRect(x: 0, y: 0, width: 595, height: 842)
+        guard let pdfCtx = CGContext(consumer: consumer, mediaBox: &mediaBox, nil) else { return nil }
+        for pageIdx in indices {
+            guard let page = source.page(at: pageIdx), let cgPage = page.pageRef else { continue }
+            let crop = page.bounds(for: .cropBox)
+            let newW = max(64, crop.width + ins.left + ins.right)
+            let newH = max(64, crop.height + ins.top + ins.bottom)
+            var box = CGRect(x: 0, y: 0, width: newW, height: newH)
+            pdfCtx.beginPage(mediaBox: &box)
+            pdfCtx.setFillColor(UIColor.white.cgColor)
+            pdfCtx.fill(box)
+            if defaultTemplate != .none {
+                pdfCtx.saveGState()
+                pdfCtx.translateBy(x: 0, y: newH)
+                pdfCtx.scaleBy(x: 1, y: -1)
+                StrokeRenderer.drawTemplate(defaultTemplate, in: CGRect(x: 0, y: 0, width: newW, height: newH), context: pdfCtx)
+                pdfCtx.restoreGState()
+            }
+            let contentRect = CGRect(x: ins.left, y: ins.bottom, width: crop.width, height: crop.height)
+            pdfCtx.saveGState()
+            pdfCtx.setFillColor(UIColor.white.cgColor)
+            pdfCtx.fill(contentRect)
+            pdfCtx.clip(to: contentRect)
+            pdfCtx.concatenate(cgPage.getDrawingTransform(.cropBox, rect: contentRect, rotate: 0, preserveAspectRatio: true))
+            pdfCtx.drawPDFPage(cgPage)
+            pdfCtx.restoreGState()
+            pdfCtx.endPage()
+        }
+        pdfCtx.closePDF()
+        return PDFDocument(data: data as Data)
+    }
+
+    @discardableResult
+    func importPreparedPDF(
+        url: URL,
+        title: String,
+        folder: String = "未分类",
+        selectedPages: [Int]? = nil,
+        margin: ImportMarginPreset = .none,
+        defaultTemplate: PageTemplate = .none
+    ) -> LibraryItem? {
+        guard let document = Self.buildPreparedPDFDocument(
+            from: url,
+            selectedPages: selectedPages,
+            margin: margin,
+            defaultTemplate: defaultTemplate
+        ), document.pageCount > 0 else {
+            DispatchQueue.main.async { self.errorMessage = "无法打开或解析这个 PDF 文件。" }
+            return nil
+        }
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        var item = LibraryItem(
+            title: cleanTitle.isEmpty ? url.deletingPathExtension().lastPathComponent : cleanTitle,
+            pageCount: document.pageCount,
+            isNotebook: false,
+            isWhiteboard: false,
+            folder: folder.isEmpty ? "未分类" : folder
+        )
+        do {
+            try fileManager.createDirectory(at: folderURL(for: item), withIntermediateDirectories: true)
+            let destination = pdfURL(for: item)
+            if fileManager.fileExists(atPath: destination.path) {
+                try fileManager.removeItem(at: destination)
+            }
+            if margin == .none && selectedPages == nil {
+                let scoped = url.startAccessingSecurityScopedResource()
+                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                try fileManager.copyItem(at: url, to: destination)
+            } else if let rep = document.dataRepresentation() {
+                try rep.write(to: destination, options: .atomic)
+            } else {
+                return nil
+            }
+            try saveInk(DocumentInkData(), for: item)
+        } catch {
+            DispatchQueue.main.async { self.errorMessage = "导入失败：\(error.localizedDescription)" }
+            return nil
+        }
+        item.modifiedAt = Date()
+        if Thread.isMainThread {
+            upsert(item)
+        } else {
+            DispatchQueue.main.sync { self.upsert(item) }
+        }
+        return item
+    }
+
+    /// Appends or prepends prepared PDF pages into an existing non-whiteboard note, shifting ink/bookmarks if prepended.
+    /// Returns the number of inserted pages (0 on failure).
+    @discardableResult
+    func appendPreparedPDF(
+        url: URL,
+        to target: LibraryItem,
+        selectedPages: [Int]? = nil,
+        margin: ImportMarginPreset = .none,
+        defaultTemplate: PageTemplate = .none,
+        position: ImportInsertPosition = .end
+    ) -> Int {
+        guard !target.isWhiteboard,
+              let destDoc = loadDocument(for: target),
+              let srcDoc = Self.buildPreparedPDFDocument(
+                  from: url,
+                  selectedPages: selectedPages,
+                  margin: margin,
+                  defaultTemplate: defaultTemplate
+              ),
+              srcDoc.pageCount > 0 else { return 0 }
+
+        let insertCount = srcDoc.pageCount
+        let insertIndex = position == .beginning ? 0 : destDoc.pageCount
+        for offset in 0..<insertCount {
+            if let page = srcDoc.page(at: offset), let copy = page.copy() as? PDFPage {
+                destDoc.insert(copy, at: insertIndex + offset)
+            }
+        }
+        guard write(destDoc, for: target) else { return 0 }
+
+        if position == .beginning {
+            var ink = loadInk(for: target)
+            for _ in 0..<insertCount {
+                ink.insertPage(at: 0)
+            }
+            try? saveInk(ink, for: target)
+        }
+
+        let newCount = destDoc.pageCount
+        let updateBlock = {
+            if var updated = self.items.first(where: { $0.id == target.id }) {
+                updated.pageCount = newCount
+                updated.modifiedAt = Date()
+                self.upsert(updated)
+            }
+        }
+        if Thread.isMainThread { updateBlock() } else { DispatchQueue.main.sync(execute: updateBlock) }
+        return insertCount
     }
 
     @discardableResult

@@ -546,6 +546,7 @@ struct PDFCanvasView: UIViewRepresentable {
         private var pullAnchorTranslation: CGFloat?
 
         func applyDisplayLayout(to pdfView: PDFView, singlePage: Bool, narrowMargins: Bool) {
+            let marginChanged = lastAppliedLayout.map { $0.1 != narrowMargins } ?? false
             if let last = lastAppliedLayout, last.0 == singlePage && last.1 == narrowMargins { return }
             lastAppliedLayout = (singlePage, narrowMargins)
             pdfView.displayMode = .singlePageContinuous
@@ -553,12 +554,12 @@ struct PDFCanvasView: UIViewRepresentable {
                 // Single-page mode: horizontal left-right browsing & left-right pull-to-add-page.
                 pdfView.displayDirection = .horizontal
                 pdfView.pageShadowsEnabled = true
-                pdfView.pageBreakMargins = UIEdgeInsets(top: 6, left: narrowMargins ? 2 : 8, bottom: 6, right: narrowMargins ? 2 : 8)
+                pdfView.pageBreakMargins = UIEdgeInsets(top: 6, left: narrowMargins ? 2 : 12, bottom: 6, right: narrowMargins ? 2 : 12)
             } else {
                 // Seamless mode: vertical browsing with minimal hairline divider between consecutive pages.
                 pdfView.displayDirection = .vertical
                 pdfView.pageShadowsEnabled = false
-                pdfView.pageBreakMargins = UIEdgeInsets(top: 1.5, left: narrowMargins ? 0 : 4, bottom: 1.5, right: narrowMargins ? 0 : 4)
+                pdfView.pageBreakMargins = UIEdgeInsets(top: 1.5, left: narrowMargins ? 0 : 8, bottom: 1.5, right: narrowMargins ? 0 : 8)
             }
             if let scroll = Self.findScrollView(in: pdfView) {
                 scroll.alwaysBounceHorizontal = singlePage
@@ -566,6 +567,9 @@ struct PDFCanvasView: UIViewRepresentable {
                 scroll.isPagingEnabled = false
             }
             pdfView.layoutDocumentView()
+            if marginChanged {
+                for canvas in canvases.values { canvas.refresh() }
+            }
         }
 
         private func trackPull(_ pan: UIPanGestureRecognizer) {

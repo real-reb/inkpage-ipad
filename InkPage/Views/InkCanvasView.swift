@@ -399,6 +399,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private static let pdfRenderQueue = DispatchQueue(label: "com.lou.inkpage.pdfInk", qos: .userInitiated, attributes: .concurrent)
     private var pdfRenderGeneration = 0
     private var staticInkReady = false
+    private var hoveredWholeEraseStrokeIDs: Set<UUID> = []
+    private var hoveredWholeEraseTapeIDs: Set<UUID> = []
+    private var hoveredWholeEraseMarkupIDs: Set<UUID> = []
     private var usingGPU = false
     private var cpuOnly = false
 
@@ -446,7 +449,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             isNavigating: isNavigatingWhiteboard,
             editingTextID: editingID,
             excludedSelection: excluded,
-            searchHighlights: searchHighlightRects
+            searchHighlights: searchHighlightRects,
+            dimmedStrokeIDs: hoveredWholeEraseStrokeIDs,
+            dimmedTapeIDs: hoveredWholeEraseTapeIDs
         ))
     }
 
@@ -513,6 +518,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let effectiveScaleX = CGFloat(pxW) / area.width
         let effectiveScaleY = CGFloat(pxH) / area.height
 
+        let dimStrokes = hoveredWholeEraseStrokeIDs
+        let dimTapes = hoveredWholeEraseTapeIDs
+        let dimMarkups = hoveredWholeEraseMarkupIDs
         Self.pdfRenderQueue.async { [weak self] in
             let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
             guard let space = CGColorSpace(name: CGColorSpace.sRGB),
@@ -533,7 +541,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 cullRect: clip,
                 context: ctx,
                 includeGrain: true,
-                infiniteBoard: false
+                infiniteBoard: false,
+                dimmedStrokeIDs: dimStrokes,
+                dimmedTapeIDs: dimTapes,
+                dimmedMarkupIDs: dimMarkups
             )
             UIGraphicsPopContext()
             let cgImage = ctx.makeImage()
@@ -1277,7 +1288,16 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private let cursor = CAShapeLayer()
     private var dustStream: StrokeRenderer.DustStream?
     private var hoverTip: InkStroke?
-    private var cursorStyle: (ToolKind,String,CGFloat,CGFloat,Double)?
+    private struct CursorStyle: Equatable {
+        let tool: ToolKind
+        let hex: String
+        let radius: CGFloat
+        let zoom: CGFloat
+        let opacity: Double
+        let eraserMode: EraserMode
+        let night: Bool
+    }
+    private var cursorStyle: CursorStyle?
     private var recentHover: (tool: ToolKind, time: Double, location: CGPoint, ratio: Double)?
     private var landingRatio: Double?
     private lazy var readingTap: UITapGestureRecognizer = {
@@ -2424,6 +2444,76 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         super.willMove(toWindow: newWindow)
     }
 
+    private func clearHoveredWholeErasePreview() {
+        guard !hoveredWholeEraseStrokeIDs.isEmpty
+                || !hoveredWholeEraseTapeIDs.isEmpty
+                || !hoveredWholeEraseMarkupIDs.isEmpty else { return }
+        hoveredWholeEraseStrokeIDs.removeAll()
+        hoveredWholeEraseTapeIDs.removeAll()
+        hoveredWholeEraseMarkupIDs.removeAll()
+        if usesMetalWhiteboard {
+            renderMetalWhiteboard()
+        } else if !isInfiniteWhiteboard {
+            scheduleAsyncPDFInkRender()
+        } else {
+            invalidateCache()
+        }
+    }
+
+    private func updateHoveredWholeErasePreview(at viewPoint: CGPoint, settings: ToolSettings) {
+        let center = pagePoint(from: viewPoint)
+        let radius = settings.width(for: .eraser) / 2
+        let hitBox = CGRect(origin: center, size: .zero).insetBy(dx: -radius - 4, dy: -radius - 4)
+
+        var nextStrokes = Set<UUID>()
+        if !content.strokes.isEmpty {
+            if viewportIndex == nil { viewportIndex = EraseGrid(content.strokes) }
+            let candidates = viewportIndex?.visible(in: hitBox) ?? content.strokes
+            for stroke in candidates {
+                guard isEditable(stroke.layerID),
+                      !settings.eraserHighlighterOnly || stroke.tool == .highlighter,
+                      BrushMath.strokeHit(stroke, center: center, radius: radius) else { continue }
+                nextStrokes.insert(stroke.id)
+            }
+        }
+
+        var nextTapes = Set<UUID>()
+        if !settings.eraserHighlighterOnly && !content.tapes.isEmpty {
+            for tape in content.tapes where isEditable(tape.layerID) {
+                let reach = radius + tape.width / 2
+                let pts = tape.points.lazy.map(\.cgPoint)
+                if pts.contains(where: { hypot($0.x - center.x, $0.y - center.y) <= reach })
+                    || zip(pts, pts.dropFirst()).contains(where: { BrushMath.distance(from: center, toSegment: $0, $1) <= reach }) {
+                    nextTapes.insert(tape.id)
+                }
+            }
+        }
+
+        var nextMarkups = Set<UUID>()
+        if !content.pdfMarkups.isEmpty {
+            for markup in content.pdfMarkups where isEditable(markup.layerID) {
+                if settings.eraserHighlighterOnly && markup.kind != .highlight { continue }
+                if markup.rects.contains(where: { $0.insetBy(dx: -radius, dy: -radius).contains(center) }) {
+                    nextMarkups.insert(markup.id)
+                }
+            }
+        }
+
+        guard nextStrokes != hoveredWholeEraseStrokeIDs
+                || nextTapes != hoveredWholeEraseTapeIDs
+                || nextMarkups != hoveredWholeEraseMarkupIDs else { return }
+        hoveredWholeEraseStrokeIDs = nextStrokes
+        hoveredWholeEraseTapeIDs = nextTapes
+        hoveredWholeEraseMarkupIDs = nextMarkups
+        if usesMetalWhiteboard {
+            renderMetalWhiteboard()
+        } else if !isInfiniteWhiteboard {
+            scheduleAsyncPDFInkRender()
+        } else {
+            invalidateCache()
+        }
+    }
+
     @objc private func trackHover(_ gesture: UIHoverGestureRecognizer) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -2433,10 +2523,16 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         guard activeTouch == nil, gesture.state == .began || gesture.state == .changed,
               !UserDefaults.standard.bool(forKey:"noHover"), tool != .hand, tool != .tape, inlineText == nil else {
             cursor.path = nil
+            clearHoveredWholeErasePreview()
             return
         }
         let p = gesture.location(in: self)
         cursor.position = p
+        if tool == .eraser && settings.eraserMode == .whole {
+            updateHoveredWholeErasePreview(at: p, settings: settings)
+        } else {
+            clearHoveredWholeErasePreview()
+        }
         var width = settings.width(for: tool)
         let hex = settings.colorHex(for: tool)
         var alpha: CGFloat = 0.9
@@ -2467,7 +2563,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }
         let r = tool == .laserPointer ? laserDiameter(settings)/2 : width / 2 * scaleX
         // Position-only hover events need no path allocation or raster change.
-        let style = (tool,night ? NightPaper.hex(hex) : hex,CGFloat(r),zoomRenderScale,Double(settings.highlighterOpacity))
+        let style = CursorStyle(tool: tool, hex: night ? NightPaper.hex(hex) : hex, radius: CGFloat(r),
+                                zoom: zoomRenderScale, opacity: Double(settings.highlighterOpacity),
+                                eraserMode: settings.eraserMode, night: night)
         if cursor.path != nil, let old = cursorStyle, old == style { return }
         cursorStyle = style
         let color = UIColor(hex:night ? NightPaper.hex(hex) : hex)
@@ -2484,8 +2582,15 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             cursor.lineWidth = 0.66*r
             path = UIBezierPath(ovalIn:box.insetBy(dx:r*0.33,dy:r*0.33))
         case .eraser:
-            cursor.fillColor = UIColor.white.withAlphaComponent(0.45).cgColor
-            cursor.strokeColor = UIColor.darkGray.cgColor
+            if settings.eraserMode == .whole {
+                // Whole-stroke eraser hover preview: blank paper-colored circle (dark-mode inverted)
+                cursor.fillColor = (night ? UIColor.black : UIColor.white).cgColor
+                cursor.strokeColor = (night ? UIColor.systemGray : UIColor.systemGray2).cgColor
+                cursor.lineWidth = 1.25 / zoomRenderScale
+            } else {
+                cursor.fillColor = UIColor.white.withAlphaComponent(0.45).cgColor
+                cursor.strokeColor = UIColor.darkGray.cgColor
+            }
         case .highlighter: cursor.fillColor = color.withAlphaComponent(settings.highlighterOpacity).cgColor
         case .lasso:
             let size = 1.0 / zoomRenderScale
@@ -4024,6 +4129,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
         guard let touch = touchCandidate else { return }
         cursor.path = nil
+        clearHoveredWholeErasePreview()
         refreshViewport()
         activeTouch = touch
         let currentTool = settings.selectedTool

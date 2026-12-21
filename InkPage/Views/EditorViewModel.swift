@@ -1906,6 +1906,7 @@ final class EditorViewModel: ObservableObject {
         if !item.isWhiteboard, let reloadedDoc = PDFDocument(url: store.pdfURL(for: item)) {
             document = reloadedDoc
             pageCount = reloadedDoc.pageCount
+            pageSession = UUID()
             currentPage = min(currentPage, max(0, pageCount - 1))
         }
         undoStack.removeAll()
