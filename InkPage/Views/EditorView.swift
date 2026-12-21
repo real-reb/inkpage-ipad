@@ -1303,7 +1303,7 @@ private struct EditorWorkspaceView: View {
             )
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("笔刷样式与防抖设置")
+        .accessibilityLabel("笔刷样式与笔画稳定设置")
         .popover(isPresented: $showingBrushPopover, arrowEdge: .top) {
             NotabilityBrushPopover(viewModel: activeViewModel)
         }
@@ -2047,7 +2047,7 @@ struct NotabilityWaveShapeView: View {
 }
 
 /// Notability-inspired brush settings popover:
-/// Top card section "样式" (4 visual wave style pills) + Bottom section "防抖" (slider + level + wave badge),
+/// Top card section "样式" (4 visual wave style pills) + Bottom section "笔画稳定" (slider + level + wave badge),
 
 struct NotabilityBrushPopover: View {
     @ObservedObject var viewModel: EditorViewModel
@@ -2117,7 +2117,7 @@ struct NotabilityBrushPopover: View {
             Divider()
 
             // 2) FlowBezier dedicated brush parameter cards for Aero Pen & InkFeather,
-            // or standard 防抖 slider for other tools.
+            // or standard 笔画稳定 slider for other tools.
             if tool == .aeroPen {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
@@ -2128,32 +2128,32 @@ struct NotabilityBrushPopover: View {
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
-                    compactSlider(title: "防抖", value: Binding(
+                    compactSlider(title: "笔画稳定", value: Binding(
                         get: { viewModel.settings.aeroStability },
                         set: { viewModel.settings.aeroStability = $0 }
                     ))
-                    compactSlider(title: "用力时变粗程度", value: Binding(
+                    compactSlider(title: "压力灵敏度", value: Binding(
                         get: { viewModel.settings.aeroFlex },
                         set: { viewModel.settings.aeroFlex = $0 }
                     ))
-                    compactSlider(title: "收笔变尖程度", value: Binding(
+                    compactSlider(title: "笔尖锐度", value: Binding(
                         get: { viewModel.settings.aeroTaper },
                         set: { viewModel.settings.aeroTaper = $0 }
                     ))
-                    compactSlider(title: "笔尖扁平程度", value: Binding(
+                    compactSlider(title: "笔尖平坦度", value: Binding(
                         get: { viewModel.settings.aeroChisel },
                         set: { viewModel.settings.aeroChisel = $0 }
                     ), range: 0...0.70)
-                    compactSlider(title: "自动平滑线条", value: Binding(
+                    compactSlider(title: "自适应平滑", value: Binding(
                         get: { viewModel.settings.aeroAutoSmooth },
                         set: { viewModel.settings.aeroAutoSmooth = $0 }
                     ))
                 }
             } else {
-                // 2) 防抖 (Stabilization slider + level text + wave circle badge)
+                // 2) 笔画稳定 (Stabilization slider + level text + wave circle badge)
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
-                        Text("防抖")
+                        Text("笔画稳定")
                             .font(.subheadline.weight(.semibold))
                         Spacer()
                         Text(stabilizationLabel)
@@ -2187,11 +2187,11 @@ struct NotabilityBrushPopover: View {
             if tool == .fountainPen || tool == .pencil {
                 Divider()
                     VStack(alignment: .leading, spacing: 10) {
-                        compactSlider(title: "按压力度响应", value: Binding(
+                        compactSlider(title: "压力灵敏度", value: Binding(
                             get: { viewModel.settings.pressureSensitivity },
                             set: { viewModel.settings.pressureSensitivity = $0 }
                         ))
-                        compactSlider(title: "起收笔锐度", value: Binding(
+                        compactSlider(title: "笔尖锐度", value: Binding(
                             get: { viewModel.settings.tipSharpness },
                             set: { viewModel.settings.tipSharpness = $0 }
                         ))

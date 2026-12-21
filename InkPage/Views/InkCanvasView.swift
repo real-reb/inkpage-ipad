@@ -2856,7 +2856,14 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let speed = distance * pixelScale / max(0.001,tip.time-b.time)
         let horizon = lockedTool == .aeroPen ? 0.014 : min(0.010, 0.85 / Double(window?.screen.maximumFramesPerSecond ?? 60))
         let limit = min(distance * 1.6, BrushMath.clamp(speed * horizon, 1.0, lockedTool == .aeroPen ? 5.5 : 3.5) / pixelScale)
-        let reach = tip.pressure < 0.12 ? min(limit,2/pixelScale) : limit
+        // Reduce visible corrections on corners and before lift. Only the
+        // transient tail uses prediction, never the stored samples.
+        let alignment = dot / max(0.000001,distance * hypot(b.x-a.x,b.y-a.y))
+        let straight = BrushMath.clamp((alignment - 0.68) / 0.30,0,1)
+        let release = BrushMath.clamp((b.pressure-tip.pressure)/max(0.05,b.pressure),0,1)
+        let confidence = lockedTool == .aeroPen ? straight * (1-release) : 1.0
+        let reach = (tip.pressure < 0.12 ? min(limit,2/pixelScale) : limit) * confidence
+        guard reach * pixelScale > 0.2 else { return }
         guard tip.pressure >= 0.04 else { return }
         for sample in predicted.prefix(3) {
             guard var p = inkPoint(from: sample, settings: settings, filtered: false),
