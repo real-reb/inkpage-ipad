@@ -925,6 +925,7 @@ struct LibraryView: View {
             }
             .padding(.horizontal, 26)
             .padding(.bottom, 32)
+            .sweepSelection(visibleItems.map(\.id),selection:$selectedItemIDs,enabled:isSelecting)
         }
     }
 
@@ -944,7 +945,7 @@ struct LibraryView: View {
                 NavigationLink { EditorView(item:item,store:store).onAppear { remember(item) } } label: { label() }
                     .buttonStyle(.plain).contextMenu { itemContextMenu(item) }
             }
-        }.onDrag { provider(.notes(ids)) } preview: {
+        }.sweepItem(item.id,enabled:isSelecting).onDrag { provider(.notes(ids)) } preview: {
             HStack {
                 Image(systemName:"doc.text")
                 Text(item.title).lineLimit(1)
@@ -977,6 +978,7 @@ struct LibraryView: View {
                     }
                 }
             }.padding(.horizontal,26)
+            .sweepSelection(visibleItems.map(\.id),selection:$selectedItemIDs,enabled:isSelecting,list:true)
         }
     }
 

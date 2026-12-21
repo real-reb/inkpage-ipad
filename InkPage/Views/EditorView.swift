@@ -3214,12 +3214,14 @@ private struct PageOverview: View {
                     LazyVGrid(columns:[GridItem(.adaptive(minimum:170),spacing:22)],spacing:22) {
                         ForEach(pages,id:\.self) { page in
                             tile(page)
+                                .sweepItem(page,enabled:selecting)
                                 .modifier(PageReorder(model:model,page:page,chosen:chosen) { moved in
                                     chosen = selecting ? moved : []
                                 })
                                 .id(page)
                         }
                     }.padding(.horizontal,20).padding(.vertical,4)
+                    .sweepSelection(pages,selection:$chosen,enabled:selecting)
                     if pages.isEmpty && !busy { Text("没有匹配页面").foregroundStyle(.secondary) }
                 }.onAppear { proxy.scrollTo(model.currentPage,anchor:.center) }
             }
@@ -3497,9 +3499,11 @@ struct ExportOptionsView: View {
                     LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: 3), spacing: 18) {
                         ForEach(0..<viewModel.pageCount, id: \.self) { page in
                             exportThumbnailCard(page: page)
+                                .sweepItem(page)
                                 .id(page)
                         }
                     }.padding()
+                    .sweepSelection(Array(0..<viewModel.pageCount),selection:Binding(get:{ selectedPages },set:{ applySelection($0) }))
                 }
                 .scrollDismissesKeyboard(.interactively)
                 .background(Color(.systemGroupedBackground))
