@@ -136,7 +136,7 @@ final class EditorViewModel: ObservableObject {
         }
     }
     var diagnosticPDF: URL? { item.isWhiteboard ? nil : store.pdfURL(for: item) }
-    private let store: DocumentStore
+    let store: DocumentStore
     private var undoStack: [DocumentInkData] = []
     private var redoStack: [DocumentInkData] = []
     private var toolBeforeEraser: ToolKind?
