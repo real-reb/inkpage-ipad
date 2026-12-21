@@ -51,6 +51,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
 
     var pageIndex: Int = 0
+    /// Monotonic revision synced from `EditorViewModel.pageRevision(for:)` for O(1) SwiftUI diffing.
+    var appliedContentRevision: UInt64 = .max
     weak var pdfPage: PDFPage?
     var canCachePage: Bool { selection == nil && inlineText == nil && pdfSelectedLineRects.isEmpty }
     var pageSize: CGSize = CGSize(width: 595, height: 842)
@@ -127,6 +129,21 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         syncTrails()
         updateCenterButton()
         dismissPaste()
+        if usesMetalWhiteboard {
+            if isNavigatingWhiteboard, let screen = window?.screen {
+                InkDiagnostics.shared.viewportChanged(screen: screen, board: true, zoom: scaleX)
+            }
+            renderMetalWhiteboard()
+            if isNavigatingWhiteboard {
+                if let editor = inlineText {
+                    repositionTextChromeDuringNavigation(editor)
+                }
+                return
+            }
+            if selection != nil { updateOutline() }
+            if let editor = inlineText { positionText(editor) }
+            return
+        }
         if isNavigatingWhiteboard {
             if let screen = window?.screen {
                 InkDiagnostics.shared.viewportChanged(screen: screen, board: true, zoom: scaleX)
@@ -154,6 +171,15 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     if let selection { adoptSelection(selection) }
                 }
                 for part in [outline, selectionFrame, knobs, rotationIcon] as [CALayer] { part.isHidden = true }
+            }
+            if usesMetalWhiteboard {
+                if !isNavigatingWhiteboard && oldValue {
+                    outline.isHidden = false
+                    updateOutline()
+                    if let editor = inlineText { positionText(editor) }
+                }
+                renderMetalWhiteboard()
+                return
             }
             if !isNavigatingWhiteboard && oldValue {
                 outline.isHidden = false
@@ -213,14 +239,22 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         didSet { if template != oldValue { invalidateCache() } }
     }
     var searchHighlightRects: [CGRect] = [] {
-        didSet { if searchHighlightRects != oldValue { requestInkDisplay() } }
+        didSet {
+            if searchHighlightRects != oldValue {
+                if usesMetalWhiteboard { renderMetalWhiteboard() } else { requestInkDisplay() }
+            }
+        }
     }
     var layers: [InkLayer] = [] {
         didSet { if layers != oldValue { invalidateCache() } }
     }
     var activeLayerID: UUID?
     var content: PageContent = PageContent() {
-        didSet { replayIntervals = nil; viewportIndex = nil; if !isErasing && !appendingInk && content != oldValue { invalidateCache() } }
+        didSet {
+            replayIntervals = nil
+            if !appendingInk { viewportIndex = nil }
+            if !isErasing && !appendingInk && content != oldValue { invalidateCache() }
+        }
     }
     var strokes: [InkStroke] {
         get { content.strokes }
@@ -327,6 +361,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         eraseGrid = nil
         eraserCenter = nil
         previousEraserPoint = nil
+        updateEraserCursorLayer(center: nil, settings: nil)
         invalidateCache()
     }
 
@@ -357,15 +392,190 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     /// Tool locked for the entire duration of `activeTouch` so releasing Pencil Pro squeeze mid-erase never aborts erasing.
     private var lockedTool: ToolKind?
     private var gpuInk: MetalLiveInkView?
+    private var metalBoard: MetalWhiteboardView?
+    private let staticInkLayer = CALayer()
+    private let eraserCursorLayer = CAShapeLayer()
+    private static let pdfRenderQueue = DispatchQueue(label: "com.lou.inkpage.pdfInk", qos: .userInitiated, attributes: .concurrent)
+    private var pdfRenderGeneration = 0
+    private var staticInkReady = false
     private var usingGPU = false
     private var cpuOnly = false
 
+    private var usesMetalWhiteboard: Bool {
+        isInfiniteWhiteboard && window != nil && MetalWhiteboardView.isSupported && replayFrame == nil
+    }
+
+    private func ensureMetalBoardIfNeeded() -> MetalWhiteboardView? {
+        guard usesMetalWhiteboard else {
+            metalBoard?.isHidden = true
+            if surface.isHidden { surface.isHidden = false }
+            return nil
+        }
+        if metalBoard == nil {
+            let mb = MetalWhiteboardView(frame: bounds)
+            insertSubview(mb, belowSubview: surface)
+            metalBoard = mb
+        }
+        if let mb = metalBoard {
+            if mb.frame != bounds { mb.frame = bounds }
+            if mb.isHidden { mb.isHidden = false }
+        }
+        return metalBoard
+    }
+
+    private func renderMetalWhiteboard() {
+        guard let mb = ensureMetalBoardIfNeeded() else { return }
+        let needsSurfaceOverlay = (!usingGPU && (!livePoints.isEmpty || tapePoints.count > 1))
+        if surface.isHidden == needsSurfaceOverlay {
+            surface.isHidden = !needsSurfaceOverlay
+        }
+        let erasingList: [InkStroke]? = (isErasing && eraseGrid != nil)
+            ? eraseGrid!.visible(in: visibleWorldRect.insetBy(dx: -80, dy: -80))
+            : nil
+        let editingID = (inlineText != nil) ? textModel?.editingText?.id : nil
+        let excluded = cacheExcludingSelection ? selection : nil
+        mb.render(scene: MetalWhiteboardView.SceneState(
+            content: content,
+            erasingStrokes: erasingList,
+            template: template,
+            layers: layers,
+            cameraOffset: cameraOffset,
+            zoom: scaleX,
+            night: night,
+            isNavigating: isNavigatingWhiteboard,
+            editingTextID: editingID,
+            excludedSelection: excluded,
+            searchHighlights: searchHighlightRects
+        ))
+    }
+
+    private func updateEraserCursorLayer(center: CGPoint?, settings: ToolSettings?) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        guard let center, let settings else {
+            eraserCursorLayer.path = nil
+            return
+        }
+        let radius = CGFloat(settings.width(for: .eraser) / 2) * scaleX
+        let viewCenter = viewPoint(fromPage: center)
+        let rect = CGRect(x: viewCenter.x - radius, y: viewCenter.y - radius,
+                          width: radius * 2, height: radius * 2).insetBy(dx: 0.6, dy: 0.6)
+        eraserCursorLayer.path = CGPath(ellipseIn: rect, transform: nil)
+        eraserCursorLayer.lineWidth = max(1.0, 1.2 / max(zoomRenderScale, 0.5))
+    }
+
+    private func scheduleAsyncPDFInkRender() {
+        guard !isInfiniteWhiteboard, window != nil, !bounds.isEmpty else { return }
+        pdfRenderGeneration &+= 1
+        let gen = pdfRenderGeneration
+        let area = surface.bounds
+        let targetScale = surface.contentScaleFactor
+        guard !area.isEmpty, targetScale > 0.1 else { return }
+
+        if content.isEmpty && template == .none {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            staticInkLayer.contents = nil
+            staticInkLayer.isHidden = true
+            staticInkReady = false
+            CATransaction.commit()
+            pendingInk = []
+            if usingGPU && livePoints.isEmpty {
+                gpuInk?.clear()
+                usingGPU = false
+            }
+            requestInkDisplay()
+            return
+        }
+
+        let ox = offsetX, oy = offsetY, sx = scaleX, sy = scaleY
+        let tpl = template
+        let lyr = layers
+        let isNight = night
+        var visible = content
+        if inlineText != nil, let id = textModel?.editingText?.id {
+            visible.texts = visible.texts.filter { $0.id != id }
+        }
+        if cacheExcludingSelection, let selection {
+            visible.strokes.removeAll { selection.strokeIDs.contains($0.id) }
+            visible.texts.removeAll { selection.textIDs.contains($0.id) }
+            visible.images.removeAll { selection.imageIDs.contains($0.id) }
+            visible.tapes.removeAll { selection.tapeIDs.contains($0.id) }
+        }
+        let worldRect = CGRect(origin: .zero, size: pageSize)
+        let clip = CGRect(origin: pagePoint(from: area.origin),
+                          size: CGSize(width: area.width / max(sx, 0.0001),
+                                       height: area.height / max(sy, 0.0001)))
+        let pxW = max(1, min(4096, Int(ceil(area.width * targetScale))))
+        let pxH = max(1, min(4096, Int(ceil(area.height * targetScale))))
+        let effectiveScaleX = CGFloat(pxW) / area.width
+        let effectiveScaleY = CGFloat(pxH) / area.height
+
+        Self.pdfRenderQueue.async { [weak self] in
+            let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+            guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+                  let ctx = CGContext(data: nil, width: pxW, height: pxH, bitsPerComponent: 8,
+                                      bytesPerRow: pxW * 4, space: space, bitmapInfo: bitmapInfo) else { return }
+            ctx.clear(CGRect(x: 0, y: 0, width: pxW, height: pxH))
+            ctx.translateBy(x: 0, y: CGFloat(pxH))
+            ctx.scaleBy(x: effectiveScaleX, y: -effectiveScaleY)
+            ctx.translateBy(x: -area.minX, y: -area.minY)
+            ctx.translateBy(x: ox, y: oy)
+            ctx.scaleBy(x: sx, y: sy)
+            UIGraphicsPushContext(ctx)
+            StrokeRenderer.drawPage(
+                template: tpl,
+                content: NightPaper.page(visible, isNight),
+                layers: lyr,
+                in: worldRect,
+                cullRect: clip,
+                context: ctx,
+                includeGrain: true,
+                infiniteBoard: false
+            )
+            UIGraphicsPopContext()
+            let cgImage = ctx.makeImage()
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.pdfRenderGeneration == gen, !self.isInfiniteWhiteboard else { return }
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                self.staticInkLayer.contents = cgImage
+                self.staticInkLayer.frame = area
+                self.staticInkLayer.contentsScale = targetScale
+                self.staticInkLayer.isHidden = self.isErasing || self.replayFrame != nil
+                self.staticInkReady = (cgImage != nil)
+                self.cachedImage = nil
+                self.pendingInk = []
+                if self.usingGPU && self.livePoints.isEmpty {
+                    self.gpuInk?.clear()
+                    self.usingGPU = false
+                }
+                CATransaction.commit()
+                self.requestInkDisplay()
+            }
+        }
+    }
+
+    /// Lightweight gesture-time update for PDF pages: repositions any open text editor chrome
+    /// without triggering backing-store reallocations or main-thread stroke redraws.
+    func syncViewportChromeDuringGesture() {
+        guard !isInfiniteWhiteboard, let window else { return }
+        let unit = convert(CGRect(x: 0, y: 0, width: 1, height: 1), to: window)
+        let factor = max(0.01, unit.width, unit.height)
+        zoomRenderScale = factor
+        if let editor = inlineText {
+            repositionTextChromeDuringNavigation(editor)
+        }
+    }
+
     private func showLiveInk(_ tool:ToolKind, settings:ToolSettings) -> Bool {
-        // Keep FlowBezier (including variable-style highlighter) in the same dirty-rect surface from contact
-        // through lift so coverage and stroke width never shift or shrink when lifting Apple Pencil.
+        // Zero-stall Metal live ink for ALL solid & variable-width pens/highlighters/inkFeather!
+        // Only dashed/dotted lines and graphite dust pencil fall back to lightweight dirty-rect surface.
         guard !cpuOnly, window != nil, !livePoints.isEmpty,
-              [.ballpoint, .highlighter].contains(tool),
-              settings.lineStyle(for: tool) == .uniform else { return false }
+              [.aeroPen, .fountainPen, .ballpoint, .highlighter, .inkFeather].contains(tool) else { return false }
+        let style = settings.lineStyle(for: tool)
+        guard style == .uniform || style == .variable else { return false }
         if gpuInk == nil {
             let view = MetalLiveInkView()
             view.isHidden = true
@@ -376,9 +586,12 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             gpuInk = view
         }
         let stroke = makeStroke(points:livePoints,tool:tool,settings:settings)
-        usingGPU = gpuInk?.update(NightPaper.stroke(stroke,night),predictions:predictions,area:surface.bounds,
-                                   density:surface.contentScaleFactor,origin:CGPoint(x:offsetX,y:offsetY),
-                                   sx:scaleX,sy:scaleY) == true
+        let area = usesMetalWhiteboard ? bounds : surface.bounds
+        let density = usesMetalWhiteboard ? (window?.screen.scale ?? UIScreen.main.scale) : surface.contentScaleFactor
+        let activeOpacity = CGFloat(layers.first(where: { $0.id == activeLayerID })?.opacity ?? 1.0)
+        usingGPU = gpuInk?.update(NightPaper.stroke(stroke,night),predictions:predictions,area:area,
+                                   density:density,origin:CGPoint(x:offsetX,y:offsetY),
+                                   sx:scaleX,sy:scaleY,layerOpacity:activeOpacity) == true
         if !usingGPU { useSoftwareInk() }
         return usingGPU
     }
@@ -484,15 +697,23 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             "contents": NSNull(), "hidden": NSNull(), "opacity": NSNull(), "path": NSNull()
         ]
         surface.layer.actions = noActions
+        staticInkLayer.actions = noActions
+        staticInkLayer.isHidden = true
+        layer.insertSublayer(staticInkLayer, below: surface.layer)
         surface.layer.addSublayer(navigationLayer)
         layer.addSublayer(dragLayer)
         layer.addSublayer(outline)
         for part in [selectionFrame, knobs, rotationIcon] { layer.addSublayer(part) }
         for part in [navigationLayer, dragLayer, outline, selectionFrame, knobs, rotationIcon,
-                     shapePreviewLayer, pdfTextSelectionFillLayer, pdfTextSelectionHandlesLayer,
+                     shapePreviewLayer, eraserCursorLayer, pdfTextSelectionFillLayer, pdfTextSelectionHandlesLayer,
                      pdfSmartHighlightPreviewLayer] as [CALayer] {
             part.actions = noActions
         }
+        eraserCursorLayer.strokeColor = UIColor.systemGray.cgColor
+        eraserCursorLayer.fillColor = UIColor.systemGray.withAlphaComponent(0.10).cgColor
+        eraserCursorLayer.lineWidth = 1.2
+        eraserCursorLayer.zPosition = 160
+        layer.addSublayer(eraserCursorLayer)
         selectionFrame.fillColor = nil
         selectionFrame.strokeColor = selectionTint.cgColor
         knobs.fillColor = selectionTint.cgColor
@@ -973,6 +1194,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }
         shapePreviewLayer.path = path
         shapePreviewLayer.strokeColor = UIColor(hex: NightPaper.stroke(stroke,night).colorHex).cgColor
+        shapePreviewLayer.opacity = stroke.tool == .highlighter ? Float(stroke.highlighterOpacity ?? 0.38) : 1.0
         shapePreviewLayer.lineWidth = CGFloat(stroke.baseWidth) * scaleX
         let rounded = stroke.shapeRoundedCorners ?? false
         shapePreviewLayer.lineJoin = rounded ? .round : .miter
@@ -2310,7 +2532,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private func startPencilUpdates() {
         guard #available(iOS 18.0, *), let screen = window?.screen,
               !isNavigatingWhiteboard, let tool = lockedTool,
-              tool == .aeroPen || tool == .fountainPen || tool == .pencil, cachedImage != nil else { return }
+              tool.isDrawingTool,
+              (usesMetalWhiteboard || staticInkReady || cachedImage != nil) else { return }
         let link = (pencilUpdates as? UIUpdateLink) ?? UIUpdateLink(view:self)
         pencilUpdates = link
         let hz = Float(screen.maximumFramesPerSecond)
@@ -2325,6 +2548,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         super.didMoveToWindow()
         if window == nil { stopPencilUpdates(); pencilUpdates = nil }
         updateBackingScaleIfNeeded()
+        if usesMetalWhiteboard {
+            renderMetalWhiteboard()
+        } else if !isInfiniteWhiteboard, window != nil {
+            scheduleAsyncPDFInkRender()
+        }
     }
 
     override func layoutSubviews() {
@@ -2332,6 +2560,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         if paperView?.frame != bounds { paperView?.frame = bounds }
         updateCenterButton()
         updateBackingScaleIfNeeded()
+        if usesMetalWhiteboard {
+            if metalBoard?.frame != bounds { metalBoard?.frame = bounds }
+            renderMetalWhiteboard()
+            return
+        }
         if bounds.size != cachedBoundsSize {
             invalidateCache()
         }
@@ -2785,6 +3018,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
 
     private func invalidateCache(keepCells: Bool = false) {
+        if usesMetalWhiteboard {
+            renderMetalWhiteboard()
+            return
+        }
         if !keepCells {
             boardTiles.removeAllObjects()
             boardTileLock.lock()
@@ -2799,6 +3036,13 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         if !isInfiniteWhiteboard { clearNavigationLayer() }
         pendingInk = []
         cachedImage = nil
+        if !isInfiniteWhiteboard && window != nil && !isErasing && replayFrame == nil && !directViewportDraw {
+            scheduleAsyncPDFInkRender()
+            return
+        }
+        if !isInfiniteWhiteboard {
+            staticInkLayer.isHidden = true
+        }
         requestInkDisplay()
     }
 
@@ -2865,6 +3109,23 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }
         guard let context = UIGraphicsGetCurrentContext(), bounds.width > 0 else { return }
 
+        let pdfStaticHandled = !isInfiniteWhiteboard && staticInkReady && !staticInkLayer.isHidden && !isErasing && replayFrame == nil && !directViewportDraw
+        if usesMetalWhiteboard {
+            // MetalWhiteboardView already renders template + all static ink/objects in 4x MSAA.
+            // Surface only acts as a transparent overlay for transient CPU strokes (pencil dust/dashed/dotted/tape).
+        } else if pdfStaticHandled {
+            // Static PDF ink is already composited directly via GPU staticInkLayer.contents.
+            // Surface only paints lightweight incremental pendingInk & transient overlays.
+            if !pendingInk.isEmpty {
+                context.saveGState()
+                context.translateBy(x: offsetX, y: offsetY)
+                context.scaleBy(x: scaleX, y: scaleY)
+                for entry in pendingInk where rect.intersects(entry.1) {
+                    StrokeRenderer.draw(NightPaper.stroke(entry.0, night), context: context)
+                }
+                context.restoreGState()
+            }
+        } else {
         if isInfiniteWhiteboard {
             (night ? UIColor.black : UIColor.white).setFill()
             context.fill(bounds)
@@ -2965,6 +3226,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 context.restoreGState()
             }
         }
+        }
 
         let settings = settingsProvider()
         let currentTool = lockedTool ?? settings.selectedTool
@@ -2973,23 +3235,25 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         context.translateBy(x: offsetX, y: offsetY)
         context.scaleBy(x: scaleX, y: scaleY)
 
-        for highlightRect in searchHighlightRects {
-            let path = UIBezierPath(
-                roundedRect: highlightRect.insetBy(dx: -4, dy: -3), cornerRadius: 5)
-            UIColor.systemRed.withAlphaComponent(0.20).setFill()
-            path.fill()
-            UIColor.systemRed.withAlphaComponent(0.85).setStroke()
-            path.lineWidth = 1.6 / max(scaleX, 0.25)
-            path.stroke()
+        if !usesMetalWhiteboard {
+            for highlightRect in searchHighlightRects {
+                let path = UIBezierPath(
+                    roundedRect: highlightRect.insetBy(dx: -4, dy: -3), cornerRadius: 5)
+                UIColor.systemRed.withAlphaComponent(0.20).setFill()
+                path.fill()
+                UIColor.systemRed.withAlphaComponent(0.85).setStroke()
+                path.lineWidth = 1.6 / max(scaleX, 0.25)
+                path.stroke()
+            }
         }
 
         if let spillover = spilloverStroke, !spillover.points.isEmpty {
             StrokeRenderer.draw(NightPaper.stroke(spillover, night), context: context, cacheGeometry: false)
         }
 
-        if let snapped = snapPreview {
+        if let snapped = snapPreview, !usesMetalWhiteboard {
             StrokeRenderer.draw(NightPaper.stroke(snapped,night), context: context, cacheGeometry: false)
-        } else if !usingGPU, !livePoints.isEmpty, currentTool.isDrawingTool {
+        } else if snapPreview == nil, !usingGPU, !livePoints.isEmpty, currentTool.isDrawingTool {
             let stroke = NightPaper.stroke(makeStroke(points: livePoints, tool: currentTool, settings: settings),night)
             if currentTool == .pencil {
                 StrokeRenderer.drawDust(stroke,context:context,opacity:CGFloat(layers.first(where: { $0.id == activeLayerID })?.opacity ?? 1),stream:dustStream)
@@ -3021,20 +3285,6 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
         context.restoreGState()
         updateOutline()
-
-        if let center = eraserCenter, (currentTool == .eraser || isErasing) {
-            let radius = CGFloat(settings.width(for: .eraser) / 2) * scaleX
-            let viewCenter = viewPoint(fromPage: center)
-            context.saveGState()
-            context.setStrokeColor(UIColor.systemGray.cgColor)
-            context.setFillColor(UIColor.systemGray.withAlphaComponent(0.10).cgColor)
-            context.setLineWidth(1.2)
-            let rect = CGRect(x: viewCenter.x - radius, y: viewCenter.y - radius,
-                              width: radius * 2, height: radius * 2).insetBy(dx: 0.6, dy: 0.6)
-            context.fillEllipse(in: rect)
-            context.strokeEllipse(in: rect)
-            context.restoreGState()
-        }
 
 
     }
@@ -3409,6 +3659,22 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
 
     private func commitStrokeLocally(_ stroke: InkStroke) {
+        if let grid = viewportIndex {
+            grid.append(stroke)
+        }
+        if usesMetalWhiteboard {
+            appendingInk = true
+            content.strokes.append(stroke)
+            appendingInk = false
+            // Keep surface hidden after lifting any temporary CPU stroke (pencil/dashed/dotted).
+            livePoints = []
+            renderMetalWhiteboard()
+            if usingGPU {
+                gpuInk?.clear()
+                usingGPU = false
+            }
+            return
+        }
         let topLayer = layers.last(where: { $0.visible }) ?? layers.first
         func overlapsForeground() -> Bool {
             if stroke.tool != .highlighter && content.images.isEmpty && content.texts.isEmpty && content.tapes.isEmpty { return false }
@@ -3423,9 +3689,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 $0.tool != .highlighter && InkGeometry.strokeBounds($0).intersects(box)
             }
         }
-        let canIncrementalComposite = cachedImage != nil
-            && cachedBoundsSize == bounds.size
-            && !content.ranked && pendingInk.count < 96
+        let hasStaticBacking = (!isInfiniteWhiteboard && staticInkReady && !staticInkLayer.isHidden)
+            || (cachedImage != nil && cachedBoundsSize == bounds.size)
+        let canIncrementalComposite = hasStaticBacking
+            && !content.ranked && pendingInk.count < 48
             && !overlapsForeground()
             && (topLayer == nil || (topLayer!.id == (stroke.layerID ?? layers.first?.id) && abs(topLayer!.opacity - 1.0) < 0.001))
 
@@ -3440,6 +3707,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             content.strokes.append(stroke)
             appendingInk = false
             requestInkDisplay(area.union(inkDamage))
+            if !isInfiniteWhiteboard && pendingInk.count >= 24 {
+                scheduleAsyncPDFInkRender()
+            }
         } else {
             content.strokes.append(stroke)
         }
@@ -3526,7 +3796,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         var stroke = makeStroke(points: snapOriginal, tool: tool, settings: settings)
         stroke.shapeKind = kind
         stroke.shapeRoundedCorners = false
-        if usingGPU { useSoftwareInk() }
+        if usingGPU {
+            gpuInk?.clear()
+            usingGPU = false
+        }
         if kind == .line, !isInfiniteWhiteboard, let start = vertices.first, let end = vertices.last {
             let inches = hypot(end.x-start.x,end.y-start.y)/72
             textModel?.showGestureToast(UserDefaults.standard.bool(forKey:"inchRuler") ?
@@ -3535,6 +3808,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         pencilPulse(completed:true)
         snapPreview = stroke
         predictions = []
+        if usesMetalWhiteboard {
+            renderShapePreviewLayer(stroke: stroke)
+            return
+        }
         inkDamage = inkDamage.union(damage(snapOriginal[...], width: stroke.baseWidth))
         requestInkDisplay(inkDamage)
     }
@@ -3565,6 +3842,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }
         let previous = damage(snapPreview!.points[...], width: stroke.baseWidth)
         snapPreview = stroke
+        if usesMetalWhiteboard {
+            renderShapePreviewLayer(stroke: stroke)
+            return
+        }
         let area = previous.union(damage(stroke.points[...], width: stroke.baseWidth))
         inkDamage = inkDamage.union(area)
         requestInkDisplay(area)
@@ -3688,6 +3969,12 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         switch currentTool {
         case .eraser:
             isErasing = true
+            if !isInfiniteWhiteboard {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                staticInkLayer.isHidden = true
+                CATransaction.commit()
+            }
             eraseGrid = EraseGrid(strokes)
             onEraseBegan?(pageIndex)
             applyEraser(at: point, settings: settings)
@@ -3760,9 +4047,13 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             previewDamage = damage(predictions[...], width: width)
             let area = damage(livePoints[start...], width: width).union(previous).union(previewDamage)
             inkDamage = inkDamage.union(area)
-            if !showLiveInk(currentTool,settings:settings), !area.isNull { requestInkDisplay(area) }
+            if !showLiveInk(currentTool,settings:settings), !area.isNull {
+                if usesMetalWhiteboard && surface.isHidden { surface.isHidden = false }
+                requestInkDisplay(area)
+            }
             return
         }
+        if usesMetalWhiteboard && tapePoints.count > 1 && surface.isHidden { surface.isHidden = false }
         requestInkDisplay()
     }
 
@@ -3957,9 +4248,13 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             previewDamage = damage(predictions[...], width: width)
             let area = damage(livePoints[start...], width: width).union(previous).union(previewDamage)
             inkDamage = inkDamage.union(area)
-            if !showLiveInk(currentTool,settings:settings), !area.isNull { requestInkDisplay(area) }
+            if !showLiveInk(currentTool,settings:settings), !area.isNull {
+                if usesMetalWhiteboard && surface.isHidden { surface.isHidden = false }
+                requestInkDisplay(area)
+            }
             return
         }
+        if usesMetalWhiteboard && tapePoints.count > 1 && surface.isHidden { surface.isHidden = false }
         requestInkDisplay()
     }
 
@@ -4236,8 +4531,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         previewDamage = .null
         eraserCenter = nil
         previousEraserPoint = nil
+        updateEraserCursorLayer(center: nil, settings: nil)
         if isErasing {
             eraseGrid = nil
+            isErasing = false
             invalidateCache()
         }
         if !crossPageCanvases.isEmpty {
@@ -4263,11 +4560,24 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         editingShapeBase = nil
         editingShapePoints = []
         tapePoints = []
+        if usesMetalWhiteboard {
+            surface.isHidden = true
+            if usingGPU {
+                gpuInk?.clear()
+                usingGPU = false
+            }
+            if wasLasso { updateOutline() }
+            else { renderMetalWhiteboard() }
+            inkDamage = .null
+            return
+        }
         if wasLasso { updateOutline() }
         else if !wasInk { requestInkDisplay() }
         else if !inkDamage.isNull {
             requestInkDisplay(inkDamage)
-            if usingGPU { surface.layer.displayIfNeeded() }
+            if usingGPU && (!isInfiniteWhiteboard ? !pendingInk.isEmpty : true) {
+                surface.layer.displayIfNeeded()
+            }
         }
         inkDamage = .null
     }
@@ -4705,10 +5015,17 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }
         if tapeRemoved || markupRemoved {
             content = next
-            requestInkDisplay()
+            if usesMetalWhiteboard {
+                renderMetalWhiteboard()
+            } else {
+                requestInkDisplay()
+            }
+        } else if usesMetalWhiteboard {
+            renderMetalWhiteboard()
         } else {
             requestInkDisplay(viewRect(fromPage: damage).insetBy(dx: -4, dy: -4))
         }
+        updateEraserCursorLayer(center: center, settings: settings)
     }
 }
 

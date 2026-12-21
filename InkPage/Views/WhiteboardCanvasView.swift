@@ -69,9 +69,10 @@ struct WhiteboardCanvasView: UIViewRepresentable {
         if let scaleEvent { context.coordinator.lastSelectionScaleToken = scaleEvent.token }
 
         if !canvas.hasActiveTouch {
-            let content = viewModel.ink.content(for: 0)
-            if canvas.content != content {
-                canvas.content = content
+            let rev = viewModel.pageRevision(for: 0)
+            if canvas.appliedContentRevision != rev {
+                canvas.appliedContentRevision = rev
+                canvas.content = viewModel.ink.content(for: 0)
             }
             if shouldScaleLasso, let scaleEvent {
                 canvas.applyScaleToLasso(factor: scaleEvent.factor, center: scaleEvent.center)
@@ -271,8 +272,10 @@ struct WhiteboardCanvasView: UIViewRepresentable {
             canvas.onTouchActiveChanged = { [weak self] active in
                 self?.viewModel?.setCanvasTouchActive(active)
             }
-            canvas.onStrokeFinished = { [weak self] page, stroke in
-                self?.viewModel?.addStroke(page: page, stroke: stroke)
+            canvas.onStrokeFinished = { [weak self, weak canvas] page, stroke in
+                if let rev = self?.viewModel?.addStroke(page: page, stroke: stroke) {
+                    canvas?.appliedContentRevision = rev
+                }
             }
             canvas.onEraseBegan = { [weak self] page in
                 self?.viewModel?.eraseBegan(page: page)
@@ -425,6 +428,7 @@ struct WhiteboardCanvasView: UIViewRepresentable {
                     x: anchorView.x - worldBefore.x * newZoom,
                     y: anchorView.y - worldBefore.y * newZoom
                 ))
+                viewModel?.reportZoomChanged(percentage: Int(round(newZoom * 100)), interactive: true)
 
             case .ended, .cancelled, .failed:
                 panGesture?.setTranslation(.zero,in:canvas)

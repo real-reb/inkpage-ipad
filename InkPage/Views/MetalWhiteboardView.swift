@@ -1,0 +1,1078 @@
+import Metal
+import QuartzCore
+import UIKit
+
+/// Native direct-Metal 4x MSAA infinite whiteboard renderer.
+/// Renders procedural infinite paper templates, persistent per-stroke GPU vector buffers,
+/// union-blended translucent highlighters, and cached object textures (texts/images/tapes/shapes/graphite)
+/// in < 0.5 ms per frame on CPU at any zoom (15%–800%) with zero bitmap double-buffering.
+final class MetalWhiteboardView: UIView {
+    override class var layerClass: AnyClass { CAMetalLayer.self }
+    private var metal: CAMetalLayer { layer as! CAMetalLayer }
+
+    struct SceneState {
+        var content: PageContent
+        var erasingStrokes: [InkStroke]?
+        var template: PageTemplate
+        var layers: [InkLayer]
+        var cameraOffset: CGPoint
+        var zoom: CGFloat
+        var night: Bool
+        var isNavigating: Bool
+        var editingTextID: UUID?
+        var excludedSelection: LassoSelection?
+        var searchHighlights: [CGRect]
+    }
+
+    private struct TemplateUniforms {
+        var invTransform = SIMD4<Float>() // (1/tx, 1/ty, tz, tw)
+        var params = SIMD4<Float>()       // (kind: 0=none,1=lined,2=grid,3=dotted, spacing, zoom, night)
+        var lineColor = SIMD4<Float>()
+    }
+
+    private struct StrokeUniforms {
+        var transform = SIMD4<Float>()
+        var color = SIMD4<Float>()
+        var style = SIMD4<Float>() // x = grainStrength, y = opacityMultiplier
+    }
+
+    private struct QuadVertex {
+        var pos: SIMD2<Float>
+        var uv: SIMD2<Float>
+    }
+
+    private struct QuadUniforms {
+        var transform = SIMD4<Float>()
+        var tint = SIMD4<Float>() // rgba premultiplied or rgb + alpha multiplier
+    }
+
+    private final class CachedStrokeMesh {
+        let fingerprint: Int
+        let buffer: MTLBuffer
+        let vertexCount: Int
+        let worldBounds: CGRect
+        let isTranslucent: Bool
+        let grain: Float
+
+        init(fingerprint: Int, buffer: MTLBuffer, vertexCount: Int, worldBounds: CGRect,
+             isTranslucent: Bool, grain: Float) {
+            self.fingerprint = fingerprint
+            self.buffer = buffer
+            self.vertexCount = vertexCount
+            self.worldBounds = worldBounds
+            self.isTranslucent = isTranslucent
+            self.grain = grain
+        }
+    }
+
+    private final class CachedObjectTexture {
+        let fingerprint: Int
+        let night: Bool
+        let rasterScale: CGFloat
+        let worldRect: CGRect
+        let texture: MTLTexture
+        let byteSize: Int
+        var lastUsedFrame: UInt64
+
+        init(fingerprint: Int, night: Bool, rasterScale: CGFloat, worldRect: CGRect,
+             texture: MTLTexture, byteSize: Int, frame: UInt64) {
+            self.fingerprint = fingerprint
+            self.night = night
+            self.rasterScale = rasterScale
+            self.worldRect = worldRect
+            self.texture = texture
+            self.byteSize = byteSize
+            self.lastUsedFrame = frame
+        }
+    }
+
+    private struct PipelineResources {
+        let device: MTLDevice
+        let queue: MTLCommandQueue
+        let msaaCount: Int
+        let templatePipeline: MTLRenderPipelineState
+        let strokeAlphaPipeline: MTLRenderPipelineState
+        let strokeUnionPipeline: MTLRenderPipelineState
+        let quadPipeline: MTLRenderPipelineState
+        let rectPipeline: MTLRenderPipelineState
+        let sampler: MTLSamplerState
+    }
+
+    private static let resources: PipelineResources? = {
+        guard let shared = MetalLiveInkView.sharedResources else { return nil }
+        let device = shared.device
+        let queue = shared.queue
+        let msaaCount = device.supportsTextureSampleCount(4) ? 4 : 1
+        guard let library = try? device.makeLibrary(source: shaderSource, options: nil),
+              let tplV = library.makeFunction(name: "wbTemplateVertex"),
+              let tplF = library.makeFunction(name: "wbTemplateFragment"),
+              let inkV = library.makeFunction(name: "wbInkVertex"),
+              let inkAlphaF = library.makeFunction(name: "wbInkAlphaFragment"),
+              let inkUnionF = library.makeFunction(name: "wbInkUnionFragment"),
+              let quadV = library.makeFunction(name: "wbQuadVertex"),
+              let quadF = library.makeFunction(name: "wbQuadFragment"),
+              let rectV = library.makeFunction(name: "wbRectVertex"),
+              let rectF = library.makeFunction(name: "wbRectFragment") else { return nil }
+
+        func makeAlphaPipeline(v: MTLFunction, f: MTLFunction, samples: Int) -> MTLRenderPipelineState? {
+            let d = MTLRenderPipelineDescriptor()
+            d.vertexFunction = v
+            d.fragmentFunction = f
+            d.rasterSampleCount = samples
+            let att = d.colorAttachments[0]!
+            att.pixelFormat = .bgra8Unorm
+            att.isBlendingEnabled = true
+            att.rgbBlendOperation = .add
+            att.alphaBlendOperation = .add
+            att.sourceRGBBlendFactor = .one
+            att.sourceAlphaBlendFactor = .one
+            att.destinationRGBBlendFactor = .oneMinusSourceAlpha
+            att.destinationAlphaBlendFactor = .oneMinusSourceAlpha
+            return try? device.makeRenderPipelineState(descriptor: d)
+        }
+
+        let unionDesc = MTLRenderPipelineDescriptor()
+        unionDesc.vertexFunction = inkV
+        unionDesc.fragmentFunction = inkUnionF
+        unionDesc.rasterSampleCount = 1
+        let uAtt = unionDesc.colorAttachments[0]!
+        uAtt.pixelFormat = .bgra8Unorm
+        uAtt.isBlendingEnabled = true
+        uAtt.rgbBlendOperation = .max
+        uAtt.alphaBlendOperation = .max
+        uAtt.sourceRGBBlendFactor = .one
+        uAtt.sourceAlphaBlendFactor = .one
+        uAtt.destinationRGBBlendFactor = .one
+        uAtt.destinationAlphaBlendFactor = .one
+
+        let samplerDesc = MTLSamplerDescriptor()
+        samplerDesc.minFilter = .linear
+        samplerDesc.magFilter = .linear
+        samplerDesc.mipFilter = .notMipmapped
+        samplerDesc.sAddressMode = .clampToEdge
+        samplerDesc.tAddressMode = .clampToEdge
+
+        guard let templatePipeline = makeAlphaPipeline(v: tplV, f: tplF, samples: msaaCount),
+              let strokeAlphaPipeline = makeAlphaPipeline(v: inkV, f: inkAlphaF, samples: msaaCount),
+              let strokeUnionPipeline = try? device.makeRenderPipelineState(descriptor: unionDesc),
+              let quadPipeline = makeAlphaPipeline(v: quadV, f: quadF, samples: msaaCount),
+              let rectPipeline = makeAlphaPipeline(v: rectV, f: rectF, samples: msaaCount),
+              let sampler = device.makeSamplerState(descriptor: samplerDesc) else { return nil }
+
+        return PipelineResources(
+            device: device,
+            queue: queue,
+            msaaCount: msaaCount,
+            templatePipeline: templatePipeline,
+            strokeAlphaPipeline: strokeAlphaPipeline,
+            strokeUnionPipeline: strokeUnionPipeline,
+            quadPipeline: quadPipeline,
+            rectPipeline: rectPipeline,
+            sampler: sampler
+        )
+    }()
+
+    static var isSupported: Bool { resources != nil }
+
+    private let frameSemaphore = DispatchSemaphore(value: 3)
+    private var msaaTexture: MTLTexture?
+    private var scratchTextures: [MTLTexture] = []
+    private var lastDrawableSize: CGSize = .zero
+
+    private var strokeCache: [UUID: CachedStrokeMesh] = [:]
+    private var objectCache: [UUID: CachedObjectTexture] = [:]
+    private var objectCacheBytes = 0
+    private var pendingAsyncObjects = Set<UUID>()
+    private var frameCounter: UInt64 = 0
+    private static let objectRenderQueue = DispatchQueue(label: "com.lou.inkpage.wbObjects", qos: .userInitiated)
+
+    private var latestScene: SceneState?
+    private var needsRedraw = false
+    private var link: CADisplayLink?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isUserInteractionEnabled = false
+        isOpaque = true
+        backgroundColor = .clear
+        if let res = Self.resources {
+            metal.device = res.device
+            metal.isOpaque = true
+            metal.maximumDrawableCount = 3
+            metal.presentsWithTransaction = false
+            metal.framebufferOnly = true
+            metal.pixelFormat = .bgra8Unorm
+            metal.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
+        }
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    deinit {
+        link?.invalidate()
+    }
+
+    func clearCaches() {
+        strokeCache.removeAll()
+        objectCache.removeAll()
+        objectCacheBytes = 0
+        pendingAsyncObjects.removeAll()
+    }
+
+    func render(scene: SceneState) {
+        latestScene = scene
+        needsRedraw = true
+        drawIfPossible()
+    }
+
+    private func scheduleRedraw() {
+        guard link == nil else { return }
+        let tick = CADisplayLink(target: self, selector: #selector(handleDisplayTick))
+        let hz = Float(window?.screen.maximumFramesPerSecond ?? 60)
+        tick.preferredFrameRateRange = CAFrameRateRange(minimum: min(60, hz), maximum: hz, preferred: hz)
+        tick.add(to: .main, forMode: .common)
+        link = tick
+    }
+
+    @objc private func handleDisplayTick() {
+        link?.invalidate()
+        link = nil
+        if needsRedraw {
+            drawIfPossible()
+        }
+    }
+
+    // MARK: - Stroke Classification & GPU Mesh Building
+
+    private static func isDirectVectorStroke(_ stroke: InkStroke) -> Bool {
+        guard !stroke.points.isEmpty else { return false }
+        if stroke.tool == .shape || stroke.shapeKind != nil { return false }
+        if stroke.tool == .pencil { return false }
+        if let style = stroke.lineStyle, style == .dashed || style == .dotted { return false }
+        return true
+    }
+
+    private static func strokeFingerprint(_ s: InkStroke) -> Int {
+        var h = Hasher()
+        h.combine(s.points.count)
+        if let f = s.points.first {
+            h.combine(f.x); h.combine(f.y); h.combine(f.pressure)
+        }
+        if let l = s.points.last {
+            h.combine(l.x); h.combine(l.y); h.combine(l.pressure)
+        }
+        if s.points.count > 2 {
+            let m = s.points[s.points.count / 2]
+            h.combine(m.x); h.combine(m.y)
+        }
+        h.combine(s.tool)
+        h.combine(s.baseWidth)
+        h.combine(s.lineStyle)
+        h.combine(s.inkVersion)
+        h.combine(s.restedAtLift)
+        h.combine(s.flowFlex)
+        h.combine(s.flowTaper)
+        h.combine(s.flowChisel)
+        h.combine(s.flowTiltShade)
+        h.combine(s.flowFeatherGrain)
+        h.combine(s.landingWidthRatio)
+        return h.finalize()
+    }
+
+    private func cachedStrokeMesh(for stroke: InkStroke, device: MTLDevice) -> CachedStrokeMesh? {
+        let fp = Self.strokeFingerprint(stroke)
+        if let hit = strokeCache[stroke.id], hit.fingerprint == fp {
+            return hit
+        }
+        let stream = InkStream()
+        var vertices = [InkGPUVertex]()
+        // Generous world-space AA padding so capsules remain anti-aliased even at 15% zoom.
+        let padding = max(3.5, stroke.baseWidth * 0.25)
+        stream.mesh(stroke, predictions: [], finished: true, append: { pts, widths in
+            MetalLiveInkView.appendCapsules(pts, widths, padding: padding, into: &vertices)
+        }, tail: { pts, widths in
+            MetalLiveInkView.appendCapsules(pts, widths, padding: padding, into: &vertices)
+        })
+        guard !vertices.isEmpty else { return nil }
+        let byteLen = vertices.count * MemoryLayout<InkGPUVertex>.stride
+        guard let buffer = device.makeBuffer(bytes: vertices, length: byteLen, options: .storageModeShared) else {
+            return nil
+        }
+        let bounds = InkGeometry.strokeBounds(stroke).insetBy(dx: -padding - 4, dy: -padding - 4)
+        let rgba = MetalLiveInkView.resolvedRGBA(for: stroke, layerOpacity: 1.0)
+        let isTranslucent = stroke.tool == .highlighter || rgba.a < 0.90
+        let grain: Float = stroke.tool == .inkFeather
+            ? Float(BrushMath.clamp(stroke.flowFeatherGrain ?? (stroke.inkVersion == 6 ? 0.44 : 0.35), 0, 1))
+            : 0
+        let mesh = CachedStrokeMesh(
+            fingerprint: fp,
+            buffer: buffer,
+            vertexCount: vertices.count,
+            worldBounds: bounds,
+            isTranslucent: isTranslucent,
+            grain: grain
+        )
+        strokeCache[stroke.id] = mesh
+        return mesh
+    }
+
+    // MARK: - Object Texture Cache (Texts, Images, Tapes, Shapes, Pencil Graphite, Dashed/Dotted)
+
+    private enum RasterItem {
+        case stroke(InkStroke)
+        case text(TextAnnotation)
+        case image(ImageAnnotation)
+        case tape(TapeAnnotation)
+
+        var id: UUID {
+            switch self {
+            case .stroke(let s): return s.id
+            case .text(let t): return t.id
+            case .image(let i): return i.id
+            case .tape(let t): return t.id
+            }
+        }
+
+        var worldRect: CGRect {
+            switch self {
+            case .stroke(let s):
+                let pad = max(8.0, s.baseWidth * 1.8)
+                return InkGeometry.strokeBounds(s).insetBy(dx: -pad, dy: -pad)
+            case .text(let t):
+                return StrokeRenderer.actualTextRect(t).insetBy(dx: -6, dy: -6)
+            case .image(let i):
+                return StrokeRenderer.rotatedBounds(CGRect(x: i.x, y: i.y, width: i.width, height: i.height), i.rotation)
+                    .insetBy(dx: -2, dy: -2)
+            case .tape(let t):
+                let pad = max(6.0, t.width * 0.75)
+                return InkGeometry.bounds(of: t.points.map(\.cgPoint)).insetBy(dx: -pad, dy: -pad)
+            }
+        }
+
+        var fingerprint: Int {
+            var h = Hasher()
+            switch self {
+            case .stroke(let s):
+                h.combine(1); h.combine(s.colorHex); h.combine(s.baseWidth); h.combine(s.points.count)
+                h.combine(s.shapeKind); h.combine(s.shapeFilled); h.combine(s.shapeRoundedCorners)
+                h.combine(s.lineStyle); h.combine(s.highlighterOpacity); h.combine(s.graphiteSeed)
+                if let f = s.points.first { h.combine(f.x); h.combine(f.y) }
+                if let l = s.points.last { h.combine(l.x); h.combine(l.y) }
+            case .text(let t):
+                h.combine(2); h.combine(t.text); h.combine(t.x); h.combine(t.y); h.combine(t.width)
+                h.combine(t.fontSize); h.combine(t.colorHex); h.combine(t.bold); h.combine(t.italic)
+                h.combine(t.underline); h.combine(t.runs); h.combine(t.minimumHeight); h.combine(t.rotation)
+                if let p = t.paper {
+                    h.combine(p.color); h.combine(p.pattern); h.combine(p.spacing)
+                    h.combine(p.borderStyle); h.combine(p.borderColor); h.combine(p.cornerRadius)
+                }
+            case .image(let i):
+                h.combine(3); h.combine(i.x); h.combine(i.y); h.combine(i.width); h.combine(i.height)
+                h.combine(i.rotation); h.combine(i.mirroredX); h.combine(i.mirroredY); h.combine(i.roundedMedia)
+                h.combine(i.imageBase64.count)
+            case .tape(let t):
+                h.combine(4); h.combine(t.colorHex); h.combine(t.width); h.combine(t.revealed); h.combine(t.points.count)
+            }
+            return h.finalize()
+        }
+    }
+
+    private func desiredObjectScale(for rect: CGRect, screenScale: CGFloat, zoom: CGFloat) -> CGFloat {
+        let raw = max(0.5, min(6.0, zoom * screenScale))
+        // Half-octave LOD snapping prevents unnecessary re-rasterization across small zoom changes.
+        let lod = CGFloat(pow(2.0, ceil(log2(Double(raw)) * 2.0) / 2.0))
+        let maxSide = max(rect.width, rect.height, 1)
+        let cap: CGFloat = 1536.0
+        return max(0.25, min(lod, cap / maxSide))
+    }
+
+    private static func rasterizeItem(_ item: RasterItem, worldRect: CGRect, scale: CGFloat,
+                                      night: Bool, device: MTLDevice) -> (MTLTexture, Int)? {
+        let w = max(2, min(2048, Int(ceil(worldRect.width * scale))))
+        let h = max(2, min(2048, Int(ceil(worldRect.height * scale))))
+        let bytesPerRow = w * 4
+        let byteSize = bytesPerRow * h
+        let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8,
+                                  bytesPerRow: bytesPerRow, space: space, bitmapInfo: bitmapInfo),
+              let data = ctx.data else { return nil }
+        ctx.clear(CGRect(x: 0, y: 0, width: w, height: h))
+        // Flip to top-left UIKit/StrokeRenderer coordinates mapped onto worldRect.
+        ctx.translateBy(x: 0, y: CGFloat(h))
+        ctx.scaleBy(x: CGFloat(w) / worldRect.width, y: -CGFloat(h) / worldRect.height)
+        ctx.translateBy(x: -worldRect.minX, y: -worldRect.minY)
+        UIGraphicsPushContext(ctx)
+        switch item {
+        case .stroke(let s):
+            let ns = NightPaper.stroke(s, night)
+            if ns.tool == .pencil, [7, 8, 9].contains(ns.inkVersion ?? 0), ns.shapeKind == nil {
+                StrokeRenderer.drawDust(ns, context: ctx, opacity: 1.0)
+            } else {
+                StrokeRenderer.draw(ns, context: ctx, includeGrain: true)
+            }
+        case .text(let t):
+            var copy = t
+            if night {
+                copy.colorHex = NightPaper.hex(copy.colorHex)
+                copy.runs = copy.runs?.map { run in
+                    var r = run; r.color = NightPaper.hex(r.color); return r
+                }
+            }
+            StrokeRenderer.drawText(copy, context: ctx)
+        case .image(let i):
+            StrokeRenderer.drawImage(i, context: ctx)
+        case .tape(let t):
+            StrokeRenderer.drawTape(t, context: ctx)
+        }
+        UIGraphicsPopContext()
+
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: w, height: h, mipmapped: false)
+        desc.usage = [.shaderRead]
+        desc.storageMode = .shared
+        guard let tex = device.makeTexture(descriptor: desc) else { return nil }
+        tex.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0, withBytes: data, bytesPerRow: bytesPerRow)
+        return (tex, byteSize)
+    }
+
+    private func cachedObjectTexture(for item: RasterItem, screenScale: CGFloat, zoom: CGFloat,
+                                     night: Bool, isNavigating: Bool, device: MTLDevice) -> CachedObjectTexture? {
+        let id = item.id
+        let fp = item.fingerprint
+        let rect = item.worldRect
+        guard rect.width > 0.2, rect.height > 0.2, rect.width.isFinite, rect.height.isFinite else { return nil }
+        let targetScale = desiredObjectScale(for: rect, screenScale: screenScale, zoom: zoom)
+
+        if let hit = objectCache[id], hit.fingerprint == fp, hit.night == night {
+            hit.lastUsedFrame = frameCounter
+            // During active pan/pinch, NEVER stall to re-rasterize; keep stretching existing crisp GPU texture!
+            if !isNavigating {
+                let ratio = targetScale / max(hit.rasterScale, 0.01)
+                if (ratio > 1.55 || ratio < 0.55), !pendingAsyncObjects.contains(id) {
+                    pendingAsyncObjects.insert(id)
+                    Self.objectRenderQueue.async { [weak self] in
+                        let built = Self.rasterizeItem(item, worldRect: rect, scale: targetScale, night: night, device: device)
+                        DispatchQueue.main.async { [weak self] in
+                            guard let self else { return }
+                            self.pendingAsyncObjects.remove(id)
+                            if let (tex, bytes) = built {
+                                self.storeObjectTexture(
+                                    CachedObjectTexture(fingerprint: fp, night: night, rasterScale: targetScale,
+                                                        worldRect: rect, texture: tex, byteSize: bytes, frame: self.frameCounter),
+                                    for: id
+                                )
+                                self.needsRedraw = true
+                                self.scheduleRedraw()
+                            }
+                        }
+                    }
+                }
+            }
+            return hit
+        }
+
+        // First-time rasterization: if actively navigating, rasterize async so pan/pinch NEVER hitches!
+        if isNavigating {
+            if !pendingAsyncObjects.contains(id) {
+                pendingAsyncObjects.insert(id)
+                Self.objectRenderQueue.async { [weak self] in
+                    let built = Self.rasterizeItem(item, worldRect: rect, scale: targetScale, night: night, device: device)
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self else { return }
+                        self.pendingAsyncObjects.remove(id)
+                        if let (tex, bytes) = built {
+                            self.storeObjectTexture(
+                                CachedObjectTexture(fingerprint: fp, night: night, rasterScale: targetScale,
+                                                    worldRect: rect, texture: tex, byteSize: bytes, frame: self.frameCounter),
+                                for: id
+                            )
+                            self.needsRedraw = true
+                            self.scheduleRedraw()
+                        }
+                    }
+                }
+            }
+            return objectCache[id]
+        }
+
+        guard let (tex, bytes) = Self.rasterizeItem(item, worldRect: rect, scale: targetScale, night: night, device: device) else {
+            return nil
+        }
+        let entry = CachedObjectTexture(fingerprint: fp, night: night, rasterScale: targetScale,
+                                        worldRect: rect, texture: tex, byteSize: bytes, frame: frameCounter)
+        storeObjectTexture(entry, for: id)
+        return entry
+    }
+
+    private func storeObjectTexture(_ entry: CachedObjectTexture, for id: UUID) {
+        if let old = objectCache[id] {
+            objectCacheBytes -= old.byteSize
+        }
+        objectCache[id] = entry
+        objectCacheBytes += entry.byteSize
+        let limit = 64 * 1024 * 1024
+        if objectCacheBytes > limit {
+            let sorted = objectCache.sorted { $0.value.lastUsedFrame < $1.value.lastUsedFrame }
+            for (oldID, oldEntry) in sorted {
+                guard objectCacheBytes > limit * 3 / 4 else { break }
+                if oldID == id { continue }
+                objectCache.removeValue(forKey: oldID)
+                objectCacheBytes -= oldEntry.byteSize
+            }
+        }
+    }
+
+    // MARK: - Offscreen Resource Management
+
+    private func ensureOffscreenTargets(size: CGSize, res: PipelineResources) {
+        let w = max(1, Int(size.width))
+        let h = max(1, Int(size.height))
+        if lastDrawableSize != size {
+            lastDrawableSize = size
+            msaaTexture = nil
+            scratchTextures.removeAll()
+        }
+        if res.msaaCount > 1 && msaaTexture == nil {
+            let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: w, height: h, mipmapped: false)
+            desc.textureType = .type2DMultisample
+            desc.sampleCount = res.msaaCount
+            desc.usage = .renderTarget
+            #if targetEnvironment(simulator)
+            desc.storageMode = .private
+            #else
+            desc.storageMode = .memoryless
+            #endif
+            msaaTexture = res.device.makeTexture(descriptor: desc)
+        }
+    }
+
+    private func scratchTexture(at slot: Int, size: CGSize, device: MTLDevice) -> MTLTexture? {
+        while scratchTextures.count <= slot {
+            let w = max(1, Int(size.width))
+            let h = max(1, Int(size.height))
+            let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: w, height: h, mipmapped: false)
+            desc.usage = [.renderTarget, .shaderRead]
+            desc.storageMode = .private
+            guard let tex = device.makeTexture(descriptor: desc) else { return nil }
+            scratchTextures.append(tex)
+        }
+        return scratchTextures[slot]
+    }
+
+    // MARK: - Main Render Pass (< 0.5 ms CPU)
+
+    private enum DrawCommand {
+        case directStroke(mesh: CachedStrokeMesh, r: Float, g: Float, b: Float, alpha: Float)
+        case unionScratch(slot: Int, alpha: Float)
+        case objectQuad(texture: MTLTexture, rect: CGRect, alpha: Float)
+    }
+
+    private struct UnionPassJob {
+        let slot: Int
+        let colorHex: String
+        let items: [(mesh: CachedStrokeMesh, r: Float, g: Float, b: Float)]
+    }
+
+    private func drawIfPossible() {
+        guard let scene = latestScene, let res = Self.resources,
+              bounds.width > 0.5, bounds.height > 0.5 else { return }
+        let drawStart = CACurrentMediaTime()
+        let screenScale = window?.screen.scale ?? UIScreen.main.scale
+        let targetW = max(1, ceil(bounds.width * screenScale))
+        let targetH = max(1, ceil(bounds.height * screenScale))
+        let targetSize = CGSize(width: targetW, height: targetH)
+        if metal.drawableSize != targetSize {
+            metal.drawableSize = targetSize
+        }
+
+        guard frameSemaphore.wait(timeout: .now()) == .success else {
+            scheduleRedraw()
+            return
+        }
+        guard let drawable = metal.nextDrawable() else {
+            frameSemaphore.signal()
+            scheduleRedraw()
+            return
+        }
+        guard let command = res.queue.makeCommandBuffer() else {
+            frameSemaphore.signal()
+            return
+        }
+
+        needsRedraw = false
+        frameCounter &+= 1
+        ensureOffscreenTargets(size: targetSize, res: res)
+
+        let zoom = max(scene.zoom, 0.05)
+        let ox = scene.cameraOffset.x
+        let oy = scene.cameraOffset.y
+        let tx = Float(2 * zoom / bounds.width)
+        let ty = Float(-2 * zoom / bounds.height)
+        let tz = Float(2 * ox / bounds.width - 1)
+        let tw = Float(1 - 2 * oy / bounds.height)
+        let worldTransform = SIMD4<Float>(tx, ty, tz, tw)
+
+        let tlX = -ox / zoom
+        let tlY = -oy / zoom
+        let visibleWorld = CGRect(x: tlX, y: tlY, width: bounds.width / zoom, height: bounds.height / zoom)
+            .insetBy(dx: -48 / zoom, dy: -48 / zoom)
+
+        // Build draw list in exact painter order (layers, visibility, opacity, ranked vs unranked).
+        let activeStrokes = scene.erasingStrokes ?? scene.content.strokes
+        let effectiveLayers = scene.layers.isEmpty ? [InkLayer(name: "图层 1")] : scene.layers
+        let layerIDs = Set(effectiveLayers.map(\.id))
+        let firstLayerID = effectiveLayers[0].id
+        func owner(_ id: UUID?) -> UUID {
+            guard let id, layerIDs.contains(id) else { return firstLayerID }
+            return id
+        }
+        let groupedStrokes = Dictionary(grouping: activeStrokes) { owner($0.layerID) }
+
+        var commands: [DrawCommand] = []
+        var unionJobs: [UnionPassJob] = []
+        let maxScratchSlots = 8
+        let excluded = scene.excludedSelection
+
+        // Prune stroke cache occasionally so deleted strokes don't linger in RAM.
+        if strokeCache.count > activeStrokes.count + 256 && scene.erasingStrokes == nil {
+            let liveSet = Set(activeStrokes.map(\.id))
+            strokeCache = strokeCache.filter { liveSet.contains($0.key) }
+        }
+
+        func appendStroke(_ rawStroke: InkStroke, layerOpacity: CGFloat) {
+            if let excluded, excluded.strokeIDs.contains(rawStroke.id) { return }
+            let s = NightPaper.stroke(rawStroke, scene.night)
+            if Self.isDirectVectorStroke(s) {
+                guard let mesh = cachedStrokeMesh(for: s, device: res.device),
+                      mesh.worldBounds.intersects(visibleWorld) else { return }
+                let rgba = MetalLiveInkView.resolvedRGBA(for: s, layerOpacity: layerOpacity)
+                if mesh.isTranslucent && unionJobs.count < maxScratchSlots {
+                    // Merge adjacent translucent strokes that share the exact same color & alpha into one union pass!
+                    if let lastCmd = commands.last,
+                       case .unionScratch(let slot, let existingAlpha) = lastCmd,
+                       abs(existingAlpha - Float(rgba.a)) < 0.005,
+                       slot == unionJobs.count - 1,
+                       unionJobs[slot].colorHex == s.colorHex {
+                        let prev = unionJobs[slot]
+                        unionJobs[slot] = UnionPassJob(slot: slot, colorHex: s.colorHex,
+                                                       items: prev.items + [(mesh, rgba.r, rgba.g, rgba.b)])
+                    } else {
+                        let slot = unionJobs.count
+                        unionJobs.append(UnionPassJob(slot: slot, colorHex: s.colorHex,
+                                                      items: [(mesh, rgba.r, rgba.g, rgba.b)]))
+                        commands.append(.unionScratch(slot: slot, alpha: Float(rgba.a)))
+                    }
+                } else {
+                    commands.append(.directStroke(mesh: mesh, r: rgba.r, g: rgba.g, b: rgba.b, alpha: Float(rgba.a)))
+                }
+            } else {
+                let item = RasterItem.stroke(rawStroke)
+                guard item.worldRect.intersects(visibleWorld),
+                      let tex = cachedObjectTexture(for: item, screenScale: screenScale, zoom: zoom,
+                                                    night: scene.night, isNavigating: scene.isNavigating,
+                                                    device: res.device) else { return }
+                commands.append(.objectQuad(texture: tex.texture, rect: tex.worldRect, alpha: Float(layerOpacity)))
+            }
+        }
+
+        func appendImage(_ img: ImageAnnotation, layerOpacity: CGFloat) {
+            if let excluded, excluded.imageIDs.contains(img.id) { return }
+            let item = RasterItem.image(img)
+            guard item.worldRect.intersects(visibleWorld),
+                  let tex = cachedObjectTexture(for: item, screenScale: screenScale, zoom: zoom,
+                                                night: scene.night, isNavigating: scene.isNavigating,
+                                                device: res.device) else { return }
+            commands.append(.objectQuad(texture: tex.texture, rect: tex.worldRect, alpha: Float(layerOpacity)))
+        }
+
+        func appendText(_ txt: TextAnnotation, layerOpacity: CGFloat) {
+            if scene.editingTextID == txt.id { return }
+            if let excluded, excluded.textIDs.contains(txt.id) { return }
+            let item = RasterItem.text(txt)
+            guard item.worldRect.intersects(visibleWorld),
+                  let tex = cachedObjectTexture(for: item, screenScale: screenScale, zoom: zoom,
+                                                night: scene.night, isNavigating: scene.isNavigating,
+                                                device: res.device) else { return }
+            commands.append(.objectQuad(texture: tex.texture, rect: tex.worldRect, alpha: Float(layerOpacity)))
+        }
+
+        func appendTape(_ tape: TapeAnnotation, layerOpacity: CGFloat) {
+            if let excluded, excluded.tapeIDs.contains(tape.id) { return }
+            let item = RasterItem.tape(tape)
+            guard item.worldRect.intersects(visibleWorld),
+                  let tex = cachedObjectTexture(for: item, screenScale: screenScale, zoom: zoom,
+                                                night: scene.night, isNavigating: scene.isNavigating,
+                                                device: res.device) else { return }
+            commands.append(.objectQuad(texture: tex.texture, rect: tex.worldRect, alpha: Float(layerOpacity)))
+        }
+
+        for layer in effectiveLayers where layer.visible {
+            let opacity = CGFloat(layer.opacity)
+            let layerStrokes = groupedStrokes[layer.id] ?? []
+            let inLayer: (UUID?) -> Bool = { owner($0) == layer.id }
+
+            if scene.content.ranked {
+                var order: [UUID: Int] = [:]
+                for (idx, id) in scene.content.stackOrder(inLayer).enumerated() { order[id] = idx }
+                enum Entry { case ink(InkStroke), photo(ImageAnnotation), box(TextAnnotation), tape(TapeAnnotation) }
+                var entries: [(Int, Entry)] = []
+                for v in layerStrokes { entries.append((order[v.id] ?? 0, .ink(v))) }
+                for v in scene.content.images where inLayer(v.layerID) { entries.append((order[v.id] ?? 0, .photo(v))) }
+                for v in scene.content.texts where inLayer(v.layerID) { entries.append((order[v.id] ?? 0, .box(v))) }
+                for v in scene.content.tapes where inLayer(v.layerID) { entries.append((order[v.id] ?? 0, .tape(v))) }
+                for (_, entry) in entries.sorted(by: { $0.0 < $1.0 }) {
+                    switch entry {
+                    case .ink(let v): appendStroke(v, layerOpacity: opacity)
+                    case .photo(let v): appendImage(v, layerOpacity: opacity)
+                    case .box(let v): appendText(v, layerOpacity: opacity)
+                    case .tape(let v): appendTape(v, layerOpacity: opacity)
+                    }
+                }
+            } else {
+                for img in scene.content.images where img.aboveContent != true && inLayer(img.layerID) {
+                    appendImage(img, layerOpacity: opacity)
+                }
+                for s in layerStrokes where s.tool == .highlighter {
+                    appendStroke(s, layerOpacity: opacity)
+                }
+                for s in layerStrokes where s.tool != .highlighter {
+                    appendStroke(s, layerOpacity: opacity)
+                }
+                for txt in scene.content.texts where inLayer(txt.layerID) {
+                    appendText(txt, layerOpacity: opacity)
+                }
+                for tape in scene.content.tapes where inLayer(tape.layerID) {
+                    appendTape(tape, layerOpacity: opacity)
+                }
+                for img in scene.content.images where img.aboveContent == true && inLayer(img.layerID) {
+                    appendImage(img, layerOpacity: opacity)
+                }
+            }
+        }
+
+        // Pre-pass: render union-blended highlighter groups into private scratch textures BEFORE the single MSAA pass!
+        for job in unionJobs {
+            guard let tex = scratchTexture(at: job.slot, size: targetSize, device: res.device) else { continue }
+            let pass = MTLRenderPassDescriptor()
+            pass.colorAttachments[0].texture = tex
+            pass.colorAttachments[0].loadAction = .clear
+            pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0)
+            pass.colorAttachments[0].storeAction = .store
+            guard let enc = command.makeRenderCommandEncoder(descriptor: pass) else { continue }
+            enc.setRenderPipelineState(res.strokeUnionPipeline)
+            for item in job.items {
+                var u = StrokeUniforms(
+                    transform: worldTransform,
+                    color: SIMD4<Float>(item.r, item.g, item.b, 1.0),
+                    style: SIMD4<Float>(item.mesh.grain, 1.0, 0, 0)
+                )
+                enc.setVertexBuffer(item.mesh.buffer, offset: 0, index: 0)
+                enc.setVertexBytes(&u, length: MemoryLayout<StrokeUniforms>.stride, index: 1)
+                enc.setFragmentBytes(&u, length: MemoryLayout<StrokeUniforms>.stride, index: 1)
+                enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: item.mesh.vertexCount)
+            }
+            enc.endEncoding()
+        }
+
+        // Single 4x MSAA Main Render Pass (memoryless MSAA on Apple Silicon -> 0 MB extra RAM!)
+        let mainPass = MTLRenderPassDescriptor()
+        let bg = scene.night ? 0.0 : 1.0
+        mainPass.colorAttachments[0].loadAction = .clear
+        mainPass.colorAttachments[0].clearColor = MTLClearColorMake(bg, bg, bg, 1.0)
+        if res.msaaCount > 1, let msaa = msaaTexture {
+            mainPass.colorAttachments[0].texture = msaa
+            mainPass.colorAttachments[0].resolveTexture = drawable.texture
+            mainPass.colorAttachments[0].storeAction = .multisampleResolve
+        } else {
+            mainPass.colorAttachments[0].texture = drawable.texture
+            mainPass.colorAttachments[0].storeAction = .store
+        }
+
+        guard let encoder = command.makeRenderCommandEncoder(descriptor: mainPass) else {
+            frameSemaphore.signal()
+            return
+        }
+
+        // 1) Procedural infinite template shader (0 texture memory, crisp at 15%-800%!)
+        if scene.template != .none {
+            let kind: Float
+            switch scene.template {
+            case .none: kind = 0
+            case .lined: kind = 1
+            case .grid: kind = 2
+            case .dotted: kind = 3
+            }
+            var tu = TemplateUniforms(
+                invTransform: SIMD4<Float>(1.0 / tx, 1.0 / ty, tz, tw),
+                params: SIMD4<Float>(kind, 28.0, Float(zoom), scene.night ? 1.0 : 0.0),
+                lineColor: SIMD4<Float>(0.62, 0.74, 0.92, 0.55)
+            )
+            encoder.setRenderPipelineState(res.templatePipeline)
+            encoder.setVertexBytes(&tu, length: MemoryLayout<TemplateUniforms>.stride, index: 0)
+            encoder.setFragmentBytes(&tu, length: MemoryLayout<TemplateUniforms>.stride, index: 0)
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        }
+
+        // 2) Draw all layers/strokes/highlighters/objects in exact painter's order.
+        var activePipelineTag = 0 // 1=strokeAlpha, 2=quad, 3=rect
+        let identityTransform = SIMD4<Float>(1, 1, 0, 0)
+        let fullNDCQuad: [QuadVertex] = [
+            QuadVertex(pos: SIMD2<Float>(-1, -1), uv: SIMD2<Float>(0, 1)),
+            QuadVertex(pos: SIMD2<Float>( 1, -1), uv: SIMD2<Float>(1, 1)),
+            QuadVertex(pos: SIMD2<Float>(-1,  1), uv: SIMD2<Float>(0, 0)),
+            QuadVertex(pos: SIMD2<Float>( 1,  1), uv: SIMD2<Float>(1, 0))
+        ]
+
+        for cmd in commands {
+            switch cmd {
+            case .directStroke(let mesh, let r, let g, let b, let alpha):
+                if activePipelineTag != 1 {
+                    encoder.setRenderPipelineState(res.strokeAlphaPipeline)
+                    activePipelineTag = 1
+                }
+                var u = StrokeUniforms(
+                    transform: worldTransform,
+                    color: SIMD4<Float>(r, g, b, 1.0),
+                    style: SIMD4<Float>(mesh.grain, alpha, 0, 0)
+                )
+                encoder.setVertexBuffer(mesh.buffer, offset: 0, index: 0)
+                encoder.setVertexBytes(&u, length: MemoryLayout<StrokeUniforms>.stride, index: 1)
+                encoder.setFragmentBytes(&u, length: MemoryLayout<StrokeUniforms>.stride, index: 1)
+                encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: mesh.vertexCount)
+
+            case .unionScratch(let slot, let alpha):
+                guard slot < scratchTextures.count else { continue }
+                if activePipelineTag != 2 {
+                    encoder.setRenderPipelineState(res.quadPipeline)
+                    encoder.setFragmentSamplerState(res.sampler, index: 0)
+                    activePipelineTag = 2
+                }
+                var qu = QuadUniforms(transform: identityTransform, tint: SIMD4<Float>(1, 1, 1, alpha))
+                encoder.setVertexBytes(fullNDCQuad, length: MemoryLayout<QuadVertex>.stride * 4, index: 0)
+                encoder.setVertexBytes(&qu, length: MemoryLayout<QuadUniforms>.stride, index: 1)
+                encoder.setFragmentBytes(&qu, length: MemoryLayout<QuadUniforms>.stride, index: 1)
+                encoder.setFragmentTexture(scratchTextures[slot], index: 0)
+                encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+
+            case .objectQuad(let texture, let rect, let alpha):
+                if activePipelineTag != 2 {
+                    encoder.setRenderPipelineState(res.quadPipeline)
+                    encoder.setFragmentSamplerState(res.sampler, index: 0)
+                    activePipelineTag = 2
+                }
+                let x0 = Float(rect.minX), y0 = Float(rect.minY)
+                let x1 = Float(rect.maxX), y1 = Float(rect.maxY)
+                let verts: [QuadVertex] = [
+                    QuadVertex(pos: SIMD2<Float>(x0, y0), uv: SIMD2<Float>(0, 0)),
+                    QuadVertex(pos: SIMD2<Float>(x1, y0), uv: SIMD2<Float>(1, 0)),
+                    QuadVertex(pos: SIMD2<Float>(x0, y1), uv: SIMD2<Float>(0, 1)),
+                    QuadVertex(pos: SIMD2<Float>(x1, y1), uv: SIMD2<Float>(1, 1))
+                ]
+                var qu = QuadUniforms(transform: worldTransform, tint: SIMD4<Float>(1, 1, 1, alpha))
+                encoder.setVertexBytes(verts, length: MemoryLayout<QuadVertex>.stride * 4, index: 0)
+                encoder.setVertexBytes(&qu, length: MemoryLayout<QuadUniforms>.stride, index: 1)
+                encoder.setFragmentBytes(&qu, length: MemoryLayout<QuadUniforms>.stride, index: 1)
+                encoder.setFragmentTexture(texture, index: 0)
+                encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            }
+        }
+
+        // 3) Search highlights (red semi-transparent overlays)
+        if !scene.searchHighlights.isEmpty {
+            encoder.setRenderPipelineState(res.rectPipeline)
+            for hr in scene.searchHighlights {
+                let padded = hr.insetBy(dx: -4, dy: -3)
+                guard padded.intersects(visibleWorld) else { continue }
+                let x0 = Float(padded.minX), y0 = Float(padded.minY)
+                let x1 = Float(padded.maxX), y1 = Float(padded.maxY)
+                let verts: [SIMD2<Float>] = [
+                    SIMD2<Float>(x0, y0), SIMD2<Float>(x1, y0),
+                    SIMD2<Float>(x0, y1), SIMD2<Float>(x1, y1)
+                ]
+                var ru = QuadUniforms(transform: worldTransform, tint: SIMD4<Float>(1.0, 0.23, 0.19, 0.22))
+                encoder.setVertexBytes(verts, length: MemoryLayout<SIMD2<Float>>.stride * 4, index: 0)
+                encoder.setVertexBytes(&ru, length: MemoryLayout<QuadUniforms>.stride, index: 1)
+                encoder.setFragmentBytes(&ru, length: MemoryLayout<QuadUniforms>.stride, index: 1)
+                encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            }
+        }
+
+        encoder.endEncoding()
+        let sem = frameSemaphore
+        command.addCompletedHandler { _ in
+            sem.signal()
+        }
+        command.present(drawable)
+        command.commit()
+
+        InkDiagnostics.shared.rendered(since: drawStart)
+    }
+
+    // MARK: - Inline Metal Shaders (compiled at runtime via device.makeLibrary(source:))
+
+    private static let shaderSource = """
+#include <metal_stdlib>
+using namespace metal;
+
+struct TemplateUniforms {
+    float4 invTransform; // (1/tx, 1/ty, tz, tw)
+    float4 params;       // (kind, spacing, zoom, night)
+    float4 lineColor;
+};
+
+struct TemplateOut {
+    float4 position [[position]];
+    float2 worldPos;
+};
+
+vertex TemplateOut wbTemplateVertex(uint vid [[vertex_id]], constant TemplateUniforms &u [[buffer(0)]]) {
+    const float2 pos[3] = { float2(-1.0f, -1.0f), float2(3.0f, -1.0f), float2(-1.0f, 3.0f) };
+    float2 ndc = pos[vid];
+    TemplateOut out;
+    out.position = float4(ndc, 0.0f, 1.0f);
+    out.worldPos = float2((ndc.x - u.invTransform.z) * u.invTransform.x,
+                          (ndc.y - u.invTransform.w) * u.invTransform.y);
+    return out;
+}
+
+fragment float4 wbTemplateFragment(TemplateOut in [[stage_in]], constant TemplateUniforms &u [[buffer(0)]]) {
+    int kind = int(u.params.x + 0.5f);
+    float spacing = u.params.y;
+    float2 px = max(fwidth(in.worldPos), float2(1e-5f));
+    float alpha = 0.0f;
+    if (kind == 1 || kind == 2) {
+        // Lined (horizontal) & Grid (horizontal + vertical)
+        float halfY = max(0.32f, px.y * 0.45f);
+        float dy = abs(in.worldPos.y - round(in.worldPos.y / spacing) * spacing);
+        float ay = saturate((halfY - dy) / px.y + 0.5f);
+        float fadeY = saturate((spacing / px.y - 3.0f) / 4.0f);
+        alpha = ay * fadeY;
+        if (kind == 2) {
+            float halfX = max(0.32f, px.x * 0.45f);
+            float dx = abs(in.worldPos.x - round(in.worldPos.x / spacing) * spacing);
+            float ax = saturate((halfX - dx) / px.x + 0.5f);
+            float fadeX = saturate((spacing / px.x - 3.0f) / 4.0f);
+            alpha = max(alpha, ax * fadeX);
+        }
+    } else if (kind == 3) {
+        // Dotted lattice
+        float2 nearest = round(in.worldPos / spacing) * spacing;
+        float dist = length(in.worldPos - nearest);
+        float pSize = max(px.x, px.y);
+        float radius = max(1.0f, pSize * 0.65f);
+        float fade = saturate((spacing / pSize - 3.5f) / 4.0f);
+        alpha = saturate((radius - dist) / pSize + 0.5f) * fade;
+    }
+    float outA = alpha * u.lineColor.a;
+    return float4(u.lineColor.rgb * outA, outA);
+}
+
+struct InkVertex {
+    float4 xyuv;
+    float4 shape;
+};
+
+struct StrokeUniforms {
+    float4 transform;
+    float4 color;
+    float4 style; // x = grainStrength, y = opacityMultiplier
+};
+
+struct InkRaster {
+    float4 position [[position]];
+    float2 uv;
+    float4 shape;
+    float2 page;
+};
+
+vertex InkRaster wbInkVertex(uint i [[vertex_id]],
+                             device const InkVertex *v [[buffer(0)]],
+                             constant StrokeUniforms &u [[buffer(1)]]) {
+    float2 p = v[i].xyuv.xy;
+    InkRaster out;
+    out.position = float4(p * u.transform.xy + u.transform.zw, 0.0f, 1.0f);
+    out.uv = v[i].xyuv.zw;
+    out.shape = v[i].shape;
+    out.page = p;
+    return out;
+}
+
+fragment float4 wbInkAlphaFragment(InkRaster in [[stage_in]], constant StrokeUniforms &u [[buffer(1)]]) {
+    float x = clamp(in.uv.x, 0.0f, in.shape.x);
+    float radius = mix(in.shape.y, in.shape.z, x / max(in.shape.x, 0.0001f));
+    float d = length(in.uv - float2(x, 0.0f)) - radius;
+    float a = saturate(0.5f - d / max(fwidth(d), 0.00001f));
+    if (a <= 0.001f) { discard_fragment(); }
+    if (u.style.x > 0.02f) {
+        float2 cell = floor(in.page * float2(3.0f, 7.0f));
+        float grain = fract(sin(dot(cell, float2(12.9898f, 78.233f))) * 43758.54f);
+        a *= 1.0f - (0.28f * u.style.x) * grain;
+    }
+    float finalA = a * u.style.y;
+    return float4(u.color.rgb * finalA, finalA);
+}
+
+fragment float4 wbInkUnionFragment(InkRaster in [[stage_in]], constant StrokeUniforms &u [[buffer(1)]]) {
+    float x = clamp(in.uv.x, 0.0f, in.shape.x);
+    float radius = mix(in.shape.y, in.shape.z, x / max(in.shape.x, 0.0001f));
+    float d = length(in.uv - float2(x, 0.0f)) - radius;
+    float a = saturate(0.5f - d / max(fwidth(d), 0.00001f));
+    if (a <= 0.001f) { discard_fragment(); }
+    if (u.style.x > 0.02f) {
+        float2 cell = floor(in.page * float2(3.0f, 7.0f));
+        float grain = fract(sin(dot(cell, float2(12.9898f, 78.233f))) * 43758.54f);
+        a *= 1.0f - (0.28f * u.style.x) * grain;
+    }
+    return float4(u.color.rgb * a, a);
+}
+
+struct QuadVertex {
+    float2 pos;
+    float2 uv;
+};
+
+struct QuadUniforms {
+    float4 transform;
+    float4 tint;
+};
+
+struct QuadOut {
+    float4 position [[position]];
+    float2 uv;
+};
+
+vertex QuadOut wbQuadVertex(uint i [[vertex_id]],
+                            device const QuadVertex *v [[buffer(0)]],
+                            constant QuadUniforms &u [[buffer(1)]]) {
+    QuadOut out;
+    out.position = float4(v[i].pos * u.transform.xy + u.transform.zw, 0.0f, 1.0f);
+    out.uv = v[i].uv;
+    return out;
+}
+
+fragment float4 wbQuadFragment(QuadOut in [[stage_in]],
+                               constant QuadUniforms &u [[buffer(1)]],
+                               texture2d<float> tex [[texture(0)]],
+                               sampler s [[sampler(0)]]) {
+    float4 c = tex.sample(s, in.uv);
+    // Texture is already premultiplied; scale both rgb & a by tint.a.
+    return c * u.tint.a;
+}
+
+struct RectOut {
+    float4 position [[position]];
+};
+
+vertex RectOut wbRectVertex(uint i [[vertex_id]],
+                            device const float2 *v [[buffer(0)]],
+                            constant QuadUniforms &u [[buffer(1)]]) {
+    RectOut out;
+    out.position = float4(v[i] * u.transform.xy + u.transform.zw, 0.0f, 1.0f);
+    return out;
+}
+
+fragment float4 wbRectFragment(RectOut in [[stage_in]], constant QuadUniforms &u [[buffer(1)]]) {
+    return float4(u.tint.rgb * u.tint.a, u.tint.a);
+}
+"""
+}

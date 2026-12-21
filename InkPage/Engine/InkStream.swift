@@ -157,7 +157,8 @@ final class InkStream {
     // A separate stream owns the GPU prefix. Keep mutable taper and predictions
     // together, never advancing the committed damper with speculative samples.
     typealias MeshSink = ([InkPoint],[Double]) -> Void
-    func mesh(_ stroke: InkStroke, predictions: [InkPoint], append: @escaping MeshSink, tail: @escaping MeshSink) {
+    func mesh(_ stroke: InkStroke, predictions: [InkPoint], finished: Bool = false,
+              append: @escaping MeshSink, tail: @escaping MeshSink) {
         var unused = [CGPath]()
         while stroke.points.count > cursor + strideSize + 16 {
             _ = Self.build(stroke,from:cursor,to:cursor+strideSize,predictions:[],finished:false,
@@ -166,7 +167,7 @@ final class InkStream {
         }
         var copy = state
         _ = Self.build(stroke,from:cursor,to:stroke.points.count+predictions.count-1,
-                       predictions:predictions,finished:false,state:&copy,grain:&unused,sink:tail)
+                       predictions:predictions,finished:finished,state:&copy,grain:&unused,sink:tail)
     }
 
     private static func build(_ stroke: InkStroke, from start: Int, to end: Int,

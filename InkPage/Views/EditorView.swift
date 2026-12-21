@@ -172,6 +172,46 @@ struct EditorView: View {
 
 // MARK: - Unified Workspace View (observes activeViewModel & activeAudio live)
 
+/// Isolated lightweight HUD overlay subscribing ONLY to ViewportHUDState so pinch-zoom
+/// percentage updates and gesture toasts never trigger EditorWorkspaceView or canvas re-renders.
+private struct ViewportHUDOverlay: View {
+    @ObservedObject var hud: ViewportHUDState
+    let onResetZoom: () -> Void
+
+    var body: some View {
+        VStack(spacing: 8) {
+            if hud.isShowingZoomBadge {
+                Button(action: onResetZoom) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.caption2.weight(.semibold))
+                        Text("\(hud.zoomPercentage)%")
+                            .font(.caption.monospacedDigit().weight(.semibold))
+                    }
+                    .foregroundStyle(.primary)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 5)
+                    .liquidGlass(cornerRadius: 999, interactive: false)
+                }
+                .buttonStyle(.plain)
+                .transition(.opacity.combined(with: .move(edge: .top)))
+                .accessibilityLabel("缩放比例 \(hud.zoomPercentage)%，点按重置为 100%")
+            }
+            if let toast = hud.gestureToast {
+                Text(toast)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 6)
+                    .liquidGlass(cornerRadius: 999, interactive: false)
+                    .transition(.opacity.combined(with: .scale(scale: 0.92)))
+            }
+        }
+        .animation(.easeOut(duration: 0.18), value: hud.isShowingZoomBadge)
+        .animation(.easeOut(duration: 0.16), value: hud.gestureToast)
+    }
+}
+
 private struct SelectionAnchor<Content: View>: View {
     let model: EditorViewModel
     @ViewBuilder let content: (CGRect) -> Content
@@ -300,17 +340,8 @@ private struct EditorWorkspaceView: View {
                         if activeAudio.isRecording || activeAudio.playingURL != nil {
                             floatingAudioBar
                         }
-                        if activeViewModel.isShowingZoomBadge {
-                            zoomBadge
-                        }
-                        if let toast = activeViewModel.gestureToast {
-                            Text(toast)
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.primary)
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 6)
-                                .liquidGlass(cornerRadius: 999, interactive: false)
-                                .transition(.opacity.combined(with: .scale(scale: 0.92)))
+                        ViewportHUDOverlay(hud: activeViewModel.hud) {
+                            activeViewModel.resetZoom()
                         }
                         Spacer()
                         if !activeViewModel.item.isWhiteboard {
@@ -418,9 +449,8 @@ private struct EditorWorkspaceView: View {
         #endif
         .environment(\.glassSurfaceOpacity, settings.glassOpacity)
         .animation(.easeOut(duration: 0.24), value: showingThumbnails)
-        // NOTE: Do NOT attach `.animation(..., value: isSelectionToolbarVisible)` on the outer workspace view,
-        // because SwiftUI propagates that transaction into UIViewRepresentable.updateUIView causing deleted items to drift!
-        .animation(.easeOut(duration: 0.18), value: activeViewModel.isShowingZoomBadge)
+        // NOTE: Do NOT attach `.animation(..., value: isSelectionToolbarVisible)` or `isShowingZoomBadge`
+        // on the outer workspace view, preventing SwiftUI transaction storms into UIViewRepresentable!
         .navigationBarHidden(true)
         .statusBarHidden(hideStatusBar)
         .sheet(item: $exportPayload) { payload in

@@ -3,8 +3,8 @@ import UIKit
 /// Stable slot numbers preserve layer order even when a stroke splits many times.
 final class EraseGrid {
     private struct Cell: Hashable { let x: Int; let y: Int }
-    let original: [InkStroke]
-    let boxes: [CGRect]
+    private(set) var original: [InkStroke]
+    private(set) var boxes: [CGRect]
     private var cells: [Cell: [Int]] = [:]
     private var large: [Int] = []
     private var edits: [Int: [InkStroke]] = [:]
@@ -16,6 +16,19 @@ final class EraseGrid {
         for i in boxes.indices {
             guard let keys = keys(for: boxes[i]) else { large.append(i); continue }
             for key in keys { cells[key, default: []].append(i) }
+        }
+    }
+
+    /// O(1) incremental insertion when a new stroke is committed, avoiding full spatial-grid rebuilds.
+    func append(_ stroke: InkStroke) {
+        let index = original.count
+        original.append(stroke)
+        let box = InkGeometry.strokeBounds(stroke).insetBy(dx: -3, dy: -3)
+        boxes.append(box)
+        if let keys = keys(for: box) {
+            for key in keys { cells[key, default: []].append(index) }
+        } else {
+            large.append(index)
         }
     }
 

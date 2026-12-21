@@ -3,6 +3,14 @@ import PDFKit
 import Vision
 import SwiftUI
 
+/// High-frequency transient HUD state decoupled from EditorViewModel so pinch-zoom percentage
+/// updates & gesture toasts never invalidate EditorWorkspaceView or canvas updateUIView passes.
+final class ViewportHUDState: ObservableObject {
+    @Published var zoomPercentage: Int = 100
+    @Published var isShowingZoomBadge: Bool = false
+    @Published var gestureToast: String? = nil
+}
+
 struct SelectionScaleEvent: Equatable {
     var token: Int
     var factor: Double
@@ -110,14 +118,34 @@ final class EditorViewModel: ObservableObject {
     @Published var showTextEditor = false
     @Published var replayAudio: AudioService?
 
-    // Live zoom indicator badge state (shown below toolbar while zooming).
-    @Published var zoomPercentage: Int = 100
-    @Published var isShowingZoomBadge: Bool = false
+    // Decoupled high-frequency HUD state (zoom badge + gesture toast) so zooming never triggers canvas updateUIView.
+    let hud = ViewportHUDState()
+    var zoomPercentage: Int { hud.zoomPercentage }
+    var isShowingZoomBadge: Bool { hud.isShowingZoomBadge }
+    var gestureToast: String? { hud.gestureToast }
     @Published var zoomResetToken: Int = 0
     @Published var focusToken = 0
     @Published var switchToken = 0
-    @Published var gestureToast: String?
     private var gestureToastWorkItem: DispatchWorkItem?
+
+    /// O(1) monotonic revision counters per page so canvases never run O(N*M) deep PageContent equality checks!
+    private var globalContentRevision: UInt64 = 1
+    private var pageRevisions: [Int: UInt64] = [:]
+
+    func pageRevision(for page: Int) -> UInt64 {
+        (globalContentRevision << 32) | (pageRevisions[page] ?? 0)
+    }
+
+    @discardableResult
+    private func bumpPageRevision(_ page: Int) -> UInt64 {
+        let next = (pageRevisions[page] ?? 0) &+ 1
+        pageRevisions[page] = next
+        return (globalContentRevision << 32) | next
+    }
+
+    private func bumpAllPageRevisions() {
+        globalContentRevision &+= 1
+    }
 
     /// Current visible world rect of an infinite whiteboard, used when placing inserted images.
     var whiteboardViewportRect: CGRect = CGRect(x: -400, y: -300, width: 800, height: 600)
@@ -172,22 +200,25 @@ final class EditorViewModel: ObservableObject {
         let clamped = max(10, min(999, percentage))
         latestZoom = clamped
         let now = ProcessInfo.processInfo.systemUptime
-        if interactive && isShowingZoomBadge && now - zoomBadgeUpdate < 0.06 { return }
+        if interactive && hud.isShowingZoomBadge && now - zoomBadgeUpdate < 0.06 { return }
         zoomBadgeUpdate = now
-        if zoomPercentage != clamped {
+        if hud.zoomPercentage != clamped {
             trace.add("zoom", String(clamped), currentPage)
-            zoomPercentage = clamped
+            hud.zoomPercentage = clamped
         }
         guard interactive else { return }
-        if !isShowingZoomBadge {
+        if !hud.isShowingZoomBadge {
             withAnimation(.easeOut(duration: 0.16)) {
-                isShowingZoomBadge = true
+                hud.isShowingZoomBadge = true
             }
         }
         zoomHideWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self] in
             withAnimation(.easeOut(duration: 0.28)) {
-                if let self { self.zoomPercentage = self.latestZoom; self.isShowingZoomBadge = false }
+                if let self {
+                    self.hud.zoomPercentage = self.latestZoom
+                    self.hud.isShowingZoomBadge = false
+                }
             }
         }
         zoomHideWorkItem = work
@@ -372,7 +403,8 @@ final class EditorViewModel: ObservableObject {
         }
     }
 
-    func addStroke(page: Int, stroke: InkStroke) {
+    @discardableResult
+    func addStroke(page: Int, stroke: InkStroke) -> UInt64 {
         snapshotForUndo()
         var stroke = stroke
         if stroke.layerID == nil { stroke.layerID = ink.activeLayer.id }
@@ -385,8 +417,10 @@ final class EditorViewModel: ObservableObject {
             recordWhiteboardEditedRect(InkGeometry.strokeBounds(stroke))
         }
         trace.add("stroke", "committed", page, stroke: stroke)
+        let rev = bumpPageRevision(page)
         inkVersion += 1
         scheduleSave()
+        return rev
     }
 
     func addStrokesAcrossPages(_ entries: [(Int, InkStroke)]) {
@@ -404,6 +438,7 @@ final class EditorViewModel: ObservableObject {
                 recordWhiteboardEditedRect(InkGeometry.strokeBounds(stroke))
             }
             trace.add("stroke", "committed", page, stroke: stroke)
+            _ = bumpPageRevision(page)
         }
         inkVersion += 1
         scheduleSave()
@@ -434,6 +469,7 @@ final class EditorViewModel: ObservableObject {
         let before = item.isWhiteboard && page == 0 ? ink.content(for: 0) : nil
         ink.setContent(content, for: page)
         if let before { recordWhiteboardDiff(before: before, after: content) }
+        _ = bumpPageRevision(page)
         inkVersion += 1
         scheduleSave()
     }
@@ -455,6 +491,7 @@ final class EditorViewModel: ObservableObject {
         selection = nil
         isSelectionToolbarVisible = false
         selectionClearToken += 1
+        _ = bumpPageRevision(currentPage)
         inkVersion += 1
         persistInk()
     }
@@ -464,6 +501,7 @@ final class EditorViewModel: ObservableObject {
         defer { finishTrace() }
         snapshotForUndo()
         ink.template = template
+        bumpAllPageRevisions()
         inkVersion += 1
         persistInk()
     }
@@ -477,6 +515,7 @@ final class EditorViewModel: ObservableObject {
         selection = nil
         isSelectionToolbarVisible = false
         selectionClearToken += 1
+        bumpAllPageRevisions()
         inkVersion += 1
         updateUndoFlags()
         persistInk()
@@ -491,6 +530,7 @@ final class EditorViewModel: ObservableObject {
         selection = nil
         isSelectionToolbarVisible = false
         selectionClearToken += 1
+        bumpAllPageRevisions()
         inkVersion += 1
         updateUndoFlags()
         persistInk()
@@ -513,11 +553,11 @@ final class EditorViewModel: ObservableObject {
     func showGestureToast(_ message: String) {
         gestureToastWorkItem?.cancel()
         withAnimation(.easeOut(duration: 0.16)) {
-            gestureToast = message
+            hud.gestureToast = message
         }
         let work = DispatchWorkItem { [weak self] in
             withAnimation(.easeOut(duration: 0.25)) {
-                self?.gestureToast = nil
+                self?.hud.gestureToast = nil
             }
         }
         gestureToastWorkItem = work
@@ -555,8 +595,9 @@ final class EditorViewModel: ObservableObject {
         if !automatic { ink.insertPage(at: index + 1) }
         document = newDocument
         pageCount = newDocument.pageCount
-        if automatic { persistInk(); return }
+        if automatic { bumpAllPageRevisions(); persistInk(); return }
         undoStack.removeAll(); redoStack.removeAll(); updateUndoFlags()
+        bumpAllPageRevisions()
         inkVersion += 1
         persistInk()
         goToPage(index + 1)
@@ -583,6 +624,7 @@ final class EditorViewModel: ObservableObject {
         document = newDocument
         pageCount = newDocument.pageCount
         undoStack.removeAll(); redoStack.removeAll(); updateUndoFlags()
+        bumpAllPageRevisions()
         inkVersion += 1
         persistInk()
         goToPage(min(currentPage, pageCount - 1))
@@ -605,6 +647,7 @@ final class EditorViewModel: ObservableObject {
         document = newDocument
         pageCount = newDocument.pageCount
         undoStack.removeAll(); redoStack.removeAll(); updateUndoFlags()
+        bumpAllPageRevisions()
         inkVersion += 1
         persistInk()
         goToPage(index + 1)
@@ -653,6 +696,7 @@ final class EditorViewModel: ObservableObject {
         ink = updated
         document = newDocument
         undoStack.removeAll(); redoStack.removeAll(); updateUndoFlags()
+        bumpAllPageRevisions()
         inkVersion += 1
         persistInk()
         goToPage(destination)
@@ -674,6 +718,7 @@ final class EditorViewModel: ObservableObject {
             isSelectionToolbarVisible = false
             selectionClearToken += 1
         }
+        _ = bumpPageRevision(index)
         inkVersion += 1
         persistInk()
     }
@@ -724,6 +769,7 @@ final class EditorViewModel: ObservableObject {
         if item.isWhiteboard && page == 0 {
             recordWhiteboardDiff(before: before, after: content)
         }
+        _ = bumpPageRevision(page)
         inkVersion += 1
         scheduleSave()
     }
@@ -983,6 +1029,7 @@ final class EditorViewModel: ObservableObject {
         pin(&data.textPages, \.layerID)
         pin(&data.tapePages, \.layerID)
         ink = data
+        bumpAllPageRevisions()
     }
 
     func moveSelectedObjects(to destination: InkLayer? = nil) {
@@ -1010,6 +1057,7 @@ final class EditorViewModel: ObservableObject {
         snapshotForUndo()
         ink.setContent(content,for: sel.pageIndex)
         if destination == nil { ink.layers.append(layer) }
+        _ = bumpPageRevision(sel.pageIndex)
         inkVersion += 1
         isSelectionToolbarVisible = false
         trace.add("moveSelectionToLayer",layer.name,sel.pageIndex)
@@ -1435,6 +1483,7 @@ final class EditorViewModel: ObservableObject {
         defer { finishTrace() }
         guard let index = ink.layers.firstIndex(where: { $0.id == layer.id }) else { return }
         ink.layers[index] = layer
+        bumpAllPageRevisions()
         inkVersion += 1
         scheduleSave()
     }
@@ -1448,6 +1497,7 @@ final class EditorViewModel: ObservableObject {
         snapshotForUndo()
         if min(index,target) == 0 { preserveBottomLayer() }
         ink.layers.swapAt(index, target)
+        bumpAllPageRevisions()
         inkVersion += 1
         scheduleSave()
     }
@@ -1469,6 +1519,7 @@ final class EditorViewModel: ObservableObject {
         if ink.activeLayerID == layer.id {
             ink.activeLayerID = ink.layers.last?.id
         }
+        bumpAllPageRevisions()
         inkVersion += 1
         persistInk()
     }
@@ -1860,6 +1911,7 @@ final class EditorViewModel: ObservableObject {
         undoStack.removeAll()
         redoStack.removeAll()
         updateUndoFlags()
+        bumpAllPageRevisions()
         inkVersion += 1
     }
 

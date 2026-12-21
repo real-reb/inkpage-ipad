@@ -277,7 +277,12 @@ struct PDFCanvasView: UIViewRepresentable {
                       let page = pdfView.currentPage else { return }
                 let index = document.index(for: page)
                 self.viewModel?.pageChanged(to: index)
-                self.updateCanvasZoomScales()
+                if let scroll = self.configuredScroll,
+                   scroll.isDragging || scroll.isDecelerating || scroll.isZooming {
+                    self.scheduleViewportSettle(delay: 0.14)
+                } else {
+                    self.updateCanvasZoomScales()
+                }
             }
 
             scaleObserver = NotificationCenter.default.addObserver(
@@ -287,23 +292,31 @@ struct PDFCanvasView: UIViewRepresentable {
                 self.captureBaselineScaleIfNeeded(pdfView)
                 let base = max(self.baselineScaleFactor, 0.1)
                 let pct = max(10, min(999, Int(round((pdfView.scaleFactor / base) * 100))))
-                self.sharpness?.cancel()
-                let notify = !self.isProgrammaticZoom
-                let job = DispatchWorkItem { [weak self, weak pdfView] in
-                    guard let self, let pdfView else { return }
-                    if notify && pct != self.lastReportedZoomPct {
-                        self.lastReportedZoomPct = pct
-                        self.viewModel?.reportZoomChanged(percentage:pct,interactive:true)
-                    }
-                    self.updateCanvasZoomScales()
+                if !self.isProgrammaticZoom && pct != self.lastReportedZoomPct {
+                    self.lastReportedZoomPct = pct
+                    self.viewModel?.reportZoomChanged(percentage: pct, interactive: true)
                 }
-                self.sharpness = job
-                DispatchQueue.main.asyncAfter(deadline:.now()+0.12,execute:job)
+                self.scheduleViewportSettle(delay: 0.14)
             }
         }
 
         private var sharpness: DispatchWorkItem?
         private var lastReportedZoomPct: Int = 100
+
+        private func scheduleViewportSettle(delay: TimeInterval = 0.14) {
+            sharpness?.cancel()
+            let job = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                if let scroll = self.configuredScroll,
+                   scroll.isDragging || scroll.isDecelerating || scroll.isZooming {
+                    self.scheduleViewportSettle(delay: 0.12)
+                    return
+                }
+                self.updateCanvasZoomScales()
+            }
+            sharpness = job
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: job)
+        }
 
         private func updateCanvasZoomScales() {
             guard let pdfView, let document = pdfView.document else { return }
@@ -335,9 +348,10 @@ struct PDFCanvasView: UIViewRepresentable {
             canvas.template = viewModel.ink.template
             canvas.layers = viewModel.ink.layers
             canvas.activeLayerID = viewModel.ink.activeLayer.id
-            let content = viewModel.ink.content(for: index)
-            if canvas.content != content {
-                canvas.content = content
+            let rev = viewModel.pageRevision(for: index)
+            if canvas.appliedContentRevision != rev {
+                canvas.appliedContentRevision = rev
+                canvas.content = viewModel.ink.content(for: index)
             }
             canvas.setZoomRenderScale(max(1.0, view.scaleFactor))
             canvas.replayAudio = viewModel.replayAudio
@@ -356,9 +370,10 @@ struct PDFCanvasView: UIViewRepresentable {
                 viewModel?.setCanvasTouchActive(active)
             }
             // Synchronous main-thread callbacks eliminate 1-frame ink disappearance flicker!
-            canvas.onStrokeFinished = { [weak viewModel] page, stroke in
+            canvas.onStrokeFinished = { [weak viewModel, weak canvas] page, stroke in
                 guard let viewModel else { return }
-                viewModel.addStroke(page:page,stroke:stroke)
+                let rev = viewModel.addStroke(page:page,stroke:stroke)
+                canvas?.appliedContentRevision = rev
                 if page == viewModel.pageCount-1 {
                     let session = viewModel.pageSession
                     DispatchQueue.main.asyncAfter(deadline:.now()+0.18) { [weak viewModel] in
@@ -484,9 +499,10 @@ struct PDFCanvasView: UIViewRepresentable {
 
                     // NEVER overwrite canvas.content while an active touch (e.g. squeeze-to-eraser or drawing) is in progress!
                     if !canvas.hasActiveTouch {
-                        let content = viewModel.ink.content(for: index)
-                        if canvas.content != content {
-                            canvas.content = content
+                        let rev = viewModel.pageRevision(for: index)
+                        if canvas.appliedContentRevision != rev {
+                            canvas.appliedContentRevision = rev
+                            canvas.content = viewModel.ink.content(for: index)
                         }
                         if shouldScaleLasso, let scaleEvent, viewModel.selection?.pageIndex == index {
                             canvas.applyScaleToLasso(factor: scaleEvent.factor, center: scaleEvent.center)
@@ -660,22 +676,26 @@ struct PDFCanvasView: UIViewRepresentable {
                 scroll?.panGestureRecognizer.addTarget(self,action: #selector(updateGlide(_:)))
                 viewportObservation = scroll?.observe(\.bounds, options: [.new]) { [weak self] scrollView, _ in
                     guard let self else { return }
-                    if (scrollView.isDragging || scrollView.isZooming || scrollView.isDecelerating) {
+                    let isGesturing = scrollView.isDragging || scrollView.isDecelerating || scrollView.isZooming
+                    if isGesturing {
                         if self.viewModel?.isSelectionToolbarVisible == true {
                             self.viewModel?.isSelectionToolbarVisible = false
                         }
                         if self.viewModel?.activePDFTextSelection != nil || self.viewModel?.selectedPDFMarkup != nil {
                             self.viewModel?.clearPDFTextOverlays()
                         }
+                        if let screen = scrollView.window?.screen {
+                            InkDiagnostics.shared.viewportChanged(screen: screen, board: false,
+                                                                 zoom: self.pdfView?.scaleFactor ?? 1)
+                        }
+                        // Gesture Redraw Lock: ZERO main-thread backing-store rebuilds during scroll/pinch!
+                        for canvas in self.canvases.values where canvas.window != nil {
+                            canvas.syncViewportChromeDuringGesture()
+                        }
+                        self.scheduleViewportSettle(delay: 0.14)
+                        return
                     }
-                    if let screen = scrollView.window?.screen,
-                       scrollView.isDragging || scrollView.isDecelerating || scrollView.isZooming {
-                        InkDiagnostics.shared.viewportChanged(screen: screen, board: false,
-                                                             zoom: self.pdfView?.scaleFactor ?? 1)
-                    }
-                    for canvas in self.canvases.values where canvas.window != nil {
-                        canvas.refreshViewport(duringPinch: scrollView.isZooming)
-                    }
+                    self.scheduleViewportSettle(delay: 0.08)
                 }
             }
             configuredScroll = scroll
