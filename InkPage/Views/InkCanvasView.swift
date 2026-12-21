@@ -1,6 +1,7 @@
 import PDFKit
 import Combine
 import UIKit
+import UIKit.UIGestureRecognizerSubclass
 #if targetEnvironment(simulator)
 import PDFKit
 #endif
@@ -2547,7 +2548,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
-        if window == nil { stopPencilUpdates(); pencilUpdates = nil }
+        if window == nil { dismissPaste(); stopPencilUpdates(); pencilUpdates = nil }
         updateBackingScaleIfNeeded()
         if usesMetalWhiteboard {
             renderMetalWhiteboard()
@@ -2817,6 +2818,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             return
         }
         guard !pencil || settingsProvider().selectedTool == .lasso else { return }
+        if suppressNextPasteTap {
+            suppressNextPasteTap = false
+            if CACurrentMediaTime() < suppressPasteUntil { return }
+        }
         let hasInk = UIPasteboard.general.contains(pasteboardTypes: ["com.lou.inkpage.selection"])
         guard hasInk || UIPasteboard.general.hasImages || UIPasteboard.general.hasStrings else { return }
         let button = UIButton(type: .system)
@@ -2839,15 +2844,64 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         Self.activePasteCanvas?.dismissPaste()
         pasteButton = button
         Self.activePasteCanvas = self
+        installPasteDismissWatcher()
+    }
+
+    private final class PasteDismissWatcher: UIGestureRecognizer {
+        weak var owner: InkCanvasView?
+
+        override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+            super.touchesBegan(touches, with: event)
+            guard let owner, let button = owner.pasteButton else {
+                state = .failed
+                return
+            }
+            let hitPaste = touches.contains { touch in
+                let pt = touch.location(in: button)
+                return button.bounds.insetBy(dx: -4, dy: -4).contains(pt)
+            }
+            if !hitPaste {
+                owner.dismissPaste(suppressNextTap: true)
+            }
+            state = .failed
+        }
     }
 
     private static weak var activePasteCanvas: InkCanvasView?
+    private var pasteDismissWatcher: PasteDismissWatcher?
+    private var suppressNextPasteTap = false
+    private var suppressPasteUntil: TimeInterval = 0
 
-    func dismissPaste() {
+    private func installPasteDismissWatcher() {
+        removePasteDismissWatcher()
+        guard let win = window else { return }
+        let watcher = PasteDismissWatcher()
+        watcher.owner = self
+        watcher.cancelsTouchesInView = false
+        watcher.delaysTouchesBegan = false
+        watcher.delaysTouchesEnded = false
+        win.addGestureRecognizer(watcher)
+        pasteDismissWatcher = watcher
+    }
+
+    private func removePasteDismissWatcher() {
+        if let watcher = pasteDismissWatcher {
+            watcher.view?.removeGestureRecognizer(watcher)
+            pasteDismissWatcher = nil
+        }
+    }
+
+    func dismissPaste(suppressNextTap: Bool = false) {
+        let hadButton = pasteButton != nil
         let button = pasteButton
         pasteButton = nil
         if Self.activePasteCanvas === self { Self.activePasteCanvas = nil }
+        removePasteDismissWatcher()
         button?.removeFromSuperview()
+        if suppressNextTap && hadButton {
+            suppressNextPasteTap = true
+            suppressPasteUntil = CACurrentMediaTime() + 0.45
+        }
     }
 
     private weak var pasteButton: UIButton?
@@ -3860,8 +3914,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         onPaneActivated?()
         if let activeCanvas = Self.activePasteCanvas, let button = activeCanvas.pasteButton {
-            let tappedPaste = (activeCanvas === self) && touches.contains { button.frame.contains($0.location(in: self)) }
-            if !tappedPaste { activeCanvas.dismissPaste() }
+            let tappedPaste = (activeCanvas === self) && touches.contains { button.bounds.insetBy(dx: -4, dy: -4).contains($0.location(in: button)) }
+            if !tappedPaste { activeCanvas.dismissPaste(suppressNextTap: true) }
         }
         if let editor = inlineText {
             if let loc = touches.first?.location(in: self) {
