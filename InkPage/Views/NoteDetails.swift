@@ -16,28 +16,93 @@ struct NoteDetails: View {
                 if history {
                     Section {
                         ForEach(revisions) { revision in
-                            Button {
-                                selectedRevision = revision
-                            } label: {
-                                HStack(spacing: 10) {
-                                    Image(systemName: "clock.arrow.circlepath")
-                                        .foregroundStyle(Color.teal)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(revision.date.formatted(date: .abbreviated, time: .standard))
-                                            .font(.body.weight(.medium))
-                                            .foregroundStyle(Color.primary)
-                                        Text(relativeLabel(for: revision.date))
-                                            .font(.caption)
-                                            .foregroundStyle(Color.primary.opacity(0.68))
-                                    }
-                                    Spacer()
+                            HStack(spacing: 10) {
+                                Image(systemName: "clock.arrow.circlepath")
+                                    .foregroundStyle(Color.teal)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(revision.date.formatted(date: .abbreviated, time: .standard))
+                                        .font(.body.weight(.medium))
+                                        .foregroundStyle(Color.primary)
+                                    Text(relativeLabel(for: revision.date))
+                                        .font(.caption)
+                                        .foregroundStyle(Color.primary.opacity(0.68))
+                                }
+                                Spacer()
+                                Button {
+                                    selectedRevision = revision
+                                } label: {
                                     Text("恢复")
                                         .font(.subheadline.weight(.semibold))
                                         .foregroundStyle(Color.teal)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .contentShape(Rectangle())
                                 }
-                                .padding(.vertical, 3)
+                                .buttonStyle(.plain)
+                                .popover(
+                                    isPresented: Binding(
+                                        get: { selectedRevision?.id == revision.id },
+                                        set: { if !$0 && selectedRevision?.id == revision.id { selectedRevision = nil } }
+                                    ),
+                                    attachmentAnchor: .rect(.bounds),
+                                    arrowEdge: .leading
+                                ) {
+                                    VStack(alignment: .leading, spacing: 10) {
+                                        Text("恢复此历史版本")
+                                            .font(.headline)
+                                            .foregroundStyle(Color.primary)
+                                        Text("版本时间：\(revision.date.formatted(date: .abbreviated, time: .standard))")
+                                            .font(.subheadline)
+                                            .foregroundStyle(Color.secondary)
+                                        Divider()
+                                        Button {
+                                            do {
+                                                try store.restoreRevisionInPlace(revision, for: item)
+                                                revisions = store.revisions(item)
+                                                onRestoredInPlace?()
+                                                message = "已成功恢复到 \(revision.date.formatted(date: .abbreviated, time: .standard)) 的版本。"
+                                            } catch {
+                                                message = "恢复失败：" + error.localizedDescription
+                                            }
+                                            selectedRevision = nil
+                                        } label: {
+                                            Text("直接恢复到此版本（自动备份当前内容）")
+                                                .font(.subheadline.weight(.medium))
+                                                .frame(maxWidth: .infinity)
+                                                .padding(.vertical, 9)
+                                                .padding(.horizontal, 12)
+                                                .background(Color(uiColor: .secondarySystemFill), in: Capsule())
+                                                .foregroundStyle(Color.primary)
+                                        }
+                                        .buttonStyle(.plain)
+                                        Button {
+                                            do {
+                                                let title = try store.recoverRevision(revision)
+                                                message = "已恢复副本到笔记库：\(title)"
+                                            } catch {
+                                                message = "恢复失败：" + error.localizedDescription
+                                            }
+                                            selectedRevision = nil
+                                        } label: {
+                                            Text("另存为独立副本（保留当前笔记不变）")
+                                                .font(.subheadline.weight(.medium))
+                                                .frame(maxWidth: .infinity)
+                                                .padding(.vertical, 9)
+                                                .padding(.horizontal, 12)
+                                                .background(Color(uiColor: .secondarySystemFill), in: Capsule())
+                                                .foregroundStyle(Color.primary)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                    .padding(16)
+                                    .frame(width: 310)
+                                }
                             }
-                            .buttonStyle(.plain)
+                            .padding(.vertical, 3)
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                selectedRevision = revision
+                            }
                         }
                         if revisions.isEmpty {
                             Text("暂无历史版本")
@@ -73,42 +138,6 @@ struct NoteDetails: View {
             }
             .onAppear {
                 if history { revisions = store.revisions(item) }
-            }
-            .confirmationDialog(
-                "恢复此历史版本",
-                isPresented: Binding(
-                    get: { selectedRevision != nil },
-                    set: { if !$0 { selectedRevision = nil } }
-                ),
-                titleVisibility: .visible
-            ) {
-                if let rev = selectedRevision {
-                    Button("直接恢复到此版本（自动备份当前内容）") {
-                        do {
-                            try store.restoreRevisionInPlace(rev, for: item)
-                            revisions = store.revisions(item)
-                            onRestoredInPlace?()
-                            message = "已成功恢复到 \(rev.date.formatted(date: .abbreviated, time: .standard)) 的版本。"
-                        } catch {
-                            message = "恢复失败：" + error.localizedDescription
-                        }
-                        selectedRevision = nil
-                    }
-                    Button("另存为独立副本（保留当前笔记不变）") {
-                        do {
-                            let title = try store.recoverRevision(rev)
-                            message = "已恢复副本到笔记库：\(title)"
-                        } catch {
-                            message = "恢复失败：" + error.localizedDescription
-                        }
-                        selectedRevision = nil
-                    }
-                }
-                Button("取消", role: .cancel) { selectedRevision = nil }
-            } message: {
-                if let rev = selectedRevision {
-                    Text("版本时间：\(rev.date.formatted(date: .abbreviated, time: .standard))")
-                }
             }
             .alert(
                 message,
