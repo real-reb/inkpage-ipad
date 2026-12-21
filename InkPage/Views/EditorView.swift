@@ -2048,10 +2048,10 @@ struct NotabilityWaveShapeView: View {
 
 /// Notability-inspired brush settings popover:
 /// Top card section "样式" (4 visual wave style pills) + Bottom section "防抖" (slider + level + wave badge),
-/// plus an optional collapsible "高级笔锋参数" disclosure for power tuning.
+
 struct NotabilityBrushPopover: View {
     @ObservedObject var viewModel: EditorViewModel
-    @State private var showAdvanced = false
+
 
     private let tealAccent = Color.markAccent
     private var tool: ToolKind { viewModel.settings.selectedTool }
@@ -2121,7 +2121,7 @@ struct NotabilityBrushPopover: View {
             if tool == .aeroPen {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
-                        Label("钢笔 · FlowBezier", systemImage: "scribble.variable")
+                        Label("钢笔手感", systemImage: "scribble.variable")
                             .font(.subheadline.weight(.semibold))
                         Spacer()
                         Text(String(format: "%.2f mm", viewModel.settings.width(for: .aeroPen) / 2.83465))
@@ -2132,19 +2132,19 @@ struct NotabilityBrushPopover: View {
                         get: { viewModel.settings.aeroStability },
                         set: { viewModel.settings.aeroStability = $0 }
                     ))
-                    compactSlider(title: "压感弹性 Flex", value: Binding(
+                    compactSlider(title: "用力时变粗程度", value: Binding(
                         get: { viewModel.settings.aeroFlex },
                         set: { viewModel.settings.aeroFlex = $0 }
                     ))
-                    compactSlider(title: "动态出锋 Taper", value: Binding(
+                    compactSlider(title: "收笔变尖程度", value: Binding(
                         get: { viewModel.settings.aeroTaper },
                         set: { viewModel.settings.aeroTaper = $0 }
                     ))
-                    compactSlider(title: "微扁截面 Chisel", value: Binding(
+                    compactSlider(title: "笔尖扁平程度", value: Binding(
                         get: { viewModel.settings.aeroChisel },
                         set: { viewModel.settings.aeroChisel = $0 }
                     ), range: 0...0.70)
-                    compactSlider(title: "自适应平滑 Auto-Smooth", value: Binding(
+                    compactSlider(title: "自动平滑线条", value: Binding(
                         get: { viewModel.settings.aeroAutoSmooth },
                         set: { viewModel.settings.aeroAutoSmooth = $0 }
                     ))
@@ -2186,9 +2186,8 @@ struct NotabilityBrushPopover: View {
             // 3) Expandable advanced fountain-pen / pencil parameters
             if tool == .fountainPen || tool == .pencil {
                 Divider()
-                DisclosureGroup(isExpanded: $showAdvanced) {
                     VStack(alignment: .leading, spacing: 10) {
-                        compactSlider(title: "压感灵敏度", value: Binding(
+                        compactSlider(title: "按压力度响应", value: Binding(
                             get: { viewModel.settings.pressureSensitivity },
                             set: { viewModel.settings.pressureSensitivity = $0 }
                         ))
@@ -2216,11 +2215,6 @@ struct NotabilityBrushPopover: View {
                         }
                     }
                     .padding(.top, 8)
-                } label: {
-                    Text("更多笔锋与压感参数")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                }
             }
         }
         .padding(16)
@@ -2349,12 +2343,6 @@ struct EditorSettingsSheet: View {
                         Section("手势") {
                             Toggle("双指撤销，三指重做", isOn: $settings.twoFingerUndoEnabled)
                         }
-                        Section("书写手感") {
-                            sliderRow(title: "防抖", value: $settings.stabilization)
-                            sliderRow(title: "压感灵敏度", value: $settings.pressureSensitivity)
-                            sliderRow(title: "笔锋锐度", value: $settings.tipSharpness)
-                            sliderRow(title: "轻压最细线宽比例", value: $settings.minWidthFactor)
-                        }
                     case .appearance:
                         Section {
                             Picker("外观",selection:$appearanceMode) {
@@ -2449,18 +2437,7 @@ struct EditorSettingsSheet: View {
         .environment(\.editMode, .constant(.active))
     }
 
-    private func sliderRow(title: String, value: Binding<Double>) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Text(title)
-                Spacer()
-                Text("\(Int(value.wrappedValue * 100))%")
-                    .foregroundStyle(.secondary)
-                    .monospacedDigit()
-            }
-            Slider(value: value, in: 0...1)
-        }
-    }
+
 }
 
 // MARK: - Share Sheet

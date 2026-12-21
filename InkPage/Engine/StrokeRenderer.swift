@@ -108,6 +108,14 @@ enum StrokeRenderer {
             func paint(_ stroke: InkStroke) {
                 guard let replay, let onset = replay.offset(stroke),
                       replay.elapsed - onset < (stroke.points.last?.time ?? 0) else {
+                    if stroke.tool == .pencil, [7,8,9].contains(stroke.inkVersion ?? 0), stroke.shapeKind == nil {
+                        if infiniteBoard {
+                            drawDust(stroke,context:context,opacity:CGFloat(layer.opacity))
+                        } else {
+                            paintGraphite(stroke,context,CGFloat(layer.opacity))
+                        }
+                        return
+                    }
                     draw(stroke, context: context, includeGrain: includeGrain)
                     return
                 }
@@ -457,6 +465,60 @@ enum StrokeRenderer {
         fileprivate var step = 0.0
     }
 
+    private final class GraphiteTile {
+        let stroke: InkStroke
+        let image: UIImage
+        init(_ stroke:InkStroke, _ image:UIImage) {
+            self.stroke = stroke
+            self.image = image
+        }
+    }
+    private static let graphiteCache: NSCache<NSString,GraphiteTile> = {
+        let c = NSCache<NSString,GraphiteTile>()
+        c.totalCostLimit = 64 * 1024 * 1024
+        c.countLimit = 128
+        return c
+    }()
+
+    // World-aligned cells, exact backing density. Never rasterize vector export.
+    private static func paintGraphite(_ stroke:InkStroke, _ context:CGContext, _ opacity:CGFloat) {
+        let scale = hypot(context.ctm.a,context.ctm.b)
+        guard context.width > 0, scale.isFinite, scale > 0, stroke.points.count >= 12 else {
+            drawDust(stroke,context:context,opacity:opacity)
+            return
+        }
+        let pad = stroke.baseWidth * 2
+        let area = InkGeometry.strokeBounds(stroke).insetBy(dx:-pad,dy:-pad).intersection(context.boundingBoxOfClipPath)
+        guard !area.isEmpty, opacity > 0 else { return }
+        let side = 512 / scale
+        context.saveGState()
+        defer { context.restoreGState() }
+        context.setAlpha(opacity)
+        for y in Int(floor(area.minY/side))..<Int(ceil(area.maxY/side)) {
+            for x in Int(floor(area.minX/side))..<Int(ceil(area.maxX/side)) {
+                let cell = CGRect(x:CGFloat(x)*side,y:CGFloat(y)*side,width:side,height:side)
+                let key = "\(stroke.id):\(scale):\(x):\(y)" as NSString
+                if let tile = graphiteCache.object(forKey:key), tile.stroke == stroke {
+                    tile.image.draw(in:cell)
+                    continue
+                }
+                let test = cell.insetBy(dx:-pad,dy:-pad)
+                guard zip(stroke.points,stroke.points.dropFirst()).contains(where: { a,b in
+                    CGRect(x:min(a.x,b.x),y:min(a.y,b.y),width:abs(a.x-b.x)+0.001,height:abs(a.y-b.y)+0.001).intersects(test)
+                }) else { continue }
+                let format = UIGraphicsImageRendererFormat()
+                format.scale = scale
+                format.preferredRange = .standard
+                let image = UIGraphicsImageRenderer(size:cell.size,format:format).image { renderer in
+                    renderer.cgContext.translateBy(x:-cell.minX,y:-cell.minY)
+                    drawDust(stroke,context:renderer.cgContext)
+                }
+                graphiteCache.setObject(GraphiteTile(stroke,image),forKey:key,cost:512*512*4)
+                image.draw(in:cell)
+            }
+        }
+    }
+
     static func drawDust(_ stroke:InkStroke, context:CGContext, cursor: Double = .infinity, opacity: CGFloat = 1, stream: DustStream? = nil) {
         guard let first = stroke.points.first else { return }
         let clip = context.boundingBoxOfClipPath.insetBy(dx:-2*stroke.baseWidth,dy:-2*stroke.baseWidth)
@@ -468,9 +530,10 @@ enum StrokeRenderer {
         let level = stroke.inkVersion == 8 ? tier(stroke.baseWidth) : 0
         let dust = particles(level)
         let footprint = stroke.baseWidth * pixelScale * 2.88
-        let side = footprint <= 64 ? 64 : (footprint <= 128 ? 128 : 256)
+        let side = footprint <= 16 ? 16 : (footprint <= 32 ? 32 : (footprint <= 64 ? 64 : (footprint <= 128 ? 128 : 256)))
         let sprites = context.width > 0 || stream != nil
             ? atlas(stroke.colorHex,ink:ink.cgColor,level:level,side:side) : nil
+        if sprites != nil { context.interpolationQuality = .low }
         let soft = stroke.inkVersion == 9
         func stamp(_ p:InkPoint, _ index:Int) {
             guard clip.contains(p.cgPoint) else { return }

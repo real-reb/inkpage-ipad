@@ -149,7 +149,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 if let editor = inlineText { positionText(editor) }
                 let preview = navigationImage.map { ($0,navigationWorld,navigationZoom) }
                 let viewport = visibleWorldRect
-                invalidateCache()
+                invalidateCache(keepCells:true)
                 lastBoardPreview = preview
                 // Hand off the exact native-density pan buffer without a second
                 // synchronous full vector pass when the fingers lift.
@@ -1336,7 +1336,58 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         CATransaction.commit()
     }
 
-    private func invalidateCache() {
+    private let boardTiles: NSCache<NSString,UIImage> = {
+        let cache = NSCache<NSString,UIImage>()
+        cache.totalCostLimit = 96 * 1024 * 1024
+        return cache
+    }()
+
+    // Round density UP to a quarter octave. Camera motion never changes world keys.
+    private func drawBoardCells(_ ctx:CGContext, visible:PageContent, area:CGRect) {
+        let density = hypot(ctx.ctm.a,ctx.ctm.b)
+        guard density > 0, density.isFinite, !area.isEmpty else { return }
+        let level = Int(ceil(log2(density)*4))
+        let scale = CGFloat(pow(2.0,Double(level)/4))
+        let side = 512 / scale
+        let gutter = 2 / scale
+        var source: PageContent?
+        ctx.saveGState()
+        defer { ctx.restoreGState() }
+        ctx.setShouldAntialias(false)
+        for y in Int(floor(area.minY/side))..<Int(ceil(area.maxY/side)) {
+            for x in Int(floor(area.minX/side))..<Int(ceil(area.maxX/side)) {
+                let key = "\(level):\(x):\(y)" as NSString
+                let cell = CGRect(x:CGFloat(x)*side,y:CGFloat(y)*side,width:side,height:side)
+                let padded = cell.insetBy(dx:-gutter,dy:-gutter)
+                let tile:UIImage
+                if let hit = boardTiles.object(forKey:key) {
+                    tile = hit
+                } else {
+                    if source == nil { source = NightPaper.page(visible,night) }
+                    let format = UIGraphicsImageRendererFormat()
+                    format.scale = scale
+                    format.opaque = true
+                    format.preferredRange = .standard
+                    tile = UIGraphicsImageRenderer(size:padded.size,format:format).image { renderer in
+                        let c = renderer.cgContext
+                        c.translateBy(x:-padded.minX,y:-padded.minY)
+                        c.setFillColor(gray:night ? 0 : 1,alpha:1)
+                        c.fill(padded)
+                        StrokeRenderer.drawPage(template:template,content:source!,layers:layers,
+                            in:padded,cullRect:padded,context:c,infiniteBoard:true)
+                    }
+                    boardTiles.setObject(tile,forKey:key,cost:516*516*4)
+                }
+                ctx.saveGState()
+                ctx.clip(to:cell)
+                tile.draw(in:padded)
+                ctx.restoreGState()
+            }
+        }
+    }
+
+    private func invalidateCache(keepCells: Bool = false) {
+        if !keepCells { boardTiles.removeAllObjects() }
         previewRevision &+= 1
         lastBoardPreview = nil
         navigationImage = nil
@@ -1448,20 +1499,36 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             context.saveGState()
             context.translateBy(x: offsetX, y: offsetY)
             context.scaleBy(x: scaleX, y: scaleY)
-            StrokeRenderer.drawPage(
-                template: template,
-                content: NightPaper.page(visible,night),
-                layers: layers,
-                in: worldRect,
-                cullRect: cull,
-                context: context,
-                includeGrain: true, infiniteBoard:isInfiniteWhiteboard, replay: replayFrame
-            )
+            if isInfiniteWhiteboard && isNavigatingWhiteboard && !isErasing && replayFrame == nil && !cacheExcludingSelection && inlineText == nil {
+                drawBoardCells(context,visible:content,area:cull)
+            } else {
+                StrokeRenderer.drawPage(
+                    template: template,
+                    content: NightPaper.page(visible,night),
+                    layers: layers,
+                    in: worldRect,
+                    cullRect: cull,
+                    context: context,
+                    includeGrain: true, infiniteBoard:isInfiniteWhiteboard, replay: replayFrame
+                )
+            }
             context.restoreGState()
         } else {
             if cachedImage == nil || cachedBoundsSize != bounds.size || abs(cachedScale - targetScale) > 0.08 {
                 pendingInk = []
-                cachedImage = renderCache(scale: targetScale)
+                if isInfiniteWhiteboard && !cacheExcludingSelection && inlineText == nil && window != nil {
+                    let format = UIGraphicsImageRendererFormat()
+                    format.scale = targetScale
+                    format.opaque = true
+                    cachedImage = UIGraphicsImageRenderer(size:bounds.size,format:format).image { renderer in
+                        let c = renderer.cgContext
+                        c.translateBy(x:offsetX,y:offsetY)
+                        c.scaleBy(x:scaleX,y:scaleY)
+                        drawBoardCells(c,visible:content,area:visibleWorldRect)
+                    }
+                } else {
+                    cachedImage = renderCache(scale: targetScale)
+                }
                 cachedBoundsSize = bounds.size
                 cachedScale = targetScale
             }
@@ -1499,7 +1566,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         } else if !usingGPU, !livePoints.isEmpty, currentTool.isDrawingTool {
             let stroke = NightPaper.stroke(makeStroke(points: livePoints, tool: currentTool, settings: settings),night)
             if currentTool == .pencil {
-                StrokeRenderer.drawDust(stroke,context:context,stream:dustStream)
+                StrokeRenderer.drawDust(stroke,context:context,opacity:CGFloat(layers.first(where: { $0.id == activeLayerID })?.opacity ?? 1),stream:dustStream)
             } else if livePoints.count + predictions.count > 1 {
                 let path = inkStream.path(stroke, predictions: predictions, finished: false,
                                           clip: context.boundingBoxOfClipPath.insetBy(dx: -2, dy: -2))
@@ -1651,6 +1718,16 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             },tail:{ pts,w in add(pts,w,edge,core) })
             edge.addPath(beam.edgePrefix)
             core.addPath(beam.corePrefix)
+            // Keep the original contact covered when the filtered ribbon replaces the first dot.
+            if let start = beam.samples.first?.cgPoint {
+                func cap(_ path: CGMutablePath, _ radius: CGFloat) {
+                    path.move(to:CGPoint(x:start.x+radius,y:start.y))
+                    path.addArc(center:start,radius:radius,startAngle:0,endAngle: -2 * .pi,clockwise:true)
+                    path.closeSubpath()
+                }
+                cap(edge, diameter * 0.5)
+                cap(core, diameter * 0.17)
+            }
             beam.rim.path = edge
             beam.core.path = core
         }
@@ -1919,6 +1996,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
         previewRevision &+= 1
         lastBoardPreview = nil
+        boardTiles.removeAllObjects()
         if canIncrementalComposite {
             let area = damage(stroke.points[...], width: stroke.baseWidth)
             pendingInk.append((stroke, area))
@@ -2776,8 +2854,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         guard distance > 0.05, dot > 0.68 * distance * hypot(b.x-a.x,b.y-a.y) else { return }
         let pixelScale = Double(max(0.01, scaleX * zoomRenderScale))
         let speed = distance * pixelScale / max(0.001,tip.time-b.time)
-        let horizon = min(0.010, 0.85 / Double(window?.screen.maximumFramesPerSecond ?? 60))
-        let limit = min(distance * 1.6, BrushMath.clamp(speed * horizon, 1.0, 3.5) / pixelScale)
+        let horizon = lockedTool == .aeroPen ? 0.014 : min(0.010, 0.85 / Double(window?.screen.maximumFramesPerSecond ?? 60))
+        let limit = min(distance * 1.6, BrushMath.clamp(speed * horizon, 1.0, lockedTool == .aeroPen ? 5.5 : 3.5) / pixelScale)
         let reach = tip.pressure < 0.12 ? min(limit,2/pixelScale) : limit
         guard tip.pressure >= 0.04 else { return }
         for sample in predicted.prefix(3) {
