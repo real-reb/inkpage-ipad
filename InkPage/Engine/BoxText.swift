@@ -753,6 +753,24 @@ struct BoxPaper: Codable, Equatable {
 // MARK: - Rich Inline Text Box Editor
 
 final class BoxEditor: UITextView {
+    override init(frame: CGRect, textContainer: NSTextContainer?) {
+        super.init(frame: frame, textContainer: textContainer)
+        contentMode = .redraw
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        contentMode = .redraw
+    }
+
+    override var bounds: CGRect {
+        didSet {
+            if bounds.size != oldValue.size {
+                setNeedsDisplay()
+            }
+        }
+    }
+
     override func draw(_ rect: CGRect) {
         if let c = UIGraphicsGetCurrentContext() { paper.draw(bounds, in: c, scale: unitScale) }
         super.draw(rect)

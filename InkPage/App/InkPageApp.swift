@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 @main
 struct InkPageApp: App {
@@ -6,6 +7,23 @@ struct InkPageApp: App {
     @Environment(\.scenePhase) private var phase
     @AppStorage("appearanceMode") private var appearanceMode = 0
     @StateObject private var store = DocumentStore()
+
+    /// Immediately synchronizes UIKit windows and all presented system popups/sheets/alerts/menus
+    /// with the selected Light/Dark/System appearance mode.
+    static func applyAppearance(_ mode: Int) {
+        let style: UIUserInterfaceStyle = mode == 1 ? .light : (mode == 2 ? .dark : .unspecified)
+        for scene in UIApplication.shared.connectedScenes {
+            guard let windowScene = scene as? UIWindowScene else { continue }
+            for window in windowScene.windows {
+                window.overrideUserInterfaceStyle = style
+                var vc = window.rootViewController
+                while let current = vc {
+                    current.overrideUserInterfaceStyle = style
+                    vc = current.presentedViewController
+                }
+            }
+        }
+    }
 
     var body: some Scene {
         WindowGroup {
@@ -18,9 +36,18 @@ struct InkPageApp: App {
             }
                 .environmentObject(store)
                 .preferredColorScheme(appearanceMode == 0 ? nil : (appearanceMode == 1 ? .light : .dark))
-                .onAppear { UIApplication.shared.isIdleTimerDisabled = keepAwake && phase == .active }
+                .onAppear {
+                    Self.applyAppearance(appearanceMode)
+                    UIApplication.shared.isIdleTimerDisabled = keepAwake && phase == .active
+                }
+                .onChange(of: appearanceMode) { mode in
+                    Self.applyAppearance(mode)
+                }
                 .onChange(of:keepAwake) { enabled in UIApplication.shared.isIdleTimerDisabled = enabled && phase == .active }
-                .onChange(of:phase) { state in UIApplication.shared.isIdleTimerDisabled = keepAwake && state == .active }
+                .onChange(of:phase) { state in
+                    if state == .active { Self.applyAppearance(appearanceMode) }
+                    UIApplication.shared.isIdleTimerDisabled = keepAwake && state == .active
+                }
                 .task {
                     #if targetEnvironment(simulator)
                     if CommandLine.arguments.contains("-InkPageVerify") {

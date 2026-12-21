@@ -2312,6 +2312,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             x: 0, y: 0, width: width,
             height: max(boxHeight * box.unitScale, font.lineHeight + 4 + (ins.top + ins.bottom) * box.unitScale, height)
         )
+        editor.setNeedsDisplay()
         editor.layer.position = viewPoint(fromPage: textOrigin)
         editor.transform = CGAffineTransform(rotationAngle: textAngle).scaledBy(x: 1 / density, y: 1 / density)
         if editor.contentOffset != .zero { editor.setContentOffset(.zero, animated: false) }
@@ -3353,16 +3354,22 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
     private final class Beam {
         let root = CALayer()
+        let glow = CAShapeLayer()
         let rim = CAShapeLayer()
         let core = CAShapeLayer()
         let stream = InkStream()
         var samples = [InkPoint]()
         let edgePrefix = CGMutablePath()
         let corePrefix = CGMutablePath()
+        var isTrail = false
     }
     private var beam: Beam?
-    // Every trail in this page shares one fade clock, but owns a separate path.
+    // Every trail in this page shares one fade clock and 3 unified z-tiers (glow < rim < core)
+    // so overlapping laser strokes fuse automatically into one outer envelope without rim covering prior cores!
     private let trails = CALayer()
+    private let trailsGlowLayer = CALayer()
+    private let trailsRimLayer = CALayer()
+    private let trailsCoreLayer = CALayer()
     private var fadeGeneration = 0
     private var expires: CFTimeInterval = 0
 
@@ -3378,9 +3385,19 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         fadeGeneration &+= 1
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        if CACurrentMediaTime() >= expires { trails.sublayers = nil }
+        if CACurrentMediaTime() >= expires {
+            trailsGlowLayer.sublayers = nil
+            trailsRimLayer.sublayers = nil
+            trailsCoreLayer.sublayers = nil
+        }
         trails.removeAnimation(forKey:"fade")
         trails.opacity = 1
+        if trailsGlowLayer.superlayer !== trails {
+            trails.sublayers = nil
+            trails.addSublayer(trailsGlowLayer)
+            trails.addSublayer(trailsRimLayer)
+            trails.addSublayer(trailsCoreLayer)
+        }
         if trails.superlayer == nil { layer.addSublayer(trails) }
         syncTrails()
         CATransaction.commit()
@@ -3411,30 +3428,43 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
-        if beam.root.superlayer == nil {
+        if beam.rim.superlayer == nil {
             let color = laserColor(settings).cgColor
-            beam.root.opacity = 1
+            beam.glow.fillColor = color
+            beam.glow.shadowOpacity = 0.95
+            beam.glow.shadowOffset = .zero
+            beam.glow.shadowColor = color
+            beam.glow.shadowRadius = diameter * 0.65
+            beam.rim.fillColor = color
+            beam.rim.shadowOpacity = 0
+            beam.core.fillColor = UIColor.white.cgColor
+            for part in [beam.glow, beam.rim, beam.core] {
+                part.contentsScale = surface.contentScaleFactor
+            }
             if settings.laserMode == .dot {
+                beam.isTrail = false
+                beam.root.opacity = 1
                 layer.addSublayer(beam.root)
                 beam.root.setAffineTransform(CGAffineTransform(a:scaleX,b:0,c:0,d:scaleY,tx:offsetX,ty:offsetY))
+                beam.root.addSublayer(beam.glow)
+                beam.root.addSublayer(beam.rim)
+                beam.root.addSublayer(beam.core)
+            } else {
+                beam.isTrail = true
+                beginTrail()
+                trailsGlowLayer.addSublayer(beam.glow)
+                trailsRimLayer.addSublayer(beam.rim)
+                trailsCoreLayer.addSublayer(beam.core)
             }
-            else { beginTrail(); trails.addSublayer(beam.root) }
-            beam.root.addSublayer(beam.rim)
-            beam.root.addSublayer(beam.core)
-            beam.rim.fillColor = color
-            beam.rim.shadowOpacity = 0.95
-            beam.rim.shadowOffset = .zero
-            beam.rim.shadowColor = color
-            beam.rim.shadowRadius = diameter * 0.65
-            beam.core.fillColor = UIColor.white.cgColor
-            for part in [beam.rim,beam.core] { part.contentsScale = surface.contentScaleFactor }
         }
         if beam.samples.count == 1 {
             let p = head.cgPoint
             func dot(_ r:CGFloat) -> CGPath {
                 CGPath(ellipseIn:CGRect(x:p.x-r,y:p.y-r,width:2*r,height:2*r),transform:nil)
             }
-            beam.rim.path = dot(diameter/2)
+            let outer = dot(diameter/2)
+            beam.glow.path = outer
+            beam.rim.path = outer
             beam.core.path = dot(diameter*0.18)
         } else {
             var stroke = makeStroke(points:beam.samples,tool:.aeroPen,settings:settings)
@@ -3465,16 +3495,17 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 cap(edge, diameter * 0.5)
                 cap(core, diameter * 0.17)
             }
+            beam.glow.path = edge
             beam.rim.path = edge
             beam.core.path = core
         }
-        beam.rim.shadowPath = beam.rim.path
+        beam.glow.shadowPath = beam.glow.path
     }
 
     private func endLaserTouch() {
         guard let current = beam else { return }
         beam = nil
-        if current.root.superlayer !== trails {
+        if !current.isTrail {
             current.root.removeFromSuperlayer()
             return
         }
@@ -3483,7 +3514,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let generation = fadeGeneration
         CATransaction.setCompletionBlock { [weak self] in
             guard let self, self.fadeGeneration == generation else { return }
-            self.trails.sublayers = nil
+            self.trailsGlowLayer.sublayers = nil
+            self.trailsRimLayer.sublayers = nil
+            self.trailsCoreLayer.sublayers = nil
             self.trails.removeFromSuperlayer()
         }
         let fade = CABasicAnimation(keyPath:"opacity")

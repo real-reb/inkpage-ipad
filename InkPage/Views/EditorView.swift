@@ -2759,6 +2759,9 @@ struct EditorSettingsSheet: View {
                                 Text("浅色").tag(1)
                                 Text("深色").tag(2)
                             }.pickerStyle(.segmented)
+                            .onChange(of: appearanceMode) { mode in
+                                InkPageApp.applyAppearance(mode)
+                            }
                             Toggle("深色模式下使用深色纸张",isOn:$nightPaper)
                         } header: { Text("显示") } footer: {
                             Text("黑白纸面、文字与笔迹明暗互换，彩色内容保留原色。切回浅色或导出时显示原色。")
