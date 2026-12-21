@@ -4132,11 +4132,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 var stroke = makeStroke(points: livePoints, tool: currentTool, settings: settings)
                 let heldFor = active.timestamp - lastMoveTime
                 stroke.restedAtLift = active.timestamp - strokeStartTime - (livePoints.last?.time ?? 0) > 0.055 || heldFor > 0.055
-                if let spillover = spilloverStroke, !spillover.points.isEmpty {
-            StrokeRenderer.draw(NightPaper.stroke(spillover, night), context: context, cacheGeometry: false)
-        }
-
-        if let snapped = snapPreview { stroke = snapped }
+                if let snapped = snapPreview { stroke = snapped }
                 stroke.writtenAt = Date().addingTimeInterval(-max(0, active.timestamp - strokeStartTime))
                 if let end = livePoints.last {
                     let shift = preview.map { hypot($0.x-end.x,$0.y-end.y) * scaleX * zoomRenderScale } ?? 0
