@@ -1027,44 +1027,33 @@ enum StrokeRenderer {
         let spacing: CGFloat = 28
         let lineColor = UIColor(red: 0.62, green: 0.74, blue: 0.92, alpha: 0.55)
         let isPagedOrigin = !infiniteBoard && abs(rect.minX) < 0.01 && abs(rect.minY) < 0.01
-        // Notability-style Wide vs Narrow margins for paged notebooks (pure standard blank/lined/grid/dotted — no vertical margin bar).
-        let narrow = UserDefaults.standard.bool(forKey: "narrowMargins")
-        let insetX: CGFloat = isPagedOrigin ? (narrow ? 10 : 36) : 0
-        let insetTop: CGFloat = isPagedOrigin ? (narrow ? 14 : 44) : 0
-        let insetBottom: CGFloat = isPagedOrigin ? (narrow ? 12 : 36) : 0
-        let drawArea = CGRect(
-            x: rect.minX + insetX,
-            y: rect.minY + insetTop,
-            width: max(0, rect.width - insetX * 2),
-            height: max(0, rect.height - insetTop - insetBottom)
-        )
-        guard drawArea.width > 1, drawArea.height > 1 else { return }
         context.saveGState()
         context.setStrokeColor(lineColor.cgColor)
         context.setLineWidth(0.6)
 
         switch template {
         case .lined, .grid:
+            // Pure edge-to-edge standard rules & grid (no vertical margin line, no 4-sided blank frame!).
             let startY = isPagedOrigin
-                ? drawArea.minY + spacing
+                ? rect.minY + spacing
                 : floor(rect.minY / spacing) * spacing
-            let endY = isPagedOrigin ? drawArea.maxY : rect.maxY
+            let endY = rect.maxY
             var y = startY
             while y <= endY {
-                context.move(to: CGPoint(x: drawArea.minX, y: y))
-                context.addLine(to: CGPoint(x: drawArea.maxX, y: y))
+                context.move(to: CGPoint(x: rect.minX, y: y))
+                context.addLine(to: CGPoint(x: rect.maxX, y: y))
                 y += spacing
             }
             context.strokePath()
             if template == .grid {
                 let startX = isPagedOrigin
-                    ? drawArea.minX
+                    ? rect.minX + spacing
                     : floor(rect.minX / spacing) * spacing
-                let endX = isPagedOrigin ? drawArea.maxX : rect.maxX
+                let endX = rect.maxX
                 var x = startX
                 while x <= endX {
-                    context.move(to: CGPoint(x: x, y: isPagedOrigin ? drawArea.minY : rect.minY))
-                    context.addLine(to: CGPoint(x: x, y: endY))
+                    context.move(to: CGPoint(x: x, y: rect.minY))
+                    context.addLine(to: CGPoint(x: x, y: rect.maxY))
                     x += spacing
                 }
                 context.strokePath()
@@ -1105,13 +1094,13 @@ enum StrokeRenderer {
             }
             context.setFillColor(lineColor.cgColor)
             let startY = isPagedOrigin
-                ? drawArea.minY + spacing * 0.5
+                ? rect.minY + spacing * 0.5
                 : floor(rect.minY / spacing) * spacing
-            let endY = isPagedOrigin ? drawArea.maxY : rect.maxY
+            let endY = rect.maxY
             let startX = isPagedOrigin
-                ? drawArea.minX + spacing * 0.5
+                ? rect.minX + spacing * 0.5
                 : floor(rect.minX / spacing) * spacing
-            let endX = isPagedOrigin ? drawArea.maxX : rect.maxX
+            let endX = rect.maxX
             var y = startY
             var dotCount = 0
             while y <= endY && dotCount < 25000 {

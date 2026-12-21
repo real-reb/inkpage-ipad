@@ -240,7 +240,10 @@ struct LibraryView: View {
                             insertion: .move(edge: .leading).combined(with: .opacity),
                             removal: .move(edge: .leading).combined(with: .opacity)
                         ))
-                    Divider()
+                    Rectangle()
+                        .fill(Color.primary.opacity(0.10))
+                        .frame(width: 0.5)
+                        .ignoresSafeArea()
                         .transition(.opacity)
                 }
                 mainContent
@@ -576,17 +579,13 @@ struct LibraryView: View {
             ZStack {
                 Color(uiColor: .secondarySystemGroupedBackground)
                 Circle()
-                    .fill(Color.teal.opacity(0.14))
-                    .frame(width: 340, height: 340)
-                    .blur(radius: 70)
-                    .offset(x: -120, y: 420)
-                Circle()
-                    .fill(Color.blue.opacity(0.11))
+                    .fill(Color.teal.opacity(0.10))
                     .frame(width: 300, height: 300)
                     .blur(radius: 70)
-                    .offset(x: 140, y: 520)
+                    .offset(x: -110, y: 420)
             }
-            .clipped().ignoresSafeArea(edges:.bottom)
+            .clipped()
+            .ignoresSafeArea()
         }
     }
 
@@ -1254,8 +1253,8 @@ private struct LibraryCover: View {
     }()
     var body: some View {
         let key = "\(item.id)-\(item.modifiedAt.timeIntervalSince1970)"
-        Color.white.overlay {
-            if let image { PaperPreview(source:image).scaledToFill() }
+        Color(uiColor: .secondarySystemGroupedBackground).overlay {
+            if let image { PaperPreview(source:image).scaledToFill().scaleEffect(1.015) }
             else { Image(systemName: "doc").foregroundStyle(.secondary) }
         }.clipped().task(id: key) {
             image = Self.cache.object(forKey: key as NSString)

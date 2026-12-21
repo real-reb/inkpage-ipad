@@ -811,7 +811,8 @@ final class DocumentStore: ObservableObject {
                 content: ink.content(for: 0),
                 layers: ink.layers,
                 in: worldRect,
-                context: cg
+                context: cg,
+                infiniteBoard: true
             )
         }
     }
@@ -838,7 +839,8 @@ final class DocumentStore: ObservableObject {
                 content: ink.content(for: 0),
                 layers: ink.layers,
                 in: worldRect,
-                context: cg
+                context: cg,
+                infiniteBoard: true
             )
         }
     }

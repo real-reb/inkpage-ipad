@@ -37,10 +37,15 @@ final class EditorViewModel: ObservableObject {
     @Published var activePDFTextSelection: ActivePDFTextSelection?
     @Published var selectedPDFMarkup: SelectedPDFMarkupState?
     @Published var item: LibraryItem
+    private var preservePreviewsOnNextDocumentSet = false
     @Published var document: PDFDocument? {
         didSet {
             pageSession = UUID()
-            pagePreviews.removeAllObjects()
+            if preservePreviewsOnNextDocumentSet {
+                preservePreviewsOnNextDocumentSet = false
+            } else {
+                pagePreviews.removeAllObjects()
+            }
             searchThumbnails.removeAllObjects()
             searchGeneration += 1
         }
@@ -100,6 +105,21 @@ final class EditorViewModel: ObservableObject {
     }
     @Published var currentPage: Int = 0
     @Published var pageCount: Int = 1
+    @Published var pageIDs: [UUID] = []
+
+    func pageID(for index: Int) -> UUID {
+        if index >= 0 && index < pageIDs.count { return pageIDs[index] }
+        return UUID()
+    }
+
+    private func syncPageIDs(to count: Int) {
+        let target = max(1, count)
+        if pageIDs.count < target {
+            pageIDs.append(contentsOf: (0..<(target - pageIDs.count)).map { _ in UUID() })
+        } else if pageIDs.count > target {
+            pageIDs.removeLast(pageIDs.count - target)
+        }
+    }
     @Published var inkVersion: Int = 0
     @Published var requestedPage: Int?
     @Published var requestedFocusPage: Int?
@@ -166,8 +186,14 @@ final class EditorViewModel: ObservableObject {
     }
     var diagnosticPDF: URL? { item.isWhiteboard ? nil : store.pdfURL(for: item) }
     let store: DocumentStore
-    private var undoStack: [DocumentInkData] = []
-    private var redoStack: [DocumentInkData] = []
+    private struct UndoEntry {
+        let ink: DocumentInkData
+        let pdfData: Data?
+        let pageIDs: [UUID]?
+        let targetPage: Int?
+    }
+    private var undoStack: [UndoEntry] = []
+    private var redoStack: [UndoEntry] = []
     private var toolBeforeEraser: ToolKind?
     private var toolBeforeSqueeze: ToolKind?
     private var isCanvasTouchActive = false
@@ -181,7 +207,9 @@ final class EditorViewModel: ObservableObject {
         let loadedDocument = store.loadDocument(for: item)
         self.document = loadedDocument
         self.ink = store.loadInk(for: item)
-        self.pageCount = item.isWhiteboard ? 1 : (loadedDocument?.pageCount ?? item.pageCount)
+        let initialCount = item.isWhiteboard ? 1 : (loadedDocument?.pageCount ?? item.pageCount)
+        self.pageCount = initialCount
+        self.pageIDs = (0..<max(1, initialCount)).map { _ in UUID() }
         self.settings = ToolSettings.loadFromDefaults()
     }
 
@@ -246,7 +274,24 @@ final class EditorViewModel: ObservableObject {
     // MARK: Ink mutation + undo
 
     private func snapshotForUndo() {
-        undoStack.append(ink)
+        undoStack.append(UndoEntry(ink: ink, pdfData: nil, pageIDs: nil, targetPage: nil))
+        if undoStack.count > 60 { undoStack.removeFirst() }
+        redoStack.removeAll()
+        updateUndoFlags()
+    }
+
+    private func snapshotPageOperationForUndo(targetPage: Int) {
+        let pdfData = item.isWhiteboard ? nil : (try? Data(contentsOf: store.pdfURL(for: item)))
+        undoStack.append(UndoEntry(ink: ink, pdfData: pdfData, pageIDs: pageIDs, targetPage: targetPage))
+        // Keep at most 6 heavy PDF-bearing page snapshots in memory.
+        var pdfSnapshots = 0
+        for i in stride(from: undoStack.count - 1, through: 0, by: -1) where undoStack[i].pdfData != nil {
+            pdfSnapshots += 1
+            if pdfSnapshots > 6 {
+                undoStack.removeSubrange(0...i)
+                break
+            }
+        }
         if undoStack.count > 60 { undoStack.removeFirst() }
         redoStack.removeAll()
         updateUndoFlags()
@@ -405,6 +450,9 @@ final class EditorViewModel: ObservableObject {
 
     @discardableResult
     func addStroke(page: Int, stroke: InkStroke) -> UInt64 {
+        if !item.isWhiteboard && page >= 0 && page < pageCount && currentPage != page {
+            pageChanged(to: page)
+        }
         snapshotForUndo()
         var stroke = stroke
         if stroke.layerID == nil { stroke.layerID = ink.activeLayer.id }
@@ -457,6 +505,9 @@ final class EditorViewModel: ObservableObject {
     }
 
     func eraseBegan(page: Int) {
+        if !item.isWhiteboard && page >= 0 && page < pageCount && currentPage != page {
+            pageChanged(to: page)
+        }
         snapshotForUndo()
     }
 
@@ -506,12 +557,26 @@ final class EditorViewModel: ObservableObject {
         persistInk()
     }
 
-    func undo() {
-        let finishTrace = traceMutation()
-        defer { finishTrace() }
-        guard let previous = undoStack.popLast() else { return }
-        redoStack.append(ink)
-        ink = previous
+    private func restoreSnapshot(_ entry: UndoEntry) {
+        if let pdfData = entry.pdfData, !item.isWhiteboard {
+            let pdfURL = store.pdfURL(for: item)
+            do {
+                try pdfData.write(to: pdfURL, options: .atomic)
+                if let restoredDoc = PDFDocument(url: pdfURL) {
+                    document = restoredDoc
+                    pageCount = restoredDoc.pageCount
+                    item.pageCount = restoredDoc.pageCount
+                    if let savedIDs = entry.pageIDs, savedIDs.count == restoredDoc.pageCount {
+                        pageIDs = savedIDs
+                    } else {
+                        syncPageIDs(to: restoredDoc.pageCount)
+                    }
+                }
+            } catch {
+                errorMessage = "恢复页面失败：\(error.localizedDescription)"
+            }
+        }
+        ink = entry.ink
         selection = nil
         isSelectionToolbarVisible = false
         selectionClearToken += 1
@@ -519,21 +584,41 @@ final class EditorViewModel: ObservableObject {
         inkVersion += 1
         updateUndoFlags()
         persistInk()
+        if entry.pdfData != nil, let target = entry.targetPage {
+            goToPage(min(max(target, 0), max(pageCount - 1, 0)))
+        }
+    }
+
+    func undo() {
+        let finishTrace = traceMutation()
+        defer { finishTrace() }
+        guard let previous = undoStack.popLast() else { return }
+        let redoPDF = previous.pdfData != nil && !item.isWhiteboard
+            ? (try? Data(contentsOf: store.pdfURL(for: item)))
+            : nil
+        redoStack.append(UndoEntry(
+            ink: ink,
+            pdfData: redoPDF,
+            pageIDs: redoPDF != nil ? pageIDs : nil,
+            targetPage: redoPDF != nil ? currentPage : nil
+        ))
+        restoreSnapshot(previous)
     }
 
     func redo() {
         let finishTrace = traceMutation()
         defer { finishTrace() }
         guard let next = redoStack.popLast() else { return }
-        undoStack.append(ink)
-        ink = next
-        selection = nil
-        isSelectionToolbarVisible = false
-        selectionClearToken += 1
-        bumpAllPageRevisions()
-        inkVersion += 1
-        updateUndoFlags()
-        persistInk()
+        let undoPDF = next.pdfData != nil && !item.isWhiteboard
+            ? (try? Data(contentsOf: store.pdfURL(for: item)))
+            : nil
+        undoStack.append(UndoEntry(
+            ink: ink,
+            pdfData: undoPDF,
+            pageIDs: undoPDF != nil ? pageIDs : nil,
+            targetPage: undoPDF != nil ? currentPage : nil
+        ))
+        restoreSnapshot(next)
     }
 
     /// Notability 2-finger tap Undo with brief non-intrusive toast.
@@ -588,15 +673,22 @@ final class EditorViewModel: ObservableObject {
         let finishTrace = traceMutation()
         defer { finishTrace() }
         guard !item.isWhiteboard else { return }
+        if !automatic {
+            snapshotPageOperationForUndo(targetPage: min(max(index, 0), max(pageCount - 1, 0)))
+        }
         guard let newDocument = store.insertBlankPage(in: item, after: index) else {
+            if !automatic { _ = undoStack.popLast(); updateUndoFlags() }
             errorMessage = store.errorMessage ?? "添加页面失败。"
             return
         }
         if !automatic { ink.insertPage(at: index + 1) }
         document = newDocument
         pageCount = newDocument.pageCount
+        item.pageCount = newDocument.pageCount
+        let insertAt = min(max(index + 1, 0), pageIDs.count)
+        pageIDs.insert(UUID(), at: insertAt)
+        syncPageIDs(to: pageCount)
         if automatic { bumpAllPageRevisions(); persistInk(); return }
-        undoStack.removeAll(); redoStack.removeAll(); updateUndoFlags()
         bumpAllPageRevisions()
         inkVersion += 1
         persistInk()
@@ -616,18 +708,24 @@ final class EditorViewModel: ObservableObject {
             return
         }
         guard index >= 0, index < pageCount else { return }
+        snapshotPageOperationForUndo(targetPage: index)
         guard let newDocument = store.deletePage(in: item, at: index) else {
+            _ = undoStack.popLast()
+            updateUndoFlags()
             errorMessage = store.errorMessage ?? "删除页面失败。"
             return
         }
         ink.removePage(at: index)
         document = newDocument
         pageCount = newDocument.pageCount
-        undoStack.removeAll(); redoStack.removeAll(); updateUndoFlags()
+        item.pageCount = newDocument.pageCount
+        if index < pageIDs.count { pageIDs.remove(at: index) }
+        syncPageIDs(to: pageCount)
+        clearSelection()
         bumpAllPageRevisions()
         inkVersion += 1
         persistInk()
-        goToPage(min(currentPage, pageCount - 1))
+        goToPage(min(index, pageCount - 1))
     }
 
     func duplicateCurrentPage() {
@@ -639,14 +737,20 @@ final class EditorViewModel: ObservableObject {
         defer { finishTrace() }
         guard !item.isWhiteboard else { return }
         guard index >= 0, index < pageCount else { return }
+        snapshotPageOperationForUndo(targetPage: index)
         guard let newDocument = store.duplicatePage(in: item, at: index) else {
+            _ = undoStack.popLast()
+            updateUndoFlags()
             errorMessage = store.errorMessage ?? "复制页面失败。"
             return
         }
         ink.duplicatePage(from: index, to: index + 1)
         document = newDocument
         pageCount = newDocument.pageCount
-        undoStack.removeAll(); redoStack.removeAll(); updateUndoFlags()
+        item.pageCount = newDocument.pageCount
+        let insertAt = min(max(index + 1, 0), pageIDs.count)
+        pageIDs.insert(UUID(), at: insertAt)
+        syncPageIDs(to: pageCount)
         bumpAllPageRevisions()
         inkVersion += 1
         persistInk()
@@ -669,9 +773,18 @@ final class EditorViewModel: ObservableObject {
         let finishTrace = traceMutation()
         defer { finishTrace() }
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),to:nil,from:nil,for:nil)
+        snapshotPageOperationForUndo(targetPage: currentPage)
         guard let newDocument = store.movePages(in:item,sources:sources,to:destination,expectedCount:pageCount) else {
+            _ = undoStack.popLast()
+            updateUndoFlags()
             errorMessage = store.errorMessage ?? "移动页面失败。"
             return false
+        }
+        var oldPreviews = [Int: PreviewEntry]()
+        for idx in 0..<pageCount {
+            if let entry = pagePreviews.object(forKey: NSNumber(value: idx)) {
+                oldPreviews[idx] = entry
+            }
         }
         var updated = ink
         var positions = [Int:Int]()
@@ -694,8 +807,22 @@ final class EditorViewModel: ObservableObject {
         requestedFocusPage = nil
         requestedFocusRect = nil
         ink = updated
+        preservePreviewsOnNextDocumentSet = true
         document = newDocument
-        undoStack.removeAll(); redoStack.removeAll(); updateUndoFlags()
+        pagePreviews.removeAllObjects()
+        for (newIdx, oldIdx) in order.enumerated() {
+            if let existing = oldPreviews[oldIdx] {
+                let remapped = PreviewEntry(existing.image, model: self, page: newIdx)
+                pagePreviews.setObject(remapped, forKey: NSNumber(value: newIdx),
+                                       cost: Int(existing.image.size.width * existing.image.size.height * 4))
+            }
+        }
+        syncPageIDs(to: pageCount)
+        let oldIDs = pageIDs
+        let reorderedIDs = order.map { oldIDs[$0] }
+        withAnimation(.spring(response: 0.36, dampingFraction: 0.84)) {
+            pageIDs = reorderedIDs
+        }
         bumpAllPageRevisions()
         inkVersion += 1
         persistInk()
@@ -1906,6 +2033,8 @@ final class EditorViewModel: ObservableObject {
         if !item.isWhiteboard, let reloadedDoc = PDFDocument(url: store.pdfURL(for: item)) {
             document = reloadedDoc
             pageCount = reloadedDoc.pageCount
+            item.pageCount = reloadedDoc.pageCount
+            pageIDs = (0..<max(1, reloadedDoc.pageCount)).map { _ in UUID() }
             pageSession = UUID()
             currentPage = min(currentPage, max(0, pageCount - 1))
         }

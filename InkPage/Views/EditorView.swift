@@ -585,10 +585,12 @@ private struct EditorWorkspaceView: View {
             Button("清空本页", role: .destructive) { activeViewModel.clearCurrentPage() }
             Button("取消", role: .cancel) {}
         }
-        .confirmationDialog("删除当前页？此操作不能撤销。", isPresented: $confirmingDeletePage,
+        .confirmationDialog("删除第 \(activeViewModel.currentPage + 1) 页？", isPresented: $confirmingDeletePage,
                             titleVisibility: .visible) {
-            Button("删除本页", role: .destructive) { activeViewModel.deleteCurrentPage() }
+            Button("删除第 \(activeViewModel.currentPage + 1) 页", role: .destructive) { activeViewModel.deleteCurrentPage() }
             Button("取消", role: .cancel) {}
+        } message: {
+            Text("删除后可通过撤销恢复。")
         }
         .alert("添加大纲条目", isPresented: $showingAddOutline) {
             TextField("标题", text: $newOutlineTitle)
@@ -985,6 +987,11 @@ private struct EditorWorkspaceView: View {
             // 3) Page / Canvas menu
             Menu {
                 Section {
+                    Button {
+                        showingInNoteImporter = true
+                    } label: {
+                        Label("导入文件", systemImage: "square.and.arrow.down")
+                    }
                     Button(action: quickPDF) {
                         Label(quickExporting ? "正在导出…" : "快速导出",systemImage: "square.and.arrow.up")
                         Text("PDF，所有页面")
@@ -1037,11 +1044,6 @@ private struct EditorWorkspaceView: View {
                 } label: {
                     Label(activeViewModel.item.isWhiteboard ? "白板背景网格" : "纸张模板",
                           systemImage: "square.grid.3x3")
-                }
-                Button {
-                    showingInNoteImporter = true
-                } label: {
-                    Label("导入文件", systemImage: "square.and.arrow.down")
                 }
                 Button {
                     withAnimation(.spring(response: 0.36, dampingFraction: 0.86, blendDuration: 0.12)) {
@@ -2159,7 +2161,9 @@ private struct EditorWorkspaceView: View {
                     }
                     .padding(.horizontal, 14)
                 } else {
-                    ForEach(0..<activeViewModel.pageCount, id: \.self) { page in
+                    let entries = (0..<activeViewModel.pageCount).map { PageListEntry(page: $0, id: activeViewModel.pageID(for: $0)) }
+                    ForEach(entries) { entry in
+                        let page = entry.page
                         let isBookmarked = activeViewModel.ink.bookmarks.contains(where: { $0.page == page })
                         VStack(spacing: 4) {
                             ZStack(alignment: .topTrailing) {
@@ -2188,7 +2192,6 @@ private struct EditorWorkspaceView: View {
                                 }
                                 .padding(6)
                             }
-                            .modifier(PageReorder(model:activeViewModel,page:page))
 
                             HStack(spacing: 4) {
                                 if isBookmarked {
@@ -2203,6 +2206,7 @@ private struct EditorWorkspaceView: View {
                                              ? Color.markAccent
                                              : Color.secondary)
                         }
+                        .modifier(PageReorder(model: activeViewModel, page: page, isLast: page == activeViewModel.pageCount - 1))
                     }
                     Button { activeViewModel.addBlankPageAfterCurrent() } label: {
                         Label("添加页", systemImage: "plus")
@@ -2211,6 +2215,7 @@ private struct EditorWorkspaceView: View {
                     .padding(.bottom, 16)
                 }
             }
+            .animation(.spring(response: 0.36, dampingFraction: 0.84), value: activeViewModel.pageIDs)
             .padding(.vertical, 14)
             .frame(maxWidth: .infinity)
         }
@@ -3755,16 +3760,20 @@ private struct PageOverview: View {
             }
             ScrollViewReader { proxy in
                 ScrollView {
+                    let entries = pages.map { PageListEntry(page: $0, id: model.pageID(for: $0)) }
                     LazyVGrid(columns:[GridItem(.adaptive(minimum:170),spacing:22)],spacing:22) {
-                        ForEach(pages,id:\.self) { page in
+                        ForEach(entries) { entry in
+                            let page = entry.page
                             tile(page)
                                 .sweepItem(page,enabled:selecting)
-                                .modifier(PageReorder(model:model,page:page,chosen:chosen,isGrid:true) { moved in
+                                .modifier(PageReorder(model:model,page:page,isLast:page == model.pageCount - 1,chosen:chosen,isGrid:true) { moved in
                                     chosen = selecting ? moved : []
                                 })
                                 .id(page)
                         }
-                    }.padding(.horizontal,20).padding(.vertical,4)
+                    }
+                    .animation(.spring(response: 0.36, dampingFraction: 0.84), value: model.pageIDs)
+                    .padding(.horizontal,20).padding(.vertical,4)
                     .sweepSelection(pages,selection:$chosen,enabled:selecting)
                     if pages.isEmpty && !busy { Text("没有匹配页面").foregroundStyle(.secondary) }
                 }.onAppear { proxy.scrollTo(model.currentPage,anchor:.center) }
@@ -3845,15 +3854,15 @@ private struct PageDrag: Codable {
     let pages: [Int]
 }
 
-private enum PageDropPlacement: Equatable {
-    case before
-    case after
-}
-
-private final class PageDragContext {
+private final class PageDragContext: ObservableObject {
     static let shared = PageDragContext()
     static let typeIdentifier = "com.lou.inkpage.page-order"
     var activeDrag: PageDrag?
+    /// Canonical single insertion slot in `0...pageCount`.
+    /// Bottom half of page k-1 AND top half of page k both map to the EXACT same slot `k`,
+    /// rendered once at the centered midpoint between page k-1 and page k.
+    @Published var insertionSlot: Int?
+    var hoverOwnerPage: Int?
 }
 
 private struct PageDropReceiver: DropDelegate {
@@ -3861,29 +3870,29 @@ private struct PageDropReceiver: DropDelegate {
     let page: Int
     let isGrid: Bool
     let itemSize: CGSize
-    @Binding var placement: PageDropPlacement?
     let onMove: (Set<Int>) -> Void
 
-    private func computePlacement(_ info: DropInfo) -> PageDropPlacement {
+    private func computeSlot(_ info: DropInfo) -> Int {
         if isGrid {
             let midX = max(itemSize.width * 0.5, 40)
-            return info.location.x < midX ? .before : .after
+            return info.location.x < midX ? page : page + 1
         }
         let midY = max(itemSize.height * 0.5, 40)
-        return info.location.y < midY ? .before : .after
+        return info.location.y < midY ? page : page + 1
     }
 
-    private func resolvedMove(for mode: PageDropPlacement) -> (sources: IndexSet, destination: Int)? {
+    private func resolvedMove(for slot: Int) -> (sources: IndexSet, destination: Int)? {
         guard let drag = PageDragContext.shared.activeDrag,
               drag.session == model.pageSession,
               drag.pages.allSatisfy({ (0..<model.pageCount).contains($0) }),
-              (0..<model.pageCount).contains(page) else { return nil }
+              (0...model.pageCount).contains(slot) else { return nil }
         let sources = IndexSet(drag.pages)
-        guard !sources.isEmpty, !sources.contains(page) else { return nil }
-        let targetSlot = mode == .before ? page : page + 1
-        let destination = targetSlot - sources.count(in: 0..<targetSlot)
-        // Skip no-op drop when single page would stay at its current slot.
-        if sources.count == 1, sources.first == destination { return nil }
+        guard !sources.isEmpty else { return nil }
+        let destination = slot - sources.count(in: 0..<slot)
+        // Skip no-op drop when dragged page(s) would remain in their exact current order.
+        var order = (0..<model.pageCount).filter { !sources.contains($0) }
+        order.insert(contentsOf: sources, at: destination)
+        if order.elementsEqual(0..<model.pageCount) { return nil }
         return (sources, destination)
     }
 
@@ -3892,28 +3901,42 @@ private struct PageDropReceiver: DropDelegate {
     }
 
     func dropUpdated(info: DropInfo) -> DropProposal? {
-        let mode = computePlacement(info)
-        if resolvedMove(for: mode) != nil {
-            if placement != mode { placement = mode }
+        let slot = computeSlot(info)
+        if resolvedMove(for: slot) != nil {
+            PageDragContext.shared.hoverOwnerPage = page
+            if PageDragContext.shared.insertionSlot != slot {
+                PageDragContext.shared.insertionSlot = slot
+            }
             return DropProposal(operation: .move)
         }
-        if placement != nil { placement = nil }
+        if PageDragContext.shared.hoverOwnerPage == page {
+            PageDragContext.shared.insertionSlot = nil
+        }
         return DropProposal(operation: .forbidden)
     }
 
     func dropExited(info: DropInfo) {
-        if placement != nil { placement = nil }
+        if PageDragContext.shared.hoverOwnerPage == page {
+            PageDragContext.shared.hoverOwnerPage = nil
+            PageDragContext.shared.insertionSlot = nil
+        }
     }
 
     func performDrop(info: DropInfo) -> Bool {
-        let mode = computePlacement(info)
-        placement = nil
+        let slot = computeSlot(info)
+        PageDragContext.shared.hoverOwnerPage = nil
+        PageDragContext.shared.insertionSlot = nil
         defer { PageDragContext.shared.activeDrag = nil }
-        guard let move = resolvedMove(for: mode) else { return false }
+        guard let move = resolvedMove(for: slot) else { return false }
         guard model.movePages(move.sources, to: move.destination) else { return false }
         onMove(Set(move.destination..<(move.destination + move.sources.count)))
         return true
     }
+}
+
+private struct PageListEntry: Identifiable {
+    let page: Int
+    let id: UUID
 }
 
 private struct DragPageItem: Identifiable {
@@ -3923,14 +3946,18 @@ private struct DragPageItem: Identifiable {
 private struct PageReorder: ViewModifier {
     let model: EditorViewModel
     let page: Int
+    var isLast: Bool = false
     var chosen: Set<Int> = []
     var isGrid: Bool = false
     var onMove: (Set<Int>) -> Void = { _ in }
-    @State private var placement: PageDropPlacement?
+    @ObservedObject private var dragContext = PageDragContext.shared
     @State private var itemSize: CGSize = .zero
 
     func body(content: Content) -> some View {
         let group = chosen.contains(page) ? chosen.sorted() : [page]
+        let slot = dragContext.insertionSlot
+        let showBefore = (slot == page)
+        let showAfter = (isLast && slot == page + 1)
         return content
             .background {
                 GeometryReader { proxy in
@@ -3942,6 +3969,8 @@ private struct PageReorder: ViewModifier {
             .contentShape(Rectangle())
             .onDrag {
                 PageDragContext.shared.activeDrag = PageDrag(session: model.pageSession, pages: group)
+                PageDragContext.shared.insertionSlot = nil
+                PageDragContext.shared.hoverOwnerPage = nil
                 let provider = NSItemProvider()
                 provider.registerDataRepresentation(forTypeIdentifier: PageDragContext.typeIdentifier, visibility: .ownProcess) { finish in
                     finish(Data([1]), nil)
@@ -3967,8 +3996,8 @@ private struct PageReorder: ViewModifier {
                 }
             }
             .overlay {
-                if let placement {
-                    let before = placement == .before
+                if showBefore || showAfter {
+                    let before = showBefore
                     if isGrid {
                         VStack(spacing: 0) {
                             Circle().frame(width: 10, height: 10)
@@ -3992,7 +4021,7 @@ private struct PageReorder: ViewModifier {
             }
             .onDrop(of: [PageDragContext.typeIdentifier],
                     delegate: PageDropReceiver(model: model, page: page, isGrid: isGrid,
-                                               itemSize: itemSize, placement: $placement, onMove: onMove))
+                                               itemSize: itemSize, onMove: onMove))
     }
 }
 

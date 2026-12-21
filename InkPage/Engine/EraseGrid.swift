@@ -52,6 +52,7 @@ final class EraseGrid {
     }
 
     func replace(_ index: Int, with pieces: [InkStroke]) { edits[index] = pieces }
+    func resetEdits() { edits.removeAll(keepingCapacity: true) }
     func pieces(_ index: Int) -> [InkStroke] { edits[index] ?? [original[index]] }
     func visible(in rect: CGRect) -> [InkStroke] { candidates(in: rect).flatMap { pieces($0) } }
     func finalStrokes() -> [InkStroke] {

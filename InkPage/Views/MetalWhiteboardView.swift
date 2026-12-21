@@ -189,6 +189,7 @@ final class MetalWhiteboardView: UIView {
     private static let objectRenderQueue = DispatchQueue(label: "com.lou.inkpage.wbObjects", qos: .userInitiated)
 
     private var latestScene: SceneState?
+    private var pendingPresentedCallbacks: [() -> Void] = []
     private var needsRedraw = false
     private var link: CADisplayLink?
 
@@ -221,8 +222,11 @@ final class MetalWhiteboardView: UIView {
         pendingAsyncObjects.removeAll()
     }
 
-    func render(scene: SceneState) {
+    func render(scene: SceneState, onPresented: (() -> Void)? = nil) {
         latestScene = scene
+        if let onPresented {
+            pendingPresentedCallbacks.append(onPresented)
+        }
         needsRedraw = true
         drawIfPossible()
     }
@@ -903,8 +907,15 @@ final class MetalWhiteboardView: UIView {
 
         encoder.endEncoding()
         let sem = frameSemaphore
+        let callbacks = pendingPresentedCallbacks
+        pendingPresentedCallbacks.removeAll(keepingCapacity: true)
         command.addCompletedHandler { _ in
             sem.signal()
+            if !callbacks.isEmpty {
+                DispatchQueue.main.async {
+                    for cb in callbacks { cb() }
+                }
+            }
         }
         command.present(drawable)
         command.commit()

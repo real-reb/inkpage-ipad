@@ -2,6 +2,24 @@ import PDFKit
 import SwiftUI
 import UIKit
 
+/// PDFView subclass that forwards hit-tests to active text-box / selection chrome
+/// even when dragged partially outside a PDF page's bounds. Once deselected,
+/// touches outside page bounds naturally ignore any off-page overflow.
+final class InkPDFView: PDFView {
+    var canvasesProvider: (() -> [InkCanvasView])?
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        if let canvases = canvasesProvider?() {
+            for canvas in canvases where canvas.window != nil {
+                let p = convert(point, to: canvas)
+                if let hit = canvas.hitTestOutOfBoundsChrome(p, with: event) {
+                    return hit
+                }
+            }
+        }
+        return super.hitTest(point, with: event)
+    }
+}
+
 /// PDFView with a per-page InkCanvasView overlay (PDFKit overlay API, iOS 16+).
 /// - Prevents Apple Pencil strokes from triggering PDFView double-tap zoom / pinch zoom.
 /// - Implements optional palm rejection guard while writing rapidly with Apple Pencil.
@@ -29,7 +47,10 @@ struct PDFCanvasView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> PDFView {
         context.coordinator.night = night
-        let pdfView = PDFView()
+        let pdfView = InkPDFView()
+        pdfView.canvasesProvider = { [weak coord = context.coordinator] in
+            coord?.activeCanvases ?? []
+        }
         pdfView.pageOverlayViewProvider = context.coordinator
         pdfView.autoScales = true
         context.coordinator.applyDisplayLayout(to: pdfView, singlePage: singlePage, narrowMargins: narrowMargins)
@@ -180,11 +201,12 @@ struct PDFCanvasView: UIViewRepresentable {
         weak var threeFingerRedoRecognizer: UITapGestureRecognizer?
         private let pageCache: NSCache<NSNumber,InkCanvasView> = {
             let cache = NSCache<NSNumber,InkCanvasView>()
-            cache.countLimit = 3
-            cache.totalCostLimit = 48000000
+            cache.countLimit = 6
+            cache.totalCostLimit = 96_000_000
             return cache
         }()
         private var canvases: [Int: InkCanvasView] = [:]
+        var activeCanvases: [InkCanvasView] { Array(canvases.values) }
         private var pageObserver: NSObjectProtocol?
         private var scaleObserver: NSObjectProtocol?
         private var palmGuardWorkItem: DispatchWorkItem?
@@ -277,6 +299,7 @@ struct PDFCanvasView: UIViewRepresentable {
                       let page = pdfView.currentPage else { return }
                 let index = document.index(for: page)
                 self.viewModel?.pageChanged(to: index)
+                self.preloadAdjacentPages(around: index)
                 if let scroll = self.configuredScroll,
                    scroll.isDragging || scroll.isDecelerating || scroll.isZooming {
                     self.scheduleViewportSettle(delay: 0.14)
@@ -318,6 +341,35 @@ struct PDFCanvasView: UIViewRepresentable {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: job)
         }
 
+        private func preloadAdjacentPages(around center: Int) {
+            guard let pdfView, let document = pdfView.document, let viewModel else { return }
+            let retina = pdfView.window?.screen.scale ?? UIScreen.main.scale
+            let scale = max(1.0, pdfView.scaleFactor) * retina
+            let noteID = viewModel.item.id
+            let tpl = viewModel.ink.template
+            let layers = viewModel.ink.layers
+            let isNight = night
+            for offset in [-1, 1, 2] {
+                let target = center + offset
+                guard target >= 0, target < document.pageCount,
+                      let pdfPage = document.page(at: target) else { continue }
+                let pageSize = pdfPage.bounds(for: .cropBox).size
+                let rev = viewModel.pageRevision(for: target)
+                let content = viewModel.ink.content(for: target)
+                InkCanvasView.preloadPDFPageInk(
+                    noteID: noteID,
+                    pageIndex: target,
+                    revision: rev,
+                    pageSize: pageSize,
+                    content: content,
+                    template: tpl,
+                    layers: layers,
+                    night: isNight,
+                    scale: scale
+                )
+            }
+        }
+
         private func updateCanvasZoomScales() {
             guard let pdfView, let document = pdfView.document else { return }
             let visibleIndices = Set(pdfView.visiblePages.map { document.index(for: $0) })
@@ -353,7 +405,11 @@ struct PDFCanvasView: UIViewRepresentable {
                 canvas.appliedContentRevision = rev
                 canvas.content = viewModel.ink.content(for: index)
             }
-            canvas.setZoomRenderScale(max(1.0, view.scaleFactor))
+            let retina = view.window?.screen.scale ?? UIScreen.main.scale
+            let zoomScale = max(1.0, view.scaleFactor)
+            _ = canvas.applyPreloadedPDFInkIfAvailable(noteID: viewModel.item.id, revision: rev, scale: zoomScale * retina)
+            canvas.setZoomRenderScale(zoomScale)
+            preloadAdjacentPages(around: index)
             canvas.replayAudio = viewModel.replayAudio
             canvas.syncTextEditor(viewModel)
             canvas.searchHighlightRects = viewModel.searchHighlights[index] ?? []
@@ -470,6 +526,7 @@ struct PDFCanvasView: UIViewRepresentable {
 
         func clearPageCache() {
             pageCache.removeAllObjects()
+            canvases.removeAll()
         }
 
         private var lastSelectionClearToken = 0
@@ -554,12 +611,18 @@ struct PDFCanvasView: UIViewRepresentable {
                 // Single-page mode: horizontal left-right browsing & left-right pull-to-add-page.
                 pdfView.displayDirection = .horizontal
                 pdfView.pageShadowsEnabled = true
-                pdfView.pageBreakMargins = UIEdgeInsets(top: 6, left: narrowMargins ? 2 : 12, bottom: 6, right: narrowMargins ? 2 : 12)
+                pdfView.pageBreakMargins = UIEdgeInsets(top: narrowMargins ? 4 : 16,
+                                                        left: narrowMargins ? 2 : 28,
+                                                        bottom: narrowMargins ? 4 : 16,
+                                                        right: narrowMargins ? 2 : 28)
             } else {
-                // Seamless mode: vertical browsing with minimal hairline divider between consecutive pages.
+                // Seamless mode: vertical browsing with minimal hairline divider and Notability-style Wide vs Narrow outer margins.
                 pdfView.displayDirection = .vertical
                 pdfView.pageShadowsEnabled = false
-                pdfView.pageBreakMargins = UIEdgeInsets(top: 1.5, left: narrowMargins ? 0 : 8, bottom: 1.5, right: narrowMargins ? 0 : 8)
+                pdfView.pageBreakMargins = UIEdgeInsets(top: 1.5,
+                                                        left: narrowMargins ? 0 : 28,
+                                                        bottom: 1.5,
+                                                        right: narrowMargins ? 0 : 28)
             }
             if let scroll = Self.findScrollView(in: pdfView) {
                 scroll.alwaysBounceHorizontal = singlePage
