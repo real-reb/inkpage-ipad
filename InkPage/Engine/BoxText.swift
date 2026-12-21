@@ -653,12 +653,16 @@ struct BoxPaper: Codable, Equatable {
         !(color ?? "").isEmpty || pattern != "空白" || effectiveBorderStyle != "无"
     }
 
+    var isRuledPattern: Bool {
+        pattern == "横线" || pattern == "方格" || pattern == "点阵"
+    }
+
     var contentInsets: UIEdgeInsets {
         guard hasVisibleDecoration else { return .zero }
         if effectiveBorderStyle == "强调线" {
-            return UIEdgeInsets(top: 6, left: 12, bottom: 6, right: 8)
+            return UIEdgeInsets(top: 4, left: 12, bottom: 6, right: 8)
         }
-        return UIEdgeInsets(top: 6, left: 8, bottom: 6, right: 8)
+        return UIEdgeInsets(top: 4, left: 8, bottom: 6, right: 8)
     }
 
     static var current: BoxPaper {
@@ -690,17 +694,18 @@ struct BoxPaper: Codable, Equatable {
             context.saveGState()
             context.translateBy(x: rect.minX, y: rect.minY)
             let step = max(1, spacing * scale)
-            context.setStrokeColor(UIColor.systemBlue.withAlphaComponent(0.22).cgColor)
-            context.setLineWidth(0.5 * scale)
+            let topPad = contentInsets.top * scale
+            context.setStrokeColor(UIColor.systemBlue.withAlphaComponent(0.24).cgColor)
+            context.setLineWidth(0.55 * scale)
             if pattern == "点阵" {
-                context.setFillColor(UIColor.systemBlue.withAlphaComponent(0.35).cgColor)
-                for y in stride(from: step, to: rect.height, by: step) {
+                context.setFillColor(UIColor.systemBlue.withAlphaComponent(0.36).cgColor)
+                for y in stride(from: topPad + step, to: rect.height, by: step) {
                     for x in stride(from: step, to: rect.width, by: step) {
                         context.fillEllipse(in: CGRect(x: x - scale, y: y - scale, width: 2 * scale, height: 2 * scale))
                     }
                 }
             } else {
-                for y in stride(from: step, to: rect.height, by: step) {
+                for y in stride(from: topPad + step, to: rect.height, by: step) {
                     context.move(to: CGPoint(x: 0, y: y))
                     context.addLine(to: CGPoint(x: rect.width, y: y))
                 }
@@ -756,6 +761,7 @@ final class BoxEditor: UITextView {
     var paper = BoxPaper.current {
         didSet {
             applyPaperInsets()
+            applyRuledLineAlignment()
             setNeedsDisplay()
         }
     }
@@ -771,6 +777,48 @@ final class BoxEditor: UITextView {
             bottom: ins.bottom * unitScale,
             right: ins.right * unitScale
         )
+    }
+
+    /// Synchronizes paragraph line height & baseline with `paper.spacing` whenever lined/grid/dotted paper is active,
+    /// so every single typed line sits cleanly ON the drawn horizontal rules at any zoom level.
+    func applyRuledLineAlignment() {
+        let ruled = paper.isRuledPattern
+        let step = CGFloat(paper.spacing) * unitScale
+        func updateAttrs(_ attrs: inout [NSAttributedString.Key: Any]) {
+            let f = attrs[.font] as? UIFont ?? font ?? UIFont.systemFont(ofSize: 18 * unitScale)
+            let style = (attrs[.paragraphStyle] as? NSParagraphStyle)?.mutableCopy() as? NSMutableParagraphStyle ?? NSMutableParagraphStyle()
+            if ruled {
+                style.minimumLineHeight = step
+                style.maximumLineHeight = f.lineHeight <= step * 1.12 ? step : 0
+                attrs[.paragraphStyle] = style
+                if f.lineHeight <= step * 1.12 {
+                    attrs[.baselineOffset] = max(1.0 * unitScale, (step - f.lineHeight) * 0.18)
+                } else {
+                    attrs.removeValue(forKey: .baselineOffset)
+                }
+            } else {
+                if style.minimumLineHeight > 0 || style.maximumLineHeight > 0 {
+                    style.minimumLineHeight = 0
+                    style.maximumLineHeight = 0
+                    attrs[.paragraphStyle] = style
+                }
+                attrs.removeValue(forKey: .baselineOffset)
+            }
+        }
+        var typing = typingAttributes
+        updateAttrs(&typing)
+        typingAttributes = typing
+        if textStorage.length > 0 {
+            let full = NSRange(location: 0, length: textStorage.length)
+            let snapshot = NSAttributedString(attributedString: textStorage)
+            textStorage.beginEditing()
+            snapshot.enumerateAttributes(in: full) { attrs, range, _ in
+                var next = attrs
+                updateAttrs(&next)
+                self.textStorage.setAttributes(next, range: range)
+            }
+            textStorage.endEditing()
+        }
     }
 
     var activeAttributes: [NSAttributedString.Key: Any] {
@@ -835,6 +883,7 @@ final class BoxEditor: UITextView {
             var attrs = typingAttributes
             change(&attrs)
             typingAttributes = attrs
+            if let f = attrs[.font] as? UIFont { font = f }
         } else {
             let old = NSAttributedString(attributedString: textStorage)
             textStorage.beginEditing()
@@ -847,7 +896,9 @@ final class BoxEditor: UITextView {
             var typing = typingAttributes
             change(&typing)
             typingAttributes = typing
+            if let f = typing[.font] as? UIFont { font = f }
         }
+        if paper.isRuledPattern { applyRuledLineAlignment() }
         refresh?()
     }
 
@@ -1053,6 +1104,7 @@ final class BoxEditor: UITextView {
         guard abs(scale - unitScale) > 0.0001, markedTextRange == nil else { return }
         let old = NSAttributedString(attributedString: textStorage)
         let attrs = BoxRun(typingAttributes, range: selectedRange, base: unitScale)
+        let savedSelection = selectedRange
         textStorage.beginEditing()
         for run in BoxRun.capture(old, base: unitScale) {
             textStorage.setAttributes(run.attributes(scale), range: NSRange(location: run.start, length: run.count))
@@ -1060,7 +1112,13 @@ final class BoxEditor: UITextView {
         textStorage.endEditing()
         unitScale = scale
         applyPaperInsets()
-        if selectedRange.length == 0 { typingAttributes = attrs.attributes(scale) }
+        let scaledTyping = attrs.attributes(scale)
+        if let scaledFont = scaledTyping[.font] as? UIFont {
+            // Keep `self.font` synced to `scaledFont` so UIKit never falls back to unscaled 18pt (6pt at 2.95x zoom)!
+            super.font = scaledFont
+        }
+        if savedSelection.length == 0 { typingAttributes = scaledTyping }
+        if paper.isRuledPattern { applyRuledLineAlignment() }
     }
 
     func paragraph(_ alignment: NSTextAlignment? = nil, shift: CGFloat = 0) {

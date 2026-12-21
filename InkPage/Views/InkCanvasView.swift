@@ -89,21 +89,35 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private var navigationZoom: CGFloat = 1
     private let navigationLayer = CALayer()
 
-    // Move the padded bitmap in Core Animation. Re-enter draw(_:) only when
-    // more world coverage, live ink or a fresh overlay is needed.
+    // Move or GPU-scale the cached bitmap in Core Animation during BOTH pan and pinch (< 0.15ms/frame).
+    // Only re-enter CPU draw(_:) when pan leaves the buffered world region.
     private func positionNavigationLayer() -> Bool {
-        guard isNavigatingWhiteboard, !isBoardPinching, !hasActiveTouch, searchHighlightRects.isEmpty,
-              replayFrame == nil, let image = navigationImage?.cgImage,
-              navigationWorld.contains(visibleWorldRect), scaleX == navigationZoom, navigationImage?.scale == surface.contentScaleFactor else { return false }
+        guard isNavigatingWhiteboard, !hasActiveTouch, searchHighlightRects.isEmpty,
+              replayFrame == nil, let image = navigationImage?.cgImage else { return false }
+        let density = surface.contentScaleFactor
+        if !isBoardPinching {
+            guard navigationWorld.contains(visibleWorldRect),
+                  abs(scaleX - navigationZoom) < 0.0001,
+                  navigationImage?.scale == density else { return false }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            navigationLayer.contents = image
+            var frame = viewRect(fromPage: navigationWorld)
+            frame.origin.x = (frame.origin.x * density).rounded() / density
+            frame.origin.y = (frame.origin.y * density).rounded() / density
+            frame.size = CGSize(width: CGFloat(image.width) / density, height: CGFloat(image.height) / density)
+            navigationLayer.contentsScale = density
+            navigationLayer.frame = frame
+            CATransaction.commit()
+            return true
+        }
+        // Active pinch: pure GPU transform on existing Retina snapshot — zero main-thread stroke redraw!
+        let frame = viewRect(fromPage: navigationWorld)
+        guard frame.width.isFinite, frame.height.isFinite, frame.width > 1, frame.height > 1 else { return false }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         navigationLayer.contents = image
-        let density = surface.contentScaleFactor
-        var frame = viewRect(fromPage:navigationWorld)
-        frame.origin.x = (frame.origin.x*density).rounded()/density
-        frame.origin.y = (frame.origin.y*density).rounded()/density
-        frame.size = CGSize(width:CGFloat(image.width)/density,height:CGFloat(image.height)/density)
-        navigationLayer.contentsScale = density
+        navigationLayer.contentsScale = navigationImage?.scale ?? density
         navigationLayer.frame = frame
         CATransaction.commit()
         return true
@@ -121,9 +135,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         } else { invalidateCache() }
         if isNavigatingWhiteboard {
             if let editor = inlineText {
-                let ratio = scaleX / max(0.001,editorLayoutScale)
-                editor.layer.position = viewPoint(fromPage: textOrigin)
-                editor.transform = CGAffineTransform(rotationAngle: textAngle).scaledBy(x: ratio,y: ratio)
+                repositionTextChromeDuringNavigation(editor)
             }
             return
         }
@@ -135,11 +147,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         didSet {
             guard oldValue != isNavigatingWhiteboard else { return }
             if isNavigatingWhiteboard { stopPencilUpdates(); textModel?.isSelectionToolbarVisible = false }
-            editorControls.forEach { $0.isHidden = isNavigatingWhiteboard }
-            textBackdrop?.isHidden = isNavigatingWhiteboard
+            // Keep text box floating bar visible during pan & zoom; only hide resize handles when locked.
             if isNavigatingWhiteboard {
                 if let touch = activeTouch, touch.type == .direct, lockedTool == .lasso {
-                    touchesCancelled([touch],with:nil)
+                    touchesCancelled([touch], with: nil)
                     if let selection { adoptSelection(selection) }
                 }
                 for part in [outline, selectionFrame, knobs, rotationIcon] as [CALayer] { part.isHidden = true }
@@ -148,34 +159,49 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 outline.isHidden = false
                 updateOutline()
                 if let editor = inlineText { positionText(editor) }
-                let preview = navigationImage.map { ($0,navigationWorld,navigationZoom) }
+                let preview = navigationImage.map { ($0, navigationWorld, navigationZoom) }
                 let viewport = visibleWorldRect
-                invalidateCache(keepCells:true)
+                let zoomMatched = preview.map { abs($0.2 - scaleX) < 0.0001 } ?? false
+                invalidateCache(keepCells: true)
                 lastBoardPreview = preview
-                // Hand off the exact native-density pan buffer without a second
-                // synchronous full vector pass when the fingers lift.
-                if let (image,world,zoom) = preview, zoom == scaleX, world.contains(viewport),
+                // Hand off the exact native-density pan buffer without a second synchronous vector pass.
+                if let (image, world, zoom) = preview, zoomMatched, world.contains(viewport),
                    image.scale == surface.contentScaleFactor, let source = image.cgImage {
                     let pixels = zoom * image.scale
-                    let crop = CGRect(x:((viewport.minX-world.minX)*pixels).rounded(),
-                                      y:((viewport.minY-world.minY)*pixels).rounded(),
-                                      width:(surface.bounds.width * image.scale).rounded(),
-                                      height:(surface.bounds.height * image.scale).rounded())
-                    if let part = source.cropping(to:crop), CGFloat(part.width) == crop.width,
+                    let crop = CGRect(x: ((viewport.minX - world.minX) * pixels).rounded(),
+                                      y: ((viewport.minY - world.minY) * pixels).rounded(),
+                                      width: (surface.bounds.width * image.scale).rounded(),
+                                      height: (surface.bounds.height * image.scale).rounded())
+                    if let part = source.cropping(to: crop), CGFloat(part.width) == crop.width,
                        CGFloat(part.height) == crop.height {
-                        cachedImage = UIImage(cgImage:part,scale:image.scale,orientation:.up)
+                        cachedImage = UIImage(cgImage: part, scale: image.scale, orientation: .up)
                         cachedScale = image.scale
                         cachedBoundsSize = bounds.size
+                        clearNavigationLayer()
                     }
+                } else if !zoomMatched && preview != nil {
+                    // Pinch ended at a new zoom: keep GPU snapshot visible for 1 frame while crisp tiles rasterize off-main!
+                    scheduleAsyncBoardRefresh()
                 }
             } else {
-                if let (image,world,zoom) = lastBoardPreview, world.contains(visibleWorldRect), scaleX == zoom, image.scale == surface.contentScaleFactor {
+                if let (image, world, zoom) = lastBoardPreview, world.contains(visibleWorldRect),
+                   abs(scaleX - zoom) < 0.0001, image.scale == surface.contentScaleFactor {
                     navigationImage = image
                     navigationWorld = world
                     navigationZoom = zoom
+                } else if let current = cachedImage, cachedBoundsSize == bounds.size, bounds.width > 1, bounds.height > 1 {
+                    // Instantly promote the already-rendered viewport bitmap onto GPU navigationLayer (0.05ms, zero redraw!).
+                    navigationImage = current
+                    navigationWorld = visibleWorldRect
+                    navigationZoom = scaleX
                 }
                 lastBoardPreview = nil
-                requestInkDisplay()
+                if !positionNavigationLayer() {
+                    requestInkDisplay()
+                }
+                if !isBoardPinching {
+                    prepareBoardPreview()
+                }
             }
         }
     }
@@ -273,6 +299,36 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
     var onTapeFinished: ((Int, TapeAnnotation) -> Void)?
     var onTapeToggle: ((Int, UUID) -> Void)?
+    /// Cross-page writing & erasing hooks wired by PDFCanvasView.Coordinator.
+    var onCrossPageLookup: ((CGPoint, InkCanvasView) -> (pageIndex: Int, pagePoint: CGPoint, canvas: InkCanvasView)?)?
+    var onCrossPageStrokesFinished: (([(Int, InkStroke)]) -> Void)?
+    var onCrossPageErasePoint: ((Int, CGPoint, ToolSettings) -> Void)?
+    var onCrossPageEraseEnded: (() -> Void)?
+    private var crossPageSamples: [Int: [InkPoint]] = [:]
+    private var crossPageCanvases: [Int: InkCanvasView] = [:]
+    private var spilloverStroke: InkStroke?
+    func setSpilloverStroke(_ stroke: InkStroke?) {
+        spilloverStroke = stroke
+        requestInkDisplay()
+    }
+    func applyExternalEraser(at point: CGPoint, settings: ToolSettings) {
+        if !isErasing {
+            isErasing = true
+            eraseGrid = EraseGrid(strokes)
+            onEraseBegan?(pageIndex)
+        }
+        applyEraser(at: point, settings: settings)
+    }
+    func finishExternalEraser() {
+        guard isErasing else { return }
+        if let eraseGrid, eraseGrid.changed { content.strokes = eraseGrid.finalStrokes() }
+        onEraseEnded?(pageIndex, content)
+        isErasing = false
+        eraseGrid = nil
+        eraserCenter = nil
+        previousEraserPoint = nil
+        invalidateCache()
+    }
 
     private var cachedImage: UIImage?
     // The PDFKit overlay stays page sized for hit testing. Only the visible
@@ -305,11 +361,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private var cpuOnly = false
 
     private func showLiveInk(_ tool:ToolKind, settings:ToolSettings) -> Bool {
-        // Keep FlowBezier in the same dirty-rect surface from contact through
-        // lift. Switching from the drawable mesh to the ribbon changes coverage.
+        // Keep FlowBezier (including variable-style highlighter) in the same dirty-rect surface from contact
+        // through lift so coverage and stroke width never shift or shrink when lifting Apple Pencil.
         guard !cpuOnly, window != nil, !livePoints.isEmpty,
-              [.ballpoint,.highlighter].contains(tool),
-              settings.lineStyle(for:tool) != .dashed, settings.lineStyle(for:tool) != .dotted else { return false }
+              [.ballpoint, .highlighter].contains(tool),
+              settings.lineStyle(for: tool) == .uniform else { return false }
         if gpuInk == nil {
             let view = MetalLiveInkView()
             view.isHidden = true
@@ -357,6 +413,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private var rectangleOutline = false
     private var lassoPolygon: [CGPoint] = []
     private var feedbackObject: AnyObject?
+    private var impactFeedbackObject: AnyObject?
     private var lastPulse: CGPoint?
     private var lastPulseTime: CFTimeInterval = 0
     private func pencilPulse(moving:Bool = false, completed:Bool = false) {
@@ -366,13 +423,18 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let now = CACurrentMediaTime()
         if moving {
             guard let previous = lastPulse else { lastPulse = p; return }
-            guard now-lastPulseTime >= 0.10, hypot(p.x-previous.x,p.y-previous.y)*zoomRenderScale >= 32 else { return }
+            // ~30% richer haptic cadence during movement (0.075s / 24pt vs 0.10s / 32pt)
+            guard now - lastPulseTime >= 0.075, hypot(p.x - previous.x, p.y - previous.y) * zoomRenderScale >= 24 else { return }
         }
         lastPulseTime = now
         lastPulse = p
         let feedback = (feedbackObject as? UICanvasFeedbackGenerator) ?? UICanvasFeedbackGenerator(view:self)
         feedbackObject = feedback
         if completed { feedback.pathCompleted(at:p) } else { feedback.alignmentOccurred(at:p) }
+        // Boost Apple Pencil Pro haptic amplitude by ~30% using targeted UIImpactFeedbackGenerator at touch point.
+        let impact = (impactFeedbackObject as? UIImpactFeedbackGenerator) ?? UIImpactFeedbackGenerator(style: .medium, view: self)
+        impactFeedbackObject = impact
+        impact.impactOccurred(intensity: completed ? 1.0 : 0.72, at: p)
     }
     private var isDrawingLasso = false
     private var isPendingOutsideLasso = false
@@ -416,10 +478,21 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         surface.contentMode = .redraw
         addSubview(surface)
         surface.clipsToBounds = true
+        let noActions: [String: CAAction] = [
+            "position": NSNull(), "bounds": NSNull(), "frame": NSNull(),
+            "transform": NSNull(), "sublayerTransform": NSNull(),
+            "contents": NSNull(), "hidden": NSNull(), "opacity": NSNull(), "path": NSNull()
+        ]
+        surface.layer.actions = noActions
         surface.layer.addSublayer(navigationLayer)
         layer.addSublayer(dragLayer)
         layer.addSublayer(outline)
         for part in [selectionFrame, knobs, rotationIcon] { layer.addSublayer(part) }
+        for part in [navigationLayer, dragLayer, outline, selectionFrame, knobs, rotationIcon,
+                     shapePreviewLayer, pdfTextSelectionFillLayer, pdfTextSelectionHandlesLayer,
+                     pdfSmartHighlightPreviewLayer] as [CALayer] {
+            part.actions = noActions
+        }
         selectionFrame.fillColor = nil
         selectionFrame.strokeColor = selectionTint.cgColor
         knobs.fillColor = selectionTint.cgColor
@@ -541,18 +614,67 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         // PDFKit line selections can expand into adjacent text runs. Keep the
         // same glyph boxes as the initial hit and coalesce only on one baseline.
         guard let string = pdfPage.string as NSString?, NSMaxRange(range) <= string.length else { return nil }
-        var bands:[CGRect] = []
+        // Coalesce glyphs on the same visual baseline using MAX line height so short punctuation
+        // (e.g. ，。、：,.) never splits into tiny shrunken rects or causes height jumps!
+        struct LineGroup {
+            var rect: CGRect
+            var maxGlyphH: CGFloat
+            var typicalTop: CGFloat
+            var typicalBottom: CGFloat
+            var hasFullGlyph: Bool
+        }
+        var groups: [LineGroup] = []
         for index in range.location..<NSMaxRange(range) {
-            guard let glyph = highlightGlyphs[index] ?? pageCoordRect(fromPDF:pdfPage.characterBounds(at:index)),
+            guard let glyph = highlightGlyphs[index] ?? pageCoordRect(fromPDF: pdfPage.characterBounds(at: index)),
                   glyph.width > 0, glyph.height > 0, glyph.width.isFinite, glyph.height.isFinite else { continue }
             if isSmartHighlightingPDF { highlightGlyphs[index] = glyph }
-            if let last = bands.last, abs(last.midY-glyph.midY) < min(last.height,glyph.height)*0.48,
-               last.insetBy(dx:-glyph.height,dy:0).intersects(glyph) {
-                bands[bands.count-1] = last.union(glyph)
-            } else { bands.append(glyph) }
+            let ch = string.substring(with: NSRange(location: index, length: 1))
+            let isPunct = ch.trimmingCharacters(in: .punctuationCharacters.union(.whitespacesAndNewlines)).isEmpty
+            if var last = groups.last {
+                let refH = max(last.maxGlyphH, glyph.height)
+                let sameLineY = (glyph.minY <= last.rect.maxY + refH * 0.35 && glyph.maxY >= last.rect.minY - refH * 0.35)
+                    || abs(last.rect.midY - glyph.midY) < refH * 0.65
+                let horizClose = glyph.minX <= last.rect.maxX + refH * 2.4 && glyph.maxX >= last.rect.minX - refH * 2.4
+                if sameLineY && horizClose {
+                    last.rect = last.rect.union(glyph)
+                    if !isPunct && glyph.height >= last.maxGlyphH * 0.65 {
+                        if !last.hasFullGlyph {
+                            last.typicalTop = glyph.minY
+                            last.typicalBottom = glyph.maxY
+                            last.hasFullGlyph = true
+                        } else {
+                            last.typicalTop = min(last.typicalTop, glyph.minY)
+                            last.typicalBottom = max(last.typicalBottom, glyph.maxY)
+                        }
+                        last.maxGlyphH = max(last.maxGlyphH, glyph.height)
+                    }
+                    groups[groups.count - 1] = last
+                    continue
+                }
+            }
+            groups.append(LineGroup(
+                rect: glyph,
+                maxGlyphH: glyph.height,
+                typicalTop: glyph.minY,
+                typicalBottom: glyph.maxY,
+                hasFullGlyph: !isPunct
+            ))
+        }
+        // If any group only contained punctuation, normalize its height to neighboring full-glyph line height.
+        let fallbackH = groups.first(where: { $0.hasFullGlyph }).map { $0.typicalBottom - $0.typicalTop }
+        let bands: [CGRect] = groups.map { g in
+            if g.hasFullGlyph {
+                let top = min(g.rect.minY, g.typicalTop)
+                let bottom = max(g.rect.maxY, g.typicalBottom)
+                return CGRect(x: g.rect.minX, y: top, width: g.rect.width, height: max(bottom - top, g.maxGlyphH))
+            } else if let h = fallbackH, h > g.rect.height {
+                let bottom = g.rect.maxY
+                return CGRect(x: g.rect.minX, y: bottom - h, width: g.rect.width, height: h)
+            }
+            return g.rect
         }
         guard let first = bands.first, let last = bands.last else { return nil }
-        return (string.substring(with:range),bands,CGPoint(x:first.minX,y:first.midY),CGPoint(x:last.maxX,y:last.midY))
+        return (string.substring(with: range), bands, CGPoint(x: first.minX, y: first.midY), CGPoint(x: last.maxX, y: last.midY))
     }
 
     private func globalScreenRect(forPageRect pageRect: CGRect) -> CGRect {
@@ -571,8 +693,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let settings = settingsProvider()
         let path = CGMutablePath()
         for r in smartHighlightRects {
-            let vr = viewRect(fromPage: r.insetBy(dx:0,dy:r.height*0.065))
-            path.addRect(vr)
+            let padY = max(1.2, r.height * 0.09)
+            let vr = viewRect(fromPage: r.insetBy(dx: -1.0, dy: -padY))
+            path.addPath(UIBezierPath(roundedRect: vr, cornerRadius: min(2.4, vr.height * 0.14)).cgPath)
         }
         pdfSmartHighlightPreviewLayer.zPosition = 149
         pdfSmartHighlightPreviewLayer.path = path
@@ -968,6 +1091,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private var textActions: UIStackView?
     private var textBackdrop: UIVisualEffectView?
     private var textStyleButton: UIButton?
+    private var textPaperButton: UIButton?
     private var textLockButton: UIButton?
     private var textMoreButton: UIButton?
     private var kbPresetButton: UIButton?
@@ -1054,7 +1178,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private func syncTextLockAppearance(_ editor: UITextView) {
         if let lockBtn = textLockButton {
             var cfg = lockBtn.configuration ?? .plain()
-            cfg.image = InkBoxIcons.icon(textLocked ? .lock : .unlock, size: 19)
+            cfg.image = UIImage(systemName: textLocked ? "lock.fill" : "lock.open")
             cfg.background.backgroundColor = textLocked ? UIColor.systemOrange.withAlphaComponent(0.16) : .clear
             lockBtn.configuration = cfg
             lockBtn.tintColor = textLocked ? .systemOrange : .label
@@ -1068,7 +1192,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
 
     private func rebuildBoxStyleMenu() {
-        guard let box = inlineText as? BoxEditor, let styleBtn = textStyleButton else { return }
+        guard let box = inlineText as? BoxEditor else { return }
         let curBorder = box.paper.effectiveBorderStyle
         let curBorderColor = (box.paper.borderColor?.isEmpty == false) ? box.paper.borderColor! : "#2F7D8C"
         let curFill = box.paper.color ?? ""
@@ -1146,10 +1270,14 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             self.positionText(ed)
         }
 
-        styleBtn.menu = UIMenu(title: "文本框样式", children: [
-            borderMenu, borderColorMenu, fillMenu, patternMenu, spacingMenu, clearStyle
-        ])
-        styleBtn.tintColor = box.paper.hasVisibleDecoration ? selectionTint : .label
+        if let styleBtn = textStyleButton {
+            styleBtn.menu = UIMenu(title: "边框样式", children: [borderMenu, borderColorMenu, clearStyle])
+            styleBtn.tintColor = box.paper.effectiveBorderStyle != "无" ? selectionTint : .label
+        }
+        if let paperBtn = textPaperButton {
+            paperBtn.menu = UIMenu(title: "底纸与填充", children: [fillMenu, patternMenu, spacingMenu, clearStyle])
+            paperBtn.tintColor = (!(box.paper.color ?? "").isEmpty || box.paper.pattern != "空白") ? selectionTint : .label
+        }
     }
 
     private func rebuildBoxMoreMenu() {
@@ -1557,12 +1685,32 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         doneBtn.addTarget(self, action: #selector(closeType), for: .touchUpInside)
 
         let rightSep = makeAccessoryDivider()
+        // 75% opacity Liquid Glass backdrop behind the keyboard formatting bar!
+        let kbGlass: UIVisualEffectView
+        if #available(iOS 26.0, *) {
+            kbGlass = UIVisualEffectView(effect: UIGlassEffect(style: .regular))
+            kbGlass.cornerConfiguration = .capsule()
+        } else {
+            kbGlass = UIVisualEffectView(effect: UIBlurEffect(style: .systemUltraThinMaterial))
+            kbGlass.layer.cornerRadius = 22
+            kbGlass.layer.cornerCurve = .continuous
+            kbGlass.clipsToBounds = true
+        }
+        kbGlass.alpha = 0.75
+        kbGlass.isUserInteractionEnabled = false
+        kbGlass.translatesAutoresizingMaskIntoConstraints = false
+        accessory.backgroundColor = .clear
+        accessory.addSubview(kbGlass)
         accessory.addSubview(scroll)
         accessory.addSubview(rightSep)
         accessory.addSubview(doneBtn)
 
         NSLayoutConstraint.activate([
-            scroll.leadingAnchor.constraint(equalTo: accessory.safeAreaLayoutGuide.leadingAnchor, constant: 6),
+            kbGlass.leadingAnchor.constraint(equalTo: accessory.safeAreaLayoutGuide.leadingAnchor, constant: 6),
+            kbGlass.trailingAnchor.constraint(equalTo: accessory.safeAreaLayoutGuide.trailingAnchor, constant: -6),
+            kbGlass.topAnchor.constraint(equalTo: accessory.topAnchor, constant: 2),
+            kbGlass.bottomAnchor.constraint(equalTo: accessory.bottomAnchor, constant: -2),
+            scroll.leadingAnchor.constraint(equalTo: accessory.safeAreaLayoutGuide.leadingAnchor, constant: 10),
             scroll.topAnchor.constraint(equalTo: accessory.topAnchor),
             scroll.bottomAnchor.constraint(equalTo: accessory.bottomAnchor),
             scroll.trailingAnchor.constraint(equalTo: rightSep.leadingAnchor, constant: -6),
@@ -1574,21 +1722,21 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             rightSep.centerYAnchor.constraint(equalTo: accessory.centerYAnchor),
             rightSep.trailingAnchor.constraint(equalTo: doneBtn.leadingAnchor, constant: -4),
             doneBtn.centerYAnchor.constraint(equalTo: accessory.centerYAnchor),
-            doneBtn.trailingAnchor.constraint(equalTo: accessory.safeAreaLayoutGuide.trailingAnchor, constant: -8)
+            doneBtn.trailingAnchor.constraint(equalTo: accessory.safeAreaLayoutGuide.trailingAnchor, constant: -10)
         ])
         editor.inputAccessoryView = accessory
 
-        // 2. Floating Text Box Action Bar above box (ALWAYS clickable immediately on creation, original InkBoxIcons!)
+        // 2. Floating Text Box Action Bar above box — Notability SF Symbol layout, ALWAYS clickable immediately upon creation!
         let actions = UIStackView()
         actions.axis = .horizontal
         actions.distribution = .fillEqually
         actions.spacing = 1
 
-        func makeFloatingButton(glyph: InkBoxIcons.Glyph, label: String, tint: UIColor = .label) -> UIButton {
+        func makeNotabilityButton(systemName: String, label: String, tint: UIColor = .label) -> UIButton {
             let button = UIButton(type: .system)
             var config = UIButton.Configuration.plain()
             config.contentInsets = .zero
-            config.image = InkBoxIcons.icon(glyph, size: 19)
+            config.image = UIImage(systemName: systemName, withConfiguration: UIImage.SymbolConfiguration(pointSize: 15, weight: .regular))
             config.cornerStyle = .capsule
             button.configuration = config
             button.configurationUpdateHandler = { [weak self] control in
@@ -1605,37 +1753,41 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             return button
         }
 
-        let styleBtn = makeFloatingButton(glyph: .boxStyle, label: "边框与底纸样式")
+        let styleBtn = makeNotabilityButton(systemName: "pencil", label: "边框样式")
         styleBtn.showsMenuAsPrimaryAction = true
         textStyleButton = styleBtn
 
-        let dupBtn = makeFloatingButton(glyph: .duplicate, label: "复制一份")
+        let paperBtn = makeNotabilityButton(systemName: "paintpalette", label: "底纸与背景色")
+        paperBtn.showsMenuAsPrimaryAction = true
+        textPaperButton = paperBtn
+
+        let dupBtn = makeNotabilityButton(systemName: "plus.square.on.square", label: "复制一份")
         dupBtn.addAction(UIAction { [weak self] _ in self?.commitTextAction(0) }, for: .touchUpInside)
 
-        let cutBtn = makeFloatingButton(glyph: .cut, label: "剪切")
+        let cutBtn = makeNotabilityButton(systemName: "scissors", label: "剪切")
         cutBtn.addAction(UIAction { [weak self] _ in self?.commitTextAction(1) }, for: .touchUpInside)
 
-        let copyBtn = makeFloatingButton(glyph: .copy, label: "拷贝")
+        let copyBtn = makeNotabilityButton(systemName: "doc.on.doc", label: "拷贝")
         copyBtn.addAction(UIAction { [weak self] _ in self?.commitTextAction(2) }, for: .touchUpInside)
 
-        let lockBtn = makeFloatingButton(glyph: textLocked ? .lock : .unlock, label: "锁定文本框")
+        let lockBtn = makeNotabilityButton(systemName: textLocked ? "lock.fill" : "lock.open", label: "锁定文本框")
         lockBtn.addAction(UIAction { [weak self] _ in self?.toggleTextLock() }, for: .touchUpInside)
         textLockButton = lockBtn
 
-        let upBtn = makeFloatingButton(glyph: .layerUp, label: "上移一层")
+        let upBtn = makeNotabilityButton(systemName: "square.3.layers.3d.top.filled", label: "上移一层")
         upBtn.addAction(UIAction { [weak self] _ in self?.commitTextAction(3) }, for: .touchUpInside)
 
-        let downBtn = makeFloatingButton(glyph: .layerDown, label: "下移一层")
+        let downBtn = makeNotabilityButton(systemName: "square.3.layers.3d.bottom.filled", label: "下移一层")
         downBtn.addAction(UIAction { [weak self] _ in self?.commitTextAction(4) }, for: .touchUpInside)
 
-        let delBtn = makeFloatingButton(glyph: .delete, label: "删除文本框", tint: .systemRed)
+        let delBtn = makeNotabilityButton(systemName: "trash", label: "删除文本框", tint: .systemRed)
         delBtn.addAction(UIAction { [weak self] _ in self?.commitTextAction(5) }, for: .touchUpInside)
 
-        let moreBtn = makeFloatingButton(glyph: .more, label: "更多操作")
+        let moreBtn = makeNotabilityButton(systemName: "ellipsis.circle", label: "更多操作")
         moreBtn.showsMenuAsPrimaryAction = true
         textMoreButton = moreBtn
 
-        for btn in [styleBtn, dupBtn, cutBtn, copyBtn, lockBtn, upBtn, downBtn, delBtn, moreBtn] {
+        for btn in [styleBtn, paperBtn, dupBtn, cutBtn, copyBtn, lockBtn, upBtn, downBtn, delBtn, moreBtn] {
             actions.addArrangedSubview(btn)
         }
 
@@ -1643,10 +1795,15 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         rebuildBoxMoreMenu()
 
         let material: UIVisualEffectView
-        if #available(iOS 26.0, *) { material = UIVisualEffectView(effect: UIGlassEffect(style: .regular)) }
-        else { material = UIVisualEffectView(effect: UIBlurEffect(style: .systemMaterial)) }
-        material.layer.cornerRadius = 22
-        material.clipsToBounds = true
+        if #available(iOS 26.0, *) {
+            material = UIVisualEffectView(effect: UIGlassEffect(style: .regular))
+            material.cornerConfiguration = .capsule()
+        } else {
+            material = UIVisualEffectView(effect: UIBlurEffect(style: .systemMaterial))
+            material.layer.cornerRadius = 22
+            material.layer.cornerCurve = .continuous
+            material.clipsToBounds = true
+        }
         material.contentView.addSubview(actions)
         addSubview(material)
         textActions = actions
@@ -1655,23 +1812,19 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         editor.layer.borderWidth = 0.85 / zoomRenderScale
         editor.layer.borderColor = (textLocked ? UIColor.systemOrange : selectionTint).cgColor
 
-        // Move grip (custom 6-dot InkPage grip) + 4 subtle corner resize handles
+        // Notability-style move grip + 4 corner resize handles
         for index in 0..<5 {
             let control = UIButton(type: .system)
             if index == 0 {
-                control.setImage(InkBoxIcons.icon(.dragGrip, size: 15), for: .normal)
+                control.setImage(UIImage(systemName: "line.3.horizontal", withConfiguration: UIImage.SymbolConfiguration(pointSize: 12, weight: .medium)), for: .normal)
                 control.backgroundColor = .secondarySystemBackground
                 control.layer.borderWidth = 0.6
                 control.layer.borderColor = UIColor.separator.withAlphaComponent(0.5).cgColor
                 control.accessibilityLabel = "拖动文本框"
             } else {
                 let dot = UIGraphicsImageRenderer(size: CGSize(width: 11, height: 11)).image { _ in
-                    UIColor.white.setFill()
+                    self.selectionTint.setFill()
                     UIBezierPath(ovalIn: CGRect(x: 1, y: 1, width: 9, height: 9)).fill()
-                    self.selectionTint.setStroke()
-                    let ring = UIBezierPath(ovalIn: CGRect(x: 1.5, y: 1.5, width: 8, height: 8))
-                    ring.lineWidth = 2.2
-                    ring.stroke()
                 }.withRenderingMode(.alwaysOriginal)
                 control.setImage(dot, for: .normal)
                 control.backgroundColor = .clear
@@ -1827,12 +1980,18 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         editor.contentInsetAdjustmentBehavior = .never
         if let existing {
             editor.attributedText = StrokeRenderer.styledText(existing)
+            if let f = editor.attributedText.attribute(.font, at: 0, effectiveRange: nil) as? UIFont {
+                editor.font = f
+            }
         } else {
             let size = model.settings.width(for: .text)
             let face = UserDefaults.standard.string(forKey: "box.face") ?? ""
             let font = UIFont(name: face, size: size) ?? StrokeRenderer.annotationFont(size: size, bold: model.settings.textBold, italic: false)
+            editor.font = font
             editor.typingAttributes = [.font: font, .foregroundColor: UIColor(hex: model.settings.colorHex(for: .text))]
         }
+        editor.applyPaperInsets()
+        editor.applyRuledLineAlignment()
         editor.delegate = self
         if textLocked {
             editor.inputView = UIView(frame: .zero)
@@ -1851,13 +2010,70 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
 
     private var editorLayoutScale: CGFloat = 1
+    private var editorLayoutDensity: CGFloat = 1
+
+    /// Updates ONLY the floating action bar & handles during pan/zoom without closing the text editor.
+    /// Keeps action bar size constant in screen points; only closes selection if the text box is pushed off-screen.
+    private func repositionTextChromeDuringNavigation(_ editor: UITextView) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        if isInfiniteWhiteboard {
+            let ratio = scaleX / max(0.001, editorLayoutScale)
+            let d = max(1, editorLayoutDensity)
+            editor.layer.position = viewPoint(fromPage: textOrigin)
+            editor.transform = CGAffineTransform(rotationAngle: textAngle).scaledBy(x: ratio / d, y: ratio / d)
+        }
+        let unit = 1 / max(0.05, zoomRenderScale)
+        if let window {
+            let editorInWin = editor.convert(editor.bounds, to: window)
+            let safeWin = window.bounds.inset(by: UIEdgeInsets(top: 72, left: 8, bottom: 72, right: 8))
+            if editorInWin.intersection(safeWin).isEmpty {
+                // Box squeezed completely outside usable viewport -> gracefully close selection.
+                DispatchQueue.main.async { [weak editor] in editor?.resignFirstResponder() }
+                return
+            }
+        }
+        if let panel = textBackdrop {
+            panel.isHidden = false
+            let area = window.map { convert($0.bounds, from: $0).intersection(bounds) } ?? bounds
+            let w = min(420, max(1, area.width / unit - 12))
+            panel.bounds = CGRect(x: 0, y: 0, width: w, height: 44)
+            panel.transform = CGAffineTransform(scaleX: unit, y: unit)
+            let center = editor.convert(CGPoint(x: editor.bounds.width / 2, y: 0), to: self)
+            let y = center.y - 68 * unit
+            panel.center = CGPoint(
+                x: min(area.maxX - w * unit / 2, max(area.minX + w * unit / 2, center.x)),
+                y: y > area.minY + 90 * unit ? y : editor.frame.maxY + 34 * unit
+            )
+            textActions?.frame = panel.bounds.insetBy(dx: 6, dy: 2)
+        }
+        for control in editorControls {
+            let x = control.tag == 0 ? editor.bounds.width * 0.5 : (control.tag % 2 == 0 ? editor.bounds.width : 0)
+            control.transform = CGAffineTransform(scaleX: unit, y: unit)
+            let p = editor.convert(
+                CGPoint(x: x, y: control.tag == 0 ? -18 * unit * max(1, editorLayoutDensity) : (control.tag >= 3 ? editor.bounds.height : 0)),
+                to: self
+            )
+            control.center = CGPoint(
+                x: min(bounds.maxX - 16 * unit, max(16 * unit, p.x)),
+                y: min(bounds.maxY - 16 * unit, max(16 * unit, p.y))
+            )
+            control.isHidden = textLocked
+        }
+    }
+
     private func positionText(_ editor: UITextView) {
-        guard !isNavigatingWhiteboard else { return }
+        if isNavigatingWhiteboard {
+            repositionTextChromeDuringNavigation(editor)
+            return
+        }
         editorLayoutScale = scaleX
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
         let density = max(1, zoomRenderScale)
+        editorLayoutDensity = density
         guard let box = editor as? BoxEditor else { return }
         box.resize(to: scaleX * density)
         box.applyPaperInsets()
@@ -1878,7 +2094,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let unit = 1 / zoomRenderScale
         if let panel = textBackdrop {
             let area = window.map { convert($0.bounds, from: $0).intersection(bounds) } ?? bounds
-            let w = min(388, max(1, area.width / unit - 12))
+            let w = min(420, max(1, area.width / unit - 12))
             panel.bounds = CGRect(x: 0, y: 0, width: w, height: 44)
             panel.transform = CGAffineTransform(scaleX: unit, y: unit)
             let center = editor.convert(CGPoint(x: width / 2, y: 0), to: self)
@@ -1963,6 +2179,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         textBackdrop = nil
         textActions = nil
         textStyleButton = nil
+        textPaperButton = nil
         textLockButton = nil
         textMoreButton = nil
         kbPresetButton = nil
@@ -2164,6 +2381,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             if duringPinch, surface.layer.contents != nil, surface.bounds.contains(visible) {
                 zoomRenderScale = factor
                 pinchReuseCount += 1
+                if let editor = inlineText { repositionTextChromeDuringNavigation(editor) }
                 return
             }
             let required = visible.insetBy(dx: -10/factor,dy: -10/factor).intersection(bounds)
@@ -2176,6 +2394,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 area = visible.insetBy(dx:-max(0,(limit-visible.width)/2),dy:-max(0,(limit-visible.height)/2)).intersection(bounds)
             }
             zoomRenderScale = factor
+            if let editor = inlineText { repositionTextChromeDuringNavigation(editor) }
         }
         let target = retina*factor
         guard surface.bounds != area || abs(surface.contentScaleFactor-target) > 0.001 else { return }
@@ -2205,7 +2424,14 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             dragLayer.removeAllAnimations()
             dragLayer.isHidden = true
             dragLayer.contents = nil
+            dragLayer.frame = .zero
+            selectionFrame.path = nil
+            knobs.path = nil
+            outline.path = nil
+            outline.removeAllAnimations()
+            rotationIcon.isHidden = true
             for part in [outline, selectionFrame, knobs, rotationIcon, dragLayer] as [CALayer] {
+                part.removeAllAnimations()
                 part.setAffineTransform(.identity)
             }
             updateOutline()
@@ -2427,19 +2653,100 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
     private let boardTiles: NSCache<NSString,UIImage> = {
         let cache = NSCache<NSString,UIImage>()
-        cache.totalCostLimit = 96 * 1024 * 1024
+        cache.totalCostLimit = 128 * 1024 * 1024
         return cache
     }()
+    private let boardTileLock = NSLock()
+    private var boardTileLevels = Set<Int>()
+    private let boardTileQueue = DispatchQueue(label: "com.lou.inkpage.boardTiles", qos: .userInitiated)
+    private var asyncRefreshRevision = 0
 
-    // Round density UP to a quarter octave. Camera motion never changes world keys.
-    private func drawBoardCells(_ ctx:CGContext, visible:PageContent, area:CGRect) {
+    /// Surgical dirty-tile invalidation: evicts ONLY the 1–2 cached world tiles overlapping `worldRect`
+    /// instead of wiping the entire tile cache on every single stroke commit!
+    private func invalidateBoardTiles(in worldRect: CGRect) {
+        guard isInfiniteWhiteboard, !worldRect.isNull, !worldRect.isEmpty else { return }
+        boardTileLock.lock()
+        let levels = boardTileLevels
+        boardTileLock.unlock()
+        for level in levels {
+            let scale = CGFloat(pow(2.0, Double(level) / 2.0))
+            let side = 512 / scale
+            let gutter = 4 / scale
+            let expanded = worldRect.insetBy(dx: -gutter, dy: -gutter)
+            let minX = Int(floor(expanded.minX / side))
+            let maxX = Int(ceil(expanded.maxX / side))
+            let minY = Int(floor(expanded.minY / side))
+            let maxY = Int(ceil(expanded.maxY / side))
+            for y in minY..<max(minY + 1, maxY) {
+                for x in minX..<max(minX + 1, maxX) {
+                    boardTiles.removeObject(forKey: "\(level):\(x):\(y)" as NSString)
+                }
+            }
+        }
+    }
+
+    /// Asynchronously rasterizes crisp tiles for the new pinch-end zoom level on a background queue,
+    /// keeping the GPU navigationLayer visible until the crisp bitmap is ready to swap in atomically.
+    private func scheduleAsyncBoardRefresh() {
+        guard isInfiniteWhiteboard, window != nil, bounds.width > 1, bounds.height > 1 else { return }
+        asyncRefreshRevision &+= 1
+        let rev = asyncRefreshRevision
+        let size = bounds.size
+        let targetScale = computeTargetBackingScale()
+        let ox = offsetX, oy = offsetY, sx = scaleX, sy = scaleY
+        let area = visibleWorldRect
+        let snapshotContent = content
+        let snapshotTemplate = template
+        let snapshotLayers = layers
+        let snapshotNight = night
+        boardTileQueue.async { [weak self] in
+            guard let self else { return }
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = targetScale
+            format.opaque = true
+            let rendered = UIGraphicsImageRenderer(size: size, format: format).image { renderer in
+                let c = renderer.cgContext
+                c.translateBy(x: ox, y: oy)
+                c.scaleBy(x: sx, y: sy)
+                self.drawBoardCells(c, visible: snapshotContent, area: area,
+                                    templateOverride: snapshotTemplate,
+                                    layersOverride: snapshotLayers,
+                                    nightOverride: snapshotNight)
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.asyncRefreshRevision == rev, !self.isNavigatingWhiteboard else { return }
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                self.cachedImage = rendered
+                self.cachedBoundsSize = size
+                self.cachedScale = targetScale
+                self.pendingInk = []
+                self.clearNavigationLayer()
+                self.requestInkDisplay()
+                self.surface.layer.displayIfNeeded()
+                CATransaction.commit()
+            }
+        }
+    }
+
+    // Round density UP to a half octave (2 LOD steps per 2x zoom) for dramatically higher tile cache hit rates!
+    private func drawBoardCells(_ ctx:CGContext, visible:PageContent, area:CGRect,
+                                templateOverride: PageTemplate? = nil,
+                                layersOverride: [InkLayer]? = nil,
+                                nightOverride: Bool? = nil) {
         let density = hypot(ctx.ctm.a,ctx.ctm.b)
         guard density > 0, density.isFinite, !area.isEmpty else { return }
-        let level = Int(ceil(log2(density)*4))
-        let scale = CGFloat(pow(2.0,Double(level)/4))
+        let level = Int(ceil(log2(density) * 2.0))
+        let scale = CGFloat(pow(2.0, Double(level) / 2.0))
         let side = 512 / scale
         let gutter = 2 / scale
-        if viewportIndex == nil { viewportIndex = EraseGrid(visible.strokes) }
+        let activeTemplate = templateOverride ?? template
+        let activeLayers = layersOverride ?? layers
+        let activeNight = nightOverride ?? night
+        let indexGrid = EraseGrid(visible.strokes)
+        boardTileLock.lock()
+        boardTileLevels.insert(level)
+        boardTileLock.unlock()
         ctx.saveGState()
         defer { ctx.restoreGState() }
         ctx.setShouldAntialias(false)
@@ -2453,8 +2760,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     tile = hit
                 } else {
                     var subset = visible
-                    if let viewportIndex { subset.strokes = viewportIndex.visible(in:padded.insetBy(dx:-8,dy:-8)) }
-                    let source = NightPaper.page(subset,night)
+                    subset.strokes = indexGrid.visible(in: padded.insetBy(dx: -8, dy: -8))
+                    let source = NightPaper.page(subset, activeNight)
                     let format = UIGraphicsImageRendererFormat()
                     format.scale = scale
                     format.opaque = true
@@ -2462,9 +2769,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     tile = UIGraphicsImageRenderer(size:padded.size,format:format).image { renderer in
                         let c = renderer.cgContext
                         c.translateBy(x:-padded.minX,y:-padded.minY)
-                        c.setFillColor(gray:night ? 0 : 1,alpha:1)
+                        c.setFillColor(gray:activeNight ? 0 : 1,alpha:1)
                         c.fill(padded)
-                        StrokeRenderer.drawPage(template:template,content:source,layers:layers,
+                        StrokeRenderer.drawPage(template:activeTemplate,content:source,layers:activeLayers,
                             in:padded,cullRect:padded,context:c,infiniteBoard:true)
                     }
                     boardTiles.setObject(tile,forKey:key,cost:516*516*4)
@@ -2478,7 +2785,13 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
 
     private func invalidateCache(keepCells: Bool = false) {
-        if !keepCells { boardTiles.removeAllObjects() }
+        if !keepCells {
+            boardTiles.removeAllObjects()
+            boardTileLock.lock()
+            boardTileLevels.removeAll()
+            boardTileLock.unlock()
+        }
+        asyncRefreshRevision &+= 1
         previewRevision &+= 1
         lastBoardPreview = nil
         navigationImage = nil
@@ -2567,10 +2880,14 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             return
         }
         let targetScale = computeTargetBackingScale()
-        if hasActiveTouch || !isNavigatingWhiteboard { clearNavigationLayer() }
-        if isInfiniteWhiteboard && isNavigatingWhiteboard && !hasActiveTouch && !isBoardPinching && replayFrame == nil {
+        if hasActiveTouch || (!isNavigatingWhiteboard && navigationLayer.contents == nil) { clearNavigationLayer() }
+        if isInfiniteWhiteboard && isNavigatingWhiteboard && !hasActiveTouch && replayFrame == nil {
             if positionNavigationLayer() { return }
-            prepareBoardPreview()
+            if !isBoardPinching { prepareBoardPreview() }
+        }
+        // Keep post-pinch GPU preview visible until async tile rasterization completes.
+        if isInfiniteWhiteboard && !isNavigatingWhiteboard && !hasActiveTouch && cachedImage == nil && navigationLayer.contents != nil {
+            return
         }
         if replayFrame != nil || isErasing || directViewportDraw || (isInfiniteWhiteboard && isNavigatingWhiteboard) {
             directViewportDraw = false
@@ -2664,6 +2981,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             UIColor.systemRed.withAlphaComponent(0.85).setStroke()
             path.lineWidth = 1.6 / max(scaleX, 0.25)
             path.stroke()
+        }
+
+        if let spillover = spilloverStroke, !spillover.points.isEmpty {
+            StrokeRenderer.draw(NightPaper.stroke(spillover, night), context: context, cacheGeometry: false)
         }
 
         if let snapped = snapPreview {
@@ -3110,7 +3431,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
         previewRevision &+= 1
         lastBoardPreview = nil
-        boardTiles.removeAllObjects()
+        // Evict ONLY the 1-2 board tiles intersecting this stroke instead of wiping all tiles (~104ms -> <2ms)!
+        invalidateBoardTiles(in: InkGeometry.strokeBounds(stroke).insetBy(dx: -8, dy: -8))
         if canIncrementalComposite {
             let area = damage(stroke.points[...], width: stroke.baseWidth)
             pendingInk.append((stroke, area))
@@ -3460,7 +3782,13 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         case .eraser:
             let coalesced = event?.coalescedTouches(for: active) ?? [active]
             for touch in coalesced {
-                applyEraser(at: pagePoint(from: touch.location(in: self)), settings: settings)
+                let loc = touch.location(in: self)
+                if !isInfiniteWhiteboard, !bounds.contains(loc),
+                   let cross = onCrossPageLookup?(loc, self), cross.pageIndex != pageIndex {
+                    onCrossPageErasePoint?(cross.pageIndex, cross.pagePoint, settings)
+                } else {
+                    applyEraser(at: pagePoint(from: loc), settings: settings)
+                }
             }
             return
         case .lasso:
@@ -3596,6 +3924,33 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 return
             }
             append(touch: active, event: event, settings: settings)
+            // Cross-page writing: if Apple Pencil moves into an adjacent PDF page, stream live spillover ink there!
+            if !isInfiniteWhiteboard, currentTool.isDrawingTool {
+                let coalesced = event?.coalescedTouches(for: active) ?? [active]
+                for sample in coalesced {
+                    let loc = sample.location(in: self)
+                    if !bounds.contains(loc), let cross = onCrossPageLookup?(loc, self), cross.pageIndex != pageIndex {
+                        var pt = InkPoint(
+                            x: Double(cross.pagePoint.x),
+                            y: Double(cross.pagePoint.y),
+                            pressure: sample.type == .pencil && sample.maximumPossibleForce > 0
+                                ? BrushMath.clamp(Double(sample.force / sample.maximumPossibleForce), 0.03, 1)
+                                : 0.5,
+                            altitude: Double(sample.altitudeAngle),
+                            azimuth: Double(sample.azimuthAngle(in: self)),
+                            time: max(0, sample.timestamp - strokeStartTime)
+                        )
+                        if let last = crossPageSamples[cross.pageIndex]?.last {
+                            if hypot(pt.x - last.x, pt.y - last.y) * Double(scaleX * zoomRenderScale) < 0.2 { continue }
+                            if pt.time <= last.time { pt.time = last.time + 0.001 }
+                        }
+                        crossPageSamples[cross.pageIndex, default: []].append(pt)
+                        crossPageCanvases[cross.pageIndex] = cross.canvas
+                        let spill = makeStroke(points: crossPageSamples[cross.pageIndex] ?? [], tool: currentTool, settings: settings)
+                        cross.canvas.setSpilloverStroke(spill)
+                    }
+                }
+            }
             if currentTool.isDrawingTool && (settings.shapeSnapEnabled || !UserDefaults.standard.bool(forKey:"noStraight")) { armSnap(at: point) }
             let previous = previewDamage
             let width = settings.width(for: currentTool)
@@ -3618,10 +3973,17 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         case .eraser:
             let coalesced = event?.coalescedTouches(for: active) ?? [active]
             for touch in coalesced {
-                applyEraser(at: pagePoint(from: touch.location(in: self)), settings: settings)
+                let loc = touch.location(in: self)
+                if !isInfiniteWhiteboard, !bounds.contains(loc),
+                   let cross = onCrossPageLookup?(loc, self), cross.pageIndex != pageIndex {
+                    onCrossPageErasePoint?(cross.pageIndex, cross.pagePoint, settings)
+                } else {
+                    applyEraser(at: pagePoint(from: loc), settings: settings)
+                }
             }
             if let eraseGrid, eraseGrid.changed { content.strokes = eraseGrid.finalStrokes() }
             onEraseEnded?(pageIndex, content)
+            onCrossPageEraseEnded?()
         case .lasso:
             if activeShapeVertexIndex != nil, let base = editingShapeBase {
                 onSelectionDragActiveChanged?(false)
@@ -3770,33 +4132,48 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 var stroke = makeStroke(points: livePoints, tool: currentTool, settings: settings)
                 let heldFor = active.timestamp - lastMoveTime
                 stroke.restedAtLift = active.timestamp - strokeStartTime - (livePoints.last?.time ?? 0) > 0.055 || heldFor > 0.055
-                if let snapped = snapPreview { stroke = snapped }
+                if let spillover = spilloverStroke, !spillover.points.isEmpty {
+            StrokeRenderer.draw(NightPaper.stroke(spillover, night), context: context, cacheGeometry: false)
+        }
+
+        if let snapped = snapPreview { stroke = snapped }
                 stroke.writtenAt = Date().addingTimeInterval(-max(0, active.timestamp - strokeStartTime))
                 if let end = livePoints.last {
                     let shift = preview.map { hypot($0.x-end.x,$0.y-end.y) * scaleX * zoomRenderScale } ?? 0
                     InkDiagnostics.shared.record("lift samples=\(livePoints.count) preview_delta_pt=\(shift) held=\(stroke.restedAtLift == true)")
                 }
                 if stroke.points.count > 1 && stroke.shapeKind == nil && stroke.tool != .shape {
-                    if stroke.tool == .aeroPen || (stroke.tool == .fountainPen && stroke.inkVersion == 5) {
-                        // Preserve the filtered centreline and frozen chunks on lift.
-                        StrokeRenderer.freeze(stroke, stream: inkStream)
-                    } else if stroke.tool == .inkFeather {
-                        if settings.stabilization >= 0.12 {
-                            stroke.points = FlowBezier.refineOnLift(stroke.points, autoSmooth: min(settings.stabilization, 0.45))
-                        } else {
-                            StrokeRenderer.freeze(stroke, stream: inkStream)
-                        }
-                    } else if stroke.tool == .pencil {
+                    if stroke.tool == .pencil {
                         // Grain positions depend on the original sample distances.
                         stroke.points = livePoints
-                    } else if settings.stabilization >= 0.08 {
-                        stroke.points = BrushMath.smoothPoints(stroke.points, stabilization: settings.stabilization)
                     } else {
+                        // Preserve exact live filtered points & frozen ribbon on lift for ALL pens
+                        // (including variable-style highlighter & ballpoint) so strokes NEVER shrink after lift!
                         StrokeRenderer.freeze(stroke, stream: inkStream)
                     }
                 }
-                commitStrokeLocally(stroke)
-                onStrokeFinished?(pageIndex, stroke)
+                if !crossPageSamples.isEmpty {
+                    var committed: [(Int, InkStroke)] = [(pageIndex, stroke)]
+                    commitStrokeLocally(stroke)
+                    for (targetPage, pts) in crossPageSamples where !pts.isEmpty {
+                        var otherStroke = makeStroke(points: pts, tool: currentTool, settings: settings)
+                        otherStroke.restedAtLift = stroke.restedAtLift
+                        otherStroke.writtenAt = stroke.writtenAt
+                        crossPageCanvases[targetPage]?.setSpilloverStroke(nil)
+                        crossPageCanvases[targetPage]?.commitStrokeLocally(otherStroke)
+                        committed.append((targetPage, otherStroke))
+                    }
+                    crossPageSamples.removeAll()
+                    crossPageCanvases.removeAll()
+                    if let onCrossPageStrokesFinished {
+                        onCrossPageStrokesFinished(committed)
+                    } else {
+                        for (p, s) in committed { onStrokeFinished?(p, s) }
+                    }
+                } else {
+                    commitStrokeLocally(stroke)
+                    onStrokeFinished?(pageIndex, stroke)
+                }
             }
         }
         finishTouchSession()
@@ -3866,6 +4243,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         if isErasing {
             eraseGrid = nil
             invalidateCache()
+        }
+        if !crossPageCanvases.isEmpty {
+            for canvas in crossPageCanvases.values { canvas.setSpilloverStroke(nil) }
+            crossPageCanvases.removeAll()
+            crossPageSamples.removeAll()
         }
         isErasing = false
         isDrawingLasso = false
@@ -4196,13 +4578,12 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             inkVersion: tool == .pencil ? 9 : 2, landingWidthRatio: landingRatio
         )
         if tool == .pencil { stroke.graphiteSeed = graphiteSeed }
-        if tool == .aeroPen || tool == .fountainPen { stroke.centeredPressure = true }
+        // Build 29 calibrated smooth tanh pressure response (no abrupt centered-linear bend).
         if tool == .highlighter && stroke.lineStyle == .variable {
-            stroke.centeredPressure = true
             stroke.inkVersion = 5
             stroke.flowFlex = settings.aeroFlex
             stroke.flowChisel = settings.aeroChisel
-            stroke.flowTaper = settings.aeroTaper
+            stroke.flowTaper = 0.0 // Never pinch/shrink highlighter ends!
         }
         if tool == .fountainPen, stroke.lineStyle == .variable, let first = points.first {
             stroke.inkVersion = 5

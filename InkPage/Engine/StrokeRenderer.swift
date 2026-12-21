@@ -280,6 +280,23 @@ enum StrokeRenderer {
         for run in copy.runs ?? [] where run.start >= 0 && run.start <= value.length && run.count > 0 && run.count <= value.length-run.start {
             value.setAttributes(run.attributes(copy.fontSize),range:NSRange(location:run.start,length:run.count))
         }
+        // Align text baselines cleanly onto BoxPaper ruled/grid lines when lined/grid pattern is active.
+        if let paper = copy.paper, paper.isRuledPattern {
+            let step = CGFloat(paper.spacing) * scale
+            let full = NSRange(location: 0, length: value.length)
+            value.enumerateAttributes(in: full) { attrs, range, _ in
+                let font = attrs[.font] as? UIFont ?? UIFont.systemFont(ofSize: copy.fontSize)
+                let style = (attrs[.paragraphStyle] as? NSParagraphStyle)?.mutableCopy() as? NSMutableParagraphStyle ?? NSMutableParagraphStyle()
+                style.minimumLineHeight = step
+                if font.lineHeight <= step * 1.12 {
+                    style.maximumLineHeight = step
+                }
+                value.addAttribute(.paragraphStyle, value: style, range: range)
+                if font.lineHeight <= step * 1.12 {
+                    value.addAttribute(.baselineOffset, value: max(1.0 * scale, (step - font.lineHeight) * 0.18), range: range)
+                }
+            }
+        }
         return value
     }
 
@@ -352,8 +369,11 @@ enum StrokeRenderer {
         case .highlight:
             context.setFillColor(baseColor.withAlphaComponent(CGFloat(BrushMath.clamp(markup.opacity, 0.05, 1.0))).cgColor)
             for rect in markup.rects where !rect.isEmpty {
-                let band = rect.insetBy(dx:0,dy:rect.height*0.065)
-                context.addRect(band)
+                // Full glyph coverage (slightly padded top/bottom & sides so glyphs & punctuation are completely covered).
+                let padY = max(1.2, rect.height * 0.09)
+                let band = rect.insetBy(dx: -1.0, dy: -padY)
+                let cr = min(2.4, band.height * 0.14)
+                context.addPath(UIBezierPath(roundedRect: band, cornerRadius: cr).cgPath)
             }
             context.fillPath()
         case .underline:

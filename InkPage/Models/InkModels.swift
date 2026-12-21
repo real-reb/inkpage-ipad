@@ -124,7 +124,7 @@ enum ToolKind: String, Codable, CaseIterable, Identifiable {
     var defaultWidth: Double {
         switch self {
         case .fountainPen: return 2.0         // Notability-matched default pen width
-        case .aeroPen: return 1.30            // 0.45 mm
+        case .aeroPen: return 1.28            // 0.45 mm (Build 29 calibrated default)
         case .inkFeather: return 2.27         // 0.80 mm
         case .ballpoint: return 1.8
         case .pencil: return 3.0
@@ -647,10 +647,10 @@ struct ToolSettings: Codable, Equatable {
     var glassOpacity: Double = 0.34        // toolbar & navbar glass opacity (lower = more transparent)
     var toolbarOrder: [ToolKind] = ToolKind.allCases
     var hiddenTools: Set<ToolKind> = []
-    // FlowBezier: 流锋钢笔 (Aero Fountain Pen)
-    var penProfileVersion = 3
+    // FlowBezier: 流锋钢笔 (Aero Fountain Pen — Build 29 calibrated defaults)
+    var penProfileVersion = 4
     var aeroStability: Double = 0.0
-    var aeroFlex: Double = 0.85            // 0...1
+    var aeroFlex: Double = 0.55            // 0...1
     var aeroTaper: Double = 0.70           // 0...1
     var aeroChisel: Double = 0.30          // 0...0.70
     var aeroAutoSmooth: Double = 0.25      // 0...1
@@ -699,7 +699,7 @@ struct ToolSettings: Codable, Equatable {
         activeWidthSlot = try c.decodeIfPresent([String: Int].self, forKey: .activeWidthSlot) ?? [:]
         lineStyles = try c.decodeIfPresent([String: StrokeLineStyle].self, forKey: .lineStyles) ?? [:]
         stabilization = try c.decodeIfPresent(Double.self, forKey: .stabilization) ?? 0.22
-        pressureSensitivity = try c.decodeIfPresent(Double.self, forKey: .pressureSensitivity) ?? 0.85
+        pressureSensitivity = try c.decodeIfPresent(Double.self, forKey: .pressureSensitivity) ?? 0.48
         followsPencil = try c.decodeIfPresent(Bool.self, forKey: .followsPencil) ?? false
         highlighterOpacity = try c.decodeIfPresent(Double.self, forKey: .highlighterOpacity) ?? 0.38
         rectangularLasso = try c.decodeIfPresent(Bool.self, forKey: .rectangularLasso) ?? false
@@ -735,19 +735,21 @@ struct ToolSettings: Codable, Equatable {
         if normalizedToolbarOrder.allSatisfy({ hiddenTools.contains($0) }) {
             hiddenTools.removeAll()
         }
-        aeroFlex = try c.decodeIfPresent(Double.self, forKey: .aeroFlex) ?? 0.85
+        aeroFlex = try c.decodeIfPresent(Double.self, forKey: .aeroFlex) ?? 0.55
         aeroTaper = try c.decodeIfPresent(Double.self, forKey: .aeroTaper) ?? 0.70
         aeroChisel = try c.decodeIfPresent(Double.self, forKey: .aeroChisel) ?? 0.30
         aeroAutoSmooth = try c.decodeIfPresent(Double.self, forKey: .aeroAutoSmooth) ?? 0.25
         aeroStability = try c.decodeIfPresent(Double.self, forKey: .aeroStability) ?? 0.0
-        if (try c.decodeIfPresent(Int.self,forKey:.penProfileVersion) ?? 1) < 3 {
-            if aeroFlex == 0.55 { aeroFlex = 0.85 }
-            if pressureSensitivity == 0.48 { pressureSensitivity = 0.85 }
+        let decodedProfile = try c.decodeIfPresent(Int.self, forKey: .penProfileVersion) ?? 1
+        if decodedProfile < 4 {
+            // Migrate Build 46's 0.85 defaults back to Build 29 calibrated pen feel (0.55 / 0.48).
+            if abs(aeroFlex - 0.85) < 0.01 { aeroFlex = 0.55 }
+            if abs(pressureSensitivity - 0.85) < 0.01 { pressureSensitivity = 0.48 }
         }
         if aeroStability == 0.22, aeroFlex == 0.99, aeroTaper == 0.45,
            aeroChisel == 0.40, aeroAutoSmooth == 0.45, !c.contains(.penProfileVersion) {
             aeroStability = 0
-            aeroFlex = 0.85
+            aeroFlex = 0.55
             aeroTaper = 0.70
             aeroChisel = 0.30
             aeroAutoSmooth = 0.25
@@ -855,7 +857,8 @@ struct ToolSettings: Codable, Equatable {
     }
 
     static func availableStyles(for tool: ToolKind) -> [StrokeLineStyle] {
-        StrokeLineStyle.allCases.filter { tool != .ballpoint || $0 != .variable }
+        if tool == .highlighter { return [.uniform, .variable] }
+        return StrokeLineStyle.allCases.filter { tool != .ballpoint || $0 != .variable }
     }
 
     func lineStyle(for tool: ToolKind) -> StrokeLineStyle {
@@ -879,14 +882,14 @@ struct ToolSettings: Codable, Equatable {
         switch tool {
         case .fountainPen:
             stabilization = 0.22
-            pressureSensitivity = 0.85
+            pressureSensitivity = 0.48
             tipSharpness = 0.38
             velocityThinning = true
             followsPencil = false
             minWidthFactor = 0.25
         case .aeroPen:
             aeroStability = 0.0
-            aeroFlex = 0.85
+            aeroFlex = 0.55
             aeroTaper = 0.70
             aeroChisel = 0.30
             aeroAutoSmooth = 0.25
@@ -897,7 +900,7 @@ struct ToolSettings: Codable, Equatable {
             featherGrain = 0.44
         case .pencil:
             stabilization = 0.22
-            pressureSensitivity = 0.85
+            pressureSensitivity = 0.55
             tiltShading = true
         case .highlighter:
             highlighterOpacity = 0.38

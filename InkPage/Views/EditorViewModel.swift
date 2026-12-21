@@ -389,6 +389,26 @@ final class EditorViewModel: ObservableObject {
         scheduleSave()
     }
 
+    func addStrokesAcrossPages(_ entries: [(Int, InkStroke)]) {
+        guard !entries.isEmpty else { return }
+        snapshotForUndo()
+        for (page, rawStroke) in entries {
+            var stroke = rawStroke
+            if stroke.layerID == nil { stroke.layerID = ink.activeLayer.id }
+            if stroke.tiltShading == nil { stroke.tiltShading = settings.tiltShading }
+            if stroke.minWidthFactor == nil { stroke.minWidthFactor = settings.minWidthFactor }
+            var strokes = ink.strokes(for: page)
+            strokes.append(stroke)
+            ink.setStrokes(strokes, for: page)
+            if item.isWhiteboard && page == 0 {
+                recordWhiteboardEditedRect(InkGeometry.strokeBounds(stroke))
+            }
+            trace.add("stroke", "committed", page, stroke: stroke)
+        }
+        inkVersion += 1
+        scheduleSave()
+    }
+
     func extendAfterWriting(_ page:Int, session:UUID) {
         guard !item.isWhiteboard, pageSession == session, page == pageCount-1,
               UserDefaults.standard.object(forKey:"autoExtendPages") as? Bool ?? true else { return }
@@ -757,16 +777,26 @@ final class EditorViewModel: ObservableObject {
         let finishTrace = traceMutation()
         defer { finishTrace() }
         guard let selection else { return }
-        var transaction = Transaction(animation:nil)
+        let targetCanvas = selectionCanvas
+        var transaction = Transaction(animation: nil)
         transaction.disablesAnimations = true
         withTransaction(transaction) {
-            selectionCanvas?.clearSelection(notify:false)
-            clearSelection()
-            mutateContent(page: selection.pageIndex) { content in
-                content.strokes.removeAll { selection.strokeIDs.contains($0.id) }
-                content.texts.removeAll { selection.textIDs.contains($0.id) }
-                content.images.removeAll { selection.imageIDs.contains($0.id) }
-                content.tapes.removeAll { selection.tapeIDs.contains($0.id) }
+            UIView.performWithoutAnimation {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                targetCanvas?.clearSelection(notify: false)
+                clearSelection()
+                mutateContent(page: selection.pageIndex) { content in
+                    content.strokes.removeAll { selection.strokeIDs.contains($0.id) }
+                    content.texts.removeAll { selection.textIDs.contains($0.id) }
+                    content.images.removeAll { selection.imageIDs.contains($0.id) }
+                    content.tapes.removeAll { selection.tapeIDs.contains($0.id) }
+                }
+                if let targetCanvas, targetCanvas.pageIndex == selection.pageIndex {
+                    targetCanvas.content = ink.content(for: selection.pageIndex)
+                    targetCanvas.refresh()
+                }
+                CATransaction.commit()
             }
         }
     }

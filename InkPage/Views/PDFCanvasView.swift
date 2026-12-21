@@ -9,6 +9,8 @@ import UIKit
 struct PDFCanvasView: UIViewRepresentable {
     @Environment(\.colorScheme) var paperScheme
     @AppStorage("nightPaper") var nightEnabled = true
+    @AppStorage("singlePage") var singlePage = false
+    @AppStorage("narrowMargins") var narrowMargins = false
     var night: Bool { nightEnabled && paperScheme == .dark }
     @ObservedObject var viewModel: EditorViewModel
     var isActive = true
@@ -30,12 +32,7 @@ struct PDFCanvasView: UIViewRepresentable {
         let pdfView = PDFView()
         pdfView.pageOverlayViewProvider = context.coordinator
         pdfView.autoScales = true
-        pdfView.displayMode = UserDefaults.standard.bool(forKey:"singlePage") ? .singlePage : .singlePageContinuous
-        if UserDefaults.standard.bool(forKey:"narrowMargins") {
-            pdfView.pageBreakMargins = UIEdgeInsets(top:4,left:1,bottom:4,right:1)
-        }
-        pdfView.displayDirection = .vertical
-        pdfView.pageShadowsEnabled = true
+        context.coordinator.applyDisplayLayout(to: pdfView, singlePage: singlePage, narrowMargins: narrowMargins)
         pdfView.backgroundColor = .secondarySystemBackground
         pdfView.minScaleFactor = 0.4
         pdfView.maxScaleFactor = 6.0
@@ -114,6 +111,7 @@ struct PDFCanvasView: UIViewRepresentable {
         context.coordinator.night = night
         context.coordinator.viewModel = viewModel
         context.coordinator.onActivate = onActivate
+        context.coordinator.applyDisplayLayout(to: pdfView, singlePage: singlePage, narrowMargins: narrowMargins)
 
         let docNeedsReload = context.coordinator.usesIndependentDocument
             ? (context.coordinator.lastPageSession != viewModel.pageSession)
@@ -395,6 +393,43 @@ struct PDFCanvasView: UIViewRepresentable {
             canvas.onTapeToggle = { [weak viewModel] page, tapeID in
                 viewModel?.toggleTape(page: page, tapeID: tapeID)
             }
+            // Cross-page writing & erasing across adjacent PDF pages
+            canvas.onCrossPageLookup = { [weak self] pointInSource, sourceCanvas in
+                guard let self else { return nil }
+                for (otherIndex, otherCanvas) in self.canvases where otherIndex != sourceCanvas.pageIndex && otherCanvas.window != nil {
+                    let ptInOther = sourceCanvas.convert(pointInSource, to: otherCanvas)
+                    if otherCanvas.bounds.insetBy(dx: -4, dy: -4).contains(ptInOther) {
+                        let clamped = CGPoint(
+                            x: min(max(ptInOther.x, 0), otherCanvas.bounds.width),
+                            y: min(max(ptInOther.y, 0), otherCanvas.bounds.height)
+                        )
+                        return (otherIndex, otherCanvas.pagePoint(from: clamped), otherCanvas)
+                    }
+                }
+                return nil
+            }
+            canvas.onCrossPageStrokesFinished = { [weak viewModel] entries in
+                guard let viewModel else { return }
+                viewModel.addStrokesAcrossPages(entries)
+                if let maxPage = entries.map(\.0).max(), maxPage == viewModel.pageCount - 1 {
+                    let session = viewModel.pageSession
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak viewModel] in
+                        viewModel?.extendAfterWriting(maxPage, session: session)
+                    }
+                }
+            }
+            canvas.onCrossPageErasePoint = { [weak self] targetPage, targetPoint, settings in
+                guard let self, let targetCanvas = self.canvases[targetPage] else { return }
+                self.externalErasedPages.insert(targetPage)
+                targetCanvas.applyExternalEraser(at: targetPoint, settings: settings)
+            }
+            canvas.onCrossPageEraseEnded = { [weak self] in
+                guard let self else { return }
+                for page in self.externalErasedPages {
+                    self.canvases[page]?.finishExternalEraser()
+                }
+                self.externalErasedPages.removeAll()
+            }
             canvas.isUserInteractionEnabled = true
             configureGestures(view, force: true)
             #if targetEnvironment(simulator)
@@ -487,52 +522,113 @@ struct PDFCanvasView: UIViewRepresentable {
         /// Apple Pencil touches so rapid handwriting NEVER triggers double-tap zoom, and pauses
         /// finger pan/pinch while Apple Pencil is actively writing when palm rejection is enabled.
         private var gestureState: [Bool] = []
+        private var lastAppliedLayout: (Bool, Bool)?
+        private var externalErasedPages = Set<Int>()
         private let pullHint = UILabel()
         private let ring = CAShapeLayer()
         private var armedEdge = 0
+        private var pullAnchorTranslation: CGFloat?
+
+        func applyDisplayLayout(to pdfView: PDFView, singlePage: Bool, narrowMargins: Bool) {
+            if let last = lastAppliedLayout, last.0 == singlePage && last.1 == narrowMargins { return }
+            lastAppliedLayout = (singlePage, narrowMargins)
+            pdfView.displayMode = .singlePageContinuous
+            if singlePage {
+                // Single-page mode: horizontal left-right browsing & left-right pull-to-add-page.
+                pdfView.displayDirection = .horizontal
+                pdfView.pageShadowsEnabled = true
+                pdfView.pageBreakMargins = UIEdgeInsets(top: 6, left: narrowMargins ? 2 : 8, bottom: 6, right: narrowMargins ? 2 : 8)
+            } else {
+                // Seamless mode: vertical browsing with minimal hairline divider between consecutive pages.
+                pdfView.displayDirection = .vertical
+                pdfView.pageShadowsEnabled = false
+                pdfView.pageBreakMargins = UIEdgeInsets(top: 1.5, left: narrowMargins ? 0 : 4, bottom: 1.5, right: narrowMargins ? 0 : 4)
+            }
+            if let scroll = Self.findScrollView(in: pdfView) {
+                scroll.alwaysBounceHorizontal = singlePage
+                scroll.alwaysBounceVertical = !singlePage
+                scroll.isPagingEnabled = false
+            }
+            pdfView.layoutDocumentView()
+        }
+
         private func trackPull(_ pan: UIPanGestureRecognizer) {
             guard let scroll = configuredScroll, let model = viewModel, let pdfView,
                   !scroll.isZooming, pan.numberOfTouches <= 1,
-                  UserDefaults.standard.object(forKey:"pullExtendPages") as? Bool ?? true else {
+                  UserDefaults.standard.object(forKey: "pullExtendPages") as? Bool ?? true else {
                 armedEdge = 0
+                pullAnchorTranslation = nil
                 pullHint.removeFromSuperview()
                 return
             }
             if pan.state == .ended || pan.state == .cancelled || pan.state == .failed {
                 let edge = armedEdge
                 armedEdge = 0
+                pullAnchorTranslation = nil
                 pullHint.removeFromSuperview()
                 if pan.state == .ended && edge != 0 {
-                    model.insertBlankPage(after:edge < 0 ? -1 : model.pageCount-1)
+                    model.insertBlankPage(after: edge < 0 ? -1 : model.pageCount - 1)
                 }
                 return
             }
-            let top = -scroll.adjustedContentInset.top
-            let bottom = max(top,scroll.contentSize.height-scroll.bounds.height+scroll.adjustedContentInset.bottom)
-            let offset = scroll.contentOffset.y
-            let distance = max(top-offset,offset-bottom)
-            guard distance > 12 else { armedEdge = 0; pullHint.removeFromSuperview(); return }
-            let first = offset < top
-            let next = distance >= 94 ? (first ? -1 : 1) : 0
+            let isHorizontal = pdfView.displayDirection == .horizontal
+            let minEdge: CGFloat
+            let maxEdge: CGFloat
+            let offset: CGFloat
+            let axisSpan: CGFloat
+            let trans: CGFloat
+            if isHorizontal {
+                minEdge = -scroll.adjustedContentInset.left
+                maxEdge = max(minEdge, scroll.contentSize.width - scroll.bounds.width + scroll.adjustedContentInset.right)
+                offset = scroll.contentOffset.x
+                axisSpan = max(120, scroll.bounds.width)
+                trans = pan.translation(in: pdfView).x
+            } else {
+                minEdge = -scroll.adjustedContentInset.top
+                maxEdge = max(minEdge, scroll.contentSize.height - scroll.bounds.height + scroll.adjustedContentInset.bottom)
+                offset = scroll.contentOffset.y
+                axisSpan = max(120, scroll.bounds.height)
+                trans = pan.translation(in: pdfView).y
+            }
+            let overshoot = max(minEdge - offset, offset - maxEdge)
+            guard overshoot > 8 else {
+                armedEdge = 0
+                pullAnchorTranslation = nil
+                pullHint.removeFromSuperview()
+                return
+            }
+            if pullAnchorTranslation == nil { pullAnchorTranslation = trans }
+            // Measure true finger pull distance past the edge so 60% threshold is accurately reachable
+            // despite UIScrollView's ~0.55x rubber-band damping asymptote!
+            let fingerPull = max(overshoot, abs(trans - (pullAnchorTranslation ?? trans)))
+            let threshold = axisSpan * 0.60
+            let first = offset < minEdge
+            let next = fingerPull >= threshold ? (first ? -1 : 1) : 0
             if next != 0 && armedEdge == 0 { UISelectionFeedbackGenerator().selectionChanged() }
             armedEdge = next
             if pullHint.superview == nil {
                 pdfView.addSubview(pullHint)
                 pullHint.isUserInteractionEnabled = false
-                pullHint.font = .preferredFont(forTextStyle:.footnote)
+                pullHint.font = .preferredFont(forTextStyle: .footnote)
                 pullHint.textAlignment = .center
                 pullHint.backgroundColor = .secondarySystemBackground
                 pullHint.layer.cornerRadius = 18
                 pullHint.clipsToBounds = true
-                ring.path = UIBezierPath(arcCenter:CGPoint(x:19,y:18),radius:10,startAngle: -CGFloat.pi/2,endAngle:1.5*CGFloat.pi,clockwise:true).cgPath
+                ring.path = UIBezierPath(arcCenter: CGPoint(x: 19, y: 18), radius: 10, startAngle: -CGFloat.pi / 2, endAngle: 1.5 * CGFloat.pi, clockwise: true).cgPath
                 ring.fillColor = nil
                 ring.lineWidth = 2
                 ring.strokeColor = pdfView.tintColor.cgColor
                 pullHint.layer.addSublayer(ring)
             }
-            ring.strokeEnd = min(1,distance/94)
-            pullHint.frame = CGRect(x:pdfView.bounds.midX-96,y:first ? 98 : pdfView.bounds.height-82,width:192,height:36)
-            pullHint.text = "    " + (next == 0 ? "拉动" : "松开") + (first ? "添加上一页" : "添加下一页")
+            ring.strokeEnd = min(1, fingerPull / max(1, threshold))
+            if isHorizontal {
+                let x = first ? 24 : max(24, pdfView.bounds.width - 216)
+                pullHint.frame = CGRect(x: x, y: pdfView.bounds.midY - 18, width: 192, height: 36)
+            } else {
+                pullHint.frame = CGRect(x: pdfView.bounds.midX - 96, y: first ? 98 : pdfView.bounds.height - 82, width: 192, height: 36)
+            }
+            let pct = Int(min(100, round(fingerPull / max(1, threshold) * 100)))
+            pullHint.text = "    " + (next == 0 ? "滑动添加(\(pct)%)" : "松开") + (first ? "上一页" : "下一页")
         }
 
         @objc private func updateGlide(_ pan: UIPanGestureRecognizer) {
@@ -557,7 +653,9 @@ struct PDFCanvasView: UIViewRepresentable {
             guard force || scroll !== configuredScroll || state != gestureState else { return }
             let gestureModeChanged = gestureState.first != drawingMode || configuredScroll !== scroll || gestureState.dropFirst(2).first != settings.palmRejection
             if configuredScroll !== scroll {
-                scroll?.alwaysBounceVertical = true
+                let isHorizontal = pdfView.displayDirection == .horizontal
+                scroll?.alwaysBounceVertical = !isHorizontal
+                scroll?.alwaysBounceHorizontal = isHorizontal
                 configuredScroll?.panGestureRecognizer.removeTarget(self,action: #selector(updateGlide(_:)))
                 scroll?.panGestureRecognizer.addTarget(self,action: #selector(updateGlide(_:)))
                 viewportObservation = scroll?.observe(\.bounds, options: [.new]) { [weak self] scrollView, _ in

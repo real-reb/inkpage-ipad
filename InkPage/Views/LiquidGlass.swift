@@ -27,16 +27,27 @@ struct LiquidGlassModifier: ViewModifier {
     }
 
     func body(content: Content) -> some View {
-        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        let isCapsule = cornerRadius >= 900
         #if compiler(>=6.2)
         if #available(iOS 26.0, *) {
             let glass = Glass.regular.tint((tint ?? Color(uiColor: .systemBackground)).opacity(surfaceOpacity * 0.18))
-            content.glassEffect(interactive ? glass.interactive() : glass, in: shape)
+            if isCapsule {
+                content
+                    .clipShape(Capsule())
+                    .glassEffect(interactive ? glass.interactive() : glass, in: Capsule())
+            } else {
+                let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                content
+                    .clipShape(shape)
+                    .glassEffect(interactive ? glass.interactive() : glass, in: shape)
+            }
         } else {
-            content.background { fallbackBackground(in: shape) }
+            let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+            content.background { fallbackBackground(in: shape) }.clipShape(shape)
         }
         #else
-        content.background { fallbackBackground(in: shape) }
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        content.background { fallbackBackground(in: shape) }.clipShape(shape)
         #endif
     }
 

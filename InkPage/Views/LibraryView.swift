@@ -260,9 +260,17 @@ struct LibraryView: View {
                           allowsMultipleSelection: true) { result in
                 switch result {
                 case .success(let urls):
+                    var lastImported: LibraryItem?
                     for url in urls {
-                        _ = store.importPDF(from: url,
-                                            folder: selectedFolder ?? "未分类")
+                        if let imported = store.importPDF(from: url,
+                                                          folder: selectedFolder ?? "未分类") {
+                            lastImported = imported
+                        }
+                    }
+                    if let imported = lastImported {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                            openNew(imported)
+                        }
                     }
                 case .failure(let error):
                     store.errorMessage = "导入失败：\(error.localizedDescription)"
@@ -272,11 +280,16 @@ struct LibraryView: View {
                 PhotoLibraryPicker(
                     selectionLimit: 12,
                     onPick: { images in
-                        _ = store.importScannedImages(
+                        let imported = store.importScannedImages(
                             images,
                             titlePrefix: "图片笔记",
                             folder: selectedFolder ?? "未分类"
                         )
+                        if let imported {
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                                openNew(imported)
+                            }
+                        }
                     },
                     onError: { message in
                         store.errorMessage = message
@@ -287,8 +300,13 @@ struct LibraryView: View {
             .sheet(isPresented: $showingScanner) {
                 DocumentScannerView { images in
                     showingScanner = false
-                    _ = store.importScannedImages(
+                    let imported = store.importScannedImages(
                         images, titlePrefix: "扫描", folder: selectedFolder ?? "未分类")
+                    if let imported {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                            openNew(imported)
+                        }
+                    }
                 }
                 .ignoresSafeArea()
             }

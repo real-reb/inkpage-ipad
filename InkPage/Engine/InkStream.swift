@@ -178,7 +178,7 @@ final class InkStream {
             return i < real.count ? real[i] : predictions[i - real.count]
         }
         let style = stroke.lineStyle ?? .variable
-        let variable = style == .variable && (stroke.tool != .highlighter || stroke.centeredPressure == true)
+        let variable = style == .variable && (stroke.tool != .highlighter || stroke.inkVersion == 5 || stroke.centeredPressure == true)
         let step = max(1.1, stroke.baseWidth * 0.32)
         let phase = state.length
         var points = [sample(start)]
@@ -251,7 +251,8 @@ final class InkStream {
         let isFlowBezier = stroke.inkVersion == 5 || stroke.tool == .aeroPen || stroke.tool == .inkFeather
         let pen = stroke.tool == .fountainPen
         let endChunk = end == real.count + predictions.count - 1
-        let lift = (pen || isFlowBezier) && endChunk && stroke.restedAtLift != true
+        // Never pinch/shrink variable highlighter tails on lift.
+        let lift = stroke.tool != .highlighter && (pen || isFlowBezier) && endChunk && stroke.restedAtLift != true
         let desired = max(2, stroke.baseWidth * (1.25 + release * 2.2))
         let taper = min(desired, min(state.length * 0.36, state.length - phase))
         let short = BrushMath.smoothstep(1.2, max(4, stroke.baseWidth*2), state.length)
@@ -313,7 +314,9 @@ final class InkStream {
             if isFlowBezier {
                 let light = 1 - BrushMath.smoothstep(0.03, 0.35, p.pressure)
                 let entry = 1 - BrushMath.smoothstep(0, max(1, stroke.baseWidth * 1.4), lengths[i])
-                w *= 1 - 0.28 * flowTaperParam * light * entry
+                if stroke.tool != .highlighter {
+                    w *= 1 - 0.28 * flowTaperParam * light * entry
+                }
                 if lift && taper > 0.1 {
                     let distFromEnd = state.length - lengths[i]
                     if distFromEnd < taper {

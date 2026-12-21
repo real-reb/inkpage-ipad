@@ -341,12 +341,25 @@ private struct EditorWorkspaceView: View {
                                 let bottom = frame.maxY - origin.y
                                 let half = min(selectionBarWidth/2 + 4, geo.size.width / 2)
                                 let y = (imageSelected || singleText) && top > 112 ? top - 50 : (bottom + 86 < geo.size.height ? bottom + 50 : top - 50)
-                                ScrollView(.horizontal, showsIndicators:false) {
-                                    selectionBar.fixedSize().background(GeometryReader { bar in
-                                        Color.clear.onAppear { selectionBarWidth = bar.size.width }
-                                            .onChange(of:bar.size.width) { selectionBarWidth = $0 }
-                                    })
-                                }.frame(height:54)
+                                let needsScroll = selectionBarWidth > geo.size.width - 16
+                                Group {
+                                    if needsScroll {
+                                        ScrollView(.horizontal, showsIndicators: false) {
+                                            selectionBar.fixedSize().background(GeometryReader { bar in
+                                                Color.clear.onAppear { selectionBarWidth = bar.size.width }
+                                                    .onChange(of: bar.size.width) { selectionBarWidth = $0 }
+                                            })
+                                        }
+                                        .frame(width: max(1, geo.size.width - 16), height: 54)
+                                        .clipShape(Capsule())
+                                    } else {
+                                        selectionBar.fixedSize().background(GeometryReader { bar in
+                                            Color.clear.onAppear { selectionBarWidth = bar.size.width }
+                                                .onChange(of: bar.size.width) { selectionBarWidth = $0 }
+                                        })
+                                        .frame(height: 54)
+                                    }
+                                }
                                     #if targetEnvironment(simulator)
                                     .onAppear {
                                         if CommandLine.arguments.contains("-InkPageLassoPreview") {
@@ -354,9 +367,8 @@ private struct EditorWorkspaceView: View {
                                         }
                                     }
                                     #endif
-                    .frame(width: max(1, half * 2 - 8))
-                    .position(x: min(max(half, x), geo.size.width - half),
-                              y: min(max(40, y), geo.size.height - 38))
+                                .position(x: min(max(half, x), geo.size.width - half),
+                                          y: min(max(40, y), geo.size.height - 38))
                         }
                     }.transition(.identity).transaction { $0.disablesAnimations = true }
                 }
@@ -1244,16 +1256,10 @@ private struct EditorWorkspaceView: View {
                             .toggleStyle(.button)
                             .font(.caption.weight(.semibold))
                         } else if tool == .highlighter {
-                            Menu {
-                                Picker("笔刷样式",selection:Binding(get:{ settings.lineStyle(for:.highlighter) },set:{ activeViewModel.settings.setLineStyle($0,for:.highlighter) })) {
-                                    Text("圆珠笔").tag(StrokeLineStyle.uniform)
-                                    Text("钢笔").tag(StrokeLineStyle.variable)
-                                }
-                            } label: {
-                                Image(systemName:settings.lineStyle(for:.highlighter) == .variable ? "pencil.tip" : "pencil")
-                                    .frame(width:32,height:36)
-                            }.accessibilityLabel("荧光笔样式")
                             notabilityThicknessDots
+                            Divider().frame(height: 22)
+                            notabilityWaveStyleButton
+                            Divider().frame(height: 22)
                             Slider(value: Binding(get: { settings.highlighterOpacity },
                                                   set: { activeViewModel.settings.highlighterOpacity = $0 }),
                                    in: 0.05...1, step: 0.01)
@@ -1774,36 +1780,36 @@ private struct EditorWorkspaceView: View {
                 }
             }.buttonStyle(SelectionActionStyle())
                 .foregroundStyle(.primary).padding(.horizontal, 6)
-                .liquidGlass(cornerRadius: 22, interactive: false)
+                .liquidGlass(cornerRadius: 999, interactive: false)
         } else if singleText {
             HStack(spacing: 0) {
                 Button { activeViewModel.selectionCanvas?.editSelectedText() } label: {
-                    Image(systemName:"pencil").frame(width:44,height:44)
+                    Image(systemName: "pencil").frame(width: 42, height: 44)
                 }.accessibilityLabel("编辑文本")
                 Button { showingLassoColorPopover.toggle() } label: {
-                    Image(systemName:"paintpalette").frame(width:44,height:44)
+                    Image(systemName: "paintpalette").frame(width: 42, height: 44)
                 }.popover(isPresented: $showingLassoColorPopover) {
-                    HStack {
-                        ForEach(["#1C1C1E","#0A5CFF","#FF3B30","#15803D","#AF52DE"],id: \.self) { hex in
+                    HStack(spacing: 10) {
+                        ForEach(["#1C1C1E", "#0A5CFF", "#FF3B30", "#15803D", "#AF52DE"], id: \.self) { hex in
                             Button {
                                 showingLassoColorPopover = false
                                 activeViewModel.recolorSelection(hex: hex)
-                            } label: { Circle().fill(Color(hex: hex)).frame(width:32,height:32) }
+                            } label: { Circle().fill(Color(hex: hex)).frame(width: 30, height: 30) }
                         }
                     }.padding()
                 }.accessibilityLabel("文字颜色")
-                stepButtons
-                Button { activeViewModel.duplicateSelection() } label: { Image(systemName:"plus.square.on.square").frame(width:44,height:44) }.accessibilityLabel("复制")
-                Button { activeViewModel.copyInk(cut:true) } label: { Image(systemName:"scissors").frame(width:44,height:44) }.accessibilityLabel("剪切")
-                Button { activeViewModel.copyInk() } label: { Image(systemName:"doc.on.doc").frame(width:44,height:44) }.accessibilityLabel("拷贝")
-                Button { activeViewModel.pasteInk() } label: { Image(systemName:"doc.on.clipboard").frame(width:44,height:44) }.accessibilityLabel("粘贴")
+                Button { activeViewModel.duplicateSelection() } label: { Image(systemName: "plus.square.on.square").frame(width: 42, height: 44) }.accessibilityLabel("复制")
+                Button { activeViewModel.copyInk(cut: true) } label: { Image(systemName: "scissors").frame(width: 42, height: 44) }.accessibilityLabel("剪切")
+                Button { activeViewModel.copyInk() } label: { Image(systemName: "doc.on.doc").frame(width: 42, height: 44) }.accessibilityLabel("拷贝")
+                Button { activeViewModel.reorderSelection(.up) } label: { Image(systemName: "square.3.layers.3d.top.filled").frame(width: 42, height: 44) }.accessibilityLabel("上移一层")
+                Button { activeViewModel.reorderSelection(.down) } label: { Image(systemName: "square.3.layers.3d.bottom.filled").frame(width: 42, height: 44) }.accessibilityLabel("下移一层")
                 Button { activeViewModel.deleteSelection() } label: {
-                    Image(systemName:"trash").foregroundStyle(.red).frame(width:44,height:44)
+                    Image(systemName: "trash").foregroundStyle(.red).frame(width: 42, height: 44)
                 }.accessibilityLabel("删除")
                 Menu { layerTargets } label: {
-                    Image(systemName:"ellipsis.circle").frame(width:44,height:44)
-                }
-            }.buttonStyle(SelectionIconStyle()).padding(.horizontal,6).liquidGlass(cornerRadius: 18)
+                    Image(systemName: "ellipsis.circle").frame(width: 42, height: 44)
+                }.accessibilityLabel("更多")
+            }.buttonStyle(SelectionIconStyle()).padding(.horizontal, 6).liquidGlass(cornerRadius: 999)
         } else if imageSelected {
             HStack(spacing: 0) {
                 HStack(spacing: 0) { editButtons }.buttonStyle(SelectionActionStyle())
@@ -1819,7 +1825,7 @@ private struct EditorWorkspaceView: View {
                     Image(systemName: "ellipsis.circle").frame(width: 44,height: 44)
                 }.accessibilityLabel("图片格式")
             }.buttonStyle(SelectionIconStyle()).foregroundStyle(.primary).padding(.horizontal, 6)
-                .liquidGlass(cornerRadius: 22, interactive: false)
+                .liquidGlass(cornerRadius: 999, interactive: false)
         } else { lassoBar }
     }
 
@@ -1912,7 +1918,7 @@ private struct EditorWorkspaceView: View {
         .foregroundStyle(.primary)
         .padding(.horizontal, 5)
         .frame(height: 44)
-        .liquidGlass(cornerRadius: 22, interactive: false)
+        .liquidGlass(cornerRadius: 999, interactive: false)
     }
 
     private struct SelectionIconStyle: ButtonStyle {
@@ -2632,6 +2638,7 @@ struct EditorSettingsSheet: View {
     }
     @AppStorage("singlePage") private var singlePage = false
     @AppStorage("swipeUndo") private var swipeUndo = false
+    @AppStorage("sharpMedia") private var sharpMedia = false
     @State private var pane = Pane.editor
 
     var body: some View {
@@ -2704,7 +2711,11 @@ struct EditorSettingsSheet: View {
                                     Preference("四指轻点切换专注模式","noFocus",true)
                                 }.navigationTitle("手势")
                             }
-                            Preference("新图片使用圆角","sharpMedia",true)
+                            Picker("媒体对象边角", selection: $sharpMedia) {
+                                Text("圆角").tag(false)
+                                Text("直角").tag(true)
+                            }
+                            .pickerStyle(.menu)
                             Toggle("显示状态栏",isOn:Binding(get:{ !hideStatusBar },set:{ hideStatusBar = !$0 }))
                         }
                         Section("页面") {
