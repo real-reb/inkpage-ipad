@@ -1061,11 +1061,13 @@ struct LibraryView: View {
                 openNew(store.createWhiteboard(template: EditorDefaults.template(board:true),
                                                folder: selectedFolder ?? "未分类"))
             } label: {
-                Label("无限白板", systemImage: "rectangle.dashed")
+                Label("无限白板", image: "CreationMenuWhiteboard")
             }
             Menu {
-                Button("使用默认模板") {
+                Button {
                     openNew(store.createNotebook(template:EditorDefaults.template(board:false),folder:selectedFolder ?? "未分类"))
+                } label: {
+                    Label("使用默认模板", image: "CreationMenuDefault")
                 }
                 ForEach(PageTemplate.allCases) { template in
                     Button {
@@ -1073,21 +1075,21 @@ struct LibraryView: View {
                             template: template,
                             folder: selectedFolder ?? "未分类"))
                     } label: {
-                        Label("\(template.title)笔记", systemImage: "note.text")
+                        Label("\(template.title)笔记", image: creationMenuImage(for: template))
                     }
                 }
             } label: {
-                Label("新建笔记（选纸张）", systemImage: "doc.richtext")
+                Label("新建笔记（选纸张）", image: "CreationMenuNewNote")
             }
             Divider()
             Button { showingImporter = true } label: {
-                Label("导入 PDF（支持多选）", systemImage: "square.and.arrow.down")
+                Label("导入 PDF（支持多选）", image: "CreationMenuPDF")
             }
             Button { showingPhotoImporter = true } label: {
-                Label("从相册导入图片", systemImage: "photo.on.rectangle")
+                Label("从相册导入图片", image: "CreationMenuPhotos")
             }
             Button { showingScanner = true } label: {
-                Label("相机扫描文档", systemImage: "doc.viewfinder")
+                Label("相机扫描文档", image: "CreationMenuScan")
             }
             Divider()
             Button {
@@ -1095,7 +1097,7 @@ struct LibraryView: View {
                 newFolderName = ""
                 showingNewFolder = true
             } label: {
-                Label("新建文件夹", systemImage: "folder.badge.plus")
+                Label("新建文件夹", image: "CreationMenuFolder")
             }
         } label: {
             Label("新建", systemImage: "plus")
@@ -1106,6 +1108,15 @@ struct LibraryView: View {
                             in: Capsule())
                 .foregroundStyle(.white)
                 .shadow(color: .black.opacity(0.16), radius: 8, y: 3)
+        }
+    }
+
+    private func creationMenuImage(for template: PageTemplate) -> String {
+        switch template {
+        case .none: return "CreationMenuBlank"
+        case .lined: return "CreationMenuLined"
+        case .grid: return "CreationMenuGrid"
+        case .dotted: return "CreationMenuDotted"
         }
     }
 

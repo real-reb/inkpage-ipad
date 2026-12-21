@@ -2621,10 +2621,7 @@ private struct BoxDefaults: View {
             }
             if paper != false {
             Section("文本框底纸") {
-                Canvas { context,size in
-                    let sample = BoxPaper(color:fill,pattern:pattern,spacing:spacing)
-                    context.withCGContext { sample.draw(CGRect(origin:.zero,size:size),in:$0) }
-                }.frame(height:120).background(Color.white)
+                BoxPaperPreview(paper: BoxPaper(color: fill, pattern: pattern, spacing: spacing))
                 ColorPicker("自定义底色",selection:Binding(get:{ Color(hex:fill.isEmpty ? "#FFFFFF" : fill) },set:{ fill = $0.hexString }),supportsOpacity:false)
                 Picker("纸张",selection:$pattern) {
                     ForEach(["空白","横线","方格","点阵"],id:\.self) { Text($0).tag($0) }
@@ -2640,6 +2637,67 @@ private struct BoxDefaults: View {
             }
             }
         }.navigationTitle(paper == true ? "文本框纸" : "键入")
+    }
+}
+
+// This card is settings-only; the transparency grid and outline are never saved or exported.
+private struct BoxPaperPreview: View {
+    let paper: BoxPaper
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    private var isTransparent: Bool { (paper.color ?? "").isEmpty }
+    private var fillDescription: String {
+        switch (paper.color ?? "").uppercased() {
+        case "": return "透明"
+        case "#FFFFFF": return "白色"
+        case "#FFF4BD": return "浅黄"
+        case "#DBEDFF": return "浅蓝"
+        default: return "自定义底色"
+        }
+    }
+
+    var body: some View {
+        let frame = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        VStack(alignment: .leading, spacing: 8) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    Text("纸张预览").font(.subheadline.weight(.medium))
+                    Spacer(minLength: 0)
+                    Text("\(paper.pattern) · \(fillDescription)").font(.subheadline).foregroundStyle(.secondary)
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("纸张预览").font(.subheadline.weight(.medium))
+                    Text("\(paper.pattern) · \(fillDescription)").font(.subheadline).foregroundStyle(.secondary)
+                }
+            }
+            Canvas { context, size in
+                if isTransparent {
+                    let tile = 8
+                    let columns = Int(ceil(size.width / CGFloat(tile)))
+                    let rows = Int(ceil(size.height / CGFloat(tile)))
+                    var checkerboard = Path()
+                    for row in 0..<rows {
+                        for column in stride(from: row % 2, to: columns, by: 2) {
+                            checkerboard.addRect(CGRect(x: CGFloat(column * tile), y: CGFloat(row * tile),
+                                                        width: CGFloat(tile), height: CGFloat(tile)))
+                        }
+                    }
+                    context.fill(checkerboard, with: .color(.primary.opacity(0.08)))
+                }
+                context.withCGContext { paper.draw(CGRect(origin: .zero, size: size), in: $0) }
+            }
+            .frame(height: 120)
+            .background(isTransparent ? Color(uiColor: .tertiarySystemFill) : Color.clear)
+            .clipShape(frame)
+            .overlay {
+                frame.strokeBorder(.primary.opacity(contrast == .increased ? 0.56 : (colorScheme == .dark ? 0.36 : 0.31)),
+                                   lineWidth: contrast == .increased ? 1.5 : 1)
+            }
+            .accessibilityHidden(true)
+        }
+        .padding(.vertical, 3)
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -3633,7 +3691,7 @@ private struct PageOverview: View {
                         ForEach(pages,id:\.self) { page in
                             tile(page)
                                 .sweepItem(page,enabled:selecting)
-                                .modifier(PageReorder(model:model,page:page,chosen:chosen) { moved in
+                                .modifier(PageReorder(model:model,page:page,chosen:chosen,isGrid:true) { moved in
                                     chosen = selecting ? moved : []
                                 })
                                 .id(page)
@@ -3714,12 +3772,79 @@ private struct PageOverview: View {
     }
 }
 
-private struct PageDrag: Codable, Transferable {
+private struct PageDrag: Codable {
     let session: UUID
     let pages: [Int]
-    static var transferRepresentation: some TransferRepresentation {
-        CodableRepresentation(contentType:UTType(exportedAs:"com.lou.inkpage.page-order",conformingTo:.data))
-            .visibility(.ownProcess)
+}
+
+private enum PageDropPlacement: Equatable {
+    case before
+    case after
+}
+
+private final class PageDragContext {
+    static let shared = PageDragContext()
+    static let typeIdentifier = "com.lou.inkpage.page-order"
+    var activeDrag: PageDrag?
+}
+
+private struct PageDropReceiver: DropDelegate {
+    let model: EditorViewModel
+    let page: Int
+    let isGrid: Bool
+    let itemSize: CGSize
+    @Binding var placement: PageDropPlacement?
+    let onMove: (Set<Int>) -> Void
+
+    private func computePlacement(_ info: DropInfo) -> PageDropPlacement {
+        if isGrid {
+            let midX = max(itemSize.width * 0.5, 40)
+            return info.location.x < midX ? .before : .after
+        }
+        let midY = max(itemSize.height * 0.5, 40)
+        return info.location.y < midY ? .before : .after
+    }
+
+    private func resolvedMove(for mode: PageDropPlacement) -> (sources: IndexSet, destination: Int)? {
+        guard let drag = PageDragContext.shared.activeDrag,
+              drag.session == model.pageSession,
+              drag.pages.allSatisfy({ (0..<model.pageCount).contains($0) }),
+              (0..<model.pageCount).contains(page) else { return nil }
+        let sources = IndexSet(drag.pages)
+        guard !sources.isEmpty, !sources.contains(page) else { return nil }
+        let targetSlot = mode == .before ? page : page + 1
+        let destination = targetSlot - sources.count(in: 0..<targetSlot)
+        // Skip no-op drop when single page would stay at its current slot.
+        if sources.count == 1, sources.first == destination { return nil }
+        return (sources, destination)
+    }
+
+    func dropEntered(info: DropInfo) {
+        _ = dropUpdated(info: info)
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        let mode = computePlacement(info)
+        if resolvedMove(for: mode) != nil {
+            if placement != mode { placement = mode }
+            return DropProposal(operation: .move)
+        }
+        if placement != nil { placement = nil }
+        return DropProposal(operation: .forbidden)
+    }
+
+    func dropExited(info: DropInfo) {
+        if placement != nil { placement = nil }
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        let mode = computePlacement(info)
+        placement = nil
+        defer { PageDragContext.shared.activeDrag = nil }
+        guard let move = resolvedMove(for: mode) else { return false }
+        guard model.movePages(move.sources, to: move.destination) else { return false }
+        onMove(Set(move.destination..<(move.destination + move.sources.count)))
+        return true
     }
 }
 
@@ -3727,42 +3852,69 @@ private struct PageReorder: ViewModifier {
     let model: EditorViewModel
     let page: Int
     var chosen: Set<Int> = []
+    var isGrid: Bool = false
     var onMove: (Set<Int>) -> Void = { _ in }
-    @State private var targeted = false
+    @State private var placement: PageDropPlacement?
+    @State private var itemSize: CGSize = .zero
 
-    func body(content:Content) -> some View {
+    func body(content: Content) -> some View {
         let group = chosen.contains(page) ? chosen.sorted() : [page]
         return content
+            .background {
+                GeometryReader { proxy in
+                    Color.clear
+                        .onAppear { itemSize = proxy.size }
+                        .onChange(of: proxy.size) { itemSize = $0 }
+                }
+            }
             .contentShape(Rectangle())
-            .draggable(PageDrag(session:model.pageSession,pages:group)) {
-                PagePreview(model:model,page:page)
-                    .frame(width:126)
-                    .background(Color(uiColor:.secondarySystemBackground))
-                    .overlay(alignment:.topTrailing) {
+            .onDrag {
+                PageDragContext.shared.activeDrag = PageDrag(session: model.pageSession, pages: group)
+                let provider = NSItemProvider()
+                provider.registerDataRepresentation(forTypeIdentifier: PageDragContext.typeIdentifier, visibility: .ownProcess) { finish in
+                    finish(Data([1]), nil)
+                    return nil
+                }
+                return provider
+            } preview: {
+                PagePreview(model: model, page: page)
+                    .frame(width: 126)
+                    .background(Color(uiColor: .secondarySystemBackground))
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                    .overlay(alignment: .topTrailing) {
                         if group.count > 1 {
                             Text(String(group.count)).bold().padding(8)
-                                .foregroundStyle(.white).background(Color.teal,in:Circle())
+                                .foregroundStyle(.white).background(Color.teal, in: Circle())
                         }
                     }
             }
             .overlay {
-                if targeted {
-                    RoundedRectangle(cornerRadius:8).strokeBorder(Color.teal,lineWidth:4)
-                        .background(Color.teal.opacity(0.12)).allowsHitTesting(false)
+                if let placement {
+                    let before = placement == .before
+                    if isGrid {
+                        VStack(spacing: 0) {
+                            Circle().frame(width: 10, height: 10)
+                            Capsule().frame(width: 2.5)
+                        }
+                        .foregroundStyle(Color.teal)
+                        .frame(maxWidth: .infinity, alignment: before ? .leading : .trailing)
+                        .offset(x: before ? -11 : 11)
+                        .allowsHitTesting(false)
+                    } else {
+                        HStack(spacing: 0) {
+                            Circle().frame(width: 10, height: 10)
+                            Capsule().frame(height: 2.5)
+                        }
+                        .foregroundStyle(Color.teal)
+                        .frame(maxHeight: .infinity, alignment: before ? .top : .bottom)
+                        .offset(y: before ? -7 : 7)
+                        .allowsHitTesting(false)
+                    }
                 }
             }
-            .dropDestination(for:PageDrag.self) { items,_ in
-                guard let drag = items.first, drag.session == model.pageSession,
-                      drag.pages.allSatisfy({ (0..<model.pageCount).contains($0) }),
-                      (0..<model.pageCount).contains(page) else { return false }
-                let sources = IndexSet(drag.pages)
-                guard let first = sources.first, !sources.contains(page) else { return false }
-                // Downward drags land after the target, upward drags before it.
-                let destination = page - sources.count(in:0..<page) + (first < page ? 1 : 0)
-                guard model.movePages(sources,to:destination) else { return false }
-                onMove(Set(destination..<(destination+sources.count)))
-                return true
-            } isTargeted: { targeted = $0 }
+            .onDrop(of: [PageDragContext.typeIdentifier],
+                    delegate: PageDropReceiver(model: model, page: page, isGrid: isGrid,
+                                               itemSize: itemSize, placement: $placement, onMove: onMove))
     }
 }
 
