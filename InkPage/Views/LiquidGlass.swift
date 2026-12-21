@@ -137,9 +137,17 @@ struct MarkTool: View {
     @Environment(\.colorScheme) private var scheme
     var body: some View {
         let name = tool == .fountainPen || tool == .inkFeather ? "aeroPen" : tool.rawValue
-        Image("Tool" + name + (scheme == .dark ? "Night" : ""))
-            .renderingMode(tool.usesColor && hex != nil ? .template : .original)
-            .resizable().scaledToFit().foregroundStyle(Color.markSample(hex ?? tool.defaultColorHex)).accessibilityLabel(tool.title)
+        if let hex, ["aeroPen","ballpoint","pencil","highlighter","laserPointer"].contains(name) {
+            ZStack {
+                Image("Tool"+name+"Body").renderingMode(.template).resizable().scaledToFit()
+                    .foregroundStyle(Color(hex:scheme == .dark ? "#DFEBFE" : "#163558"))
+                Image("Tool"+name+"Detail").renderingMode(.template).resizable().scaledToFit()
+                    .foregroundStyle(Color(hex:scheme == .dark ? NightPaper.hex(hex) : hex))
+            }.accessibilityElement(children:.ignore).accessibilityLabel(tool.title)
+        } else {
+            Image("Tool" + name + (scheme == .dark ? "Night" : ""))
+                .renderingMode(.original).resizable().scaledToFit().accessibilityLabel(tool.title)
+        }
     }
 }
 

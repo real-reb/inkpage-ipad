@@ -281,7 +281,7 @@ struct ConversionRequest: Identifiable {
 struct WritingConversion: View {
     let request: ConversionRequest
     @Environment(\.dismiss) private var dismiss
-    @State private var english = false
+    @State private var english = UserDefaults.standard.bool(forKey:"englishInk")
     @State private var englishText = ""
     @State private var math = false
     @State private var text = ""
@@ -296,7 +296,7 @@ struct WritingConversion: View {
             VStack {
                 Picker("格式", selection: $math) {
                     Text("文字").tag(false)
-                    Text("数学公式 · LaTeX").tag(true)
+                    if !UserDefaults.standard.bool(forKey:"noMath") { Text("数学公式 · LaTeX").tag(true) }
                 }.pickerStyle(.segmented)
                 if !math {
                     Picker("识别语言", selection: $english) {

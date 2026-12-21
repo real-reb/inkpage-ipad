@@ -62,7 +62,6 @@ final class InkDiagnostics: NSObject {
 
     @objc private func tick() {
         let now = CACurrentMediaTime()
-        if let navigation, now - navigation.last > 0.12 { finishNavigation(); return }
         let gap = now - previous
         longest = max(longest, gap)
         if gap > 0.025 { slow += 1 }
@@ -70,6 +69,12 @@ final class InkDiagnostics: NSObject {
         worstStreak = max(worstStreak, streak)
         frames += 1
         previous = now
+        if let navigation {
+            if gap > 1.5*budget {
+                record("navigation gap_us=\(Int(gap*1e6)) zoom=\(Int(navigation.zoom*100)) board=\(navigation.board) peak_draw_us=\(Int(renderMax*1e6))")
+            }
+            if now-navigation.last > 0.12 { finishNavigation() }
+        }
     }
 
     func rendered(since time: Double) {

@@ -33,7 +33,7 @@ final class DocumentStore: ObservableObject {
            let decoded = try? JSONDecoder().decode([String].self, from: data) {
             folders = decoded
         } else {
-            folders = ["课堂笔记", "教材及资料", "试卷与练习"]
+            folders = []
             saveFolders()
         }
         for item in items where !folders.contains(item.folder) {
@@ -393,10 +393,8 @@ final class DocumentStore: ObservableObject {
                           folder: String = "未分类") -> LibraryItem? {
         let pageSize = CGSize(width: 800, height: 600)
         let data = Self.blankPDFData(pageSize: pageSize, pages: 1)
-        let formatter = DateFormatter()
-        formatter.dateFormat = "M月d日 HH:mm"
         var item = LibraryItem(
-            title: "白板 \(formatter.string(from: Date()))",
+            title: EditorDefaults.title(board:true),
             pageCount: 1,
             isNotebook: true,
             isWhiteboard: true,
@@ -419,10 +417,8 @@ final class DocumentStore: ObservableObject {
     func createNotebook(template: PageTemplate, folder: String = "未分类") -> LibraryItem? {
         let pageSize = CGSize(width: 595, height: 842) // A4
         let data = Self.blankPDFData(pageSize: pageSize, pages: 1)
-        let formatter = DateFormatter()
-        formatter.dateFormat = "M月d日 HH:mm"
         var item = LibraryItem(
-            title: "笔记 \(formatter.string(from: Date()))",
+            title: EditorDefaults.title(board:false),
             pageCount: 1,
             isNotebook: true,
             isWhiteboard: false,

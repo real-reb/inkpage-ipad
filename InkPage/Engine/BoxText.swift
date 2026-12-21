@@ -49,7 +49,17 @@ struct BoxRun: Codable, Hashable {
 
     static func capture(_ string: NSAttributedString, base: CGFloat) -> [BoxRun] {
         var result: [BoxRun] = []
-        string.enumerateAttributes(in:NSRange(location:0,length:string.length)) { attrs,range,_ in
+        let detected = NSMutableAttributedString(attributedString:string)
+        if !UserDefaults.standard.bool(forKey:"box.noDetect"),
+           let detector = try? NSDataDetector(types:NSTextCheckingResult.CheckingType.link.rawValue | NSTextCheckingResult.CheckingType.phoneNumber.rawValue) {
+            for match in detector.matches(in:string.string,range:NSRange(location:0,length:string.length)) {
+                if let url = match.url ?? match.phoneNumber.flatMap({ URL(string:"tel:"+$0.filter { $0.isNumber || $0 == "+" }) }),
+                   string.attribute(.link,at:match.range.location,effectiveRange:nil) == nil {
+                    detected.addAttribute(.link,value:url,range:match.range)
+                }
+            }
+        }
+        detected.enumerateAttributes(in:NSRange(location:0,length:string.length)) { attrs,range,_ in
             result.append(BoxRun(attrs,range:range,base:base))
         }
         return result
@@ -75,6 +85,15 @@ struct BoxPaper: Codable, Equatable {
         let step = max(1,spacing*scale)
         context.setStrokeColor(UIColor.systemBlue.withAlphaComponent(0.22).cgColor)
         context.setLineWidth(0.5*scale)
+        if pattern == "点阵" {
+            context.setFillColor(UIColor.systemBlue.withAlphaComponent(0.35).cgColor)
+            for y in stride(from:step,to:rect.height,by:step) {
+                for x in stride(from:step,to:rect.width,by:step) {
+                    context.fillEllipse(in:CGRect(x:x-scale,y:y-scale,width:2*scale,height:2*scale))
+                }
+            }
+            return
+        }
         for y in stride(from:step,to:rect.height,by:step) {
             context.move(to:CGPoint(x:0,y:y))
             context.addLine(to:CGPoint(x:rect.width,y:y))
@@ -165,6 +184,9 @@ final class BoxEditor: UITextView {
         if speaker.isSpeaking { speaker.stopSpeaking(at:.immediate); return }
         let plain = selectedRange.length > 0 ? (text as NSString).substring(with:selectedRange) : (text ?? "")
         let utterance = AVSpeechUtterance(string:plain)
+        if let rate = UserDefaults.standard.object(forKey:"box.speechRate") as? Double {
+            utterance.rate = Float(rate)
+        }
         if let language = NLLanguageRecognizer.dominantLanguage(for:plain) {
             utterance.voice = AVSpeechSynthesisVoice(language:language.rawValue)
         }

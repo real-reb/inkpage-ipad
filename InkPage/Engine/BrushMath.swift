@@ -57,7 +57,7 @@ enum BrushMath {
                     pressure: point.pressure,
                     velocity: velocity,
                     flex: flex,
-                    lambdaV: stroke.velocityThinning ? 0.14 : 0.05
+                    lambdaV: stroke.velocityThinning ? 0.14 : 0.05, centered:stroke.centeredPressure == true
                 )
                 let nibAngle = (stroke.nibAngleDegrees ?? 35.0) * .pi / 180.0
                 let chisel = stroke.flowChisel ?? (stroke.followsPencil == true ? 0.28 : 0.12)
@@ -87,7 +87,7 @@ enum BrushMath {
                 pressure: point.pressure,
                 velocity: velocity,
                 flex: flex,
-                lambdaV: 0.14
+                lambdaV: 0.14, centered:stroke.centeredPressure == true
             )
             return base * FlowBezier.chiselFactor(direction: direction, nibAngle: nibAngle, chisel: chisel)
         case .inkFeather:
@@ -510,9 +510,16 @@ enum FlowBezier {
     /// W_base(P, v) = W0 * [(1 - 0.55*fp) + 1.35*fp * tanh(k*P)/tanh(k)] * (1 - lambda_v * v_hat)
     static func baseWidth(w0: Double, pressure: Double, velocity: Double,
                           flex: Double, lambdaV: Double = 0.14,
-                          highDynamic: Bool = false) -> Double {
+                          highDynamic: Bool = false, centered: Bool = false) -> Double {
         let fp = BrushMath.clamp(flex, 0, 1)
         let pNorm = BrushMath.normalizedPressure(pressure)
+        if centered {
+            // A normalized half press always yields the selected nominal width.
+            let delta = 2 * pNorm - 1
+            let gain = 1 + fp * delta * (delta < 0 ? 0.92 : 1.45)
+            let speed = BrushMath.clamp(velocity / 1400,0,1)
+            return w0 * gain * (1 - lambdaV * speed * abs(delta))
+        }
         let k = BrushMath.lerp(1.4, 2.8, fp)
         let tanhNorm = tanh(k * pNorm) / max(0.001, tanh(k))
         let pressureGain: Double

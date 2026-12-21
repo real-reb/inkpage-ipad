@@ -103,6 +103,7 @@ struct WhiteboardCanvasView: UIViewRepresentable {
 
     final class Coordinator: NSObject, UIGestureRecognizerDelegate, UIPencilInteractionDelegate {
         let noteID: UUID
+        let shortcuts = CanvasShortcuts()
         weak var viewModel: EditorViewModel?
         var onActivate: (() -> Void)?
         weak var canvas: InkCanvasView?
@@ -248,6 +249,7 @@ struct WhiteboardCanvasView: UIViewRepresentable {
             threeFingerRedo.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
             threeFingerRedo.delegate = self
             canvas.addGestureRecognizer(threeFingerRedo)
+        shortcuts.install(on:canvas,model:viewModel)
 
             let pencilInteraction = UIPencilInteraction()
             pencilInteraction.delegate = self
@@ -322,7 +324,7 @@ struct WhiteboardCanvasView: UIViewRepresentable {
             let isHand = settings.selectedTool == .hand
             let palmBlocking = !isHand && settings.palmRejection && InkCanvasView.isPencilRecentlyActive
 
-            let state = [isHand, settings.fingerDrawing, palmBlocking, isDraggingLassoSelection]
+            let state = [isHand, settings.fingerDrawing, palmBlocking, isDraggingLassoSelection, UserDefaults.standard.bool(forKey:"noPinch")]
             guard state != lastGestureState else { return }
             lastGestureState = state
             if let pan = panGesture {
@@ -342,7 +344,7 @@ struct WhiteboardCanvasView: UIViewRepresentable {
             }
             if let pinch = pinchGesture {
                 pinch.allowedTouchTypes = directOnly
-                pinch.isEnabled = !palmBlocking
+                pinch.isEnabled = !palmBlocking && !UserDefaults.standard.bool(forKey:"noPinch")
             }
         }
 
@@ -358,12 +360,14 @@ struct WhiteboardCanvasView: UIViewRepresentable {
         }
 
         @objc private func handleTwoFingerUndo() {
+            guard !UserDefaults.standard.bool(forKey:"swipeUndo") else { return }
             guard !InkCanvasView.isPencilRecentlyActive else { return }
             onActivate?()
             viewModel?.performGestureUndo()
         }
 
         @objc private func handleThreeFingerRedo() {
+            guard !UserDefaults.standard.bool(forKey:"swipeUndo") else { return }
             guard !InkCanvasView.isPencilRecentlyActive else { return }
             onActivate?()
             viewModel?.performGestureRedo()

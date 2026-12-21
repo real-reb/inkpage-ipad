@@ -178,7 +178,7 @@ final class InkStream {
             return i < real.count ? real[i] : predictions[i - real.count]
         }
         let style = stroke.lineStyle ?? .variable
-        let variable = style == .variable && stroke.tool != .highlighter
+        let variable = style == .variable && (stroke.tool != .highlighter || stroke.centeredPressure == true)
         let step = max(1.1, stroke.baseWidth * 0.32)
         let phase = state.length
         var points = [sample(start)]
@@ -280,14 +280,12 @@ final class InkStream {
                     let flex = stroke.flowFlex ?? 0.55
                     let chisel = stroke.flowChisel ?? 0.30
                     w = FlowBezier.baseWidth(w0: stroke.baseWidth, pressure: p.pressure,
-                                             velocity: v, flex: flex, lambdaV: 0.14)
-                        * FlowBezier.chiselFactor(direction: direction, nibAngle: dampedNib, chisel: chisel)
+                                             velocity: v, flex: flex, lambdaV: 0.14, centered:stroke.centeredPressure == true) * FlowBezier.chiselFactor(direction: direction, nibAngle: dampedNib, chisel: chisel)
                 case .inkFeather:
                     let flex = stroke.flowFlex ?? 0.78
                     let tiltShade = stroke.flowTiltShade ?? 0.68
                     w = FlowBezier.baseWidth(w0: stroke.baseWidth, pressure: p.pressure,
-                                             velocity: v, flex: flex, lambdaV: 0.10, highDynamic: true)
-                        * FlowBezier.featherTiltGain(altitude: p.altitude, tiltShade: tiltShade)
+                                             velocity: v, flex: flex, lambdaV: 0.10, highDynamic: true) * FlowBezier.featherTiltGain(altitude: p.altitude, tiltShade: tiltShade)
                     if stroke.inkVersion == 6 {
                         let down = (sin(direction) + 1) * 0.5
                         w *= 0.55 + 0.43*down
@@ -298,8 +296,7 @@ final class InkStream {
                     let chisel = stroke.flowChisel ?? (stroke.followsPencil == true ? 0.28 : 0.12)
                     w = FlowBezier.baseWidth(w0: stroke.baseWidth, pressure: p.pressure,
                                              velocity: v, flex: flex,
-                                             lambdaV: stroke.velocityThinning ? 0.14 : 0.05)
-                        * FlowBezier.chiselFactor(direction: direction, nibAngle: dampedNib, chisel: chisel)
+                                             lambdaV: stroke.velocityThinning ? 0.14 : 0.05, centered:stroke.centeredPressure == true) * FlowBezier.chiselFactor(direction: direction, nibAngle: dampedNib, chisel: chisel)
                 }
             } else {
                 w = BrushMath.width(for: stroke, point: p, direction: direction, velocity: v)

@@ -81,6 +81,7 @@ final class EditorViewModel: ObservableObject {
     @Published var settings: ToolSettings {
         didSet {
             if oldValue.selectedTool != settings.selectedTool {
+                if settings.selectedTool == .eraser { toolBeforeEraser = oldValue.selectedTool }
                 trace.add("tool", settings.selectedTool.rawValue, currentPage)
             }
             if !isSyncingSettings {
@@ -113,6 +114,8 @@ final class EditorViewModel: ObservableObject {
     @Published var zoomPercentage: Int = 100
     @Published var isShowingZoomBadge: Bool = false
     @Published var zoomResetToken: Int = 0
+    @Published var focusToken = 0
+    @Published var switchToken = 0
     @Published var gestureToast: String?
     private var gestureToastWorkItem: DispatchWorkItem?
 
@@ -325,6 +328,9 @@ final class EditorViewModel: ObservableObject {
     }
 
     func eraseEnded(page: Int, content: PageContent) {
+        if UserDefaults.standard.bool(forKey:"autoReturnPen"), settings.selectedTool == .eraser, toolBeforeSqueeze == nil {
+            settings.selectedTool = toolBeforeEraser ?? .aeroPen
+        }
         let finishTrace = traceMutation()
         defer { finishTrace() }
         ink.setContent(content, for: page)
@@ -597,6 +603,14 @@ final class EditorViewModel: ObservableObject {
         selectionClearToken += 1
     }
 
+    func toggleShapeFill(page:Int,id:UUID) {
+        mutateContent(page:page) { content in
+            guard let i = content.strokes.firstIndex(where:{ $0.id == id }) else { return }
+            let filled = content.strokes[i].shapeFilled == true
+            content.strokes[i].shapeFilled = !filled
+        }
+    }
+
     private func mutateContent(page: Int, _ mutate: (inout PageContent) -> Void) {
         snapshotForUndo()
         var content = ink.content(for: page)
@@ -655,13 +669,18 @@ final class EditorViewModel: ObservableObject {
         let finishTrace = traceMutation()
         defer { finishTrace() }
         guard let selection else { return }
-        mutateContent(page: selection.pageIndex) { content in
-            content.strokes.removeAll { selection.strokeIDs.contains($0.id) }
-            content.texts.removeAll { selection.textIDs.contains($0.id) }
-            content.images.removeAll { selection.imageIDs.contains($0.id) }
-            content.tapes.removeAll { selection.tapeIDs.contains($0.id) }
+        var transaction = Transaction(animation:nil)
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            selectionCanvas?.clearSelection(notify:false)
+            clearSelection()
+            mutateContent(page: selection.pageIndex) { content in
+                content.strokes.removeAll { selection.strokeIDs.contains($0.id) }
+                content.texts.removeAll { selection.textIDs.contains($0.id) }
+                content.images.removeAll { selection.imageIDs.contains($0.id) }
+                content.tapes.removeAll { selection.tapeIDs.contains($0.id) }
+            }
         }
-        clearSelection()
     }
 
     private struct ClipboardInk: Codable {
@@ -757,7 +776,7 @@ final class EditorViewModel: ObservableObject {
                 let origin = target
                 let width = min(360.0, image.size.width / 2)
                 let height = width * image.size.height / max(image.size.width, 1)
-                var annotation = ImageAnnotation(
+                var annotation = ImageAnnotation(roundedMedia: !UserDefaults.standard.bool(forKey:"sharpMedia"),
                         imageBase64: jpeg.base64EncodedString(),
                         x: origin.x, y: origin.y, width: width, height: height,
                         layerID: ink.activeLayer.id)
@@ -1248,7 +1267,7 @@ final class EditorViewModel: ObservableObject {
             targetY = pSize.height * 0.22
         }
 
-        let annotation = ImageAnnotation(
+        let annotation = ImageAnnotation(roundedMedia: !UserDefaults.standard.bool(forKey:"sharpMedia"),
             imageBase64: data.base64EncodedString(),
             x: targetX,
             y: targetY,
@@ -1462,7 +1481,7 @@ final class EditorViewModel: ObservableObject {
                 var rows: [SearchHit] = []
                 var complete = true
                 for line in lines {
-                    let text = await DigitalInkService.shared.recognizeLine(line)
+                    let text = await (UserDefaults.standard.bool(forKey:"englishInk") ? DigitalInkService.english : DigitalInkService.shared).recognizeLine(line)
                     guard !Task.isCancelled, generation == searchGeneration else { return [] }
                     guard let text else { complete = false; continue }
                     rows.append(SearchHit(page: page, snippet: text, source: "手写识别",

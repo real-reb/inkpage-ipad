@@ -239,6 +239,11 @@ enum StrokeRenderer {
         rotate(annotation.rotation, origin: rect.origin, context: context)
         context.translateBy(x: rect.midX, y: rect.midY)
         context.scaleBy(x: annotation.mirroredX == true ? -1 : 1, y: annotation.mirroredY == true ? 1 : -1)
+        if annotation.roundedMedia == true {
+            let box = CGRect(x:-rect.width/2,y:-rect.height/2,width:rect.width,height:rect.height)
+            context.addPath(UIBezierPath(roundedRect:box,cornerRadius:min(12,min(rect.width,rect.height)*0.08)).cgPath)
+            context.clip()
+        }
         context.draw(cgImage, in: CGRect(x: -rect.width/2, y: -rect.height/2, width: rect.width, height: rect.height))
         context.restoreGState()
     }
@@ -884,7 +889,7 @@ enum StrokeRenderer {
 
         context.beginPath()
         context.addPath(shapeCGPath(for: stroke))
-        context.strokePath()
+        context.drawPath(stroke.shapeFilled == true ? .fillStroke : .stroke)
         context.restoreGState()
     }
 

@@ -30,7 +30,10 @@ struct PDFCanvasView: UIViewRepresentable {
         let pdfView = PDFView()
         pdfView.pageOverlayViewProvider = context.coordinator
         pdfView.autoScales = true
-        pdfView.displayMode = .singlePageContinuous
+        pdfView.displayMode = UserDefaults.standard.bool(forKey:"singlePage") ? .singlePage : .singlePageContinuous
+        if UserDefaults.standard.bool(forKey:"narrowMargins") {
+            pdfView.pageBreakMargins = UIEdgeInsets(top:4,left:1,bottom:4,right:1)
+        }
         pdfView.displayDirection = .vertical
         pdfView.pageShadowsEnabled = true
         pdfView.backgroundColor = .secondarySystemBackground
@@ -87,6 +90,7 @@ struct PDFCanvasView: UIViewRepresentable {
         threeFingerRedo.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
         threeFingerRedo.delegate = context.coordinator
         pdfView.addGestureRecognizer(threeFingerRedo)
+        context.coordinator.shortcuts.install(on:pdfView,model:viewModel)
         context.coordinator.threeFingerRedoRecognizer = threeFingerRedo
 
         let pencilInteraction = UIPencilInteraction()
@@ -169,6 +173,7 @@ struct PDFCanvasView: UIViewRepresentable {
     final class Coordinator: NSObject, PDFPageOverlayViewProvider, UIPencilInteractionDelegate, UIGestureRecognizerDelegate {
         let noteID: UUID
         var night = false
+        let shortcuts = CanvasShortcuts()
         weak var viewModel: EditorViewModel?
         var onActivate: (() -> Void)?
         weak var pdfView: PDFView?
@@ -214,12 +219,14 @@ struct PDFCanvasView: UIViewRepresentable {
         }
 
         @objc func handleTwoFingerUndo() {
+            guard !UserDefaults.standard.bool(forKey:"swipeUndo") else { return }
             guard !InkCanvasView.isPencilRecentlyActive else { return }
             onActivate?()
             viewModel?.performGestureUndo()
         }
 
         @objc func handleThreeFingerRedo() {
+            guard !UserDefaults.standard.bool(forKey:"swipeUndo") else { return }
             guard !InkCanvasView.isPencilRecentlyActive else { return }
             onActivate?()
             viewModel?.performGestureRedo()
@@ -291,9 +298,6 @@ struct PDFCanvasView: UIViewRepresentable {
                         self.viewModel?.reportZoomChanged(percentage:pct,interactive:true)
                     }
                     self.updateCanvasZoomScales()
-                    if let document = pdfView.documentView {
-                        self.refreshTiles(document, in:pdfView)
-                    }
                 }
                 self.sharpness = job
                 DispatchQueue.main.asyncAfter(deadline:.now()+0.12,execute:job)
@@ -301,14 +305,6 @@ struct PDFCanvasView: UIViewRepresentable {
         }
 
         private var sharpness: DispatchWorkItem?
-        private func refreshTiles(_ view:UIView, in pdf:PDFView) {
-            guard !(view is InkCanvasView) else { return }
-            let rect = view.convert(pdf.bounds,from:pdf).intersection(view.bounds)
-            guard !rect.isEmpty else { return }
-            if view.layer is CATiledLayer { view.setNeedsDisplay(rect) }
-            for child in view.subviews { refreshTiles(child,in:pdf) }
-        }
-
         private var lastReportedZoomPct: Int = 100
 
         private func updateCanvasZoomScales() {
@@ -557,7 +553,7 @@ struct PDFCanvasView: UIViewRepresentable {
             let palmBlocking = drawingMode && settings.palmRejection && InkCanvasView.isPencilRecentlyActive
 
             let scroll = Self.findScrollView(in: pdfView)
-            let state = [drawingMode, settings.fingerDrawing, settings.palmRejection, palmBlocking, isDraggingLassoSelection]
+            let state = [drawingMode, settings.fingerDrawing, settings.palmRejection, palmBlocking, isDraggingLassoSelection, UserDefaults.standard.bool(forKey:"noPinch")]
             guard force || scroll !== configuredScroll || state != gestureState else { return }
             let gestureModeChanged = gestureState.first != drawingMode || configuredScroll !== scroll || gestureState.dropFirst(2).first != settings.palmRejection
             if configuredScroll !== scroll {
@@ -597,7 +593,7 @@ struct PDFCanvasView: UIViewRepresentable {
                 }
                 if let pinch = scrollView.pinchGestureRecognizer {
                     pinch.allowedTouchTypes = directOnly
-                    pinch.isEnabled = !palmBlocking
+                    pinch.isEnabled = !palmBlocking && !UserDefaults.standard.bool(forKey:"noPinch")
                 }
             }
 

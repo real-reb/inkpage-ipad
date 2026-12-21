@@ -356,6 +356,24 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private(set) var selection: LassoSelection?
     private var rectangleOutline = false
     private var lassoPolygon: [CGPoint] = []
+    private var feedbackObject: AnyObject?
+    private var lastPulse: CGPoint?
+    private var lastPulseTime: CFTimeInterval = 0
+    private func pencilPulse(moving:Bool = false, completed:Bool = false) {
+        guard #available(iOS 17.5,*), let touch = activeTouch, touch.type == .pencil,
+              !UserDefaults.standard.bool(forKey:"disablePencilHaptics") else { return }
+        let p = touch.location(in:self)
+        let now = CACurrentMediaTime()
+        if moving {
+            guard let previous = lastPulse else { lastPulse = p; return }
+            guard now-lastPulseTime >= 0.10, hypot(p.x-previous.x,p.y-previous.y)*zoomRenderScale >= 32 else { return }
+        }
+        lastPulseTime = now
+        lastPulse = p
+        let feedback = (feedbackObject as? UICanvasFeedbackGenerator) ?? UICanvasFeedbackGenerator(view:self)
+        feedbackObject = feedback
+        if completed { feedback.pathCompleted(at:p) } else { feedback.alignmentOccurred(at:p) }
+    }
     private var isDrawingLasso = false
     private var isPendingOutsideLasso = false
     private var isMovingSelection = false
@@ -436,6 +454,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private let pdfTextSelectionHandlesLayer = CAShapeLayer()
 
     // Native PDF text smart-highlight & text-tool selection state
+    private var highlightGlyphs:[Int:CGRect] = [:]
+    private var highlightIndex:Int?
     private var smartHighlightTimer: Timer?
     private var smartHighlightStartPoint: CGPoint = .zero
     private var smartHighlightStartView: CGPoint = .zero
@@ -503,13 +523,36 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         if hypot(aPage.x - bPage.x, aPage.y - bPage.y) < 4 {
             return pdfWordAt(aPage)
         }
-        let i = pdfPage.characterIndex(at:pa), j = pdfPage.characterIndex(at:pb)
-        if i == j { return pdfWordAt(aPage) }
-        if i >= 0, j >= 0, max(i,j) < pdfPage.numberOfCharacters,
-           let sel = pdfPage.selection(for:NSRange(location:min(i,j),length:abs(i-j)+1)), let res = extractPDFSelection(sel) {
-            return res
+        let i = pdfPage.characterIndex(at:pa)
+        guard i >= 0, i < pdfPage.numberOfCharacters else { return nil }
+        var j = pdfPage.characterIndex(at:pb)
+        if isSmartHighlightingPDF {
+            let anchor = pdfPage.characterBounds(at:i)
+            if abs(anchor.midY-pb.y) < anchor.height*0.62 {
+                j = pdfPage.characterIndex(at:CGPoint(x:pb.x,y:anchor.midY))
+            }
+            guard j >= 0, j < pdfPage.numberOfCharacters, j != highlightIndex else { return nil }
+            highlightIndex = j
         }
-        return pdfWordAt(bPage) ?? pdfWordAt(aPage)
+        if i == j { return pdfWordAt(aPage) }
+        guard i >= 0, j >= 0, max(i,j) < pdfPage.numberOfCharacters else { return nil }
+        let range = NSRange(location:min(i,j),length:abs(i-j)+1)
+        guard range.length <= 2048 else { return extractPDFSelection(pdfPage.selection(for:range)) }
+        // PDFKit line selections can expand into adjacent text runs. Keep the
+        // same glyph boxes as the initial hit and coalesce only on one baseline.
+        guard let string = pdfPage.string as NSString?, NSMaxRange(range) <= string.length else { return nil }
+        var bands:[CGRect] = []
+        for index in range.location..<NSMaxRange(range) {
+            guard let glyph = highlightGlyphs[index] ?? pageCoordRect(fromPDF:pdfPage.characterBounds(at:index)),
+                  glyph.width > 0, glyph.height > 0, glyph.width.isFinite, glyph.height.isFinite else { continue }
+            if isSmartHighlightingPDF { highlightGlyphs[index] = glyph }
+            if let last = bands.last, abs(last.midY-glyph.midY) < min(last.height,glyph.height)*0.48,
+               last.insetBy(dx:-glyph.height,dy:0).intersects(glyph) {
+                bands[bands.count-1] = last.union(glyph)
+            } else { bands.append(glyph) }
+        }
+        guard let first = bands.first, let last = bands.last else { return nil }
+        return (string.substring(with:range),bands,CGPoint(x:first.minX,y:first.midY),CGPoint(x:last.maxX,y:last.midY))
     }
 
     private func globalScreenRect(forPageRect pageRect: CGRect) -> CGRect {
@@ -638,11 +681,14 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     self.gpuInk?.clear()
                     self.usingGPU = false
                 }
+                if let first = hit.rects.first {
+                    self.smartHighlightStartPoint = CGPoint(x:first.midX,y:first.midY)
+                }
                 self.smartHighlightText = hit.text
                 self.smartHighlightRects = hit.rects
                 self.renderSmartHighlightPreview()
                 self.requestInkDisplay()
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                self.pencilPulse()
             }
         }
         RunLoop.main.add(timer, forMode: .common)
@@ -1086,8 +1132,44 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         beginText(at: CGPoint(x: text.x,y: text.y), target: id)
     }
 
+    private var enclosingPDFViewForZoom:PDFView? {
+        var v = superview
+        while let view = v {
+            if let pdf = view as? PDFView { return pdf }
+            v = view.superview
+        }
+        return nil
+    }
+
     @objc private func holdText(_ gesture: UILongPressGestureRecognizer) {
-        guard gesture.state == .began, settingsProvider().selectedTool == .text, inlineText == nil else { return }
+        guard gesture.state == .began, inlineText == nil else { return }
+        let tool = settingsProvider().selectedTool
+        if tool.isDrawingTool && activeTouch == nil {
+            let loc = gesture.location(in:self)
+            let point = pagePoint(from:loc)
+            if !UserDefaults.standard.bool(forKey:"noFill"),
+               let shape = content.strokes.last(where:{ stroke in
+                   guard let kind = stroke.shapeKind, kind != .line, kind != .arrow,
+                         isEditable(stroke.layerID) else { return false }
+                   return StrokeRenderer.shapeCGPath(for:stroke).contains(point)
+               }) {
+                textModel?.toggleShapeFill(page:pageIndex,id:shape.id)
+            } else if UserDefaults.standard.bool(forKey:"holdZoom") {
+                if let pdf = enclosingPDFViewForZoom {
+                    let target = pdf.convert(loc,from:self)
+                    guard let page = pdf.page(for:target,nearest:true) else { return }
+                    let anchor = pdf.convert(target,to:page)
+                    pdf.scaleFactor = min(pdf.maxScaleFactor,pdf.scaleFactor*1.6)
+                    let size = pdf.convert(pdf.bounds,to:page).size
+                    pdf.go(to:PDFDestination(page:page,at:CGPoint(x:anchor.x-size.width/2,y:anchor.y+size.height/2)))
+                } else if isInfiniteWhiteboard {
+                    let z = min(8,whiteboardZoom*1.6)
+                    setCamera(zoom:z,offset:CGPoint(x:loc.x-point.x*z,y:loc.y-point.y*z))
+                }
+            }
+            return
+        }
+        guard tool == .text else { return }
         let p = pagePoint(from:gesture.location(in:self))
         beginText(at:p,box:CGRect(origin:p,size:CGSize(width:180,height:30)))
     }
@@ -1215,7 +1297,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let settings = settingsProvider()
         let tool = settings.selectedTool
         guard activeTouch == nil, gesture.state == .began || gesture.state == .changed,
-              tool != .hand, tool != .tape, inlineText == nil else {
+              !UserDefaults.standard.bool(forKey:"noHover"), tool != .hand, tool != .tape, inlineText == nil else {
             cursor.path = nil
             return
         }
@@ -1224,7 +1306,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         var width = settings.width(for: tool)
         let hex = settings.colorHex(for: tool)
         var alpha: CGFloat = 0.9
-        let variable = tool.isDrawingTool && settings.lineStyle(for: tool) == .variable
+        let variable = tool != .pencil && tool.isDrawingTool && settings.lineStyle(for: tool) == .variable
         if variable {
             var altitude = CGFloat.pi / 2
             if #available(iOS 16.4, *), tool == .pencil || tool == .inkFeather {
@@ -1246,7 +1328,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             let sample = InkPoint(x: 0, y: 0, pressure: tool == .fountainPen ? 0.08 : 0.28,
                                   altitude: altitude, azimuth: 0, time: 0)
             width = tool == .fountainPen ? BrushMath.entryWidth(stroke,sample) : BrushMath.width(for: stroke, point: sample, direction: 0, velocity: 0)
-            alpha = tool == .pencil ? 0.72 : 1
+            alpha = 1
             recentHover = (tool, CACurrentMediaTime(), p, width/stroke.baseWidth)
         }
         let r = tool == .laserPointer ? laserDiameter(settings)/2 : width / 2 * scaleX
@@ -1285,8 +1367,18 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             cursor.strokeColor = color.cgColor
         case .pencil:
             cursor.fillColor = color.withAlphaComponent(0.25).cgColor
-            let radius = max(r,2/max(1,zoomRenderScale))
-            path = UIBezierPath(ovalIn:CGRect(x:-radius,y:-radius,width:radius*2,height:radius*2))
+            path = UIBezierPath()
+            var seed:UInt32 = 0x8F31B3
+            func random() -> CGFloat {
+                seed = seed &* 1664525 &+ 1013904223
+                return CGFloat(seed >> 8) / 16777216
+            }
+            for i in 0..<42 {
+                let angle = CGFloat(i)*2.399963 + random()*0.4
+                let grain = r*(0.07+random()*0.12)
+                let d = (r-grain)*sqrt((CGFloat(i)+random())/42)
+                path.append(UIBezierPath(ovalIn:CGRect(x:d*cos(angle)-grain,y:d*sin(angle)-grain,width:2*grain,height:2*grain)))
+            }
         default: break
         }
         cursor.path = path.cgPath
@@ -1363,6 +1455,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
 
     private var directViewportDraw = false
+    private var pinchReuseCount = 0
+    private var viewportRebuildCount = 0
     func refreshViewport(duringPinch: Bool = false) {
         guard !bounds.isEmpty else { return }
         let retina = window?.screen.scale ?? UIScreen.main.scale
@@ -1373,6 +1467,13 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             factor = max(0.01,unit.width,unit.height)
             let visible = convert(window.bounds,from: window).intersection(bounds)
             guard !visible.isEmpty else { return }
+            // The scroll view already scales the existing ink backing. Only
+            // expand when the gesture reveals uncached paper.
+            if duringPinch, surface.layer.contents != nil, surface.bounds.contains(visible) {
+                zoomRenderScale = factor
+                pinchReuseCount += 1
+                return
+            }
             let required = visible.insetBy(dx: -10/factor,dy: -10/factor).intersection(bounds)
             let canReuse = surface.bounds.contains(required) && bounds.contains(surface.bounds)
                 && abs(surface.contentScaleFactor - retina*factor) < 0.001
@@ -1386,6 +1487,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }
         let target = retina*factor
         guard surface.bounds != area || abs(surface.contentScaleFactor-target) > 0.001 else { return }
+        viewportRebuildCount += 1
         directViewportDraw = duringPinch && !isInfiniteWhiteboard
         UIView.performWithoutAnimation {
             surface.bounds = area
@@ -1400,7 +1502,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         invalidateCache()
     }
 
-    func clearSelection() {
+    func clearSelection(notify:Bool = true) {
         clearPDFSelectionOverlay()
         guard selection != nil || !lassoPolygon.isEmpty || dragLayer.contents != nil else { return }
         UIView.performWithoutAnimation {
@@ -1408,6 +1510,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             CATransaction.setDisableActions(true)
             selection = nil
             lassoPolygon = []
+            dragLayer.removeAllAnimations()
+            dragLayer.isHidden = true
             dragLayer.contents = nil
             for part in [outline, selectionFrame, knobs, rotationIcon, dragLayer] as [CALayer] {
                 part.setAffineTransform(.identity)
@@ -1419,7 +1523,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             }
             CATransaction.commit()
         }
-        onSelectionChanged?(nil)
+        if notify { onSelectionChanged?(nil) }
     }
 
     func adoptSelection(_ newSelection: LassoSelection?) {
@@ -1427,6 +1531,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             selection = newSelection
+            dragLayer.removeAllAnimations()
+            dragLayer.isHidden = true
             dragLayer.contents = nil
             for part in [outline, selectionFrame, knobs, rotationIcon, dragLayer] as [CALayer] {
                 part.setAffineTransform(.identity)
@@ -1489,7 +1595,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 model.selectObjects(in: content, page: pageIndex, id: text.id, group: text.groupID)
             } else {
                 model.clearSelection()
-                beginText(at: point)
+                if !UserDefaults.standard.bool(forKey:"box.noTap") { beginText(at: point) }
             }
             return
         }
@@ -1549,7 +1655,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 publishPDFTextSelection()
                 return
             }
-            beginText(at: point)
+            if !UserDefaults.standard.bool(forKey:"box.noTap") { beginText(at: point) }
             return
         }
         guard !pencil || settingsProvider().selectedTool == .lasso else { return }
@@ -1737,6 +1843,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let drawStart = CACurrentMediaTime()
         defer {
             InkDiagnostics.shared.rendered(since:drawStart)
+            let elapsed = CACurrentMediaTime()-drawStart
+            if elapsed > 0.008 && !hasActiveTouch {
+                let pixels = surface.bounds.width*surface.bounds.height*surface.contentScaleFactor*surface.contentScaleFactor
+                InkDiagnostics.shared.record("viewport page=\(pageIndex) board=\(isInfiniteWhiteboard) draw_us=\(Int(elapsed*1e6)) pixels=\(Int(pixels)) strokes=\(content.strokes.count) images=\(content.images.count) cached=\(cachedImage != nil) rebuilds=\(viewportRebuildCount) reused=\(pinchReuseCount)")
+            }
             if lowLatencyBudget > 0 && CACurrentMediaTime()-drawStart > lowLatencyBudget {
                 stopPencilUpdates()
             }
@@ -1998,6 +2109,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             beam.core.path = dot(diameter*0.18)
         } else {
             var stroke = makeStroke(points:beam.samples,tool:.aeroPen,settings:settings)
+            stroke.lineStyle = .variable
             stroke.baseWidth = diameter
             stroke.landingWidthRatio = 1
             let edge = CGMutablePath(), core = CGMutablePath()
@@ -2059,7 +2171,12 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
     var toolbarRect: CGRect? {
         guard !isNavigatingWhiteboard, window != nil, selection != nil, !isMovingSelection, !lassoPolygon.isEmpty else { return nil }
-        return convert(selectionFrame.path?.boundingBoxOfPath ?? selectionBox, to: nil)
+        if let shape = selectedSingleShape {
+            let rect = StrokeRenderer.shapeCGPath(for:shape).boundingBoxOfPath
+            guard !rect.isNull else { return nil }
+            return convert(viewRect(fromPage:rect.insetBy(dx:-0.5,dy:-0.5)),to:nil)
+        }
+        return convert(selectionBox,to:nil)
     }
 
     private func updateOutline() {
@@ -2076,6 +2193,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             if let shape = selectedSingleShape {
                 // Notability-style clean vertex handles directly on the shape (no outer rectangular box!)
                 selectionFrame.isHidden = true
+                selectionFrame.path = nil
                 outline.path = nil
                 outline.removeAllAnimations()
                 let dots = CGMutablePath()
@@ -2150,6 +2268,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+        dragLayer.isHidden = false
+        dragLayer.setAffineTransform(.identity)
         dragLayer.frame = viewRect(fromPage: area)
         dragLayer.contents = preview.cgImage
         CATransaction.commit()
@@ -2379,14 +2499,20 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
     private func recognizeHold(tool: ToolKind) {
         let settings = settingsProvider()
-        guard settings.shapeSnapEnabled,
-              let (kind, vertices) = InkGeometry.recognizedShape(from: livePoints.map(\.cgPoint)) else { return }
+        guard let (kind, vertices) = InkGeometry.recognizedShape(from:livePoints.map(\.cgPoint)),
+              kind == .line ? !UserDefaults.standard.bool(forKey:"noStraight") : settings.shapeSnapEnabled else { return }
         let pressure = livePoints.reduce(0.0) { $0 + $1.pressure } / Double(livePoints.count)
         snapOriginal = vertices.map { InkPoint(x: $0.x,y: $0.y,pressure: pressure,altitude: 1,azimuth: 0,time: 0) }
         var stroke = makeStroke(points: snapOriginal, tool: tool, settings: settings)
         stroke.shapeKind = kind
         stroke.shapeRoundedCorners = false
         if usingGPU { useSoftwareInk() }
+        if kind == .line, !isInfiniteWhiteboard, let start = vertices.first, let end = vertices.last {
+            let inches = hypot(end.x-start.x,end.y-start.y)/72
+            textModel?.showGestureToast(UserDefaults.standard.bool(forKey:"inchRuler") ?
+                String(format:"%.2f 英寸",inches) : String(format:"%.2f 厘米",inches*2.54))
+        }
+        pencilPulse(completed:true)
         snapPreview = stroke
         predictions = []
         inkDamage = inkDamage.union(damage(snapOriginal[...], width: stroke.baseWidth))
@@ -2622,6 +2748,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         InkDiagnostics.shared.sampled(active.timestamp)
         let point = pagePoint(from: active.location(in: self))
 
+        if currentTool == .lasso && (isDrawingLasso || isMovingSelection) { pencilPulse(moving:true) }
         switch currentTool {
         case .eraser:
             let coalesced = event?.coalescedTouches(for: active) ?? [active]
@@ -2762,7 +2889,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 return
             }
             append(touch: active, event: event, settings: settings)
-            if currentTool.isDrawingTool && settings.shapeSnapEnabled { armSnap(at: point) }
+            if currentTool.isDrawingTool && (settings.shapeSnapEnabled || !UserDefaults.standard.bool(forKey:"noStraight")) { armSnap(at: point) }
             let previous = previewDamage
             let width = settings.width(for: currentTool)
             previewDamage = damage(predictions[...], width: width)
@@ -2996,6 +3123,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
 
     private func resetTouchState() {
+        highlightGlyphs.removeAll(keepingCapacity:true)
+        highlightIndex = nil
+        lastPulse = nil
         drawOrigin = nil
         boxGuide.removeFromSuperlayer()
         snapTimer?.invalidate()
@@ -3361,6 +3491,14 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             inkVersion: tool == .pencil ? 9 : 2, landingWidthRatio: landingRatio
         )
         if tool == .pencil { stroke.graphiteSeed = graphiteSeed }
+        if tool == .aeroPen || tool == .fountainPen { stroke.centeredPressure = true }
+        if tool == .highlighter && stroke.lineStyle == .variable {
+            stroke.centeredPressure = true
+            stroke.inkVersion = 5
+            stroke.flowFlex = settings.aeroFlex
+            stroke.flowChisel = settings.aeroChisel
+            stroke.flowTaper = settings.aeroTaper
+        }
         if tool == .fountainPen, stroke.lineStyle == .variable, let first = points.first {
             stroke.inkVersion = 5
             stroke.flowFlex = settings.pressureSensitivity
@@ -3670,6 +3808,8 @@ extension InkCanvasView {
         objectCanvas.pageSize = canvas.bounds.size
         objectCanvas.settingsProvider = { editor.settings }
         objectCanvas.syncTextEditor(editor)
+        let oldStraight = UserDefaults.standard.object(forKey:"noStraight")
+        UserDefaults.standard.set(false,forKey:"noStraight")
         let oldSnap = editor.settings.shapeSnapEnabled
         editor.settings.shapeSnapEnabled = true
         for tool in [ToolKind.fountainPen, .ballpoint, .pencil, .highlighter] {
@@ -3685,7 +3825,12 @@ extension InkCanvasView {
         }
         editor.settings.shapeSnapEnabled = false
         objectCanvas.recognizeHold(tool: .pencil)
-        check(objectCanvas.snapPreview == nil, "disabled shape detection")
+        check(objectCanvas.snapPreview?.shapeKind == .line, "independent straight lines")
+        objectCanvas.snapPreview = nil
+        UserDefaults.standard.set(true,forKey:"noStraight")
+        objectCanvas.recognizeHold(tool:.pencil)
+        check(objectCanvas.snapPreview == nil, "disabled straight lines")
+        UserDefaults.standard.set(oldStraight,forKey:"noStraight")
         objectCanvas.resetTouchState()
         editor.settings.shapeSnapEnabled = oldSnap
         for kind in ShapeKind.allCases where kind != .line {
@@ -3936,3 +4081,43 @@ extension InkCanvasView {
     }
 }
 #endif
+
+@MainActor
+final class CanvasShortcuts:NSObject,UIGestureRecognizerDelegate {
+    private weak var model:EditorViewModel?
+    func install(on view:UIView,model:EditorViewModel?) {
+        self.model = model
+        let focus = UITapGestureRecognizer(target:self,action:#selector(toggleFocus))
+        focus.numberOfTouchesRequired = 4
+        let edge = UIScreenEdgePanGestureRecognizer(target:self,action:#selector(openSwitcher(_:)))
+        edge.edges = .left
+        var gestures:[UIGestureRecognizer] = [focus,edge]
+        for direction in [UISwipeGestureRecognizer.Direction.left,.right] {
+            let swipe = UISwipeGestureRecognizer(target:self,action:#selector(history(_:)))
+            swipe.direction = direction
+            swipe.numberOfTouchesRequired = 3
+            gestures.append(swipe)
+        }
+        for gesture in gestures {
+            gesture.delegate = self
+            gesture.cancelsTouchesInView = false
+            gesture.delaysTouchesEnded = false
+            gesture.allowedTouchTypes = [NSNumber(value:UITouch.TouchType.direct.rawValue)]
+            view.addGestureRecognizer(gesture)
+        }
+    }
+    func gestureRecognizer(_ gestureRecognizer:UIGestureRecognizer,shouldRecognizeSimultaneouslyWith otherGestureRecognizer:UIGestureRecognizer) -> Bool { true }
+    func gestureRecognizerShouldBegin(_ gestureRecognizer:UIGestureRecognizer) -> Bool {
+        guard !InkCanvasView.isPencilRecentlyActive else { return false }
+        let d = UserDefaults.standard
+        if gestureRecognizer is UISwipeGestureRecognizer { return d.bool(forKey:"swipeUndo") && model?.settings.twoFingerUndoEnabled == true }
+        return !d.bool(forKey:gestureRecognizer is UITapGestureRecognizer ? "noFocus" : "noSwitcher")
+    }
+    @objc private func history(_ swipe:UISwipeGestureRecognizer) {
+        if swipe.direction == .left { model?.performGestureUndo() } else { model?.performGestureRedo() }
+    }
+    @objc private func toggleFocus() { model?.focusToken += 1 }
+    @objc private func openSwitcher(_ gesture:UIScreenEdgePanGestureRecognizer) {
+        if gesture.state == .ended && gesture.translation(in:gesture.view).x > 55 { model?.switchToken += 1 }
+    }
+}

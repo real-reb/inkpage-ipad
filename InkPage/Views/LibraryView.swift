@@ -839,10 +839,10 @@ struct LibraryView: View {
         VStack(alignment: .leading, spacing: 12) {
             let folder = selectedFolder ?? "未分类"
             HStack(spacing: 10) {
-                Button { openNew(store.createWhiteboard(template: .dotted, folder: folder)) } label: {
+                Button { openNew(store.createWhiteboard(template: EditorDefaults.template(board:true), folder: folder)) } label: {
                     Label("白板", systemImage: "rectangle.dashed").frame(maxWidth: .infinity, minHeight: 34)
                 }
-                Button { openNew(store.createNotebook(template: .lined, folder: folder), record: true) } label: {
+                Button { openNew(store.createNotebook(template: EditorDefaults.template(board:false), folder: folder), record: true) } label: {
                     Label("录制", systemImage: "mic").frame(maxWidth: .infinity, minHeight: 34)
                 }
                 Button { showingImporter = true } label: { Label("导入", systemImage: "square.and.arrow.down").frame(maxWidth: .infinity, minHeight: 34) }
@@ -1040,12 +1040,15 @@ struct LibraryView: View {
     private var newMenu: some View {
         Menu {
             Button {
-                openNew(store.createWhiteboard(template: .dotted,
+                openNew(store.createWhiteboard(template: EditorDefaults.template(board:true),
                                                folder: selectedFolder ?? "未分类"))
             } label: {
                 Label("无限白板", systemImage: "rectangle.dashed")
             }
             Menu {
+                Button("使用默认模板") {
+                    openNew(store.createNotebook(template:EditorDefaults.template(board:false),folder:selectedFolder ?? "未分类"))
+                }
                 ForEach(PageTemplate.allCases) { template in
                     Button {
                         openNew(store.createNotebook(
@@ -1108,7 +1111,7 @@ struct LibraryView: View {
 
                 Button {
                     _ = store.createNotebook(
-                        template: .lined,
+                        template: EditorDefaults.template(board:false),
                         folder: selectedFolder ?? "未分类")
                 } label: {
                     Label("新建笔记", systemImage: "square.and.pencil")
@@ -1117,7 +1120,7 @@ struct LibraryView: View {
 
                 Button {
                     _ = store.createWhiteboard(
-                        template: .dotted,
+                        template: EditorDefaults.template(board:true),
                         folder: selectedFolder ?? "未分类")
                 } label: {
                     Label("无限白板", systemImage: "rectangle.dashed")

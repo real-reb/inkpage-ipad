@@ -80,6 +80,16 @@ struct EditorView: View {
             secondarySession: $secondarySession,
             activeSide: $activeSide,
             store: store,
+            onSwitch: { item in
+                guard item.id != primaryViewModel.item.id else { return }
+                primaryViewModel.flushPendingSave()
+                primaryAudio.stopPlayback()
+                primaryAudio.stopRecording()
+                primaryViewModel.onSettingsChanged = nil
+                store.recordOpening(item)
+                promoted = SecondaryNoteSession(item:item,store:store,initialSettings:primaryViewModel.settings)
+                activeSide = .primary
+            },
             onOpenSplit: { splitTarget in
                 primaryViewModel.flushPendingSave()
                 if splitTarget.id != primaryViewModel.item.id {
@@ -198,6 +208,9 @@ private struct EditorWorkspaceView: View {
     @Binding var secondarySession: SecondaryNoteSession?
     @Binding var activeSide: SplitPaneSide
     let store: DocumentStore
+    @State private var focused = false
+    @State private var switchNotes = false
+    let onSwitch:(LibraryItem)->Void
     let onOpenSplit: (LibraryItem) -> Void
     let onCloseSplit: () -> Void
     let onClosePrimary: () -> Void
@@ -250,6 +263,7 @@ private struct EditorWorkspaceView: View {
     @State private var showFilters = false
     @State private var showingLassoColorPopover = false
     @State private var showColorRow = true
+    @State private var selectionBarWidth:CGFloat = 600
     @State private var showingSplitPicker = false
     @State private var conversion: ConversionRequest?
     @State private var sidebarTab = 0
@@ -279,7 +293,10 @@ private struct EditorWorkspaceView: View {
                 // Single unified top chrome, floating audio bar, zoom indicator, gesture toast, and page pill.
                 GeometryReader { chrome in
                     VStack(spacing: 8) {
-                        unifiedTopBar
+                        if focused {
+                            Button { focused = false } label: { Image(systemName:"arrow.down.right.and.arrow.up.left").padding(12).background(.regularMaterial,in:Circle()) }
+                                .accessibilityLabel("退出专注模式")
+                        } else { unifiedTopBar }
                         if activeAudio.isRecording || activeAudio.playingURL != nil {
                             floatingAudioBar
                         }
@@ -322,9 +339,14 @@ private struct EditorWorkspaceView: View {
                                 let x = frame.midX - origin.x
                                 let top = frame.minY - origin.y
                                 let bottom = frame.maxY - origin.y
-                                let half = min(activeViewModel.selection?.isEmpty == true ? 80 : 304, geo.size.width / 2)
-                                let y = (imageSelected || singleText) && top > 112 ? top - 50 : (bottom + 158 < geo.size.height ? bottom + 130 : top - 50)
-                                ScrollView(.horizontal, showsIndicators:false) { selectionBar.fixedSize().frame(minWidth:max(1, half * 2 - 8)) }.frame(height:54)
+                                let half = min(selectionBarWidth/2 + 4, geo.size.width / 2)
+                                let y = (imageSelected || singleText) && top > 112 ? top - 50 : (bottom + 86 < geo.size.height ? bottom + 50 : top - 50)
+                                ScrollView(.horizontal, showsIndicators:false) {
+                                    selectionBar.fixedSize().background(GeometryReader { bar in
+                                        Color.clear.onAppear { selectionBarWidth = bar.size.width }
+                                            .onChange(of:bar.size.width) { selectionBarWidth = $0 }
+                                    })
+                                }.frame(height:54)
                                     #if targetEnvironment(simulator)
                                     .onAppear {
                                         if CommandLine.arguments.contains("-InkPageLassoPreview") {
@@ -336,7 +358,7 @@ private struct EditorWorkspaceView: View {
                     .position(x: min(max(half, x), geo.size.width - half),
                               y: min(max(40, y), geo.size.height - 38))
                         }
-                    }
+                    }.transition(.identity).transaction { $0.disablesAnimations = true }
                 }
                 if let pdfSel = activeViewModel.activePDFTextSelection {
                     GeometryReader { geo in
@@ -404,6 +426,19 @@ private struct EditorWorkspaceView: View {
             }
         }
         .modifier(NoteTranslation(text:$translateShareText))
+        .onChange(of:activeViewModel.focusToken) { _ in focused.toggle() }
+        .onChange(of:activeViewModel.switchToken) { _ in switchNotes = true }
+        .sheet(isPresented:$switchNotes) {
+            NavigationStack {
+                List(store.items) { note in
+                    Button(note.title) {
+                        switchNotes = false
+                        if isSplit { onCloseSplit() }
+                        onSwitch(note)
+                    }
+                }.navigationTitle("切换笔记")
+            }
+        }
         .sheet(isPresented: $showingSplitPicker) {
             splitPicker
         }
@@ -1201,7 +1236,7 @@ private struct EditorWorkspaceView: View {
                         Divider().frame(height: 22)
                         if tool == .text {
                             fontSizeSlider
-                            Button { showingBoxDefaults = true } label: { Image(systemName:"gearshape").frame(width:36,height:36) }.popover(isPresented:$showingBoxDefaults) { BoxDefaults().frame(width:360,height:420) }
+                            Button { showingBoxDefaults = true } label: { Image(systemName:"gearshape").frame(width:36,height:36) }.popover(isPresented:$showingBoxDefaults) { BoxDefaults(settings:$activeViewModel.settings, paper:nil).frame(width:360,height:420) }
                             Toggle("粗体", isOn: Binding(
                                 get: { settings.textBold },
                                 set: { activeViewModel.settings.textBold = $0 }
@@ -1209,6 +1244,15 @@ private struct EditorWorkspaceView: View {
                             .toggleStyle(.button)
                             .font(.caption.weight(.semibold))
                         } else if tool == .highlighter {
+                            Menu {
+                                Picker("笔刷样式",selection:Binding(get:{ settings.lineStyle(for:.highlighter) },set:{ activeViewModel.settings.setLineStyle($0,for:.highlighter) })) {
+                                    Text("圆珠笔").tag(StrokeLineStyle.uniform)
+                                    Text("钢笔").tag(StrokeLineStyle.variable)
+                                }
+                            } label: {
+                                Image(systemName:settings.lineStyle(for:.highlighter) == .variable ? "pencil.tip" : "pencil")
+                                    .frame(width:32,height:36)
+                            }.accessibilityLabel("荧光笔样式")
                             notabilityThicknessDots
                             Slider(value: Binding(get: { settings.highlighterOpacity },
                                                   set: { activeViewModel.settings.highlighterOpacity = $0 }),
@@ -2221,7 +2265,7 @@ private struct EditorWorkspaceView: View {
                                     HStack(spacing: 6) {
                                         Text(candidate.title).foregroundStyle(.primary)
                                         if candidate.id == primaryViewModel.item.id {
-                                            Text("当前笔记 · 进度同步")
+                                            Text("当前笔记 · 内容同步")
                                                 .font(.caption2.weight(.semibold))
                                                 .padding(.horizontal, 6)
                                                 .padding(.vertical, 2)
@@ -2513,6 +2557,9 @@ struct NotabilityBrushPopover: View {
 // MARK: - Full Preferences & Toolbar Ordering/Hiding Sheet
 
 private struct BoxDefaults: View {
+    @Binding var settings:ToolSettings
+    let paper:Bool?
+    @AppStorage("box.speechRate") private var speechRate = 0.5
     @AppStorage("box.draw") private var draw = false
     @AppStorage("box.noSpell") private var noSpell = false
     @AppStorage("box.face") private var face = ""
@@ -2521,7 +2568,13 @@ private struct BoxDefaults: View {
     @AppStorage("box.spacing") private var spacing = 22.0
     var body: some View {
         Form {
+            if paper != true {
             Section("键入") {
+                Stepper("字号 \(Int(settings.width(for:.text)))",value:Binding(get:{ settings.width(for:.text) },set:{ settings.setWidth($0,for:.text) }),in:10...48)
+                ColorPicker("文字颜色",selection:Binding(get:{ Color(hex:settings.colorHex(for:.text)) },set:{ settings.setColorHex($0.hexString,for:.text) }),supportsOpacity:false)
+                HStack { Text("朗读速度"); Slider(value:$speechRate,in:0.1...0.9,step:0.05) }
+                Preference("自动识别链接和电话","box.noDetect",true)
+                Preference("轻按任意位置输入","box.noTap",true)
                 Toggle("用 Apple Pencil 拖画文本框",isOn:$draw)
                 Toggle("拼写检查",isOn:Binding(get:{ !noSpell },set:{ noSpell = !$0 }))
                 Picker("默认字体",selection:$face) {
@@ -2529,11 +2582,19 @@ private struct BoxDefaults: View {
                     ForEach(["Georgia","HelveticaNeue","CourierNewPSMT","PingFangSC-Regular"],id:\.self) { Text($0).tag($0) }
                 }
             }
+            }
+            if paper != false {
             Section("文本框底纸") {
+                Canvas { context,size in
+                    let sample = BoxPaper(color:fill,pattern:pattern,spacing:spacing)
+                    context.withCGContext { sample.draw(CGRect(origin:.zero,size:size),in:$0) }
+                }.frame(height:120).background(Color.white)
+                ColorPicker("自定义底色",selection:Binding(get:{ Color(hex:fill.isEmpty ? "#FFFFFF" : fill) },set:{ fill = $0.hexString }),supportsOpacity:false)
                 Picker("纸张",selection:$pattern) {
-                    ForEach(["空白","横线","方格"],id:\.self) { Text($0).tag($0) }
+                    ForEach(["空白","横线","方格","点阵"],id:\.self) { Text($0).tag($0) }
                 }
                 Picker("底色",selection:$fill) {
+                    if !["","#FFFFFF","#FFF4BD","#DBEDFF"].contains(fill) { Text("自定义").tag(fill) }
                     Text("透明").tag("")
                     Text("白色").tag("#FFFFFF")
                     Text("浅黄").tag("#FFF4BD")
@@ -2541,7 +2602,8 @@ private struct BoxDefaults: View {
                 }
                 Stepper("间距 \(Int(spacing)) pt",value:$spacing,in:8...60,step:1)
             }
-        }.navigationTitle("键入与文本框")
+            }
+        }.navigationTitle(paper == true ? "文本框纸" : "键入")
     }
 }
 
@@ -2568,6 +2630,8 @@ struct EditorSettingsSheet: View {
             }
         }
     }
+    @AppStorage("singlePage") private var singlePage = false
+    @AppStorage("swipeUndo") private var swipeUndo = false
     @State private var pane = Pane.editor
 
     var body: some View {
@@ -2600,9 +2664,14 @@ struct EditorSettingsSheet: View {
                         .accessibilityLabel(entry.rawValue)
                         .accessibilityAddTraits(pane == entry ? .isSelected : [])
                     }
-                    Spacer()
-                    if wide { Text(version).font(.caption).foregroundStyle(.secondary) }
                 }.padding(.horizontal,wide ? 16 : 4).padding(.top,24)
+                }
+                .safeAreaInset(edge:.bottom,spacing:0) {
+                    VStack(alignment:.leading,spacing:12) {
+                        Divider()
+                        Text(version).font(.caption).foregroundStyle(.secondary)
+                            .fixedSize(horizontal:false,vertical:true)
+                    }.padding(wide ? 16 : 6).background(Color(uiColor:.systemGroupedBackground))
                 }
                 .frame(width:min(320, geometry.size.width * 0.34))
                 NavigationStack {
@@ -2610,19 +2679,37 @@ struct EditorSettingsSheet: View {
                     switch pane {
                     case .editor:
                         Section("文档默认设置") {
-                            NavigationLink("键入与文本框") { BoxDefaults() }
+                            NavigationLink("默认标题") { TitlePreferences() }
+                            NavigationLink("模板") { TemplatePreferences() }
+                            NavigationLink("文本框纸") { BoxDefaults(settings:$settings,paper:true) }
+                            Picker("默认笔记视图",selection:$singlePage) {
+                                Text("无缝").tag(false)
+                                Text("单页").tag(true)
+                            }
+                            Preference("窄边距","narrowMargins")
                         }
-                        Section("手写和绘画") {
-                            Toggle("手掌防误触", isOn: $settings.palmRejection)
-                            Toggle("允许手指书写", isOn: $settings.fingerDrawing)
-                            Toggle("停笔识别形状", isOn: $settings.shapeSnapEnabled)
+                        Section("更多选项") {
+                            NavigationLink("键入") { BoxDefaults(settings:$settings,paper:false) }
+                            NavigationLink("手写和绘画") { WritingPreferences(settings:$settings) }
+                            NavigationLink("手势") {
+                                Form {
+                                    Preference("长按放大","holdZoom")
+                                    Preference("双指缩放","noPinch",true)
+                                    Picker("撤销与重做",selection:Binding(get:{ settings.twoFingerUndoEnabled ? (swipeUndo ? 2 : 1) : 0 },set:{ settings.twoFingerUndoEnabled = $0 != 0; swipeUndo = $0 == 2 })) {
+                                        Text("双指与三指轻点").tag(1)
+                                        Text("三指左右滑动").tag(2)
+                                        Text("无").tag(0)
+                                    }
+                                    Preference("从左边缘轻扫切换笔记","noSwitcher",true)
+                                    Preference("四指轻点切换专注模式","noFocus",true)
+                                }.navigationTitle("手势")
+                            }
+                            Preference("新图片使用圆角","sharpMedia",true)
+                            Toggle("显示状态栏",isOn:Binding(get:{ !hideStatusBar },set:{ hideStatusBar = !$0 }))
                         }
                         Section("页面") {
                             Toggle("末页书写时自动添加下一页",isOn:$autoExtendPages)
                             Toggle("滑动添加页面",isOn:$pullExtendPages)
-                        }
-                        Section("手势") {
-                            Toggle("双指撤销，三指重做", isOn: $settings.twoFingerUndoEnabled)
                         }
                     case .appearance:
                         Section {
@@ -2632,7 +2719,6 @@ struct EditorSettingsSheet: View {
                                 Text("深色").tag(2)
                             }.pickerStyle(.segmented)
                             Toggle("深色模式下使用深色纸张",isOn:$nightPaper)
-                            Toggle("隐藏顶部状态栏",isOn:$hideStatusBar)
                         } header: { Text("显示") } footer: {
                             Text("黑白纸面、文字与笔迹明暗互换，彩色内容保留原色。切回浅色或导出时显示原色。")
                         }
@@ -4014,5 +4100,108 @@ private struct DeletedNoteRow: View {
             else { Button("恢复") { library.restoreDeleted(item) } }
             Button("取消",role:.cancel) {}
         } message: { Text(item.title + (deleting ? "及所有历史版本将被永久删除，无法撤销。" : "将回到笔记列表。")) }
+    }
+}
+
+private struct Preference: View {
+    let title:String
+    let inverted:Bool
+    @AppStorage private var value:Bool
+    init(_ title:String,_ key:String,_ inverted:Bool = false) {
+        self.title = title
+        self.inverted = inverted
+        _value = AppStorage(wrappedValue:false,key)
+    }
+    var body:some View {
+        Toggle(title,isOn:Binding(get:{ value != inverted },set:{ value = $0 != inverted }))
+    }
+}
+
+private struct WritingPreferences:View {
+    @Binding var settings:ToolSettings
+    @AppStorage("inchRuler") private var inches = false
+    @AppStorage("englishInk") private var english = false
+    var body:some View {
+        Form {
+            Section("识别") {
+                Picker("手写语言",selection:$english) {
+                    Text("简体中文").tag(false)
+                    Text("英语").tag(true)
+                }
+                Preference("数学转换","noMath",true)
+                Preference("停笔拉直","noStraight",true)
+                Preference("长按封闭图形填充或取消填充","noFill",true)
+                Toggle("图形检测",isOn:$settings.shapeSnapEnabled)
+            }
+            Section("书写") {
+                Toggle("手掌防误触",isOn:$settings.palmRejection)
+                Toggle("允许手指书写",isOn:$settings.fingerDrawing)
+                Preference("擦除后切回上一工具","autoReturnPen")
+                HStack {
+                    Text("防抖")
+                    Slider(value:Binding(get:{ settings.stabilization },set:{ settings.stabilization = $0; settings.aeroStability = $0 }),in:0...1)
+                    Text(settings.stabilization,format:.percent.precision(.fractionLength(0)))
+                }
+            }
+            Section("Apple Pencil") {
+                Preference("触觉反馈","disablePencilHaptics",true)
+                Preference("悬停预览","noHover",true)
+                Picker("直线测量单位",selection:$inches) {
+                    Text("厘米").tag(false)
+                    Text("英寸").tag(true)
+                }
+            }
+        }.navigationTitle("手写和绘画")
+    }
+}
+
+enum EditorDefaults {
+    static func template(board:Bool) -> PageTemplate {
+        PageTemplate(rawValue:UserDefaults.standard.string(forKey:board ? "boardTemplate" : "noteTemplate") ?? "") ?? (board ? .dotted : .lined)
+    }
+    static func title(board:Bool) -> String {
+        let d = UserDefaults.standard
+        let base = d.string(forKey:board ? "boardTitle" : "noteTitle")?.trimmingCharacters(in:.whitespacesAndNewlines) ?? ""
+        let name = base.isEmpty ? (board ? "新白板" : "笔记") : base
+        let now = Date()
+        let parts = [(d.string(forKey:"titleDate") ?? "后置",now.formatted(date:.long,time:.omitted)),
+                     (d.string(forKey:"titleTime") ?? "无",now.formatted(date:.omitted,time:.shortened))]
+        func group(_ position:String) -> [String] { parts.filter { $0.0 == position }.map { $0.1 } }
+        return (group("前置") + [name] + group("后置")).joined(separator:" ")
+    }
+}
+
+private struct TitlePreferences:View {
+    @AppStorage("noteTitle") private var note = "笔记"
+    @AppStorage("boardTitle") private var board = "新白板"
+    @AppStorage("titleDate") private var date = "后置"
+    @AppStorage("titleTime") private var time = "无"
+    var body:some View {
+        Form {
+            Section("默认笔记标题") { TextField("笔记",text:$note) }
+            Section("默认白板标题") { TextField("新白板",text:$board) }
+            Section {
+                position("包括日期",$date)
+                position("包括时间",$time)
+            } footer: {
+                Text("示例  \(EditorDefaults.title(board:false))\n示例  \(EditorDefaults.title(board:true))")
+            }
+        }.navigationTitle("默认标题")
+    }
+    private func position(_ label:String,_ selection:Binding<String>) -> some View {
+        Picker(label,selection:selection) {
+            ForEach(["无","前置","后置"],id:\.self) { Text($0).tag($0) }
+        }
+    }
+}
+
+private struct TemplatePreferences:View {
+    @AppStorage("noteTemplate") private var note = PageTemplate.lined
+    @AppStorage("boardTemplate") private var board = PageTemplate.dotted
+    var body:some View {
+        Form {
+            Picker("笔记",selection:$note) { ForEach(PageTemplate.allCases) { Text($0.title).tag($0) } }
+            Picker("白板",selection:$board) { ForEach(PageTemplate.allCases) { Text($0.title).tag($0) } }
+        }.navigationTitle("默认模板")
     }
 }
