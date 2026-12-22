@@ -1,15 +1,18 @@
 import StoreKit
 import SwiftUI
+import UniformTypeIdentifiers
 
-// MARK: - Standalone "备份设置" Pane (iCloud Sync + Manual iCloud Drive Backup)
+// MARK: - Standalone "备份设置" Pane (iCloud Sync + .mark / PDF Backup & Restore)
 
 struct BackupSettingsPane: View {
     @EnvironmentObject private var library: DocumentStore
     @EnvironmentObject private var cloudSync: CloudSyncService
     @EnvironmentObject private var subscription: SubscriptionManager
     @State private var isExportingBackup = false
+    @State private var showingRestoreImporter = false
     @State private var backupExportPayload: ExportActivityPayload?
-    @State private var backupError: String?
+    @State private var backupAlertTitle: String?
+    @State private var backupAlertMessage: String?
 
     var body: some View {
         Group {
@@ -53,10 +56,16 @@ struct BackupSettingsPane: View {
                 Toggle("开启 iCloud 云同步", isOn: $cloudSync.isEnabled)
                     .tint(.teal)
 
-                if cloudSync.isEnabled {
-                    Toggle("同步笔记录音文件", isOn: $cloudSync.syncAudio)
-                        .tint(.teal)
+                Picker("备份格式", selection: $cloudSync.backupFormat) {
+                    ForEach(MarkBackupFormat.allCases) { fmt in
+                        Text(fmt.title).tag(fmt)
+                    }
+                }
 
+                Toggle("备份包含录音（与笔记同文件夹保存）", isOn: $cloudSync.syncAudio)
+                    .tint(.teal)
+
+                if cloudSync.isEnabled {
                     Button {
                         cloudSync.syncNow()
                     } label: {
@@ -73,10 +82,10 @@ struct BackupSettingsPane: View {
                     .disabled(cloudSync.state == .syncing)
                 }
             } header: {
-                Text("iCloud 同步")
+                Text("iCloud 同步与备份格式")
             } footer: {
                 Text(cloudSync.statusFootnote.isEmpty
-                     ? "开启后，笔记、文件夹、手写批注与 Plus 会员权益将自动通过 iCloud 在您的设备间保持同步。"
+                     ? "笔记与白板默认以原生 .mark 格式无损备份（也可切换为 PDF）；含录音的笔记会将 .mark/PDF 与录音文件打包在同一个文件夹中。"
                      : cloudSync.statusFootnote)
             }
             .onAppear {
@@ -85,13 +94,42 @@ struct BackupSettingsPane: View {
             .sheet(item: $backupExportPayload) { payload in
                 ActivityView(items: payload.urls, cleanup: payload.urls.first)
             }
-            .alert("备份失败", isPresented: Binding(
-                get: { backupError != nil },
-                set: { if !$0 { backupError = nil } }
+            .fileImporter(
+                isPresented: $showingRestoreImporter,
+                allowedContentTypes: [.markableDocument, .zip],
+                allowsMultipleSelection: true
+            ) { result in
+                switch result {
+                case .success(let urls):
+                    var totalNotes = 0
+                    var totalAudios = 0
+                    for url in urls {
+                        let r = library.importMarkOrBackupArchive(from: url)
+                        totalNotes += r.notes
+                        totalAudios += r.audios
+                    }
+                    backupAlertTitle = "恢复导入完成"
+                    if totalNotes > 0 {
+                        let audioPart = totalAudios > 0 ? "（含 \(totalAudios) 份笔记录音）" : ""
+                        backupAlertMessage = "已成功恢复导入 \(totalNotes) 份笔记/白板\(audioPart)。"
+                    } else {
+                        backupAlertMessage = "未在所选文件中发现可导入的 .mark 或备份数据。"
+                    }
+                case .failure(let error):
+                    backupAlertTitle = "导入失败"
+                    backupAlertMessage = error.localizedDescription
+                }
+            }
+            .alert(backupAlertTitle ?? "提示", isPresented: Binding(
+                get: { backupAlertMessage != nil },
+                set: { if !$0 { backupAlertMessage = nil; backupAlertTitle = nil } }
             )) {
-                Button("好", role: .cancel) { backupError = nil }
+                Button("好", role: .cancel) {
+                    backupAlertMessage = nil
+                    backupAlertTitle = nil
+                }
             } message: {
-                Text(backupError ?? "")
+                Text(backupAlertMessage ?? "")
             }
 
             // Status Overview Section
@@ -110,13 +148,14 @@ struct BackupSettingsPane: View {
                 }
             }
 
-            // Manual Backup to iCloud Drive / Files
+            // Manual Backup & Restore (.mark / PDF)
             Section {
                 Button {
                     exportBackup()
                 } label: {
                     HStack {
-                        Label("备份全部笔记到「iCloud 云盘 / 文件」", systemImage: "externaldrive.badge.icloud")
+                        Label("备份全部笔记（\(cloudSync.backupFormat.shortLabel) 格式）到 iCloud 云盘 / 文件",
+                              systemImage: "externaldrive.badge.icloud")
                         Spacer()
                         if isExportingBackup {
                             ProgressView()
@@ -124,10 +163,16 @@ struct BackupSettingsPane: View {
                     }
                 }
                 .disabled(isExportingBackup)
+
+                Button {
+                    showingRestoreImporter = true
+                } label: {
+                    Label("从 .mark 文件或备份压缩包导入恢复", systemImage: "arrow.down.doc")
+                }
             } header: {
-                Text("手动备份")
+                Text("手动备份与恢复")
             } footer: {
-                Text("可将所有笔记、PDF、矢量笔迹与文件夹打包为 ZIP 归档并保存到系统「文件」或「iCloud 云盘」任意位置。")
+                Text("按文件夹层级备份所有笔记与白板（可选 .mark 无损源文件或 PDF）；若笔记包含录音且已开启“备份包含录音”，将把 .mark/PDF 与录音文件一起放在同名文件夹内备份。")
             }
         }
     }
@@ -154,7 +199,8 @@ struct BackupSettingsPane: View {
             } catch {
                 await MainActor.run {
                     isExportingBackup = false
-                    backupError = error.localizedDescription
+                    backupAlertTitle = "备份失败"
+                    backupAlertMessage = error.localizedDescription
                 }
             }
         }

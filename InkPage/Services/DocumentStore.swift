@@ -315,6 +315,10 @@ final class DocumentStore: ObservableObject {
         }
     }
 
+    func registerImportedItem(_ item: LibraryItem) {
+        upsert(item)
+    }
+
     private func upsert(_ item: LibraryItem) {
         guard !recentlyDeleted.contains(where:{ $0.id == item.id }) else { return }
         if let index = items.firstIndex(where: { $0.id == item.id }) {
@@ -993,6 +997,7 @@ final class DocumentStore: ObservableObject {
         var includeTape = false
         var includeBackground = true
         var asPNG = false
+        var asMark = false
         var includeAudio = false
         var audioAsMP3 = true
     }
@@ -1013,7 +1018,18 @@ final class DocumentStore: ObservableObject {
 
     func exportCustomURLs(item: LibraryItem, ink: DocumentInkData,
                           options: ExportOptions) -> [URL] {
-        let baseURLs = exportDocumentOnlyURLs(item: item, ink: ink, options: options)
+        let baseURLs: [URL]
+        if options.asMark {
+            do {
+                let markURL = try MarkArchiveService.exportMarkFile(item: item, ink: ink, store: self)
+                baseURLs = [markURL]
+            } catch {
+                errorMessageOnMain("导出 .mark 文件失败：\(error.localizedDescription)")
+                return []
+            }
+        } else {
+            baseURLs = exportDocumentOnlyURLs(item: item, ink: ink, options: options)
+        }
         guard !baseURLs.isEmpty else { return [] }
 
         let audioURLs = audioRecordingFiles(for: item)

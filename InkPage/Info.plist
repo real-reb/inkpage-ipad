@@ -12,6 +12,24 @@
             <key>UTTypeDescription</key>
             <string>InkPage Page Order</string>
         </dict>
+        <dict>
+            <key>UTTypeIdentifier</key>
+            <string>com.lou.inkpage.mark</string>
+            <key>UTTypeConformsTo</key>
+            <array>
+                <string>public.zip-archive</string>
+                <string>public.data</string>
+            </array>
+            <key>UTTypeDescription</key>
+            <string>Markable 笔记文件</string>
+            <key>UTTypeTagSpecification</key>
+            <dict>
+                <key>public.filename-extension</key>
+                <array>
+                    <string>mark</string>
+                </array>
+            </dict>
+        </dict>
     </array>
 	<key>CADisableMinimumFrameDurationOnPhone</key>
 	<true/>
@@ -77,6 +95,18 @@
 	</dict>
 	<key>CFBundleDocumentTypes</key>
 	<array>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Markable Document</string>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<key>LSHandlerRank</key>
+			<string>Owner</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>com.lou.inkpage.mark</string>
+			</array>
+		</dict>
 		<dict>
 			<key>CFBundleTypeName</key>
 			<string>PDF Document</string>

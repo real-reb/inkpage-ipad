@@ -111,6 +111,7 @@ struct LibraryView: View {
 
     @State private var libraryInfoTarget: LibraryItem?
     @State private var libraryHistoryTarget: LibraryItem?
+    @State private var libraryExportPayload: ExportActivityPayload?
     @State private var renameTarget: LibraryItem?
     @State private var renameText = ""
     @State private var deleteTarget: LibraryItem?
@@ -277,21 +278,38 @@ struct LibraryView: View {
                 if let quickItem { EditorView(item: quickItem, store: store, startRecording: wantsRecording).onAppear { remember(quickItem) } }
             }
             .fileImporter(isPresented: $showingImporter,
-                          allowedContentTypes: [.pdf],
+                          allowedContentTypes: [.pdf, .markableDocument],
                           allowsMultipleSelection: true) { result in
                 switch result {
                 case .success(let urls):
-                    let staged = DocumentStore.stageIncomingURLs(urls)
-                    if !staged.isEmpty {
-                        pendingImportRequest = ImportRequest(
-                            urls: staged,
-                            currentNote: nil,
-                            defaultFolder: selectedFolder ?? "未分类"
-                        )
+                    let markURLs = urls.filter { $0.pathExtension.lowercased() == "mark" }
+                    let pdfURLs = urls.filter { $0.pathExtension.lowercased() != "mark" }
+                    var lastMark: LibraryItem?
+                    for url in markURLs {
+                        if let imported = store.importMarkArchive(from: url, targetFolder: selectedFolder) {
+                            lastMark = imported
+                        }
+                    }
+                    if !pdfURLs.isEmpty {
+                        let staged = DocumentStore.stageIncomingURLs(pdfURLs)
+                        if !staged.isEmpty {
+                            pendingImportRequest = ImportRequest(
+                                urls: staged,
+                                currentNote: nil,
+                                defaultFolder: selectedFolder ?? "未分类"
+                            )
+                        }
+                    } else if let lastMark {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                            openNew(lastMark)
+                        }
                     }
                 case .failure(let error):
                     store.errorMessage = "导入失败：\(error.localizedDescription)"
                 }
+            }
+            .sheet(item: $libraryExportPayload) { payload in
+                ActivityView(items: payload.urls, cleanup: payload.urls.first)
             }
             .sheet(item: $pendingImportRequest) { req in
                 ImportSheetView(store: store, request: req) { result in
@@ -1123,6 +1141,22 @@ struct LibraryView: View {
             libraryHistoryTarget = item
         } label: {
             Label("版本历史", systemImage: "clock.arrow.circlepath")
+        }
+        Button {
+            DispatchQueue.global(qos: .userInitiated).async {
+                let ink = store.loadInk(for: item)
+                var opts = DocumentStore.ExportOptions(pages: [0])
+                opts.asMark = true
+                opts.includeAudio = !store.audioRecordingFiles(for: item).isEmpty
+                let urls = store.exportCustomURLs(item: item, ink: ink, options: opts)
+                DispatchQueue.main.async {
+                    if !urls.isEmpty {
+                        libraryExportPayload = ExportActivityPayload(urls: urls, temporary: true)
+                    }
+                }
+            }
+        } label: {
+            Label("导出 .mark 备份", systemImage: "doc.zipper")
         }
         Button(role: .destructive) {
             deleteTarget = item

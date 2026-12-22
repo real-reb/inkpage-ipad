@@ -291,6 +291,26 @@ private struct EditorWorkspaceView: View {
             }
         }
     }
+
+    private func quickMark() {
+        let model = activeViewModel
+        let item = model.item
+        let ink = model.ink
+        guard !quickExporting else { return }
+        quickExporting = true
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        DispatchQueue.global(qos: .userInitiated).async {
+            var opts = DocumentStore.ExportOptions(pages: [0])
+            opts.asMark = true
+            let urls = model.exportInBackground(itemSnapshot: item, inkSnapshot: ink, options: opts)
+            DispatchQueue.main.async {
+                quickExporting = false
+                model.trace.add("quickMark", urls.isEmpty ? "failed" : "ok", model.currentPage)
+                if urls.isEmpty { model.errorMessage = "无法导出 .mark 文件" }
+                else { exportPayload = ExportActivityPayload(urls: urls) }
+            }
+        }
+    }
     @State private var exportPayload: ExportActivityPayload?
     @State private var confirmingClearPage = false
     @State private var confirmingDeletePage = false
@@ -462,17 +482,29 @@ private struct EditorWorkspaceView: View {
         .animation(.spring(response: 0.36, dampingFraction: 0.86, blendDuration: 0.12), value: showingThumbnails)
         .animation(.spring(response: 0.36, dampingFraction: 0.86, blendDuration: 0.12), value: showingSearch)
         .fileImporter(isPresented: $showingInNoteImporter,
-                      allowedContentTypes: [.pdf],
+                      allowedContentTypes: [.pdf, .markableDocument],
                       allowsMultipleSelection: true) { result in
             switch result {
             case .success(let urls):
-                let staged = DocumentStore.stageIncomingURLs(urls)
-                if !staged.isEmpty {
-                    pendingInNoteImport = ImportRequest(
-                        urls: staged,
-                        currentNote: activeViewModel.item,
-                        defaultFolder: activeViewModel.item.folder
-                    )
+                let markURLs = urls.filter { $0.pathExtension.lowercased() == "mark" }
+                let pdfURLs = urls.filter { $0.pathExtension.lowercased() != "mark" }
+                var lastMark: LibraryItem?
+                for url in markURLs {
+                    if let imported = store.importMarkArchive(from: url, targetFolder: activeViewModel.item.folder) {
+                        lastMark = imported
+                    }
+                }
+                if !pdfURLs.isEmpty {
+                    let staged = DocumentStore.stageIncomingURLs(pdfURLs)
+                    if !staged.isEmpty {
+                        pendingInNoteImport = ImportRequest(
+                            urls: staged,
+                            currentNote: activeViewModel.item,
+                            defaultFolder: activeViewModel.item.folder
+                        )
+                    }
+                } else if let lastMark {
+                    onSwitch(lastMark)
                 }
             case .failure(let error):
                 activeViewModel.errorMessage = "导入失败：\(error.localizedDescription)"
@@ -999,6 +1031,9 @@ private struct EditorWorkspaceView: View {
                     Button { showingExportOptions = true } label: {
                         Label("导出为…",systemImage: "square.and.arrow.up.on.square")
                     }
+                    Button(action: quickMark) {
+                        Label("导出 .mark 源文件", systemImage: "doc.zipper")
+                    }.disabled(quickExporting)
                 }
                 Section {
                     Button { showingGlobalSettings = true } label: { Label("笔记设置",systemImage: "gearshape") }
@@ -4102,10 +4137,24 @@ struct ExportOptionsView: View {
     @State private var isEditingRangeText: Bool = false
     @FocusState private var rangeFieldFocused: Bool
 
+    private enum ExportFormat: Int, CaseIterable, Identifiable {
+        case pdf = 0
+        case png = 1
+        case mark = 2
+        var id: Int { rawValue }
+        var title: String {
+            switch self {
+            case .pdf: return "PDF"
+            case .png: return "PNG"
+            case .mark: return "Markable (.mark)"
+            }
+        }
+    }
+
     @State private var includeNotes = true
     @State private var includeTape = false
     @State private var includeBackground = true
-    @State private var asPNG = false
+    @State private var exportFormat: ExportFormat = .pdf
     @State private var includeAudio = false
     @State private var audioAsMP3 = true
     @State private var isExporting = false
@@ -4159,16 +4208,25 @@ struct ExportOptionsView: View {
 
     private var options: some View {
         Form {
-            Section("文件格式") {
-                Picker(selection: $asPNG) {
-                    Text("PDF").tag(false)
-                    Text("PNG").tag(true)
+            Section {
+                Picker(selection: $exportFormat) {
+                    ForEach(ExportFormat.allCases) { fmt in
+                        Text(fmt.title).tag(fmt)
+                    }
                 } label: { Label("格式", systemImage: "doc") }
+            } header: {
+                Text("文件格式")
+            } footer: {
+                if exportFormat == .mark {
+                    Text("Markable 原生 .mark 格式：无损保存全部矢量笔迹、图层、文本框、图片、白板与原 PDF，重新导入后可继续编辑。")
+                }
             }
             Section("更多选项") {
-                Toggle(isOn: $includeBackground) { Label("包含背景文件", systemImage: "square.grid.3x3") }
-                Toggle(isOn: $includeNotes) { Label("包含手写与批注", systemImage: "pencil.tip") }
-                Toggle(isOn: $includeTape) { Label("包含胶带", systemImage: "rectangle.fill") }
+                if exportFormat != .mark {
+                    Toggle(isOn: $includeBackground) { Label("包含背景文件", systemImage: "square.grid.3x3") }
+                    Toggle(isOn: $includeNotes) { Label("包含手写与批注", systemImage: "pencil.tip") }
+                    Toggle(isOn: $includeTape) { Label("包含胶带", systemImage: "rectangle.fill") }
+                }
                 if audioCount > 0 {
                     Toggle(isOn: $includeAudio) { Label("包含录音", systemImage: "mic") }
                     if includeAudio {
@@ -4176,10 +4234,13 @@ struct ExportOptionsView: View {
                             Text("MP3").tag(true)
                             Text("M4A").tag(false)
                         }
-                        Text("文档与录音将打包为 ZIP").font(.footnote).foregroundStyle(.secondary)
+                        Text(exportFormat == .mark
+                             ? ".mark 文件与录音将一起打包为 ZIP 压缩包"
+                             : "文档与录音将打包为 ZIP")
+                            .font(.footnote).foregroundStyle(.secondary)
                     }
                 }
-                if !viewModel.item.isWhiteboard && viewModel.pageCount > 1 {
+                if exportFormat != .mark && !viewModel.item.isWhiteboard && viewModel.pageCount > 1 {
                     Button {
                         original = selectedPages
                         picking = true
@@ -4249,7 +4310,8 @@ struct ExportOptionsView: View {
         options.includeNotes = includeNotes
         options.includeTape = includeTape
         options.includeBackground = includeBackground
-        options.asPNG = asPNG
+        options.asPNG = exportFormat == .png
+        options.asMark = exportFormat == .mark
         options.includeAudio = includeAudio && audioCount > 0
         options.audioAsMP3 = audioAsMP3
 

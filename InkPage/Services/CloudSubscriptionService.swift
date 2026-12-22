@@ -292,6 +292,7 @@ final class CloudSyncService: ObservableObject {
 
     private static let enabledKey = "icloudSyncEnabled"
     private static let syncAudioKey = "icloudSyncAudio"
+    private static let backupFormatKey = "icloudBackupFormat"
     private static let lastSyncKey = "icloudLastSyncTime"
 
     @Published var isEnabled: Bool {
@@ -316,6 +317,15 @@ final class CloudSyncService: ObservableObject {
         }
     }
 
+    @Published var backupFormat: MarkBackupFormat {
+        didSet {
+            UserDefaults.standard.set(backupFormat.rawValue, forKey: Self.backupFormatKey)
+            NSUbiquitousKeyValueStore.default.set(backupFormat.rawValue, forKey: Self.backupFormatKey)
+            NSUbiquitousKeyValueStore.default.synchronize()
+            if isEnabled { syncNow() }
+        }
+    }
+
     @Published var state: SyncState = .disabled
     @Published var lastSyncDate: Date?
     @Published var iCloudAccountSignedIn: Bool = false
@@ -335,8 +345,10 @@ final class CloudSyncService: ObservableObject {
     init() {
         let savedEnabled = UserDefaults.standard.bool(forKey: Self.enabledKey)
         let savedAudio = UserDefaults.standard.object(forKey: Self.syncAudioKey) as? Bool ?? true
+        let savedFormat = MarkBackupFormat(rawValue: UserDefaults.standard.string(forKey: Self.backupFormatKey) ?? "") ?? .mark
         self.isEnabled = savedEnabled
         self.syncAudio = savedAudio
+        self.backupFormat = savedFormat
         let lastTs = UserDefaults.standard.double(forKey: Self.lastSyncKey)
         if lastTs > 0 {
             self.lastSyncDate = Date(timeIntervalSince1970: lastTs)
@@ -547,6 +559,12 @@ final class CloudSyncService: ObservableObject {
                 throw error
             }
 
+            // Mirror portable `.mark` (or `.pdf`) + folder-grouped audio backups in iCloud Drive/Markable/Backups/
+            let visibleBackupRoot = root
+                .appendingPathComponent("Documents", isDirectory: true)
+                .appendingPathComponent("Backups", isDirectory: true)
+            self.mirrorVisibleCloudBackups(store: store, into: visibleBackupRoot, format: self.backupFormat, includeAudio: includeAudio)
+
             let now = Date()
             UserDefaults.standard.set(now.timeIntervalSince1970, forKey: Self.lastSyncKey)
             DispatchQueue.main.async { [weak self] in
@@ -663,34 +681,62 @@ final class CloudSyncService: ObservableObject {
         }
     }
 
-    /// Creates a portable ZIP archive of the entire local Markable library for manual backup to iCloud Drive / Files.
-    func exportManualBackupArchive(from store: DocumentStore) async throws -> URL {
-        let sourceRoot = store.localLibraryRootURL
-        return try await Task.detached(priority: .userInitiated) {
-            let fm = FileManager.default
-            let stamp = DateFormatter()
-            stamp.dateFormat = "yyyyMMdd-HHmmss"
-            let name = "Markable-Backup-\(stamp.string(from: Date())).zip"
-            let staging = fm.temporaryDirectory.appendingPathComponent("backup-\(UUID().uuidString)", isDirectory: true)
-            try fm.createDirectory(at: staging, withIntermediateDirectories: true)
-            let copyDir = staging.appendingPathComponent("MarkableLibrary", isDirectory: true)
-            try fm.copyItem(at: sourceRoot, to: copyDir)
+    private func mirrorVisibleCloudBackups(store: DocumentStore, into root: URL, format: MarkBackupFormat, includeAudio: Bool) {
+        let fm = FileManager.default
+        try? fm.createDirectory(at: root, withIntermediateDirectories: true)
+        let localIndexURL = store.localLibraryRootURL.appendingPathComponent("library.json")
+        guard let data = try? Data(contentsOf: localIndexURL),
+              let allItems = try? JSONDecoder().decode([LibraryItem].self, from: data) else { return }
+        let activeItems = allItems.filter { $0.deletedAt == nil }
+        for item in activeItems {
+            let folderRel = item.folder
+                .split(separator: "/")
+                .map { MarkArchiveService.safeFilename(String($0), fallback: "未分类") }
+                .joined(separator: "/")
+            let folderURL = root.appendingPathComponent(folderRel.isEmpty ? "未分类" : folderRel, isDirectory: true)
+            let baseName = MarkArchiveService.safeFilename(item.title)
+            let ink = store.loadInk(for: item)
+            let audioURLs = store.audioRecordingFiles(for: item)
+            let withAudioFolder = includeAudio && !audioURLs.isEmpty
+            let targetDir = withAudioFolder ? folderURL.appendingPathComponent(baseName, isDirectory: true) : folderURL
+            try? fm.createDirectory(at: targetDir, withIntermediateDirectories: true)
 
-            let coordinator = NSFileCoordinator()
-            var coordErr: NSError?
-            var outputURL: URL?
-            let dest = fm.temporaryDirectory.appendingPathComponent(name)
-            try? fm.removeItem(at: dest)
-            coordinator.coordinate(readingItemAt: copyDir, options: .forUploading, error: &coordErr) { zippedURL in
-                try? fm.copyItem(at: zippedURL, to: dest)
-                outputURL = dest
+            let ext = format == .mark ? "mark" : "pdf"
+            let docFile = targetDir.appendingPathComponent("\(baseName).\(ext)")
+            let existingMod = (try? docFile.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            if existingMod < item.modifiedAt {
+                if format == .mark {
+                    let pdfData = item.isWhiteboard ? nil : (try? Data(contentsOf: store.pdfURL(for: item)))
+                    if let markData = try? MarkArchiveService.buildMarkData(item: item, ink: ink, pdfData: pdfData, hasAudio: !audioURLs.isEmpty) {
+                        try? markData.write(to: docFile, options: .atomic)
+                    }
+                } else if let pdfURL = store.exportFlattenedPDF(item: item, ink: ink) {
+                    if let pdfData = try? Data(contentsOf: pdfURL) {
+                        try? pdfData.write(to: docFile, options: .atomic)
+                    }
+                    try? fm.removeItem(at: pdfURL)
+                }
             }
-            try? fm.removeItem(at: staging)
-            if let coordErr { throw coordErr }
-            guard let outputURL, fm.fileExists(atPath: outputURL.path) else {
-                throw CocoaError(.fileWriteUnknown)
+            if withAudioFolder {
+                let audioSubdir = targetDir.appendingPathComponent("录音", isDirectory: true)
+                try? fm.createDirectory(at: audioSubdir, withIntermediateDirectories: true)
+                for m4a in audioURLs {
+                    let dst = audioSubdir.appendingPathComponent(m4a.lastPathComponent)
+                    if !fm.fileExists(atPath: dst.path) {
+                        try? fm.copyItem(at: m4a, to: dst)
+                    }
+                }
             }
-            return outputURL
+        }
+    }
+
+    /// Creates a portable backup archive where every note & whiteboard is saved in the chosen format (`.mark` or `.pdf`),
+    /// and notes with recordings group the note file + audio recordings together in one subfolder.
+    func exportManualBackupArchive(from store: DocumentStore) async throws -> URL {
+        let format = self.backupFormat
+        let includeAudio = self.syncAudio
+        return try await Task.detached(priority: .userInitiated) {
+            try MarkArchiveService.exportAllNotesAsBackup(store: store, format: format, includeAudio: includeAudio)
         }.value
     }
 }

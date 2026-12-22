@@ -11,12 +11,14 @@ enum AudioArchiveExporter {
         case readerSetupFailed
         case lameInitFailed
         case zipWriteFailed
+        case zipReadFailed
 
         var errorDescription: String? {
             switch self {
             case .readerSetupFailed: return "无法读取录音音频轨道。"
             case .lameInitFailed: return "MP3 编码器初始化失败。"
             case .zipWriteFailed: return "创建导出压缩包失败。"
+            case .zipReadFailed: return "无法解析压缩包或 .mark 文件。"
             }
         }
     }
@@ -128,6 +130,15 @@ enum AudioArchiveExporter {
     }
 
     static func writeZip(entries: [ZipEntry], to destinationURL: URL) throws {
+        let archive = buildZipData(entries: entries)
+        do {
+            try archive.write(to: destinationURL, options: .atomic)
+        } catch {
+            throw ExportError.zipWriteFailed
+        }
+    }
+
+    static func buildZipData(entries: [ZipEntry]) -> Data {
         var archive = Data()
         var centralDirectory = Data()
         var entryCount: UInt16 = 0
@@ -202,12 +213,102 @@ enum AudioArchiveExporter {
         archive.appendUInt32LE(cdSize)
         archive.appendUInt32LE(cdOffset)
         archive.appendUInt16LE(0) // comment length
+        return archive
+    }
 
-        do {
-            try archive.write(to: destinationURL, options: .atomic)
-        } catch {
-            throw ExportError.zipWriteFailed
+    // MARK: - Pure-Swift UTF-8 PKZIP Archive Reader (STORE + DEFLATE)
+
+    static func readZip(from url: URL) throws -> [String: Data] {
+        let data = try Data(contentsOf: url)
+        return try readZip(data: data)
+    }
+
+    static func readZip(data: Data) throws -> [String: Data] {
+        guard data.count >= 22 else { throw ExportError.zipReadFailed }
+        let minSearch = max(0, data.count - 65557)
+        var eocdOffset: Int?
+        var pos = data.count - 22
+        while pos >= minSearch {
+            if data.readUInt32LE(at: pos) == 0x06054b50 {
+                eocdOffset = pos
+                break
+            }
+            pos -= 1
         }
+        guard let eocd = eocdOffset else { throw ExportError.zipReadFailed }
+        let totalEntries = Int(data.readUInt16LE(at: eocd + 10))
+        let cdSize = Int(data.readUInt32LE(at: eocd + 12))
+        let cdOffset = Int(data.readUInt32LE(at: eocd + 16))
+        guard cdOffset >= 0, cdOffset + cdSize <= data.count else {
+            throw ExportError.zipReadFailed
+        }
+
+        var result: [String: Data] = [:]
+        var cursor = cdOffset
+        for _ in 0..<totalEntries {
+            guard cursor + 46 <= data.count,
+                  data.readUInt32LE(at: cursor) == 0x02014b50 else { break }
+            let method = data.readUInt16LE(at: cursor + 10)
+            let compSize = Int(data.readUInt32LE(at: cursor + 20))
+            let uncompSize = Int(data.readUInt32LE(at: cursor + 24))
+            let nameLen = Int(data.readUInt16LE(at: cursor + 28))
+            let extraLen = Int(data.readUInt16LE(at: cursor + 30))
+            let commentLen = Int(data.readUInt16LE(at: cursor + 32))
+            let localOffset = Int(data.readUInt32LE(at: cursor + 42))
+            guard cursor + 46 + nameLen <= data.count else { break }
+            let nameData = data.subdata(in: (cursor + 46)..<(cursor + 46 + nameLen))
+            let name = String(data: nameData, encoding: .utf8) ?? String(data: nameData, encoding: .isoLatin1) ?? ""
+            cursor += 46 + nameLen + extraLen + commentLen
+
+            if name.isEmpty || name.hasSuffix("/") || name.hasPrefix("__MACOSX/") || name.contains("/._") {
+                continue
+            }
+            guard localOffset >= 0, localOffset + 30 <= data.count,
+                  data.readUInt32LE(at: localOffset) == 0x04034b50 else { continue }
+            let localNameLen = Int(data.readUInt16LE(at: localOffset + 26))
+            let localExtraLen = Int(data.readUInt16LE(at: localOffset + 28))
+            let payloadStart = localOffset + 30 + localNameLen + localExtraLen
+            let payloadEnd = payloadStart + compSize
+            guard payloadStart >= 0, payloadEnd <= data.count else { continue }
+            let compressed = data.subdata(in: payloadStart..<payloadEnd)
+
+            if method == 0 {
+                result[name] = compressed
+            } else if method == 8 {
+                if uncompSize == 0 && compressed.isEmpty {
+                    result[name] = Data()
+                } else if let inflated = rawInflate(compressed, expectedSize: uncompSize) {
+                    result[name] = inflated
+                } else {
+                    throw ExportError.zipReadFailed
+                }
+            }
+        }
+        return result
+    }
+
+    private static func rawInflate(_ compressed: Data, expectedSize: Int) -> Data? {
+        guard !compressed.isEmpty else { return Data() }
+        var capacity = max(expectedSize, compressed.count * 4, 4096)
+        for _ in 0..<5 {
+            var dst = [UInt8](repeating: 0, count: capacity)
+            let written: Int = compressed.withUnsafeBytes { srcRaw in
+                guard let srcPtr = srcRaw.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+                return dst.withUnsafeMutableBufferPointer { dstPtr in
+                    guard let dstBase = dstPtr.baseAddress else { return 0 }
+                    return compression_decode_buffer(
+                        dstBase, capacity,
+                        srcPtr, compressed.count,
+                        nil, COMPRESSION_ZLIB
+                    )
+                }
+            }
+            if written > 0 && (expectedSize == 0 || written >= expectedSize || written < capacity) {
+                return Data(dst.prefix(written))
+            }
+            capacity *= 2
+        }
+        return nil
     }
 
     private static func rawDeflate(_ data: Data) -> Data? {
@@ -271,5 +372,16 @@ private extension Data {
     mutating func appendUInt32LE(_ value: UInt32) {
         var le = value.littleEndian
         Swift.withUnsafeBytes(of: &le) { append(contentsOf: $0) }
+    }
+
+    func readUInt16LE(at offset: Int) -> UInt16 {
+        UInt16(self[offset]) | (UInt16(self[offset + 1]) << 8)
+    }
+
+    func readUInt32LE(at offset: Int) -> UInt32 {
+        UInt32(self[offset])
+        | (UInt32(self[offset + 1]) << 8)
+        | (UInt32(self[offset + 2]) << 16)
+        | (UInt32(self[offset + 3]) << 24)
     }
 }
