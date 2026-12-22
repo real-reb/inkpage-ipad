@@ -269,12 +269,13 @@ final class InkStream {
             let p = sample(index)
             travel += hypot(prior.x-p.x,prior.y-p.y)
             prior = p
-            if travel >= max(2.5, stroke.baseWidth*1.6) || last.time-prior.time >= 0.04 { break }
+            if travel >= max(1.6, stroke.baseWidth*2.2) || last.time-prior.time >= 0.04 { break }
         }
         let speed = travel / max(0.004, last.time-prior.time)
+        let scaledEndSpeed = speed * (1.8 / max(0.35, stroke.baseWidth))
         let pressureDrop = max(0, prior.pressure - last.pressure)
-        let motion = BrushMath.smoothstep(20, 320, speed)
-        let release = max(BrushMath.smoothstep(0.015, 0.15, pressureDrop), motion)
+        let motion = BrushMath.smoothstep(35, 360, scaledEndSpeed)
+        let release = max(BrushMath.smoothstep(0.012, 0.12, pressureDrop), motion)
         let isFlowBezier = stroke.inkVersion == 5 || stroke.tool == .aeroPen || stroke.tool == .inkFeather
         let pen = stroke.tool == .fountainPen
         let endChunk = end == real.count + predictions.count - 1
@@ -283,9 +284,13 @@ final class InkStream {
         let profiled = stroke.inkVersion == 10 && stroke.tool == .aeroPen
         let sensitivity = BrushMath.clamp(stroke.flowFlex ?? 0.85, 0, 1) / 0.85
         let edge = profiled ? BrushMath.smoothstep(0.25, 1, stroke.flowTaper ?? 0.25) : 0
-        let desired = max(2, stroke.baseWidth * (1.25 + release * (2.2 + 3 * edge)))
+        let desired = profiled
+            ? max(stroke.baseWidth * 3.0, stroke.baseWidth * (3.6 + release * 2.4 + 2.5 * edge))
+            : max(2, stroke.baseWidth * (1.25 + release * 2.2))
         let taper = min(desired, min(state.length * 0.36, state.length - phase))
-        let short = BrushMath.smoothstep(1.2, max(4, stroke.baseWidth*2), state.length)
+        let short = profiled
+            ? BrushMath.smoothstep(stroke.baseWidth * 1.2, max(2.2, stroke.baseWidth * 3.2), state.length)
+            : BrushMath.smoothstep(1.2, max(4, stroke.baseWidth * 2), state.length)
         let amount = min(0.91, (0.24 + 0.68 * sharp) * (0.64 + 0.96 * release))
         // Keep the end broad enough for its semicircle to remain visible.
         // Use a near-identical live taper so lifting does not pinch the last frame.
@@ -294,7 +299,8 @@ final class InkStream {
         let live = rounded ? 0.90 : 0.55 * motion
         let strength = lift ? short * taperAmount * (finished ? 1 : live) : 0
         let flowTaperParam = stroke.flowTaper ?? (stroke.tool == .aeroPen ? 0.34 : (stroke.tool == .inkFeather ? 0.55 : sharp))
-        let tangentSpan = max(1.2, stroke.baseWidth * 1.15)
+        let tangentSpan = profiled ? max(0.8, stroke.baseWidth * 1.15) : max(1.2, stroke.baseWidth * 1.15)
+        let cornerProbe = max(1.0, stroke.baseWidth * 2.0)
         for (i, p) in points.enumerated() {
             // Physical arc-length window for tangent & velocity kills sub-point micro-jitter sawteeth!
             var lo = i
@@ -317,6 +323,22 @@ final class InkStream {
                 case .aeroPen where profiled:
                     w = BrushMath.penWidth(stroke, pressure: p.pressure, speed: v,
                                            direction: direction, nib: dampedNib)
+                    // Subtle corner-bloat moderation at sharp bends (e.g. 横-折 pause) without flattening curves.
+                    var cLo = i
+                    while cLo > 0 && (lengths[i] - lengths[cLo]) < cornerProbe { cLo -= 1 }
+                    var cHi = i
+                    while cHi < points.count - 1 && (lengths[cHi] - lengths[i]) < cornerProbe { cHi += 1 }
+                    if cLo < i && i < cHi {
+                        let u1x = p.x - points[cLo].x, u1y = p.y - points[cLo].y
+                        let u2x = points[cHi].x - p.x, u2y = points[cHi].y - p.y
+                        let m1 = hypot(u1x, u1y), m2 = hypot(u2x, u2y)
+                        if m1 > 0.15 && m2 > 0.15 {
+                            let ang = acos(BrushMath.clamp((u1x * u2x + u1y * u2y) / (m1 * m2), -1, 1))
+                            let bend = BrushMath.smoothstep(38.0 * .pi / 180.0, 92.0 * .pi / 180.0, ang)
+                            let excess = BrushMath.smoothstep(1.10, 1.75, w / max(0.01, stroke.baseWidth))
+                            w *= 1.0 - 0.16 * bend * excess
+                        }
+                    }
                 case .aeroPen:
                     let flex = stroke.flowFlex ?? 0.78
                     let chisel = stroke.flowChisel ?? 0.08
@@ -348,7 +370,7 @@ final class InkStream {
             if let old = state.width {
                 let dist = i == 0 ? 0 : lengths[i] - lengths[i - 1]
                 // Scale width smoothing proportionally to baseWidth so pressure contrast stays crisp even when zoomed in (e.g. 600%)!
-                let tau = profiled ? max(0.24, stroke.baseWidth * (0.56 - 0.26 * edge))
+                let tau = profiled ? max(0.20, stroke.baseWidth * (0.50 - 0.20 * edge))
                                    : max(0.30, stroke.baseWidth * (w > old ? 0.72 : 0.52))
                 let factor = 1 - exp(-dist / tau)
                 w = old + (w - old) * factor
@@ -359,18 +381,28 @@ final class InkStream {
             state.width = w
             if profiled {
                 // Only shape the mutable end. Never feed the taper back into the width filter.
-                let entry = 1 - BrushMath.smoothstep(0, max(1, stroke.baseWidth * (1.2 + edge * 1.6)), lengths[i])
-                w *= 1 - entry * edge * 0.68 * short
-                if lift && taper > 0.1 && state.length - lengths[i] < taper {
-                    let tip = 1 - BrushMath.smoothstep(0, taper, state.length - lengths[i])
+                let taperStrength = BrushMath.clamp(flowTaperParam, 0, 1)
+                let entry = 1 - BrushMath.smoothstep(0, max(0.8, stroke.baseWidth * (1.2 + edge * 1.4)), lengths[i])
+                w *= 1 - entry * (0.10 * taperStrength + 0.55 * edge) * short
+                let distFromEnd = state.length - lengths[i]
+                if endChunk && taper > 0.1 && distFromEnd < taper && taperStrength > 0.01 {
+                    let u = BrushMath.clamp(distFromEnd / taper, 0, 1) // 1 at taper start -> 0 at tip
+                    let tip = 1 - u
+                    let tipSmooth = tip * tip * (3 - 2 * tip)
                     let body = state.widthIntegral / max(0.001, lengths[i])
-                    let softness = min(1, sensitivity) * (1 - BrushMath.smoothstep(2.1, 3.2, body / max(0.01, stroke.baseWidth)))
-                    let eased = min(w, body * (1 - 0.20 * softness))
-                    let blend = short * tip * min(1, flowTaperParam * 4)
-                    w = BrushMath.lerp(w, eased, blend)
-                    w *= 1 - short * tip * edge * (0.55 + release * 0.39)
+                    // Prevent tail width from swelling above stroke body in the final stretch.
+                    let capped = min(w, max(stroke.baseWidth * 0.92, body * 0.96))
+                    w = BrushMath.lerp(w, capped, short * tipSmooth * min(1, taperStrength * 3.5))
+                    // Smooth Notability-style finish (eliminates fat round bulb even at default taper=0.25).
+                    let activeRatio = min(1, taperStrength / 0.25)
+                    let restScale = stroke.restedAtLift == true ? 0.45 : 1.0
+                    let baseCut = BrushMath.lerp(0.42, 0.78, edge) * activeRatio * restScale
+                    let flickBonus = BrushMath.lerp(0.16, 0.14, edge) * release * activeRatio * restScale
+                    let cut = BrushMath.clamp(baseCut + flickBonus, 0, 0.91)
+                    let profile = pow(tip, BrushMath.lerp(1.35, 1.05, release))
+                    w *= 1 - short * cut * profile
                 }
-                let floorRatio = BrushMath.lerp(1 - 0.469 * sensitivity, 0.065, edge)
+                let floorRatio = BrushMath.lerp(max(0.24, 0.52 - 0.26 * sensitivity), 0.065, edge)
                 widths.append(max(stroke.baseWidth * floorRatio, w))
                 continue
             }

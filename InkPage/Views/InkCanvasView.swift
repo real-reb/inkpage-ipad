@@ -3127,8 +3127,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private func startPencilUpdates() {
         guard #available(iOS 18.0, *), let screen = window?.screen,
               !isNavigatingWhiteboard, let tool = lockedTool,
-              tool.isDrawingTool,
-              (usesMetalWhiteboard || staticInkReady || cachedImage != nil) else { return }
+              (tool.isDrawingTool || tool == .laserPointer),
+              (usesMetalWhiteboard || staticInkReady || cachedImage != nil || tool == .laserPointer) else { return }
         let link = (pencilUpdates as? UIUpdateLink) ?? UIUpdateLink(view:self)
         pencilUpdates = link
         let hz = Float(screen.maximumFramesPerSecond)
@@ -3962,31 +3962,42 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
     }
 
-    // MARK: - GoodNotes-style Laser Pointer (120fps GPU CAShapeLayers: Dot & Trail modes, zero saved ink)
+    // MARK: - GoodNotes-style Laser Pointer (120fps pure-vector GPU CAShapeLayers: zero offscreen shadow blur, outer-envelope fusion)
 
     private final class Beam {
         let root = CALayer()
-        let glowHalo = CAShapeLayer()
-        let glow = CAShapeLayer()
+        let glowOuter = CAShapeLayer()
+        let glowMid = CAShapeLayer()
+        let glowInner = CAShapeLayer()
         let rim = CAShapeLayer()
         let core = CAShapeLayer()
-        let stream = InkStream()
         var samples = [InkPoint]()
-        let outlines = (0..<4).map { _ in CGMutablePath() }
+        let outlines = (0..<5).map { _ in CGMutablePath() }
+        var origin: CGPoint = .zero
+        var localContentBox: CGRect = .null
+        var layerBounds: CGRect = .null
         var stableCount = 0
         var stableWidth: Double?
         var isTrail = false
+        var dotBuilt = false
+
+        var parts: [CAShapeLayer] { [glowOuter, glowMid, glowInner, rim, core] }
     }
     private var beam: Beam?
-    // Every trail in this page shares one fade clock and unified z-tiers (glowHalo < glow < rim < core)
-    // so overlapping laser strokes fuse automatically into one luminous outer envelope without rim covering prior cores!
+    // Every trail in this page shares one fade clock and unified z-tiers (glowOuter < glowMid < glowInner < rim < core)
+    // so overlapping laser strokes fuse automatically into one luminous outer envelope with ZERO offscreen shadow blur!
     private let trails = CALayer()
-    private let trailsGlowHaloLayer = CALayer()
-    private let trailsGlowLayer = CALayer()
+    private let trailsGlowOuterLayer = CALayer()
+    private let trailsGlowMidLayer = CALayer()
+    private let trailsGlowInnerLayer = CALayer()
     private let trailsRimLayer = CALayer()
     private let trailsCoreLayer = CALayer()
     private var fadeGeneration = 0
     private var expires: CFTimeInterval = 0
+
+    private var trailTiers: [CALayer] {
+        [trailsGlowOuterLayer, trailsGlowMidLayer, trailsGlowInnerLayer, trailsRimLayer, trailsCoreLayer]
+    }
 
     private func syncTrails() {
         guard trails.superlayer != nil else { return }
@@ -4001,25 +4012,17 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         if CACurrentMediaTime() >= expires {
-            trailsGlowHaloLayer.sublayers = nil
-            trailsGlowLayer.sublayers = nil
-            trailsRimLayer.sublayers = nil
-            trailsCoreLayer.sublayers = nil
+            for tier in trailTiers { tier.sublayers = nil }
         }
         trails.removeAnimation(forKey:"fade")
         trails.opacity = 1
-        if trailsGlowHaloLayer.superlayer !== trails {
+        if trailsGlowOuterLayer.superlayer !== trails {
             trails.sublayers = nil
-            trails.addSublayer(trailsGlowHaloLayer)
-            trails.addSublayer(trailsGlowLayer)
-            trails.addSublayer(trailsRimLayer)
-            trails.addSublayer(trailsCoreLayer)
+            for tier in trailTiers { trails.addSublayer(tier) }
         }
         if trails.superlayer == nil { layer.addSublayer(trails) }
         trails.masksToBounds = false
-        for tier in [trailsGlowHaloLayer, trailsGlowLayer, trailsRimLayer, trailsCoreLayer] {
-            tier.masksToBounds = false
-        }
+        for tier in trailTiers { tier.masksToBounds = false }
         syncTrails()
         CATransaction.commit()
     }
@@ -4035,41 +4038,37 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         return UIColor(hue:h,saturation:1,brightness:1,alpha:1)
     }
 
-    /// Assigns a world-space centerline CGPath to a stroked CAShapeLayer with explicit padded frame + local translation.
-    /// Guarantees CoreAnimation NEVER clips round end caps or neon glow shadow edges ("cleaver-cut" bug fix) AND NEVER produces dots/holes!
-    private func applyUnclippedStrokedPath(_ worldPath: CGPath, to shapeLayer: CAShapeLayer, lineWidth: CGFloat, padding: CGFloat, setShadowPath: Bool = false) {
-        let rawBox = worldPath.boundingBoxOfPath
-        guard !rawBox.isNull, rawBox.minX.isFinite, rawBox.minY.isFinite else {
-            shapeLayer.path = nil
-            if setShadowPath { shapeLayer.shadowPath = nil }
-            return
-        }
-        let padded = rawBox.insetBy(dx: -padding, dy: -padding)
-        var translate = CGAffineTransform(translationX: -padded.minX, y: -padded.minY)
-        let localPath = worldPath.copy(using: &translate) ?? worldPath
-        shapeLayer.frame = padded
-        shapeLayer.lineWidth = lineWidth
-        shapeLayer.path = localPath
-        if setShadowPath {
-            shapeLayer.shadowPath = localPath.copy(
-                strokingWithWidth: max(0.5, lineWidth),
-                lineCap: .round,
-                lineJoin: .round,
-                miterLimit: 2
-            )
+    /// Ensures origin-pinned laser CAShapeLayers cover `neededBox` (in origin-relative local coordinates)
+    /// without ever translating/copying the path or reallocating layer backing stores every frame.
+    private func ensureLaserBounds(_ beam: Beam, covering neededBox: CGRect, margin: CGFloat) {
+        guard !neededBox.isNull, neededBox.minX.isFinite, neededBox.minY.isFinite else { return }
+        let required = neededBox.insetBy(dx: -margin, dy: -margin)
+        if !beam.layerBounds.isNull, beam.layerBounds.contains(required) { return }
+        let chunk = max(margin * 3.0, 140.0 / max(scaleX * zoomRenderScale, 0.25))
+        let next = (beam.layerBounds.isNull ? required : beam.layerBounds.union(required))
+            .insetBy(dx: -chunk, dy: -chunk)
+        beam.layerBounds = next
+        let pos = CGPoint(x: beam.origin.x + next.minX, y: beam.origin.y + next.minY)
+        for part in beam.parts {
+            part.bounds = next
+            part.position = pos
         }
     }
 
     private func drawBeam(_ touches:[UITouch], settings:ToolSettings) {
         guard let beam else { return }
+        let isDot = settings.laserMode == .dot
+        let minStepScreen: CGFloat = isDot ? 0.25 : 1.6
+        var appended = false
         for sample in touches {
             if let prev = beam.samples.last, sample.timestamp-strokeStartTime <= prev.time { continue }
             guard let p = inkPoint(from:sample,settings:settings,filtered:true) else { continue }
-            if let prev = beam.samples.last, hypot(p.x-prev.x,p.y-prev.y)*scaleX*zoomRenderScale < 0.25 { continue }
-            if settings.laserMode == .dot { beam.samples.removeAll(keepingCapacity:true) }
+            if let prev = beam.samples.last, hypot(p.x-prev.x,p.y-prev.y)*scaleX*zoomRenderScale < minStepScreen { continue }
+            if isDot { beam.samples.removeAll(keepingCapacity:true) }
             beam.samples.append(p)
+            appended = true
         }
-        guard let head = beam.samples.last else { return }
+        guard let head = beam.samples.last, appended || beam.rim.superlayer == nil else { return }
         let diameter = laserDiameter(settings) / scaleX
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -4077,109 +4076,132 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         if beam.rim.superlayer == nil {
             let color = laserColor(settings)
             let cgColor = color.cgColor
-            // Restore original vivid glowing laser appearance + outer bloom + unified outer-envelope fusion!
-            // Using single continuous stroked paths (lineCap = .round, lineJoin = .round) eliminates ALL winding holes & polka dots!
-            beam.glowHalo.strokeColor = color.withAlphaComponent(0.30).cgColor
-            beam.glowHalo.shadowOpacity = 0
+            beam.origin = head.cgPoint
+            // 5-tier pure-vector concentric neon glow: matches Gaussian bloom + unified outer-envelope fusion
+            // at locked 120 FPS with ZERO CoreAnimation offscreen shadow blur or per-frame path translation!
+            beam.glowOuter.fillColor = color.withAlphaComponent(0.13).cgColor
+            beam.glowMid.fillColor = color.withAlphaComponent(0.25).cgColor
+            beam.glowInner.fillColor = color.withAlphaComponent(0.46).cgColor
+            beam.rim.fillColor = cgColor
+            beam.core.fillColor = UIColor.white.cgColor
 
-            beam.glow.strokeColor = cgColor
-            beam.glow.shadowOpacity = 0.98
-            beam.glow.shadowOffset = .zero
-            beam.glow.shadowColor = cgColor
-            beam.glow.shadowRadius = max(2.0, diameter * 0.72)
-
-            beam.rim.strokeColor = cgColor
-            beam.rim.shadowOpacity = 0
-
-            beam.core.strokeColor = UIColor.white.cgColor
-            beam.core.shadowOpacity = 0
-
-            let layerScale = max(window?.screen.scale ?? UIScreen.main.scale, min(surface.contentScaleFactor, 4.0))
-            for part in [beam.glowHalo, beam.glow, beam.rim, beam.core] {
-                part.fillColor = nil
-                part.lineCap = .round
-                part.lineJoin = .round
+            let layerScale = min(window?.screen.scale ?? UIScreen.main.scale, 2.0)
+            for part in beam.parts {
+                part.strokeColor = nil
+                part.shadowOpacity = 0
+                part.anchorPoint = .zero
                 part.contentsScale = layerScale
                 part.masksToBounds = false
             }
-            if settings.laserMode == .dot {
+            if isDot {
                 beam.isTrail = false
                 beam.root.opacity = 1
                 beam.root.masksToBounds = false
                 layer.addSublayer(beam.root)
                 beam.root.setAffineTransform(CGAffineTransform(a:scaleX,b:0,c:0,d:scaleY,tx:offsetX,ty:offsetY))
-                beam.root.addSublayer(beam.glowHalo)
-                beam.root.addSublayer(beam.glow)
-                beam.root.addSublayer(beam.rim)
-                beam.root.addSublayer(beam.core)
+                for part in beam.parts { beam.root.addSublayer(part) }
             } else {
                 beam.isTrail = true
                 beginTrail()
-                trailsGlowHaloLayer.addSublayer(beam.glowHalo)
-                trailsGlowLayer.addSublayer(beam.glow)
-                trailsRimLayer.addSublayer(beam.rim)
-                trailsCoreLayer.addSublayer(beam.core)
+                for (tier, part) in zip(trailTiers, beam.parts) {
+                    tier.addSublayer(part)
+                }
             }
         }
-        beam.glow.shadowRadius = max(2.0, diameter * 0.72)
-        let pad = max(20.0, diameter * 3.2)
 
-        if beam.isTrail && beam.samples.count > 1 {
-            let start = beam.stableCount
-            let end = beam.samples.count - 1
-            let stable = max(start,end-12)
-            let slice = BrushMath.fairLocalSlice(real:beam.samples,start:start,end:end,baseWidth:diameter)
-            let points = slice.points
-            let pencil = touches.first?.type == .pencil
-            var widths = [Double]()
-            for i in start...end {
-                let point = points[i-slice.offset]
-                let w = pencil ? FlowBezier.baseWidth(w0:diameter,pressure:point.pressure,velocity:0,flex:settings.aeroFlex) : Double(diameter)
-                let previous = widths.last ?? beam.stableWidth ?? w
-                widths.append(i == start ? previous : previous*0.42+w*0.58)
-            }
-            let parts = [(beam.glowHalo,1.65),(beam.glow,1.04),(beam.rim,1.0),(beam.core,0.42)]
-            for (index,pair) in parts.enumerated() {
-                let (part,factor) = pair
-                var path = beam.outlines[index]
-                for i in 1...(end-start) {
-                    if start+i == stable+1 { path = path.mutableCopy() ?? CGMutablePath() }
-                    let a = points[start+i-1-slice.offset].cgPoint
-                    let b = points[start+i-slice.offset].cgPoint
-                    let dx = b.x-a.x, dy = b.y-a.y
-                    let length = hypot(dx,dy)
-                    guard length > 0.0001 else { continue }
-                    let nx = -dy/length, ny = dx/length
-                    let r = CGFloat(widths[i-1]*factor/2), t = CGFloat(widths[i]*factor/2)
-                    path.move(to:CGPoint(x:a.x+nx*r,y:a.y+ny*r))
-                    path.addLine(to:CGPoint(x:b.x+nx*t,y:b.y+ny*t))
-                    path.addLine(to:CGPoint(x:b.x-nx*t,y:b.y-ny*t))
-                    path.addLine(to:CGPoint(x:a.x-nx*r,y:a.y-ny*r))
-                    path.closeSubpath()
-                    func cap(_ p:CGPoint,_ radius:CGFloat) {
-                        path.move(to:CGPoint(x:p.x+radius,y:p.y))
-                        path.addArc(center:p,radius:radius,startAngle:0,endAngle: -2 * .pi,clockwise:true)
-                        path.closeSubpath()
-                    }
-                    if start+i == 1 { cap(a,r) }
-                    cap(b,t)
+        let factors: [CGFloat] = [2.55, 1.90, 1.40, 1.00, 0.42]
+        let pad = max(8.0, diameter * 2.8)
+
+        if !beam.isTrail {
+            // Dot mode: build 5 concentric circles ONCE, then move position at O(1) cost (~0.01ms)!
+            if !beam.dotBuilt {
+                beam.dotBuilt = true
+                let box = CGRect(x: -pad, y: -pad, width: pad * 2, height: pad * 2)
+                for (part, factor) in zip(beam.parts, factors) {
+                    let r = diameter * factor * 0.5
+                    part.bounds = box
+                    part.path = CGPath(ellipseIn: CGRect(x: -r, y: -r, width: r * 2, height: r * 2), transform: nil)
                 }
-                part.fillColor = part.strokeColor ?? part.fillColor
-                part.strokeColor = nil
-                applyUnclippedStrokedPath(path,to:part,lineWidth:0,padding:pad)
-                if part === beam.glow { part.shadowPath = part.path }
             }
-            beam.stableWidth = widths[stable-start]
-            beam.stableCount = stable
+            let pos = CGPoint(x: CGFloat(head.x) - pad, y: CGFloat(head.y) - pad)
+            for part in beam.parts { part.position = pos }
             return
         }
-        let centerPath = CGMutablePath()
-        centerPath.move(to:head.cgPoint)
-        centerPath.addLine(to:CGPoint(x:head.x+0.005,y:head.y))
-        applyUnclippedStrokedPath(centerPath, to: beam.glowHalo, lineWidth: diameter * 1.65, padding: pad)
-        applyUnclippedStrokedPath(centerPath, to: beam.glow, lineWidth: diameter * 1.04, padding: pad, setShadowPath: true)
-        applyUnclippedStrokedPath(centerPath, to: beam.rim, lineWidth: diameter, padding: pad)
-        applyUnclippedStrokedPath(centerPath, to: beam.core, lineWidth: diameter * 0.42, padding: pad)
+
+        let ox = beam.origin.x
+        let oy = beam.origin.y
+        if beam.samples.count == 1 {
+            let dotRect = CGRect(x: -pad, y: -pad, width: pad * 2, height: pad * 2)
+            beam.localContentBox = dotRect
+            ensureLaserBounds(beam, covering: dotRect, margin: pad)
+            for (part, factor) in zip(beam.parts, factors) {
+                let r = diameter * factor * 0.5
+                part.path = CGPath(ellipseIn: CGRect(x: -r, y: -r, width: r * 2, height: r * 2), transform: nil)
+            }
+            return
+        }
+
+        let start = beam.stableCount
+        let end = beam.samples.count - 1
+        guard end > start else { return }
+        let stable = max(start, end - 8)
+        let slice = BrushMath.fairLocalSlice(real: beam.samples, start: start, end: end, baseWidth: Double(diameter))
+        let points = slice.points
+        let pencil = touches.first?.type == .pencil
+        var widths = [Double]()
+        widths.reserveCapacity(end - start + 1)
+        for i in start...end {
+            let point = points[i - slice.offset]
+            let w = pencil ? FlowBezier.baseWidth(w0: Double(diameter), pressure: point.pressure, velocity: 0, flex: settings.aeroFlex) : Double(diameter)
+            let previous = widths.last ?? beam.stableWidth ?? w
+            widths.append(i == start ? previous : previous * 0.42 + w * 0.58)
+        }
+
+        // Update local bounding box incrementally for the new segments only (O(k) where k <= 10)
+        var newBox = beam.localContentBox
+        for i in start...end {
+            let pt = points[i - slice.offset]
+            let rMax = CGFloat(widths[i - start]) * factors[0] * 0.5
+            let segBox = CGRect(x: CGFloat(pt.x) - ox - rMax, y: CGFloat(pt.y) - oy - rMax, width: rMax * 2, height: rMax * 2)
+            newBox = newBox.isNull ? segBox : newBox.union(segBox)
+        }
+        beam.localContentBox = newBox
+        ensureLaserBounds(beam, covering: newBox, margin: pad)
+
+        let parts = beam.parts
+        for index in 0..<5 {
+            let factor = Double(factors[index])
+            var path = beam.outlines[index]
+            for i in 1...(end - start) {
+                if start + i == stable + 1 { path = path.mutableCopy() ?? CGMutablePath() }
+                let aPt = points[start + i - 1 - slice.offset]
+                let bPt = points[start + i - slice.offset]
+                let a = CGPoint(x: CGFloat(aPt.x) - ox, y: CGFloat(aPt.y) - oy)
+                let b = CGPoint(x: CGFloat(bPt.x) - ox, y: CGFloat(bPt.y) - oy)
+                let dx = b.x - a.x, dy = b.y - a.y
+                let length = hypot(dx, dy)
+                guard length > 0.0001 else { continue }
+                let nx = -dy / length, ny = dx / length
+                let r = CGFloat(widths[i - 1] * factor * 0.5)
+                let t = CGFloat(widths[i] * factor * 0.5)
+                path.move(to: CGPoint(x: a.x + nx * r, y: a.y + ny * r))
+                path.addLine(to: CGPoint(x: b.x + nx * t, y: b.y + ny * t))
+                path.addLine(to: CGPoint(x: b.x - nx * t, y: b.y - ny * t))
+                path.addLine(to: CGPoint(x: a.x - nx * r, y: a.y - ny * r))
+                path.closeSubpath()
+                @inline(__always)
+                func cap(_ p: CGPoint, _ radius: CGFloat) {
+                    path.move(to: CGPoint(x: p.x + radius, y: p.y))
+                    path.addArc(center: p, radius: radius, startAngle: 0, endAngle: -2 * .pi, clockwise: true)
+                    path.closeSubpath()
+                }
+                if start + i == 1 { cap(a, r) }
+                cap(b, t)
+            }
+            parts[index].path = path
+        }
+        beam.stableWidth = widths[stable - start]
+        beam.stableCount = stable
     }
 
     private func endLaserTouch() {
@@ -4194,10 +4216,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let generation = fadeGeneration
         CATransaction.setCompletionBlock { [weak self] in
             guard let self, self.fadeGeneration == generation else { return }
-            self.trailsGlowHaloLayer.sublayers = nil
-            self.trailsGlowLayer.sublayers = nil
-            self.trailsRimLayer.sublayers = nil
-            self.trailsCoreLayer.sublayers = nil
+            for tier in self.trailTiers { tier.sublayers = nil }
             self.trails.removeFromSuperlayer()
         }
         let fade = CABasicAnimation(keyPath:"opacity")
@@ -5609,8 +5628,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 var real = point
                 if let last = livePoints.last {
                     let dt = max(0.001, point.time - last.time)
-                    let limit = min(0.3, 0.035 + dt * 10)
-                    real.pressure = BrushMath.clamp(point.pressure, last.pressure-limit, last.pressure+limit)
+                    // Keep smooth upward rise while tracking fast Pencil release without tail lag.
+                    let riseLimit = min(0.30, 0.035 + dt * 10)
+                    let dropLimit = min(0.45, 0.065 + dt * 18)
+                    real.pressure = BrushMath.clamp(point.pressure, last.pressure - dropLimit, last.pressure + riseLimit)
                 }
                 var raw = real
                 let location = pagePoint(from:sample.preciseLocation(in:self))
@@ -5719,8 +5740,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     }
                 }
             }
+            // Fast pressure response (<8ms lag) prevents peak corner force from bleeding into stroke tails.
             pressure = filterPressure.filter(pressure, timestamp: touch.timestamp,
-                                             minCutoff: 4, beta: 0.01)
+                                             minCutoff: 16, beta: 0.45)
         }
         return InkPoint(
             x: x, y: y,

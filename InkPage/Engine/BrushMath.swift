@@ -38,22 +38,26 @@ enum BrushMath {
     static func penWidth(_ stroke: InkStroke, pressure: Double, speed: Double,
                          direction: Double, nib: Double) -> Double {
         let sensitivity = clamp(stroke.flowFlex ?? 0.85, 0, 1) / 0.85
-        let sharp = smoothstep(0.25, 1, stroke.flowTaper ?? 0.25)
+        let sharp = smoothstep(0.15, 1, stroke.flowTaper ?? 0.25)
         let p = clamp(pressure, 0.061, 0.46)
-        // A soft shoulder around normal writing pressure, then extra range for firm strokes.
+        // Responsive light-to-medium curve with C1-continuous concave soft-knee above 0.20
+        // (eliminates corner/downstroke ballooning on 横-折 while keeping full Notability expressiveness).
         let gain: Double
         if p < 0.08 {
             let t = (p - 0.061) / 0.019
             gain = 0.531 + t * t * (0.9315 - 0.5925 * t)
+        } else if p <= 0.20 {
+            gain = 0.87 + 4.5 * (p - 0.08)
         } else {
-            let firm = max(0, p - 0.23)
-            gain = min(3.322, 0.87 + 4.5 * (p - 0.08) + 26.0 * firm * firm)
+            gain = 1.41 + 0.52 * tanh((p - 0.20) / 0.1155)
         }
-        let motion = smoothstep(120, 1500, speed)
-        let thinning = (0.012 + sharp * 0.21) * motion
+        // Normalize velocity to baseWidth so fast flicks thin naturally even when zoomed in (e.g. 600%).
+        let scaledSpeed = speed * (1.8 / max(0.35, stroke.baseWidth))
+        let motion = smoothstep(120, 1400, scaledSpeed)
+        let thinning = (0.04 + sharp * 0.22) * motion
         let flat = FlowBezier.chiselFactor(direction: direction, nibAngle: nib, chisel: stroke.flowChisel ?? 0.0)
         let width = (1 + (gain - 1) * sensitivity) * (1 - thinning) * flat
-        return stroke.baseWidth * max(1 - 0.469 * sensitivity - 0.25 * sharp, width)
+        return stroke.baseWidth * max(1 - 0.469 * sensitivity - 0.22 * sharp, width)
     }
 
     static func entryWidth(_ stroke: InkStroke, _ point: InkPoint) -> Double {
