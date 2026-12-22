@@ -3957,24 +3957,23 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
     private final class Beam {
         let root = CALayer()
-        let glowOuter = CAShapeLayer()
-        let glowMid = CAShapeLayer()
-        let glowInner = CAShapeLayer()
+        let glowHalo = CAShapeLayer()
+        let glow = CAShapeLayer()
         let rim = CAShapeLayer()
         let core = CAShapeLayer()
         let stream = InkStream()
         var samples = [InkPoint]()
+        let haloPrefix = CGMutablePath()
         let edgePrefix = CGMutablePath()
         let corePrefix = CGMutablePath()
         var isTrail = false
     }
     private var beam: Beam?
-    // Every trail shares one fade clock and 5 unified z-tiers (glowOuter < glowMid < glowInner < rim < core)
-    // Restores the rich, bright luminous neon glow while guaranteeing seamless outer-envelope fusion with zero overlap & zero clipping!
+    // Every trail in this page shares one fade clock and unified z-tiers (glowHalo < glow < rim < core)
+    // so overlapping laser strokes fuse automatically into one luminous outer envelope without rim covering prior cores!
     private let trails = CALayer()
-    private let trailsGlowOuterLayer = CALayer()
-    private let trailsGlowMidLayer = CALayer()
-    private let trailsGlowInnerLayer = CALayer()
+    private let trailsGlowHaloLayer = CALayer()
+    private let trailsGlowLayer = CALayer()
     private let trailsRimLayer = CALayer()
     private let trailsCoreLayer = CALayer()
     private var fadeGeneration = 0
@@ -3993,23 +3992,25 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         if CACurrentMediaTime() >= expires {
-            trailsGlowOuterLayer.sublayers = nil
-            trailsGlowMidLayer.sublayers = nil
-            trailsGlowInnerLayer.sublayers = nil
+            trailsGlowHaloLayer.sublayers = nil
+            trailsGlowLayer.sublayers = nil
             trailsRimLayer.sublayers = nil
             trailsCoreLayer.sublayers = nil
         }
         trails.removeAnimation(forKey:"fade")
         trails.opacity = 1
-        if trailsGlowOuterLayer.superlayer !== trails {
+        if trailsGlowHaloLayer.superlayer !== trails {
             trails.sublayers = nil
-            trails.addSublayer(trailsGlowOuterLayer)
-            trails.addSublayer(trailsGlowMidLayer)
-            trails.addSublayer(trailsGlowInnerLayer)
+            trails.addSublayer(trailsGlowHaloLayer)
+            trails.addSublayer(trailsGlowLayer)
             trails.addSublayer(trailsRimLayer)
             trails.addSublayer(trailsCoreLayer)
         }
         if trails.superlayer == nil { layer.addSublayer(trails) }
+        trails.masksToBounds = false
+        for tier in [trailsGlowHaloLayer, trailsGlowLayer, trailsRimLayer, trailsCoreLayer] {
+            tier.masksToBounds = false
+        }
         syncTrails()
         CATransaction.commit()
     }
@@ -4023,6 +4024,25 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         var h:CGFloat = 0, s:CGFloat = 0, v:CGFloat = 0, a:CGFloat = 0
         guard c.getHue(&h,saturation:&s,brightness:&v,alpha:&a), s > 0.1 else { return c }
         return UIColor(hue:h,saturation:1,brightness:1,alpha:1)
+    }
+
+    /// Assigns a world-space CGPath to a CAShapeLayer with explicit padded frame + local translation.
+    /// Guarantees CoreAnimation NEVER clips round end caps or neon glow shadow edges ("cleaver-cut" bug fix!).
+    private func applyUnclippedPath(_ worldPath: CGPath, to shapeLayer: CAShapeLayer, padding: CGFloat, setShadowPath: Bool = false) {
+        let rawBox = worldPath.boundingBoxOfPath
+        guard !rawBox.isNull, !rawBox.isEmpty, rawBox.minX.isFinite, rawBox.minY.isFinite else {
+            shapeLayer.path = nil
+            if setShadowPath { shapeLayer.shadowPath = nil }
+            return
+        }
+        let padded = rawBox.insetBy(dx: -padding, dy: -padding)
+        var translate = CGAffineTransform(translationX: -padded.minX, y: -padded.minY)
+        let localPath = worldPath.copy(using: &translate) ?? worldPath
+        shapeLayer.frame = padded
+        shapeLayer.path = localPath
+        if setShadowPath {
+            shapeLayer.shadowPath = localPath
+        }
     }
 
     private func drawBeam(_ touches:[UITouch], settings:ToolSettings) {
@@ -4041,20 +4061,26 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         defer { CATransaction.commit() }
         if beam.rim.superlayer == nil {
             let color = laserColor(settings)
-            // Rich 5-tier Gaussian-feathered neon bloom + blazing white core.
-            // Each tier sits on its own shared z-layer so crossing strokes fuse into a unified outer envelope!
-            beam.glowOuter.strokeColor = color.withAlphaComponent(0.14).cgColor
-            beam.glowMid.strokeColor = color.withAlphaComponent(0.28).cgColor
-            beam.glowInner.strokeColor = color.withAlphaComponent(0.52).cgColor
-            beam.rim.strokeColor = color.cgColor
-            beam.core.strokeColor = UIColor.white.cgColor
+            let cgColor = color.cgColor
+            // Restore original vivid glowing laser appearance + outer bloom + unified outer-envelope fusion!
+            beam.glowHalo.fillColor = color.withAlphaComponent(0.30).cgColor
+            beam.glowHalo.shadowOpacity = 0
+
+            beam.glow.fillColor = cgColor
+            beam.glow.shadowOpacity = 0.98
+            beam.glow.shadowOffset = .zero
+            beam.glow.shadowColor = cgColor
+            beam.glow.shadowRadius = max(2.0, diameter * 0.72)
+
+            beam.rim.fillColor = cgColor
+            beam.rim.shadowOpacity = 0
+
+            beam.core.fillColor = UIColor.white.cgColor
+            beam.core.shadowOpacity = 0
 
             let layerScale = max(window?.screen.scale ?? UIScreen.main.scale, min(surface.contentScaleFactor, 4.0))
-            for part in [beam.glowOuter, beam.glowMid, beam.glowInner, beam.rim, beam.core] {
-                part.fillColor = nil
-                part.lineCap = .round
-                part.lineJoin = .round
-                part.shadowOpacity = 0
+            for part in [beam.glowHalo, beam.glow, beam.rim, beam.core] {
+                part.strokeColor = nil
                 part.contentsScale = layerScale
                 part.masksToBounds = false
             }
@@ -4064,53 +4090,101 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 beam.root.masksToBounds = false
                 layer.addSublayer(beam.root)
                 beam.root.setAffineTransform(CGAffineTransform(a:scaleX,b:0,c:0,d:scaleY,tx:offsetX,ty:offsetY))
-                beam.root.addSublayer(beam.glowOuter)
-                beam.root.addSublayer(beam.glowMid)
-                beam.root.addSublayer(beam.glowInner)
+                beam.root.addSublayer(beam.glowHalo)
+                beam.root.addSublayer(beam.glow)
                 beam.root.addSublayer(beam.rim)
                 beam.root.addSublayer(beam.core)
             } else {
                 beam.isTrail = true
                 beginTrail()
-                trailsGlowOuterLayer.addSublayer(beam.glowOuter)
-                trailsGlowMidLayer.addSublayer(beam.glowMid)
-                trailsGlowInnerLayer.addSublayer(beam.glowInner)
+                trailsGlowHaloLayer.addSublayer(beam.glowHalo)
+                trailsGlowLayer.addSublayer(beam.glow)
                 trailsRimLayer.addSublayer(beam.rim)
                 trailsCoreLayer.addSublayer(beam.core)
             }
         }
-        beam.glowOuter.lineWidth = diameter * 2.85
-        beam.glowMid.lineWidth = diameter * 2.15
-        beam.glowInner.lineWidth = diameter * 1.52
-        beam.rim.lineWidth = diameter * 1.02
-        beam.core.lineWidth = diameter * 0.46
-        let path = CGMutablePath()
+        beam.glow.shadowRadius = max(2.0, diameter * 0.72)
+        let pad = max(14.0, diameter * 2.8)
+
         if beam.samples.count == 1 {
             let p = head.cgPoint
-            path.move(to: p)
-            path.addLine(to: CGPoint(x: p.x + 0.01, y: p.y))
-        } else {
-            let pts = beam.samples
-            path.move(to: pts[0].cgPoint)
-            if pts.count == 2 {
-                path.addLine(to: pts[1].cgPoint)
-            } else {
-                // Smooth quadratic midpoint spline: zero bowtie twists, zero start/end truncation!
-                for i in 1..<(pts.count - 1) {
-                    let mid = CGPoint(
-                        x: (pts[i].x + pts[i + 1].x) * 0.5,
-                        y: (pts[i].y + pts[i + 1].y) * 0.5
-                    )
-                    path.addQuadCurve(to: mid, control: pts[i].cgPoint)
-                }
-                path.addLine(to: pts[pts.count - 1].cgPoint)
+            func dot(_ r: CGFloat) -> CGPath {
+                CGPath(ellipseIn: CGRect(x: p.x - r, y: p.y - r, width: 2 * r, height: 2 * r), transform: nil)
             }
+            let halo = dot(diameter * 0.88)
+            let outer = dot(diameter * 0.5)
+            let inner = dot(diameter * 0.21)
+            applyUnclippedPath(halo, to: beam.glowHalo, padding: pad)
+            applyUnclippedPath(outer, to: beam.glow, padding: pad, setShadowPath: true)
+            applyUnclippedPath(outer, to: beam.rim, padding: pad)
+            applyUnclippedPath(inner, to: beam.core, padding: pad)
+        } else {
+            // Reuse the calibrated Fountain Pen (.aeroPen) FlowBezier + Centripetal Catmull-Rom algorithm for silky trails!
+            var stroke = makeStroke(points: beam.samples, tool: .aeroPen, settings: settings)
+            stroke.lineStyle = .variable
+            stroke.baseWidth = diameter
+            stroke.landingWidthRatio = 1
+            stroke.flowFlex = 0.42
+            stroke.flowTaper = 0.28
+            stroke.flowChisel = 0.05
+
+            let haloPath = CGMutablePath()
+            let edgePath = CGMutablePath()
+            let corePath = CGMutablePath()
+
+            func appendRoundedRuns(_ pts: [InkPoint], _ widths: [Double], _ halo: CGMutablePath, _ outer: CGMutablePath, _ inner: CGMutablePath) {
+                guard pts.count >= 2 else { return }
+                func emit(_ first: Int, _ last: Int) {
+                    let subPts = Array(pts[first...last])
+                    let subW = Array(widths[first...last])
+                    guard subPts.count >= 2 else { return }
+                    halo.addLines(between: BrushMath.ribbonPolygon(points: subPts, widths: subW.map { $0 * 1.62 }))
+                    halo.closeSubpath()
+                    outer.addLines(between: BrushMath.ribbonPolygon(points: subPts, widths: subW))
+                    outer.closeSubpath()
+                    inner.addLines(between: BrushMath.ribbonPolygon(points: subPts, widths: subW.map { $0 * 0.40 }))
+                    inner.closeSubpath()
+                }
+                // Split on direction reversals so ribbon edges NEVER cross over or slice tips flat!
+                var runStart = 0
+                for i in 1..<(pts.count - 1) {
+                    let u = pts[i].x - pts[i - 1].x, v = pts[i].y - pts[i - 1].y
+                    let x = pts[i + 1].x - pts[i].x, y = pts[i + 1].y - pts[i].y
+                    if u * x + v * y < 0 {
+                        emit(runStart, i)
+                        runStart = i
+                    }
+                }
+                emit(runStart, pts.count - 1)
+                // Explicitly stamp full round discs at both start and end so caps are 100% round at any speed/angle!
+                if let p0 = pts.first, let w0 = widths.first {
+                    let r0 = CGFloat(w0 * 0.5)
+                    halo.addEllipse(in: CGRect(x: p0.x - r0 * 1.62, y: p0.y - r0 * 1.62, width: r0 * 3.24, height: r0 * 3.24))
+                    outer.addEllipse(in: CGRect(x: p0.x - r0, y: p0.y - r0, width: r0 * 2, height: r0 * 2))
+                    inner.addEllipse(in: CGRect(x: p0.x - r0 * 0.40, y: p0.y - r0 * 0.40, width: r0 * 0.80, height: r0 * 0.80))
+                }
+                if let pN = pts.last, let wN = widths.last {
+                    let rN = CGFloat(wN * 0.5)
+                    halo.addEllipse(in: CGRect(x: pN.x - rN * 1.62, y: pN.y - rN * 1.62, width: rN * 3.24, height: rN * 3.24))
+                    outer.addEllipse(in: CGRect(x: pN.x - rN, y: pN.y - rN, width: rN * 2, height: rN * 2))
+                    inner.addEllipse(in: CGRect(x: pN.x - rN * 0.40, y: pN.y - rN * 0.40, width: rN * 0.80, height: rN * 0.80))
+                }
+            }
+
+            beam.stream.mesh(stroke, predictions: [], append: { pts, w in
+                appendRoundedRuns(pts, w, beam.haloPrefix, beam.edgePrefix, beam.corePrefix)
+            }, tail: { pts, w in
+                appendRoundedRuns(pts, w, haloPath, edgePath, corePath)
+            })
+            haloPath.addPath(beam.haloPrefix)
+            edgePath.addPath(beam.edgePrefix)
+            corePath.addPath(beam.corePrefix)
+
+            applyUnclippedPath(haloPath, to: beam.glowHalo, padding: pad)
+            applyUnclippedPath(edgePath, to: beam.glow, padding: pad, setShadowPath: true)
+            applyUnclippedPath(edgePath, to: beam.rim, padding: pad)
+            applyUnclippedPath(corePath, to: beam.core, padding: pad)
         }
-        beam.glowOuter.path = path
-        beam.glowMid.path = path
-        beam.glowInner.path = path
-        beam.rim.path = path
-        beam.core.path = path
     }
 
     private func endLaserTouch() {
@@ -4125,9 +4199,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let generation = fadeGeneration
         CATransaction.setCompletionBlock { [weak self] in
             guard let self, self.fadeGeneration == generation else { return }
-            self.trailsGlowOuterLayer.sublayers = nil
-            self.trailsGlowMidLayer.sublayers = nil
-            self.trailsGlowInnerLayer.sublayers = nil
+            self.trailsGlowHaloLayer.sublayers = nil
+            self.trailsGlowLayer.sublayers = nil
             self.trailsRimLayer.sublayers = nil
             self.trailsCoreLayer.sublayers = nil
             self.trails.removeFromSuperlayer()
