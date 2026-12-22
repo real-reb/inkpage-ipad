@@ -363,7 +363,7 @@ private struct EditorWorkspaceView: View {
                     }
                 }
                 .onChange(of:secondarySession?.id) { _ in ratio = 0.5; reversed = false; dragOrigin = nil }
-                .ignoresSafeArea(edges: [.top, .bottom])
+                .ignoresSafeArea()
 
                 // Single unified top chrome, floating audio bar, zoom indicator, gesture toast, and page pill.
                 GeometryReader { chrome in
@@ -498,7 +498,6 @@ private struct EditorWorkspaceView: View {
                     ))
             }
         }
-        .clipped()
         #if targetEnvironment(simulator)
         .onAppear {
             if CommandLine.arguments.contains("-InkPageSearchPreview") { showingSearch = true }
@@ -570,6 +569,7 @@ private struct EditorWorkspaceView: View {
         // on the outer workspace view, preventing SwiftUI transaction storms into UIViewRepresentable!
         .navigationBarHidden(true)
         .toolbar(.hidden, for: .navigationBar)
+        .toolbarBackground(.hidden, for: .navigationBar)
         .statusBarHidden(hideStatusBar)
         .sheet(item: $exportPayload) { payload in
             ActivityView(items: payload.urls, cleanup: payload.temporary ? payload.urls.first : nil)

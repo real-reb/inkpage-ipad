@@ -4026,11 +4026,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         return UIColor(hue:h,saturation:1,brightness:1,alpha:1)
     }
 
-    /// Assigns a world-space CGPath to a CAShapeLayer with explicit padded frame + local translation.
-    /// Guarantees CoreAnimation NEVER clips round end caps or neon glow shadow edges ("cleaver-cut" bug fix!).
-    private func applyUnclippedPath(_ worldPath: CGPath, to shapeLayer: CAShapeLayer, padding: CGFloat, setShadowPath: Bool = false) {
+    /// Assigns a world-space centerline CGPath to a stroked CAShapeLayer with explicit padded frame + local translation.
+    /// Guarantees CoreAnimation NEVER clips round end caps or neon glow shadow edges ("cleaver-cut" bug fix) AND NEVER produces dots/holes!
+    private func applyUnclippedStrokedPath(_ worldPath: CGPath, to shapeLayer: CAShapeLayer, lineWidth: CGFloat, padding: CGFloat, setShadowPath: Bool = false) {
         let rawBox = worldPath.boundingBoxOfPath
-        guard !rawBox.isNull, !rawBox.isEmpty, rawBox.minX.isFinite, rawBox.minY.isFinite else {
+        guard !rawBox.isNull, rawBox.minX.isFinite, rawBox.minY.isFinite else {
             shapeLayer.path = nil
             if setShadowPath { shapeLayer.shadowPath = nil }
             return
@@ -4039,9 +4039,15 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         var translate = CGAffineTransform(translationX: -padded.minX, y: -padded.minY)
         let localPath = worldPath.copy(using: &translate) ?? worldPath
         shapeLayer.frame = padded
+        shapeLayer.lineWidth = lineWidth
         shapeLayer.path = localPath
         if setShadowPath {
-            shapeLayer.shadowPath = localPath
+            shapeLayer.shadowPath = localPath.copy(
+                strokingWithWidth: max(0.5, lineWidth),
+                lineCap: .round,
+                lineJoin: .round,
+                miterLimit: 2
+            )
         }
     }
 
@@ -4063,24 +4069,27 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             let color = laserColor(settings)
             let cgColor = color.cgColor
             // Restore original vivid glowing laser appearance + outer bloom + unified outer-envelope fusion!
-            beam.glowHalo.fillColor = color.withAlphaComponent(0.30).cgColor
+            // Using single continuous stroked paths (lineCap = .round, lineJoin = .round) eliminates ALL winding holes & polka dots!
+            beam.glowHalo.strokeColor = color.withAlphaComponent(0.30).cgColor
             beam.glowHalo.shadowOpacity = 0
 
-            beam.glow.fillColor = cgColor
+            beam.glow.strokeColor = cgColor
             beam.glow.shadowOpacity = 0.98
             beam.glow.shadowOffset = .zero
             beam.glow.shadowColor = cgColor
             beam.glow.shadowRadius = max(2.0, diameter * 0.72)
 
-            beam.rim.fillColor = cgColor
+            beam.rim.strokeColor = cgColor
             beam.rim.shadowOpacity = 0
 
-            beam.core.fillColor = UIColor.white.cgColor
+            beam.core.strokeColor = UIColor.white.cgColor
             beam.core.shadowOpacity = 0
 
             let layerScale = max(window?.screen.scale ?? UIScreen.main.scale, min(surface.contentScaleFactor, 4.0))
             for part in [beam.glowHalo, beam.glow, beam.rim, beam.core] {
-                part.strokeColor = nil
+                part.fillColor = nil
+                part.lineCap = .round
+                part.lineJoin = .round
                 part.contentsScale = layerScale
                 part.masksToBounds = false
             }
@@ -4104,87 +4113,44 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             }
         }
         beam.glow.shadowRadius = max(2.0, diameter * 0.72)
-        let pad = max(14.0, diameter * 2.8)
+        let pad = max(20.0, diameter * 3.2)
 
+        // Build ONE silky continuous centerline reusing our Fountain Pen fairing + Centripetal Catmull-Rom curve engine!
+        let centerPath = CGMutablePath()
         if beam.samples.count == 1 {
             let p = head.cgPoint
-            func dot(_ r: CGFloat) -> CGPath {
-                CGPath(ellipseIn: CGRect(x: p.x - r, y: p.y - r, width: 2 * r, height: 2 * r), transform: nil)
-            }
-            let halo = dot(diameter * 0.88)
-            let outer = dot(diameter * 0.5)
-            let inner = dot(diameter * 0.21)
-            applyUnclippedPath(halo, to: beam.glowHalo, padding: pad)
-            applyUnclippedPath(outer, to: beam.glow, padding: pad, setShadowPath: true)
-            applyUnclippedPath(outer, to: beam.rim, padding: pad)
-            applyUnclippedPath(inner, to: beam.core, padding: pad)
+            centerPath.move(to: p)
+            centerPath.addLine(to: CGPoint(x: p.x + 0.005, y: p.y))
         } else {
-            // Reuse the calibrated Fountain Pen (.aeroPen) FlowBezier + Centripetal Catmull-Rom algorithm for silky trails!
-            var stroke = makeStroke(points: beam.samples, tool: .aeroPen, settings: settings)
-            stroke.lineStyle = .variable
-            stroke.baseWidth = diameter
-            stroke.landingWidthRatio = 1
-            stroke.flowFlex = 0.42
-            stroke.flowTaper = 0.28
-            stroke.flowChisel = 0.05
-
-            let haloPath = CGMutablePath()
-            let edgePath = CGMutablePath()
-            let corePath = CGMutablePath()
-
-            func appendRoundedRuns(_ pts: [InkPoint], _ widths: [Double], _ halo: CGMutablePath, _ outer: CGMutablePath, _ inner: CGMutablePath) {
-                guard pts.count >= 2 else { return }
-                func emit(_ first: Int, _ last: Int) {
-                    let subPts = Array(pts[first...last])
-                    let subW = Array(widths[first...last])
-                    guard subPts.count >= 2 else { return }
-                    halo.addLines(between: BrushMath.ribbonPolygon(points: subPts, widths: subW.map { $0 * 1.62 }))
-                    halo.closeSubpath()
-                    outer.addLines(between: BrushMath.ribbonPolygon(points: subPts, widths: subW))
-                    outer.closeSubpath()
-                    inner.addLines(between: BrushMath.ribbonPolygon(points: subPts, widths: subW.map { $0 * 0.40 }))
-                    inner.closeSubpath()
-                }
-                // Split on direction reversals so ribbon edges NEVER cross over or slice tips flat!
-                var runStart = 0
-                for i in 1..<(pts.count - 1) {
-                    let u = pts[i].x - pts[i - 1].x, v = pts[i].y - pts[i - 1].y
-                    let x = pts[i + 1].x - pts[i].x, y = pts[i + 1].y - pts[i].y
-                    if u * x + v * y < 0 {
-                        emit(runStart, i)
-                        runStart = i
+            let raw = beam.samples
+            let faired = raw.count >= 4
+                ? BrushMath.fairLocalSlice(real: raw, start: 0, end: raw.count - 1, baseWidth: diameter).points
+                : raw
+            let step = max(0.35, diameter * 0.16)
+            centerPath.move(to: faired[0].cgPoint)
+            if faired.count == 2 {
+                centerPath.addLine(to: faired[1].cgPoint)
+            } else {
+                for i in 0..<(faired.count - 1) {
+                    let a = faired[max(0, i - 1)]
+                    let b = faired[i]
+                    let c = faired[i + 1]
+                    let d = faired[min(faired.count - 1, i + 2)]
+                    let dist = hypot(c.x - b.x, c.y - b.y)
+                    let n = max(1, min(16, Int(ceil(dist / step))))
+                    for j in 1...n {
+                        let t = Double(j) / Double(n)
+                        let pt = j == n ? c : BrushMath.centripetalCatmullRom(a, b, c, d, t)
+                        centerPath.addLine(to: pt.cgPoint)
                     }
                 }
-                emit(runStart, pts.count - 1)
-                // Explicitly stamp full round discs at both start and end so caps are 100% round at any speed/angle!
-                if let p0 = pts.first, let w0 = widths.first {
-                    let r0 = CGFloat(w0 * 0.5)
-                    halo.addEllipse(in: CGRect(x: p0.x - r0 * 1.62, y: p0.y - r0 * 1.62, width: r0 * 3.24, height: r0 * 3.24))
-                    outer.addEllipse(in: CGRect(x: p0.x - r0, y: p0.y - r0, width: r0 * 2, height: r0 * 2))
-                    inner.addEllipse(in: CGRect(x: p0.x - r0 * 0.40, y: p0.y - r0 * 0.40, width: r0 * 0.80, height: r0 * 0.80))
-                }
-                if let pN = pts.last, let wN = widths.last {
-                    let rN = CGFloat(wN * 0.5)
-                    halo.addEllipse(in: CGRect(x: pN.x - rN * 1.62, y: pN.y - rN * 1.62, width: rN * 3.24, height: rN * 3.24))
-                    outer.addEllipse(in: CGRect(x: pN.x - rN, y: pN.y - rN, width: rN * 2, height: rN * 2))
-                    inner.addEllipse(in: CGRect(x: pN.x - rN * 0.40, y: pN.y - rN * 0.40, width: rN * 0.80, height: rN * 0.80))
-                }
             }
-
-            beam.stream.mesh(stroke, predictions: [], append: { pts, w in
-                appendRoundedRuns(pts, w, beam.haloPrefix, beam.edgePrefix, beam.corePrefix)
-            }, tail: { pts, w in
-                appendRoundedRuns(pts, w, haloPath, edgePath, corePath)
-            })
-            haloPath.addPath(beam.haloPrefix)
-            edgePath.addPath(beam.edgePrefix)
-            corePath.addPath(beam.corePrefix)
-
-            applyUnclippedPath(haloPath, to: beam.glowHalo, padding: pad)
-            applyUnclippedPath(edgePath, to: beam.glow, padding: pad, setShadowPath: true)
-            applyUnclippedPath(edgePath, to: beam.rim, padding: pad)
-            applyUnclippedPath(corePath, to: beam.core, padding: pad)
         }
+
+        applyUnclippedStrokedPath(centerPath, to: beam.glowHalo, lineWidth: diameter * 1.65, padding: pad)
+        applyUnclippedStrokedPath(centerPath, to: beam.glow, lineWidth: diameter * 1.04, padding: pad, setShadowPath: true)
+        applyUnclippedStrokedPath(centerPath, to: beam.rim, lineWidth: diameter, padding: pad)
+        applyUnclippedStrokedPath(centerPath, to: beam.core, lineWidth: diameter * 0.42, padding: pad)
     }
 
     private func endLaserTouch() {

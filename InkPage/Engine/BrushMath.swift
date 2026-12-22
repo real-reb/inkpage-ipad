@@ -690,19 +690,24 @@ enum FlowBezier {
             let speed = BrushMath.clamp(velocity / 1400,0,1)
             return w0 * gain * (1 - lambdaV * speed * abs(delta))
         }
-        let k = BrushMath.lerp(1.4, 2.8, fp)
-        let tanhNorm = tanh(k * pNorm) / max(0.001, tanh(k))
         let pressureGain: Double
         if highDynamic {
             // InkFeather upright mode: up to ~4x-5x expressive dynamic range
+            let k = BrushMath.lerp(1.4, 2.8, fp)
+            let tanhNorm = tanh(k * pNorm) / max(0.001, tanh(k))
             pressureGain = (1.0 - 0.68 * fp) + 2.35 * fp * tanhNorm
         } else {
-            // Calibrated to Notability plump organic fountain pen curve (solid readable thin strokes + expressive bold downstrokes)
-            pressureGain = (1.0 - 0.42 * fp) + 1.18 * fp * tanhNorm
+            // Notability-calibrated responsive pressure curve across real Apple Pencil range [0.04...0.30]:
+            // Avoids early tanh saturation so light strokes stay crisply thin (~0.49x) and firm downstrokes swell boldly (~1.5x–1.75x).
+            let u = BrushMath.clamp((pressure - 0.04) / 0.26, 0, 1)
+            let curved = pow(u, 1.18)
+            let minMult = BrushMath.lerp(1.0, 0.34, fp)
+            let maxMult = BrushMath.lerp(1.0, 1.78, fp)
+            pressureGain = BrushMath.lerp(minMult, maxMult, curved)
         }
         let vHat = BrushMath.clamp(velocity / 1600.0, 0, 1)
         let velocityFactor = max(0.80, 1.0 - lambdaV * vHat)
-        return max(min(0.28, w0 * 0.46), w0 * pressureGain * velocityFactor)
+        return max(min(0.24, w0 * 0.34), w0 * pressureGain * velocityFactor)
     }
 
     /// Module 3: Elliptical nib projection.

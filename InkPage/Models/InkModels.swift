@@ -839,13 +839,13 @@ struct ToolSettings: Codable, Equatable {
     var glassOpacity: Double = 0.34        // toolbar & navbar glass opacity (lower = more transparent)
     var toolbarOrder: [ToolKind] = ToolKind.allCases
     var hiddenTools: Set<ToolKind> = []
-    // FlowBezier: 流锋钢笔 (Aero Fountain Pen — calibrated to Notability smooth plump ink profile)
-    var penProfileVersion = 6
-    var aeroStability: Double = 0.16
-    var aeroFlex: Double = 0.54            // 0...1 (smooth ~2.2x expressive contrast)
+    // FlowBezier: 流锋钢笔 (Aero Fountain Pen — calibrated to Notability expressive 3x pressure contrast)
+    var penProfileVersion = 7
+    var aeroStability: Double = 0.14
+    var aeroFlex: Double = 0.78            // 0...1 (expressive ~3x Notability contrast)
     var aeroTaper: Double = 0.34           // 0...1 (clean rounded teardrop tips)
     var aeroChisel: Double = 0.08          // 0...0.70 (near-round Notability nib)
-    var aeroAutoSmooth: Double = 0.48      // 0...1 (buttery curves, zero fast lag)
+    var aeroAutoSmooth: Double = 0.45      // 0...1 (buttery curves, zero fast lag)
     // FlowBezier: 墨羽笔 (InkFeather)
     var featherFlex: Double = 0.84         // 0...1
     var featherInkDensity: Double = 0.89   // 0...1
@@ -927,20 +927,20 @@ struct ToolSettings: Codable, Equatable {
         if normalizedToolbarOrder.allSatisfy({ hiddenTools.contains($0) }) {
             hiddenTools.removeAll()
         }
-        aeroFlex = try c.decodeIfPresent(Double.self, forKey: .aeroFlex) ?? 0.54
+        aeroFlex = try c.decodeIfPresent(Double.self, forKey: .aeroFlex) ?? 0.78
         aeroTaper = try c.decodeIfPresent(Double.self, forKey: .aeroTaper) ?? 0.34
         aeroChisel = try c.decodeIfPresent(Double.self, forKey: .aeroChisel) ?? 0.08
-        aeroAutoSmooth = try c.decodeIfPresent(Double.self, forKey: .aeroAutoSmooth) ?? 0.48
-        aeroStability = try c.decodeIfPresent(Double.self, forKey: .aeroStability) ?? 0.16
+        aeroAutoSmooth = try c.decodeIfPresent(Double.self, forKey: .aeroAutoSmooth) ?? 0.45
+        aeroStability = try c.decodeIfPresent(Double.self, forKey: .aeroStability) ?? 0.14
         let decodedProfile = try c.decodeIfPresent(Int.self, forKey: .penProfileVersion) ?? 1
-        if decodedProfile < 6 {
-            // Upgrade to Build 63 Notability-calibrated smooth plump Fountain Pen profile.
-            aeroStability = 0.16
-            aeroFlex = 0.54
+        if decodedProfile < 7 {
+            // Upgrade to Build 64 Notability-calibrated expressive 3x pressure contrast Fountain Pen profile.
+            aeroStability = 0.14
+            aeroFlex = 0.78
             aeroTaper = 0.34
             aeroChisel = 0.08
-            aeroAutoSmooth = 0.48
-            penProfileVersion = 6
+            aeroAutoSmooth = 0.45
+            penProfileVersion = 7
         }
         featherFlex = try c.decodeIfPresent(Double.self, forKey: .featherFlex) ?? 0.84
         featherInkDensity = try c.decodeIfPresent(Double.self, forKey: .featherInkDensity) ?? 0.89
@@ -1076,11 +1076,11 @@ struct ToolSettings: Codable, Equatable {
             followsPencil = false
             minWidthFactor = 0.25
         case .aeroPen:
-            aeroStability = 0.16
-            aeroFlex = 0.54
+            aeroStability = 0.14
+            aeroFlex = 0.78
             aeroTaper = 0.34
             aeroChisel = 0.08
-            aeroAutoSmooth = 0.48
+            aeroAutoSmooth = 0.45
         case .inkFeather:
             featherFlex = 0.84
             featherInkDensity = 0.89

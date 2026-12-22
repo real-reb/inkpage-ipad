@@ -266,6 +266,8 @@ struct LibraryView: View {
             .animation(.spring(response: 0.36, dampingFraction: 0.86, blendDuration: 0.12), value: showingSidebar)
             .background(Color(uiColor: .systemBackground))
             .navigationBarHidden(true)
+            .toolbar(.hidden, for: .navigationBar)
+            .toolbarBackground(.hidden, for: .navigationBar)
             .statusBarHidden(hideStatusBar)
             .onChange(of: store.pendingOpenItemID) { id in
                 guard let id, let target = store.items.first(where: { $0.id == id }) else { return }

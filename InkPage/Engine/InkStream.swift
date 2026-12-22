@@ -311,7 +311,7 @@ final class InkStream {
                 )
                 switch stroke.tool {
                 case .aeroPen:
-                    let flex = stroke.flowFlex ?? 0.54
+                    let flex = stroke.flowFlex ?? 0.78
                     let chisel = stroke.flowChisel ?? 0.08
                     w = FlowBezier.baseWidth(w0: stroke.baseWidth, pressure: p.pressure,
                                              velocity: v, flex: flex, lambdaV: 0.08, centered: stroke.centeredPressure == true) * FlowBezier.chiselFactor(direction: direction, nibAngle: dampedNib, chisel: chisel)
@@ -340,7 +340,9 @@ final class InkStream {
             }
             if let old = state.width {
                 let dist = i == 0 ? 0 : lengths[i] - lengths[i - 1]
-                let factor = 1 - exp(-dist / (w > old ? 2.9 : 2.1))
+                // Scale width smoothing proportionally to baseWidth so pressure contrast stays crisp even when zoomed in (e.g. 600%)!
+                let tau = max(0.30, stroke.baseWidth * (w > old ? 0.72 : 0.52))
+                let factor = 1 - exp(-dist / tau)
                 w = old + (w - old) * factor
             }
             state.width = w
