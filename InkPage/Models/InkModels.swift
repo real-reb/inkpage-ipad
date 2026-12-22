@@ -406,6 +406,7 @@ struct InkStroke: Codable, Identifiable, Equatable {
     var writtenAt: Date? = nil
     var graphiteSeed: UInt32? = nil
     var inkVersion: Int? = nil
+    var calibratedPressure: Bool? = nil // Missing on existing v10 strokes.
     var restedAtLift: Bool? = nil
     var landingWidthRatio: Double? = nil
     // FlowBezier engine parameters (optional for backward compatibility)

@@ -34,8 +34,7 @@ enum BrushMath {
         return pow(clamp(pressure, 0, 1), gamma)
     }
 
-    // Version 10 stores the profile with the stroke. Older ink keeps its original curve.
-    static func penWidth(_ stroke: InkStroke, pressure: Double, speed: Double,
+    private static func legacyPenWidth(_ stroke: InkStroke, pressure: Double, speed: Double,
                          direction: Double, nib: Double) -> Double {
         let sensitivity = clamp(stroke.flowFlex ?? 0.85, 0, 1) / 0.85
         let sharp = smoothstep(0.25, 1, stroke.flowTaper ?? 0.25)
@@ -58,6 +57,38 @@ enum BrushMath {
         let flat = FlowBezier.chiselFactor(direction: direction, nibAngle: nib, chisel: stroke.flowChisel ?? 0.0)
         let width = (1 + (gain - 1) * sensitivity) * (1 - thinning) * flat
         return stroke.baseWidth * max(1 - 0.40 * sensitivity - 0.20 * sharp, width)
+    }
+
+    // Version 10 stores the profile with the stroke. Older ink keeps its original curve.
+    static func penWidth(_ stroke: InkStroke, pressure: Double, speed: Double,
+                         direction: Double, nib: Double) -> Double {
+        if stroke.calibratedPressure != true && stroke.tool == .aeroPen {
+            return legacyPenWidth(stroke, pressure: pressure, speed: speed, direction: direction, nib: nib)
+        }
+        let sensitivity = clamp(stroke.flowFlex ?? 0.85, 0, 1) / 0.85
+        let sharp = smoothstep(0.25, 1, stroke.flowTaper ?? 0.25)
+        // Unified Notability (sharp=0) <-> GoodNotes (sharp=1) convex J-curve calibrated to real Apple Pencil force:
+        // Gentle through light & everyday writing [0.03..0.28], accelerating cleanly on deliberate heavy downstrokes
+        // without over-bloating everyday vertical strokes.
+        let pDead = lerp(0.03, 0.02, sharp)
+        let pFull = lerp(1.00, 0.55, sharp)
+        let u = clamp((pressure - pDead) / max(0.05, pFull - pDead), 0, 1)
+        let convexWeight = lerp(0.17, 0.0, sharp)
+        let gamma = lerp(3.40, 1.05, sharp)
+        let shaped = (1.0 - convexWeight) * u + convexWeight * pow(u, gamma)
+        let minMult = lerp(0.53, 0.24, sharp)
+        let maxMult = lerp(3.32, 1.95, sharp)
+        let gain = lerp(minMult, maxMult, shaped)
+
+        // Normalize velocity to baseWidth so fast flicks thin naturally even when zoomed in (e.g. 600%-800%).
+        let scaledSpeed = speed * (1.8 / max(0.35, stroke.baseWidth))
+        let motion = smoothstep(140, 1500, scaledSpeed)
+        let thinning = (0.03 + sharp * 0.25) * motion
+        let chisel = stroke.flowChisel ?? lerp(0.08, 0.18, sharp)
+        let flat = FlowBezier.chiselFactor(direction: direction, nibAngle: nib, chisel: chisel)
+        let width = (1 + (gain - 1) * sensitivity) * (1 - thinning) * flat
+        let floorMult = lerp(0.55, 0.22, sharp)
+        return stroke.baseWidth * max(lerp(1.0, floorMult, sensitivity), width)
     }
 
     static func entryWidth(_ stroke: InkStroke, _ point: InkPoint) -> Double {
@@ -142,6 +173,10 @@ enum BrushMath {
                 ? clamp(1 - point.altitude / (Double.pi / 2), 0, 1) : 0
             return stroke.baseWidth * (0.72 + 0.68 * normalizedPressure(point.pressure)) * (1 + 0.6 * tilt)
         case .highlighter:
+            if stroke.inkVersion == 10 && stroke.lineStyle == .variable {
+                return penWidth(stroke, pressure: point.pressure, speed: velocity,
+                                direction: direction, nib: (stroke.nibAngleDegrees ?? 35) * .pi / 180)
+            }
             return stroke.baseWidth
         case .eraser, .hand, .lasso, .text, .shape, .tape, .laserPointer:
             return stroke.baseWidth
@@ -574,10 +609,11 @@ struct OneEuroFilter {
 
     /// Exponentially calibrated One Euro parameters across the 3-12 Hz human tremor band:
     /// low stabilization stays ultra-responsive; high stabilization yields buttery-smooth lines.
-    static func parameters(stabilization: Double) -> (minCutoff: Double, beta: Double) {
+    static func parameters(stabilization: Double, ballpoint: Bool) -> (minCutoff: Double, beta: Double) {
         let s = BrushMath.clamp(stabilization, 0, 1)
-        let minCutoff = 18.0 * pow(0.014, s)   // 18 Hz -> 4.0 Hz (0.35) -> 1.1 Hz (0.65) -> 0.25 Hz (1.0)
-        let beta = 0.045 * pow(0.02, s)        // 0.045 -> 0.011 (0.35) -> 0.0035 (0.65) -> 0.0009 (1.0)
+        if !ballpoint { return (18.0 * pow(0.014, s), 0.045 * pow(0.02, s)) }
+        let minCutoff = 18.0 * pow(0.122, s)   // 18 Hz -> 6.3 Hz (0.5) -> 2.2 Hz (1.0)
+        let beta = 0.06 * pow(0.20, s)         // 0.06 -> 0.027 (0.5) -> 0.012 (1.0)
         return (minCutoff: minCutoff, beta: beta)
     }
 }
@@ -588,7 +624,7 @@ extension BrushMath {
     static func smoothPoints(_ points: [InkPoint], stabilization: Double) -> [InkPoint] {
         let s = clamp(stabilization, 0, 1)
         guard s >= 0.08, points.count >= 4 else { return points }
-        let passes = max(1, Int(round(s * 5.0)))
+        let passes = max(1, Int(round(s * 3.0)))
         let strength = 0.20 + 0.30 * s
         var current = points
         for _ in 0..<passes {
@@ -953,7 +989,7 @@ enum InkGeometry {
 
     static func strokeBounds(_ stroke: InkStroke) -> CGRect {
         // Bound the pressure envelope for tile culling without widening eraser hit tests.
-        let half = stroke.inkVersion == 10 && stroke.tool == .aeroPen
+        let half = stroke.inkVersion == 10 && (stroke.tool == .aeroPen || (stroke.tool == .highlighter && stroke.lineStyle == .variable))
             ? stroke.baseWidth * 0.5 * (1 + 2.322 * BrushMath.clamp(stroke.flowFlex ?? 0.85, 0, 1) / 0.85)
             : BrushMath.effectiveHalfWidth(for: stroke)
         guard let first = stroke.points.first else { return .null }

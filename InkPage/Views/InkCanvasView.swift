@@ -5816,17 +5816,17 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             } else {
                 let stabilization = BrushMath.clamp(settings.stabilization, 0, 1)
                 if stabilization >= 0.02 {
-                    let params = OneEuroFilter.parameters(stabilization: stabilization)
+                    let params = OneEuroFilter.parameters(stabilization: stabilization, ballpoint: activeTool == .ballpoint)
                     x = filterX.filter(x, timestamp: touch.timestamp,
                                        minCutoff: params.minCutoff, beta: params.beta)
                     y = filterY.filter(y, timestamp: touch.timestamp,
                                        minCutoff: params.minCutoff, beta: params.beta)
-                    // Scale max positional lag allowance smoothly with stabilization (1pt at low -> 23pt at max)
+                    // Scale max positional lag allowance smoothly with stabilization (7.5pt max for ballpoint, 23pt for other tools)
                     // so high stabilization actually smooths hand tremor instead of clamping back to raw jitter.
                     if touch.type == .pencil {
                         let dx = x - location.x, dy = y - location.y
                         let distance = hypot(dx, dy) * scaleX * zoomRenderScale
-                        let allowance = 1.0 + 22.0 * stabilization * stabilization
+                        let allowance = 1.0 + (activeTool == .ballpoint ? 6.5 : 22.0) * stabilization * stabilization
                         if distance > allowance {
                             x = location.x + dx * allowance / distance
                             y = location.y + dy * allowance / distance
@@ -5867,9 +5867,12 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             inkVersion: tool == .pencil ? 11 : 2, landingWidthRatio: landingRatio
         )
         if tool == .pencil { stroke.graphiteSeed = graphiteSeed }
-        // Build 29 calibrated smooth tanh pressure response (no abrupt centered-linear bend).
+        if (tool == .aeroPen || tool == .highlighter) && stroke.lineStyle == .variable {
+            stroke.calibratedPressure = true
+        }
         if tool == .highlighter && stroke.lineStyle == .variable {
-            stroke.inkVersion = 5
+            stroke.inkVersion = 10
+            stroke.nibAngleDegrees = 35.0
             stroke.flowFlex = settings.aeroFlex
             stroke.flowChisel = settings.aeroChisel
             stroke.flowTaper = 0.0 // Never pinch/shrink highlighter ends!
