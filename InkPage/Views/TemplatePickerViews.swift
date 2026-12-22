@@ -177,9 +177,7 @@ struct NoteTemplatePickerSheet: View {
                             ColorPicker("自定义", selection: $customColor, supportsOpacity: false)
                                 .labelsHidden()
                                 .onChange(of: customColor) { newColor in
-                                    if let hex = UIColor(newColor).hexString {
-                                        draftStyle.backgroundHex = hex
-                                    }
+                                    draftStyle.backgroundHex = UIColor(newColor).hexString
                                 }
                         }
 
@@ -735,13 +733,5 @@ private struct FlowTagChips: View {
                 .buttonStyle(.plain)
             }
         }
-    }
-}
-
-private extension UIColor {
-    var hexString: String? {
-        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
-        guard getRed(&r, green: &g, blue: &b, alpha: &a) else { return nil }
-        return String(format: "#%02X%02X%02X", Int(round(r * 255)), Int(round(g * 255)), Int(round(b * 255)))
     }
 }
