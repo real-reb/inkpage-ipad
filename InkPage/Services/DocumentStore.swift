@@ -621,7 +621,9 @@ final class DocumentStore: ObservableObject {
         do {
             try fileManager.createDirectory(at: folderURL(for: item), withIntermediateDirectories: true)
             try data.write(to: pdfURL(for: item), options: .atomic)
-            try saveInk(DocumentInkData(template: template), for: item)
+            var style = CustomTemplateStore.defaultPaperStyle(board: true)
+            if style.template != template { style.template = template; style.customTemplateID = nil }
+            try saveInk(DocumentInkData(template: style.template, paperStyle: style), for: item)
         } catch {
             errorMessage = "新建白板失败：\(error.localizedDescription)"
             return nil
@@ -645,7 +647,9 @@ final class DocumentStore: ObservableObject {
         do {
             try fileManager.createDirectory(at: folderURL(for: item), withIntermediateDirectories: true)
             try data.write(to: pdfURL(for: item), options: .atomic)
-            try saveInk(DocumentInkData(template: template), for: item)
+            var style = CustomTemplateStore.defaultPaperStyle(board: false)
+            if style.template != template { style.template = template; style.customTemplateID = nil }
+            try saveInk(DocumentInkData(template: style.template, paperStyle: style), for: item)
         } catch {
             errorMessage = "新建笔记失败：\(error.localizedDescription)"
             return nil
@@ -723,6 +727,7 @@ final class DocumentStore: ObservableObject {
     func saveInk(_ ink: DocumentInkData, for item: LibraryItem) throws {
         let data = try JSONEncoder().encode(ink)
         try data.write(to: inkURL(for: item), options: .atomic)
+        GlobalSearchService.shared.updateSingleNote(item, ink: ink, store: self)
         if !isReloadingFromCloud { onLocalMutation?() }
     }
 
@@ -824,12 +829,13 @@ final class DocumentStore: ObservableObject {
             cg.scaleBy(x: scale, y: scale)
             cg.translateBy(x: -worldRect.minX, y: -worldRect.minY)
             StrokeRenderer.drawPage(
-                template: includeBackground ? ink.template : .none,
+                template: includeBackground ? ink.effectivePaperStyle(for: 0).template : .none,
                 content: ink.content(for: 0),
                 layers: ink.layers,
                 in: worldRect,
                 context: cg,
-                infiniteBoard: true
+                infiniteBoard: true,
+                paperStyle: includeBackground ? ink.effectivePaperStyle(for: 0) : PaperStyle(template: .none)
             )
         }
     }
@@ -852,12 +858,13 @@ final class DocumentStore: ObservableObject {
             cg.scaleBy(x: scale, y: scale)
             cg.translateBy(x: -worldRect.minX, y: -worldRect.minY)
             StrokeRenderer.drawPage(
-                template: includeBackground ? ink.template : .none,
+                template: includeBackground ? ink.effectivePaperStyle(for: 0).template : .none,
                 content: ink.content(for: 0),
                 layers: ink.layers,
                 in: worldRect,
                 context: cg,
-                infiniteBoard: true
+                infiniteBoard: true,
+                paperStyle: includeBackground ? ink.effectivePaperStyle(for: 0) : PaperStyle(template: .none)
             )
         }
     }
@@ -981,11 +988,12 @@ final class DocumentStore: ObservableObject {
             cg.saveGState()
             cg.scaleBy(x: scale, y: scale)
             StrokeRenderer.drawPage(
-                template: includeBackground ? ink.template : .none,
+                template: includeBackground ? ink.effectivePaperStyle(for: index).template : .none,
                 content: ink.content(for: index),
                 layers: ink.layers,
                 in: CGRect(origin: .zero, size: bounds.size),
-                context: cg
+                context: cg,
+                paperStyle: includeBackground ? ink.effectivePaperStyle(for: index) : PaperStyle(template: .none)
             )
             cg.restoreGState()
         }
@@ -1136,11 +1144,12 @@ final class DocumentStore: ObservableObject {
                 }
                 cg.translateBy(x: -worldRect.minX, y: -worldRect.minY)
                 StrokeRenderer.drawPage(
-                    template: filtered.template,
+                    template: options.includeBackground ? filtered.effectivePaperStyle(for: 0).template : .none,
                     content: filtered.content(for: 0),
                     layers: filtered.layers,
                     in: worldRect,
-                    context: cg
+                    context: cg,
+                    paperStyle: options.includeBackground ? filtered.effectivePaperStyle(for: 0) : PaperStyle(template: .none)
                 )
             }
             let url = fileManager.temporaryDirectory
@@ -1191,11 +1200,13 @@ final class DocumentStore: ObservableObject {
                     cg.restoreGState()
                 }
                 StrokeRenderer.drawPage(
-                    template: filtered.template,
+                    template: options.includeBackground ? filtered.effectivePaperStyle(for: index).template : .none,
                     content: filtered.content(for: index),
                     layers: filtered.layers,
                     in: CGRect(origin: .zero, size: bounds.size),
-                    context: cg)
+                    context: cg,
+                    paperStyle: options.includeBackground ? filtered.effectivePaperStyle(for: index) : PaperStyle(template: .none)
+                )
             }
         }
         let url = fileManager.temporaryDirectory

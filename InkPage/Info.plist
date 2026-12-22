@@ -71,6 +71,8 @@
 	</array>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Markable 使用麦克风录制与笔记同步的录音。</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Markable 使用设备端离线语音识别为您的录音笔记生成带时间戳的文字字幕。</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>Markable 从照片图库读取并插入图片到笔记。</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>

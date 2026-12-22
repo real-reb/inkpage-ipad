@@ -92,8 +92,11 @@ enum StrokeRenderer {
                          replay: InkReplay? = nil,
                          dimmedStrokeIDs: Set<UUID> = [],
                          dimmedTapeIDs: Set<UUID> = [],
-                         dimmedMarkupIDs: Set<UUID> = []) {
-        drawTemplate(template, in: rect, context: context, infiniteBoard:infiniteBoard)
+                         dimmedMarkupIDs: Set<UUID> = [],
+                         paperStyle: PaperStyle? = nil,
+                         nightPaper: Bool = false) {
+        let effectiveStyle = paperStyle ?? PaperStyle(template: template)
+        drawTemplate(effectiveStyle, in: rect, context: context, infiniteBoard: infiniteBoard, nightPaper: nightPaper)
         let effectiveLayers = layers.isEmpty ? [InkLayer(name: "图层 1")] : layers
         let visibleRect = cullRect?.insetBy(dx: -80, dy: -80)
 
@@ -1036,17 +1039,52 @@ enum StrokeRenderer {
     }()
 
     static func drawTemplate(_ template: PageTemplate, in rect: CGRect, context: CGContext, infiniteBoard: Bool = false) {
-        guard template != .none, rect.width > 0, rect.height > 0 else { return }
-        let spacing: CGFloat = 28
-        let lineColor = UIColor(red: 0.62, green: 0.74, blue: 0.92, alpha: 0.55)
+        drawTemplate(PaperStyle(template: template), in: rect, context: context, infiniteBoard: infiniteBoard, nightPaper: false)
+    }
+
+    static func drawTemplate(_ style: PaperStyle, in rect: CGRect, context: CGContext, infiniteBoard: Bool = false, nightPaper: Bool = false) {
+        guard rect.width > 0, rect.height > 0 else { return }
+        let spacing = CGFloat(max(12.0, min(64.0, style.lineSpacing)))
         let isPagedOrigin = !infiniteBoard && abs(rect.minX) < 0.01 && abs(rect.minY) < 0.01
+
         context.saveGState()
+        defer { context.restoreGState() }
+
+        // 1) Custom Paper Background Color (when non-white and not overridden by Night Paper)
+        if !nightPaper && !style.isDefaultWhiteBackground {
+            let bgColor = UIColor(hex: style.backgroundHex)
+            context.setFillColor(bgColor.cgColor)
+            context.fill(rect)
+        }
+
+        let darkSurface = nightPaper || style.isDarkBackground
+        let lineColor: UIColor = {
+            if let hex = style.lineColorHex, !hex.isEmpty {
+                return UIColor(hex: hex).withAlphaComponent(0.55)
+            }
+            if darkSurface {
+                return UIColor(white: 1.0, alpha: 0.20)
+            }
+            return UIColor(red: 0.56, green: 0.69, blue: 0.88, alpha: 0.56)
+        }()
+        let accentLineColor: UIColor = darkSurface
+            ? UIColor(red: 0.96, green: 0.55, blue: 0.55, alpha: 0.50)
+            : UIColor(red: 0.86, green: 0.42, blue: 0.44, alpha: 0.52)
+        let strongAxisColor: UIColor = darkSurface
+            ? UIColor(white: 0.92, alpha: 0.68)
+            : UIColor(red: 0.22, green: 0.30, blue: 0.42, alpha: 0.72)
+        let labelColor: UIColor = darkSurface
+            ? UIColor(white: 0.85, alpha: 0.48)
+            : UIColor(red: 0.36, green: 0.44, blue: 0.54, alpha: 0.62)
+
         context.setStrokeColor(lineColor.cgColor)
         context.setLineWidth(0.6)
 
-        switch template {
+        switch style.template {
+        case .none:
+            break
+
         case .lined, .grid:
-            // Pure edge-to-edge standard rules & grid (no vertical margin line, no 4-sided blank frame!).
             let startY = isPagedOrigin
                 ? rect.minY + spacing
                 : floor(rect.minY / spacing) * spacing
@@ -1058,7 +1096,7 @@ enum StrokeRenderer {
                 y += spacing
             }
             context.strokePath()
-            if template == .grid {
+            if style.template == .grid {
                 let startX = isPagedOrigin
                     ? rect.minX + spacing
                     : floor(rect.minX / spacing) * spacing
@@ -1071,37 +1109,36 @@ enum StrokeRenderer {
                 }
                 context.strokePath()
             }
+
         case .dotted:
-            // Repeat a small native-density cell in world coordinates. At 15%
-            // the visible board alone contains over 54,000 grid points.
-            let density = hypot(context.ctm.a,context.ctm.b)
-            if infiniteBoard, density > 0, density <= 3 {
+            let density = hypot(context.ctm.a, context.ctm.b)
+            if infiniteBoard, density > 0, density <= 3, abs(spacing - 28) < 0.5, !darkSurface {
                 let side = spacing * 8
                 let pixels = ceil(side * density)
-                let key = NSNumber(value:Int(pixels))
-                if let image = dotPatterns.object(forKey:key)?.cgImage {
-                    context.clip(to:rect)
-                    context.draw(image,in:CGRect(x:-spacing/2,y:-spacing/2,width:side,height:side),byTiling:true)
+                let key = NSNumber(value: Int(pixels))
+                if let image = dotPatterns.object(forKey: key)?.cgImage {
+                    context.clip(to: rect)
+                    context.draw(image, in: CGRect(x: -spacing / 2, y: -spacing / 2, width: side, height: side), byTiling: true)
                     break
                 }
                 let format = UIGraphicsImageRendererFormat()
                 format.scale = pixels / side
                 format.opaque = false
-                let tile = UIGraphicsImageRenderer(size:CGSize(width:side,height:side),format:format).image { renderer in
+                let tile = UIGraphicsImageRenderer(size: CGSize(width: side, height: side), format: format).image { renderer in
                     let ctx = renderer.cgContext
                     ctx.setFillColor(lineColor.cgColor)
                     for row in 0..<8 {
                         for column in 0..<8 {
-                            let x = (CGFloat(column)+0.5)*spacing
-                            let y = (CGFloat(row)+0.5)*spacing
-                            ctx.fillEllipse(in:CGRect(x:x-1,y:y-1,width:2,height:2))
+                            let x = (CGFloat(column) + 0.5) * spacing
+                            let y = (CGFloat(row) + 0.5) * spacing
+                            ctx.fillEllipse(in: CGRect(x: x - 1, y: y - 1, width: 2, height: 2))
                         }
                     }
                 }
-                dotPatterns.setObject(tile,forKey:key,cost:Int(pixels*pixels*4))
+                dotPatterns.setObject(tile, forKey: key, cost: Int(pixels * pixels * 4))
                 if let image = tile.cgImage {
-                    context.clip(to:rect)
-                    context.draw(image,in:CGRect(x:-spacing/2,y:-spacing/2,width:side,height:side),byTiling:true)
+                    context.clip(to: rect)
+                    context.draw(image, in: CGRect(x: -spacing / 2, y: -spacing / 2, width: side, height: side), byTiling: true)
                     break
                 }
             }
@@ -1125,10 +1162,236 @@ enum StrokeRenderer {
                 }
                 y += spacing
             }
-        case .none:
-            break
+
+        case .cornell:
+            // Classic Cornell Note Layout: Header + Cue Left Column (28%) + Main Notes + Bottom Summary (16%)
+            let topH = max(58, rect.height * 0.085)
+            let bottomY = rect.maxY - max(105, rect.height * 0.16)
+            let cueX = rect.minX + rect.width * 0.28
+            let headerY = rect.minY + topH
+
+            // Horizontal rules in main note & summary regions
+            context.setStrokeColor(lineColor.cgColor)
+            context.setLineWidth(0.55)
+            var y = headerY + spacing
+            while y < bottomY - 4 {
+                context.move(to: CGPoint(x: cueX + 8, y: y))
+                context.addLine(to: CGPoint(x: rect.maxX - 18, y: y))
+                y += spacing
+            }
+            var sy = bottomY + spacing
+            while sy < rect.maxY - 12 {
+                context.move(to: CGPoint(x: rect.minX + 18, y: sy))
+                context.addLine(to: CGPoint(x: rect.maxX - 18, y: sy))
+                sy += spacing
+            }
+            context.strokePath()
+
+            // Structural dividers
+            context.setStrokeColor(accentLineColor.cgColor)
+            context.setLineWidth(1.1)
+            context.move(to: CGPoint(x: rect.minX + 14, y: headerY))
+            context.addLine(to: CGPoint(x: rect.maxX - 14, y: headerY))
+            context.move(to: CGPoint(x: cueX, y: headerY))
+            context.addLine(to: CGPoint(x: cueX, y: bottomY))
+            context.move(to: CGPoint(x: rect.minX + 14, y: bottomY))
+            context.addLine(to: CGPoint(x: rect.maxX - 14, y: bottomY))
+            context.strokePath()
+
+            drawTemplateLabel("主题 / 日期", at: CGPoint(x: rect.minX + 20, y: rect.minY + 18), color: labelColor, size: 10)
+            drawTemplateLabel("线索 / 关键词", at: CGPoint(x: rect.minX + 20, y: headerY + 8), color: labelColor, size: 9.5)
+            drawTemplateLabel("课堂笔记", at: CGPoint(x: cueX + 12, y: headerY + 8), color: labelColor, size: 9.5)
+            drawTemplateLabel("总结复盘", at: CGPoint(x: rect.minX + 20, y: bottomY + 7), color: labelColor, size: 9.5)
+
+        case .twoColumn:
+            // Mistake / Study Two-Column Layout: Left (Question / Source) | Right (Solution / Reflection)
+            let headerY = rect.minY + max(48, rect.height * 0.068)
+            let midX = rect.midX
+
+            context.setStrokeColor(lineColor.cgColor)
+            context.setLineWidth(0.55)
+            var y = headerY + spacing
+            while y < rect.maxY - 14 {
+                context.move(to: CGPoint(x: rect.minX + 16, y: y))
+                context.addLine(to: CGPoint(x: midX - 10, y: y))
+                context.move(to: CGPoint(x: midX + 10, y: y))
+                context.addLine(to: CGPoint(x: rect.maxX - 16, y: y))
+                y += spacing
+            }
+            context.strokePath()
+
+            context.setStrokeColor(accentLineColor.cgColor)
+            context.setLineWidth(1.1)
+            context.move(to: CGPoint(x: rect.minX + 14, y: headerY))
+            context.addLine(to: CGPoint(x: rect.maxX - 14, y: headerY))
+            context.move(to: CGPoint(x: midX, y: headerY))
+            context.addLine(to: CGPoint(x: midX, y: rect.maxY - 14))
+            context.strokePath()
+
+            drawTemplateLabel("原题 / 要点", at: CGPoint(x: rect.minX + 20, y: rect.minY + 18), color: labelColor, size: 10)
+            drawTemplateLabel("解析 / 错因反思", at: CGPoint(x: midX + 14, y: rect.minY + 18), color: labelColor, size: 10)
+
+        case .ebbinghaus:
+            // Ebbinghaus Spaced Repetition Review Table (1d, 2d, 4d, 7d, 15d, 30d)
+            let marginX: CGFloat = 20
+            let topY = rect.minY + 56
+            let tableW = rect.width - marginX * 2
+            let contentColW = tableW * 0.46
+            let cycles = ["1天", "2天", "4天", "7天", "15天", "30天"]
+            let cycleW = (tableW - contentColW) / CGFloat(cycles.count)
+            let rowH = max(24, spacing)
+
+            drawTemplateLabel("艾宾浩斯遗忘曲线复习表", at: CGPoint(x: rect.minX + marginX, y: rect.minY + 20), color: strongAxisColor, size: 12)
+
+            // Outer frame & header row
+            context.setStrokeColor(strongAxisColor.withAlphaComponent(0.45).cgColor)
+            context.setLineWidth(0.9)
+            let tableBottom = rect.maxY - 22
+            context.stroke(CGRect(x: rect.minX + marginX, y: topY, width: tableW, height: max(40, tableBottom - topY)))
+
+            let headerBottom = topY + 26
+            context.move(to: CGPoint(x: rect.minX + marginX, y: headerBottom))
+            context.addLine(to: CGPoint(x: rect.maxX - marginX, y: headerBottom))
+            context.strokePath()
+
+            drawTemplateLabel("知识点 / 章节", at: CGPoint(x: rect.minX + marginX + 8, y: topY + 7), color: labelColor, size: 9.5)
+            for (idx, title) in cycles.enumerated() {
+                let cx = rect.minX + marginX + contentColW + CGFloat(idx) * cycleW
+                context.setStrokeColor(lineColor.cgColor)
+                context.setLineWidth(0.7)
+                context.move(to: CGPoint(x: cx, y: topY))
+                context.addLine(to: CGPoint(x: cx, y: tableBottom))
+                context.strokePath()
+                drawTemplateLabel(title, at: CGPoint(x: cx + max(4, (cycleW - 22) * 0.5), y: topY + 7), color: labelColor, size: 9)
+            }
+
+            // Review rows with subtle check boxes
+            var y = headerBottom + rowH
+            while y < tableBottom - 4 {
+                context.setStrokeColor(lineColor.cgColor)
+                context.setLineWidth(0.55)
+                context.move(to: CGPoint(x: rect.minX + marginX, y: y))
+                context.addLine(to: CGPoint(x: rect.maxX - marginX, y: y))
+                context.strokePath()
+
+                let boxSize: CGFloat = 9
+                let boxY = y - rowH * 0.5 - boxSize * 0.5
+                for idx in 0..<cycles.count {
+                    let cx = rect.minX + marginX + contentColW + (CGFloat(idx) + 0.5) * cycleW - boxSize * 0.5
+                    context.stroke(CGRect(x: cx, y: boxY, width: boxSize, height: boxSize))
+                }
+                y += rowH
+            }
+
+        case .cartesian:
+            // Coordinate Grid + Bold X/Y Axes with Arrowheads & Ticks
+            let gridStep = spacing
+            let cx = isPagedOrigin ? rect.midX : 0
+            let cy = isPagedOrigin ? rect.midY : 0
+
+            // Minor grid
+            context.setStrokeColor(lineColor.withAlphaComponent(0.42).cgColor)
+            context.setLineWidth(0.5)
+            var gx = cx - floor((cx - rect.minX) / gridStep) * gridStep
+            while gx <= rect.maxX {
+                context.move(to: CGPoint(x: gx, y: rect.minY))
+                context.addLine(to: CGPoint(x: gx, y: rect.maxY))
+                gx += gridStep
+            }
+            var gy = cy - floor((cy - rect.minY) / gridStep) * gridStep
+            while gy <= rect.maxY {
+                context.move(to: CGPoint(x: rect.minX, y: gy))
+                context.addLine(to: CGPoint(x: rect.maxX, y: gy))
+                gy += gridStep
+            }
+            context.strokePath()
+
+            // Major X/Y axes
+            context.setStrokeColor(strongAxisColor.cgColor)
+            context.setLineWidth(1.35)
+            if cy >= rect.minY && cy <= rect.maxY {
+                context.move(to: CGPoint(x: rect.minX + 12, y: cy))
+                context.addLine(to: CGPoint(x: rect.maxX - 12, y: cy))
+                // X arrowhead
+                context.move(to: CGPoint(x: rect.maxX - 20, y: cy - 4.5))
+                context.addLine(to: CGPoint(x: rect.maxX - 12, y: cy))
+                context.addLine(to: CGPoint(x: rect.maxX - 20, y: cy + 4.5))
+            }
+            if cx >= rect.minX && cx <= rect.maxX {
+                context.move(to: CGPoint(x: cx, y: rect.maxY - 12))
+                context.addLine(to: CGPoint(x: cx, y: rect.minY + 12))
+                // Y arrowhead
+                context.move(to: CGPoint(x: cx - 4.5, y: rect.minY + 20))
+                context.addLine(to: CGPoint(x: cx, y: rect.minY + 12))
+                context.addLine(to: CGPoint(x: cx + 4.5, y: rect.minY + 20))
+            }
+            context.strokePath()
+
+            if isPagedOrigin {
+                drawTemplateLabel("O", at: CGPoint(x: cx + 5, y: cy + 4), color: strongAxisColor, size: 10)
+                drawTemplateLabel("x", at: CGPoint(x: rect.maxX - 22, y: cy + 7), color: strongAxisColor, size: 11)
+                drawTemplateLabel("y", at: CGPoint(x: cx + 8, y: rect.minY + 14), color: strongAxisColor, size: 11)
+            }
+
+        case .logGraph:
+            // Logarithmic (Log-Log) Decade Graph Paper — ideal for Bode plots & EE/Physics
+            let pad: CGFloat = 24
+            let plot = rect.insetBy(dx: pad, dy: pad)
+            guard plot.width > 40, plot.height > 40 else { break }
+            let xDecades = max(2, min(6, Int(round(plot.width / (spacing * 4.5)))))
+            let yDecades = max(2, min(8, Int(round(plot.height / (spacing * 4.5)))))
+            let decW = plot.width / CGFloat(xDecades)
+            let decH = plot.height / CGFloat(yDecades)
+
+            // Minor log divisions (2..9 within each decade)
+            context.setStrokeColor(lineColor.withAlphaComponent(0.45).cgColor)
+            context.setLineWidth(0.45)
+            for d in 0..<xDecades {
+                let baseX = plot.minX + CGFloat(d) * decW
+                for k in 2...9 {
+                    let x = baseX + CGFloat(log10(Double(k))) * decW
+                    context.move(to: CGPoint(x: x, y: plot.minY))
+                    context.addLine(to: CGPoint(x: x, y: plot.maxY))
+                }
+            }
+            for d in 0..<yDecades {
+                let baseY = plot.maxY - CGFloat(d) * decH
+                for k in 2...9 {
+                    let y = baseY - CGFloat(log10(Double(k))) * decH
+                    context.move(to: CGPoint(x: plot.minX, y: y))
+                    context.addLine(to: CGPoint(x: plot.maxX, y: y))
+                }
+            }
+            context.strokePath()
+
+            // Major decade lines
+            context.setStrokeColor(strongAxisColor.withAlphaComponent(0.55).cgColor)
+            context.setLineWidth(1.0)
+            for d in 0...xDecades {
+                let x = plot.minX + CGFloat(d) * decW
+                context.move(to: CGPoint(x: x, y: plot.minY))
+                context.addLine(to: CGPoint(x: x, y: plot.maxY))
+            }
+            for d in 0...yDecades {
+                let y = plot.maxY - CGFloat(d) * decH
+                context.move(to: CGPoint(x: plot.minX, y: y))
+                context.addLine(to: CGPoint(x: plot.maxX, y: y))
+            }
+            context.strokePath()
+
+        case .custom:
+            if let customID = style.customTemplateID {
+                CustomTemplateStore.shared.drawTemplate(id: customID, in: rect, context: context)
+            }
         }
-        context.restoreGState()
+    }
+
+    private static func drawTemplateLabel(_ text: String, at point: CGPoint, color: UIColor, size: CGFloat) {
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: UIFont.systemFont(ofSize: size, weight: .medium),
+            .foregroundColor: color
+        ]
+        (text as NSString).draw(at: point, withAttributes: attrs)
     }
 }
 

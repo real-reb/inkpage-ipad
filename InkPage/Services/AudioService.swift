@@ -1,9 +1,14 @@
-import Combine
 import AVFoundation
+import Combine
 import Foundation
+import Speech
 
-/// Notability-style audio notes: record while writing, play back with Note Replay.
-/// Supports pause/resume, timeline scrubbing, ±10s skip, and Notability playback speeds (0.7x–2.0x).
+/// Notability-style audio notes evolved:
+/// - Synchronized Note Replay + Tap-to-Listen (tap any written stroke to jump straight to that second)
+/// - Key-point timeline bookmarks (during both recording & playback)
+/// - Playback speeds (0.75x – 2.0x) with pitch preservation
+/// - Real-time Voice Enhancement / Noise Reduction (hardware voiceChat capture + 3-band AVAudioEngine EQ)
+/// - Free on-device offline Speech-to-Text (`Speech` framework) generating timestamped interactive transcripts.
 final class AudioService: NSObject, ObservableObject {
     struct Recording: Identifiable, Equatable {
         var id: String { url.path }
@@ -12,7 +17,7 @@ final class AudioService: NSObject, ObservableObject {
         var duration: TimeInterval
     }
 
-    static let supportedRates: [Float] = [0.7, 1.0, 1.25, 1.5, 2.0]
+    static let supportedRates: [Float] = [0.75, 1.0, 1.25, 1.5, 2.0]
 
     @Published var recordings: [Recording] = []
     @Published var isRecording = false
@@ -24,6 +29,32 @@ final class AudioService: NSObject, ObservableObject {
     @Published var recordingElapsed: TimeInterval = 0
     @Published var errorMessage: String?
 
+    /// Voice enhancement / noise reduction toggle (applies live to playback EQ and to recording session).
+    @Published var voiceEnhancementEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(voiceEnhancementEnabled, forKey: "audioVoiceEnhancement")
+            eqNode.bypass = !voiceEnhancementEnabled
+        }
+    }
+
+    /// Tap-to-Listen: tapping any stroke jumps audio playback directly to the second it was written.
+    @Published var tapToListenEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(tapToListenEnabled, forKey: "audioTapToListen")
+        }
+    }
+
+    /// Sidecar metadata keyed by `recording.id` (`url.path`): bookmarks & offline transcripts.
+    @Published var metadataByID: [String: AudioRecordingMeta] = [:]
+    /// Bookmarks dropped while an active recording is still in progress.
+    @Published var liveRecordingBookmarks: [AudioBookmark] = []
+
+    /// On-device Speech Recognition state.
+    @Published var isTranscribing = false
+    @Published var transcribingRecordingID: String?
+    @Published var transcriptLocale: String = "zh-CN"
+    @Published var transcriptStatusMessage: String?
+
     var currentPlayingRecording: Recording? {
         guard let playingURL else { return nil }
         return recordings.first { $0.url == playingURL }
@@ -33,33 +64,139 @@ final class AudioService: NSObject, ObservableObject {
         if abs(playbackRate - 1.0) < 0.01 { return "1x" }
         if abs(playbackRate - 2.0) < 0.01 { return "2x" }
         if abs(playbackRate - 1.5) < 0.01 { return "1.5x" }
-        if abs(playbackRate - 0.7) < 0.01 { return "0.7x" }
+        if abs(playbackRate - 1.25) < 0.01 { return "1.25x" }
+        if abs(playbackRate - 0.75) < 0.01 { return "0.75x" }
         return String(format: "%.2gx", playbackRate)
     }
 
     private let folder: URL
     private var recorder: AVAudioRecorder?
-    private var player: AVAudioPlayer?
+    private var currentRecordingURL: URL?
+    private var currentRecordingStart: Date?
     private var timer: Timer?
     private var recordingTimer: Timer?
-    private var currentRecordingStart: Date?
+
+    // AVAudioEngine playback graph for real-time EQ noise reduction + pitch-preserving speed control
+    private let engine = AVAudioEngine()
+    private let playerNode = AVAudioPlayerNode()
+    private let timePitch = AVAudioUnitTimePitch()
+    private let eqNode = AVAudioUnitEQ(numberOfBands: 3)
+    private var engineConfigured = false
+    private var activeAudioFile: AVAudioFile?
+    private var seekBaseTime: TimeInterval = 0
+    private var scheduleGeneration: Int = 0
+    private var speechTask: SFSpeechRecognitionTask?
 
     init(folder: URL) {
         self.folder = folder
+        self.voiceEnhancementEnabled = UserDefaults.standard.object(forKey: "audioVoiceEnhancement") as? Bool ?? true
+        self.tapToListenEnabled = UserDefaults.standard.object(forKey: "audioTapToListen") as? Bool ?? true
         super.init()
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        configureEQBands()
         reload()
     }
 
     deinit {
         timer?.invalidate()
         recordingTimer?.invalidate()
+        speechTask?.cancel()
+        engine.stop()
+    }
+
+    private func configureEQBands() {
+        // Band 0: High-pass filter @ 115 Hz — strips AC hum, desk bumps, and low rumble
+        let hp = eqNode.bands[0]
+        hp.filterType = .highPass
+        hp.frequency = 115
+        hp.bypass = false
+
+        // Band 1: Vocal presence boost @ 2600 Hz — sharpens speech consonants & clarity
+        let vocal = eqNode.bands[1]
+        vocal.filterType = .parametric
+        vocal.frequency = 2600
+        vocal.bandwidth = 1.2
+        vocal.gain = 5.5
+        vocal.bypass = false
+
+        // Band 2: Low-pass filter @ 7200 Hz — trims high-frequency ambient hiss
+        let lp = eqNode.bands[2]
+        lp.filterType = .lowPass
+        lp.frequency = 7200
+        lp.bypass = false
+
+        eqNode.bypass = !voiceEnhancementEnabled
+    }
+
+    private func ensureEngineGraph(format: AVAudioFormat) {
+        if engineConfigured {
+            engine.stop()
+            engine.disconnectNodeOutput(playerNode)
+            engine.disconnectNodeOutput(timePitch)
+            engine.disconnectNodeOutput(eqNode)
+        } else {
+            engine.attach(playerNode)
+            engine.attach(timePitch)
+            engine.attach(eqNode)
+            engineConfigured = true
+        }
+        engine.connect(playerNode, to: timePitch, format: format)
+        engine.connect(timePitch, to: eqNode, format: format)
+        engine.connect(eqNode, to: engine.mainMixerNode, format: format)
+        timePitch.rate = playbackRate
+        eqNode.bypass = !voiceEnhancementEnabled
+    }
+
+    // MARK: - Reload & Metadata Sidecar (.meta.json)
+
+    func metadataURL(for recordingURL: URL) -> URL {
+        recordingURL.deletingPathExtension().appendingPathExtension("meta.json")
+    }
+
+    func meta(for recording: Recording) -> AudioRecordingMeta {
+        metadataByID[recording.id] ?? AudioRecordingMeta()
+    }
+
+    func bookmarks(for recording: Recording) -> [AudioBookmark] {
+        meta(for: recording).bookmarks.sorted { $0.time < $1.time }
+    }
+
+    func transcript(for recording: Recording) -> [TranscriptSegment] {
+        meta(for: recording).transcript
+    }
+
+    func activeTranscriptSegmentID(for recording: Recording) -> UUID? {
+        guard playingURL == recording.url else { return nil }
+        let segs = transcript(for: recording)
+        let t = playbackTime
+        if let exact = segs.first(where: { t >= $0.startTime && t <= $0.endTime + 0.15 }) {
+            return exact.id
+        }
+        return segs.last(where: { $0.startTime <= t })?.id
+    }
+
+    private func loadMeta(for recordingURL: URL) -> AudioRecordingMeta {
+        let mURL = metadataURL(for: recordingURL)
+        guard let data = try? Data(contentsOf: mURL),
+              let decoded = try? JSONDecoder().decode(AudioRecordingMeta.self, from: data) else {
+            return AudioRecordingMeta()
+        }
+        return decoded
+    }
+
+    private func saveMeta(_ meta: AudioRecordingMeta, for recordingURL: URL) {
+        metadataByID[recordingURL.path] = meta
+        let mURL = metadataURL(for: recordingURL)
+        if let data = try? JSONEncoder().encode(meta) {
+            try? data.write(to: mURL, options: .atomic)
+        }
     }
 
     func reload() {
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let files = (try? FileManager.default.contentsOfDirectory(
             at: folder, includingPropertiesForKeys: nil)) ?? []
+        var loadedMeta: [String: AudioRecordingMeta] = [:]
         recordings = files
             .filter { $0.pathExtension.lowercased() == "m4a" }
             .compactMap { url in
@@ -70,12 +207,69 @@ final class AudioService: NSObject, ObservableObject {
                 let duration = seconds.isFinite && seconds > 0
                     ? seconds
                     : ((try? AVAudioPlayer(contentsOf: url))?.duration ?? 0)
+                loadedMeta[url.path] = loadMeta(for: url)
                 return Recording(url: url,
                                  startedAt: Date(timeIntervalSince1970: interval),
                                  duration: max(0, duration))
             }
             .sorted { $0.startedAt > $1.startedAt }
+        metadataByID = loadedMeta
     }
+
+    // MARK: - Bookmarks (During Recording & Playback)
+
+    @discardableResult
+    func addBookmark(label: String? = nil) -> AudioBookmark? {
+        if isRecording {
+            let t = recordingElapsed
+            let count = liveRecordingBookmarks.count + 1
+            let title = (label?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+                ? label!.trimmingCharacters(in: .whitespacesAndNewlines)
+                : "重点 \(count)"
+            let mark = AudioBookmark(time: t, label: title)
+            liveRecordingBookmarks.append(mark)
+            return mark
+        }
+        guard let rec = currentPlayingRecording else { return nil }
+        var currentMeta = meta(for: rec)
+        let t = playbackTime
+        let count = currentMeta.bookmarks.count + 1
+        let title = (label?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? label!.trimmingCharacters(in: .whitespacesAndNewlines)
+            : "重点 \(count)"
+        let mark = AudioBookmark(time: t, label: title)
+        currentMeta.bookmarks.append(mark)
+        currentMeta.bookmarks.sort { $0.time < $1.time }
+        saveMeta(currentMeta, for: rec.url)
+        return mark
+    }
+
+    func deleteBookmark(_ bookmarkID: UUID, for recording: Recording) {
+        var currentMeta = meta(for: recording)
+        currentMeta.bookmarks.removeAll { $0.id == bookmarkID }
+        saveMeta(currentMeta, for: recording.url)
+    }
+
+    func renameBookmark(_ bookmarkID: UUID, to newLabel: String, for recording: Recording) {
+        let trimmed = newLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        var currentMeta = meta(for: recording)
+        if let idx = currentMeta.bookmarks.firstIndex(where: { $0.id == bookmarkID }) {
+            currentMeta.bookmarks[idx].label = trimmed
+            saveMeta(currentMeta, for: recording.url)
+        }
+    }
+
+    func jump(to bookmark: AudioBookmark, in recording: Recording) {
+        if playingURL != recording.url {
+            startPlayback(recording, at: bookmark.time)
+        } else {
+            seek(to: bookmark.time)
+            if isPaused { togglePausePlayback() }
+        }
+    }
+
+    // MARK: - Recording
 
     func toggleRecording() {
         if isRecording {
@@ -118,10 +312,11 @@ final class AudioService: NSObject, ObservableObject {
                 try FileManager.default.createDirectory(
                     at: self.folder, withIntermediateDirectories: true)
                 let session = AVAudioSession.sharedInstance()
+                let preferredMode: AVAudioSession.Mode = self.voiceEnhancementEnabled ? .voiceChat : .default
                 do {
                     try session.setCategory(
                         .playAndRecord,
-                        mode: .default,
+                        mode: preferredMode,
                         options: [.defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP]
                     )
                 } catch {
@@ -145,7 +340,9 @@ final class AudioService: NSObject, ObservableObject {
                     return
                 }
                 self.recorder = newRecorder
+                self.currentRecordingURL = url
                 self.currentRecordingStart = start
+                self.liveRecordingBookmarks = []
                 self.recordingElapsed = 0
                 self.errorMessage = nil
                 self.isRecording = true
@@ -167,12 +364,21 @@ final class AudioService: NSObject, ObservableObject {
         recordingTimer = nil
         recorder?.stop()
         recorder = nil
+        if let recURL = currentRecordingURL, !liveRecordingBookmarks.isEmpty {
+            var meta = AudioRecordingMeta()
+            meta.bookmarks = liveRecordingBookmarks.sorted { $0.time < $1.time }
+            saveMeta(meta, for: recURL)
+        }
+        currentRecordingURL = nil
+        liveRecordingBookmarks = []
         isRecording = false
         recordingElapsed = 0
         currentRecordingStart = nil
         try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
         reload()
     }
+
+    // MARK: - Playback (AVAudioEngine + Real-time EQ Noise Reduction + Pitch-Preserving Speed)
 
     func togglePlayback(_ recording: Recording) {
         if isRecording {
@@ -182,47 +388,106 @@ final class AudioService: NSObject, ObservableObject {
             togglePausePlayback()
             return
         }
+        startPlayback(recording, at: 0)
+    }
+
+    func startPlayback(_ recording: Recording, at startTime: TimeInterval = 0) {
+        if isRecording { stopRecording() }
         do {
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(.playback, mode: .default)
             try session.setActive(true)
-            let newPlayer = try AVAudioPlayer(contentsOf: recording.url)
-            newPlayer.delegate = self
-            newPlayer.enableRate = true
-            newPlayer.rate = playbackRate
-            newPlayer.prepareToPlay()
-            newPlayer.play()
-            player = newPlayer
+
+            let audioFile = try AVAudioFile(forReading: recording.url)
+            let sampleRate = max(1, audioFile.processingFormat.sampleRate)
+            let totalDuration = max(Double(audioFile.length) / sampleRate, recording.duration, 0.1)
+
+            ensureEngineGraph(format: audioFile.processingFormat)
+            if !engine.isRunning {
+                try engine.start()
+            }
+
+            activeAudioFile = audioFile
             playingURL = recording.url
+            playbackDuration = totalDuration
             isPaused = false
-            playbackTime = 0
-            playbackDuration = max(newPlayer.duration, recording.duration, 0.1)
             errorMessage = nil
+
+            scheduleFrom(time: min(max(0, startTime), max(0, totalDuration - 0.05)), autoPlay: true)
             startPlaybackTimer()
         } catch {
             errorMessage = "播放失败：\(error.localizedDescription)"
         }
     }
 
+    private func scheduleFrom(time: TimeInterval, autoPlay: Bool) {
+        guard let audioFile = activeAudioFile else { return }
+        let sampleRate = max(1, audioFile.processingFormat.sampleRate)
+        let totalFrames = audioFile.length
+        let startFrame = min(max(0, AVAudioFramePosition(time * sampleRate)), max(0, totalFrames - 1))
+        let remaining = AVAudioFrameCount(max(1, totalFrames - startFrame))
+
+        scheduleGeneration += 1
+        let gen = scheduleGeneration
+        playerNode.stop()
+        seekBaseTime = Double(startFrame) / sampleRate
+        playbackTime = seekBaseTime
+
+        playerNode.scheduleSegment(
+            audioFile,
+            startingFrame: startFrame,
+            frameCount: remaining,
+            at: nil
+        ) { [weak self] in
+            DispatchQueue.main.async {
+                guard let self, self.scheduleGeneration == gen, !self.isPaused else { return }
+                // Confirm we actually reached the end rather than a manual stop/seek
+                if self.currentEngineTime >= self.playbackDuration - 0.25 {
+                    self.stopPlayback()
+                }
+            }
+        }
+        if autoPlay {
+            if !engine.isRunning { try? engine.start() }
+            playerNode.play()
+            isPaused = false
+        }
+        publishReplay()
+    }
+
+    private var currentEngineTime: TimeInterval {
+        guard let audioFile = activeAudioFile else { return playbackTime }
+        guard let nodeTime = playerNode.lastRenderTime,
+              let playerTime = playerNode.playerTime(forNodeTime: nodeTime),
+              playerTime.sampleRate > 0 else {
+            return seekBaseTime
+        }
+        let elapsed = Double(playerTime.sampleTime) / playerTime.sampleRate
+        return min(max(0, seekBaseTime + elapsed), playbackDuration)
+    }
+
     func togglePausePlayback() {
-        guard let player else { return }
-        if player.isPlaying {
-            player.pause()
-            publishReplay()
+        guard playingURL != nil else { return }
+        if !isPaused {
+            let current = currentEngineTime
+            playbackTime = current
+            seekBaseTime = current
+            playerNode.pause()
             isPaused = true
+            publishReplay()
         } else {
-            player.rate = playbackRate
-            player.play()
+            if !engine.isRunning { try? engine.start() }
+            timePitch.rate = playbackRate
+            playerNode.play()
             isPaused = false
         }
     }
 
     func seek(to time: TimeInterval) {
-        guard let player else { return }
-        let clamped = min(max(0, time), max(0, player.duration))
-        player.currentTime = clamped
-        playbackTime = clamped
-        publishReplay()
+        guard playingURL != nil, activeAudioFile != nil else { return }
+        let clamped = min(max(0, time), max(0, playbackDuration - 0.02))
+        let shouldPlay = !isPaused
+        scheduleFrom(time: clamped, autoPlay: shouldPlay)
     }
 
     func skip(by delta: TimeInterval) {
@@ -231,36 +496,64 @@ final class AudioService: NSObject, ObservableObject {
 
     func setPlaybackRate(_ rate: Float) {
         playbackRate = rate
-        if let player {
-            player.enableRate = true
-            player.rate = rate
-        }
+        timePitch.rate = rate
     }
 
     func cyclePlaybackRate() {
         let rates = Self.supportedRates
-        if let idx = rates.firstIndex(where: { abs($0 - playbackRate) < 0.05 }) {
+        if let idx = rates.firstIndex(where: { abs($0 - playbackRate) < 0.04 }) {
             setPlaybackRate(rates[(idx + 1) % rates.count])
         } else {
             setPlaybackRate(1.0)
         }
     }
 
+    /// Tap-to-Listen: given a stroke's timestamp, seeks the matching recording directly to that exact second
+    /// (automatically starting playback of the matching recording if none is currently playing!).
+    @discardableResult
+    func seekToStrokeTimestamp(_ date: Date) -> Bool {
+        if let current = currentPlayingRecording {
+            let offset = date.timeIntervalSince(current.startedAt)
+            if offset >= -0.5 && offset <= max(current.duration, playbackDuration) + 1.5 {
+                let target = min(max(0, offset), max(0, playbackDuration - 0.05))
+                if isPaused {
+                    scheduleFrom(time: target, autoPlay: true)
+                } else {
+                    seek(to: target)
+                }
+                return true
+            }
+        }
+        // Search all recordings for one that was recording when this stroke was written
+        for rec in recordings {
+            let offset = date.timeIntervalSince(rec.startedAt)
+            if offset >= -0.5 && offset <= rec.duration + 1.5 {
+                startPlayback(rec, at: max(0, offset))
+                return true
+            }
+        }
+        return false
+    }
+
+    // MARK: - Ink Replay Subject
+
     let replay = CurrentValueSubject<InkReplay?, Never>(nil)
 
     private func publishReplay() {
-        guard let recording = currentPlayingRecording, let player else { return }
-        replay.send(InkReplay(start: recording.startedAt, duration: player.duration, elapsed: player.currentTime))
+        guard let recording = currentPlayingRecording else { return }
+        let t = isPaused ? playbackTime : currentEngineTime
+        replay.send(InkReplay(start: recording.startedAt, duration: playbackDuration, elapsed: t))
     }
 
     private func startPlaybackTimer() {
         publishReplay()
         timer?.invalidate()
         let clock = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self] _ in
-            guard let self, let player = self.player, player.isPlaying else { return }
+            guard let self, self.playingURL != nil, !self.isPaused else { return }
+            let t = self.currentEngineTime
             self.publishReplay()
-            if abs(self.playbackTime - player.currentTime) >= 0.12 {
-                self.playbackTime = player.currentTime
+            if abs(self.playbackTime - t) >= 0.08 {
+                self.playbackTime = t
             }
         }
         timer = clock
@@ -268,13 +561,16 @@ final class AudioService: NSObject, ObservableObject {
     }
 
     func stopPlayback() {
+        scheduleGeneration += 1
         replay.send(nil)
-        player?.stop()
-        player = nil
+        playerNode.stop()
+        engine.stop()
+        activeAudioFile = nil
         playingURL = nil
         isPaused = false
         playbackTime = 0
         playbackDuration = 0
+        seekBaseTime = 0
         timer?.invalidate()
         timer = nil
     }
@@ -282,17 +578,135 @@ final class AudioService: NSObject, ObservableObject {
     func delete(_ recording: Recording) {
         if playingURL == recording.url { stopPlayback() }
         try? FileManager.default.removeItem(at: recording.url)
+        try? FileManager.default.removeItem(at: metadataURL(for: recording.url))
+        metadataByID.removeValue(forKey: recording.id)
         reload()
     }
-}
 
-extension AudioService: AVAudioPlayerDelegate, AVAudioRecorderDelegate {
-    func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
-        DispatchQueue.main.async { [weak self] in
-            self?.stopPlayback()
+    // MARK: - On-Device Offline Speech-to-Text (`Speech` framework)
+
+    func transcribe(_ recording: Recording) {
+        guard !isTranscribing else { return }
+        guard Bundle.main.object(forInfoDictionaryKey: "NSSpeechRecognitionUsageDescription") != nil else {
+            errorMessage = "缺少语音识别权限描述（NSSpeechRecognitionUsageDescription），请重新构建。"
+            return
+        }
+        isTranscribing = true
+        transcribingRecordingID = recording.id
+        transcriptStatusMessage = "正在请求离线语音识别权限…"
+        errorMessage = nil
+
+        SFSpeechRecognizer.requestAuthorization { [weak self] status in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                guard status == .authorized else {
+                    self.isTranscribing = false
+                    self.transcribingRecordingID = nil
+                    self.transcriptStatusMessage = nil
+                    self.errorMessage = "未获得语音识别权限，请在 iPad「设置 → 隐私与安全性 → 语音识别」中允许 Markable。"
+                    return
+                }
+                self.runSpeechRecognition(for: recording)
+            }
         }
     }
 
+    private func runSpeechRecognition(for recording: Recording) {
+        let locale = Locale(identifier: transcriptLocale)
+        guard let recognizer = SFSpeechRecognizer(locale: locale), recognizer.isAvailable else {
+            isTranscribing = false
+            transcribingRecordingID = nil
+            transcriptStatusMessage = nil
+            errorMessage = "当前语言的离线语音识别器不可用，请在 iPad 系统设置中下载对应语言语音包。"
+            return
+        }
+
+        let request = SFSpeechURLRecognitionRequest(url: recording.url)
+        request.shouldReportPartialResults = false
+        request.addsPunctuation = true
+        if recognizer.supportsOnDeviceRecognition {
+            request.requiresOnDeviceRecognition = true
+            transcriptStatusMessage = "正在设备端离线转写（免费无联网）…"
+        } else {
+            request.requiresOnDeviceRecognition = false
+            transcriptStatusMessage = "正在识别语音并生成字幕轴…"
+        }
+
+        speechTask?.cancel()
+        speechTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
+            guard let self else { return }
+            if let error {
+                DispatchQueue.main.async {
+                    self.isTranscribing = false
+                    self.transcribingRecordingID = nil
+                    self.transcriptStatusMessage = nil
+                    self.errorMessage = "语音转写失败：\(error.localizedDescription)"
+                }
+                return
+            }
+            guard let result, result.isFinal else { return }
+            let grouped = Self.groupSegments(result.bestTranscription)
+            DispatchQueue.main.async {
+                var currentMeta = self.meta(for: recording)
+                currentMeta.transcript = grouped
+                currentMeta.transcriptLocale = self.transcriptLocale
+                currentMeta.transcribedAt = Date()
+                self.saveMeta(currentMeta, for: recording.url)
+                self.isTranscribing = false
+                self.transcribingRecordingID = nil
+                self.transcriptStatusMessage = grouped.isEmpty ? "未识别到清晰人声" : "已生成 \(grouped.count) 段离线时间戳字幕"
+            }
+        }
+    }
+
+    /// Groups word-level `SFTranscriptionSegment`s into natural sentence/clause subtitle rows.
+    private static func groupSegments(_ transcription: SFTranscription) -> [TranscriptSegment] {
+        let raw = transcription.segments
+        guard !raw.isEmpty else {
+            let trimmed = transcription.formattedString.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? [] : [TranscriptSegment(startTime: 0, duration: 2, text: trimmed)]
+        }
+
+        let isCJK = transcription.formattedString.unicodeScalars.contains {
+            (0x4E00...0x9FFF).contains($0.value)
+        }
+        let punctuation: Set<Character> = ["。", "！", "？", ".", "!", "?", "；", ";"]
+        var output: [TranscriptSegment] = []
+        var bucket: [SFTranscriptionSegment] = []
+
+        func flush() {
+            guard let first = bucket.first, let last = bucket.last else { return }
+            let joined: String
+            if isCJK {
+                joined = bucket.map(\.substring).joined()
+            } else {
+                joined = bucket.map(\.substring).joined(separator: " ")
+            }
+            let text = joined.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !text.isEmpty {
+                let dur = max(0.3, (last.timestamp + last.duration) - first.timestamp)
+                output.append(TranscriptSegment(startTime: first.timestamp, duration: dur, text: text))
+            }
+            bucket.removeAll(keepingCapacity: true)
+        }
+
+        for seg in raw {
+            if let prev = bucket.last {
+                let gap = seg.timestamp - (prev.timestamp + prev.duration)
+                let span = (seg.timestamp + seg.duration) - bucket[0].timestamp
+                let endsPunct = prev.substring.last.map { punctuation.contains($0) } ?? false
+                if gap > 0.75 || span >= 9.0 || (endsPunct && span >= 2.2) {
+                    flush()
+                }
+            }
+            bucket.append(seg)
+        }
+        flush()
+        return output
+    }
+}
+
+extension AudioService: AVAudioRecorderDelegate {
     func audioRecorderEncodeErrorDidOccur(_ recorder: AVAudioRecorder, error: Error?) {
         DispatchQueue.main.async { [weak self] in
             if let error {

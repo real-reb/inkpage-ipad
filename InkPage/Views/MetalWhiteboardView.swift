@@ -14,6 +14,7 @@ final class MetalWhiteboardView: UIView {
         var content: PageContent
         var erasingStrokes: [InkStroke]?
         var template: PageTemplate
+        var paperStyle: PaperStyle = PaperStyle()
         var layers: [InkLayer]
         var cameraOffset: CGPoint
         var zoom: CGFloat
@@ -786,9 +787,16 @@ final class MetalWhiteboardView: UIView {
 
         // Single 4x MSAA Main Render Pass (memoryless MSAA on Apple Silicon -> 0 MB extra RAM!)
         let mainPass = MTLRenderPassDescriptor()
-        let bg = scene.night ? 0.0 : 1.0
         mainPass.colorAttachments[0].loadAction = .clear
-        mainPass.colorAttachments[0].clearColor = MTLClearColorMake(bg, bg, bg, 1.0)
+        if scene.night {
+            mainPass.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0)
+        } else if !scene.paperStyle.isDefaultWhiteBackground {
+            var r: CGFloat = 1, g: CGFloat = 1, b: CGFloat = 1, a: CGFloat = 1
+            UIColor(hex: scene.paperStyle.backgroundHex).getRed(&r, green: &g, blue: &b, alpha: &a)
+            mainPass.colorAttachments[0].clearColor = MTLClearColorMake(Double(r), Double(g), Double(b), 1.0)
+        } else {
+            mainPass.colorAttachments[0].clearColor = MTLClearColorMake(1.0, 1.0, 1.0, 1.0)
+        }
         if res.msaaCount > 1, let msaa = msaaTexture {
             mainPass.colorAttachments[0].texture = msaa
             mainPass.colorAttachments[0].resolveTexture = drawable.texture
@@ -804,23 +812,30 @@ final class MetalWhiteboardView: UIView {
         }
 
         // 1) Procedural infinite template shader (0 texture memory, crisp at 15%-800%!)
-        if scene.template != .none {
+        let effectiveTpl = scene.paperStyle.template == .none ? scene.template : scene.paperStyle.template
+        if effectiveTpl != .none {
             let kind: Float
-            switch scene.template {
-            case .none: kind = 0
-            case .lined: kind = 1
-            case .grid: kind = 2
+            switch effectiveTpl {
+            case .none, .custom: kind = 0
+            case .lined, .cornell, .twoColumn, .ebbinghaus: kind = 1
+            case .grid, .cartesian, .logGraph: kind = 2
             case .dotted: kind = 3
             }
-            var tu = TemplateUniforms(
-                invTransform: SIMD4<Float>(1.0 / tx, 1.0 / ty, tz, tw),
-                params: SIMD4<Float>(kind, 28.0, Float(zoom), scene.night ? 1.0 : 0.0),
-                lineColor: SIMD4<Float>(0.62, 0.74, 0.92, 0.55)
-            )
-            encoder.setRenderPipelineState(res.templatePipeline)
-            encoder.setVertexBytes(&tu, length: MemoryLayout<TemplateUniforms>.stride, index: 0)
-            encoder.setFragmentBytes(&tu, length: MemoryLayout<TemplateUniforms>.stride, index: 0)
-            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+            if kind > 0 {
+                let darkBg = scene.night || scene.paperStyle.isDarkBackground
+                let lineRGBA: SIMD4<Float> = darkBg
+                    ? SIMD4<Float>(1.0, 1.0, 1.0, 0.22)
+                    : SIMD4<Float>(0.56, 0.69, 0.88, 0.56)
+                var tu = TemplateUniforms(
+                    invTransform: SIMD4<Float>(1.0 / tx, 1.0 / ty, tz, tw),
+                    params: SIMD4<Float>(kind, Float(max(12.0, min(64.0, scene.paperStyle.lineSpacing))), Float(zoom), darkBg ? 1.0 : 0.0),
+                    lineColor: lineRGBA
+                )
+                encoder.setRenderPipelineState(res.templatePipeline)
+                encoder.setVertexBytes(&tu, length: MemoryLayout<TemplateUniforms>.stride, index: 0)
+                encoder.setFragmentBytes(&tu, length: MemoryLayout<TemplateUniforms>.stride, index: 0)
+                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+            }
         }
 
         // 2) Draw all layers/strokes/highlighters/objects in exact painter's order.

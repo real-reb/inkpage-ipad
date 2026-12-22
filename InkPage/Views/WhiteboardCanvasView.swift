@@ -57,7 +57,7 @@ struct WhiteboardCanvasView: UIViewRepresentable {
         context.coordinator.initializeCameraIfNeeded(canvas)
         context.coordinator.updateGestureStates()
 
-        canvas.template = viewModel.ink.template
+        canvas.paperStyle = viewModel.ink.effectivePaperStyle(for: 0)
         canvas.layers = viewModel.ink.layers
         canvas.activeLayerID = viewModel.ink.activeLayer.id
 

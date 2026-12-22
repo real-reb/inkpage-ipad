@@ -358,6 +358,7 @@ struct PDFCanvasView: UIViewRepresentable {
                       let pdfPage = document.page(at: target) else { continue }
                 let pageSize = pdfPage.bounds(for: .cropBox).size
                 let rev = viewModel.pageRevision(for: target)
+                let style = viewModel.ink.effectivePaperStyle(for: target)
                 let content = viewModel.ink.content(for: target)
                 InkCanvasView.preloadPDFPageInk(
                     noteID: noteID,
@@ -365,7 +366,8 @@ struct PDFCanvasView: UIViewRepresentable {
                     revision: rev,
                     pageSize: pageSize,
                     content: content,
-                    template: tpl,
+                    template: style.template,
+                    paperStyle: style,
                     layers: layers,
                     night: isNight,
                     scale: scale
@@ -400,7 +402,7 @@ struct PDFCanvasView: UIViewRepresentable {
             canvas.pdfPage = page
             canvas.pageSize = page.bounds(for: .cropBox).size
             canvas.applyPaper(night, page:page)
-            canvas.template = viewModel.ink.template
+            canvas.paperStyle = viewModel.ink.effectivePaperStyle(for: index)
             canvas.layers = viewModel.ink.layers
             canvas.activeLayerID = viewModel.ink.activeLayer.id
             let rev = viewModel.pageRevision(for: index)
@@ -553,7 +555,7 @@ struct PDFCanvasView: UIViewRepresentable {
                     let activePage = pdfView?.document?.page(at: index) ?? viewModel.document?.page(at: index)
                     canvas.pdfPage = activePage
                     canvas.applyPaper(night, page: activePage)
-                    canvas.template = viewModel.ink.template
+                    canvas.paperStyle = viewModel.ink.effectivePaperStyle(for: index)
                     canvas.layers = viewModel.ink.layers
                     canvas.activeLayerID = viewModel.ink.activeLayer.id
 

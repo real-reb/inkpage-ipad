@@ -1,0 +1,747 @@
+import SwiftUI
+import UIKit
+import UniformTypeIdentifiers
+
+// MARK: - Live Paper Template Preview Card
+
+struct PaperStylePreviewCard: View {
+    let style: PaperStyle
+    let title: String
+    let isSelected: Bool
+    var subtitle: String? = nil
+
+    var body: some View {
+        VStack(spacing: 6) {
+            ZStack {
+                PaperTemplateThumbnailView(style: style)
+                    .aspectRatio(0.75, contentMode: .fit)
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(
+                                isSelected ? Color.markAccent : Color.primary.opacity(0.14),
+                                lineWidth: isSelected ? 2.5 : 1
+                            )
+                    )
+                    .shadow(color: .black.opacity(isSelected ? 0.14 : 0.06), radius: isSelected ? 5 : 2, y: 1)
+
+                if isSelected {
+                    VStack {
+                        HStack {
+                            Spacer()
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: 18, weight: .bold))
+                                .foregroundStyle(.white, Color.markAccent)
+                                .padding(6)
+                        }
+                        Spacer()
+                    }
+                }
+            }
+
+            Text(title)
+                .font(.caption.weight(isSelected ? .semibold : .medium))
+                .foregroundStyle(isSelected ? Color.markAccent : .primary)
+                .lineLimit(1)
+
+            if let subtitle, !subtitle.isEmpty {
+                Text(subtitle)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+        }
+    }
+}
+
+struct PaperTemplateThumbnailView: View {
+    let style: PaperStyle
+
+    var body: some View {
+        Image(uiImage: renderPreview())
+            .resizable()
+            .interpolation(.high)
+            .scaledToFill()
+    }
+
+    private func renderPreview() -> UIImage {
+        let size = CGSize(width: 180, height: 240)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 2.0
+        format.opaque = true
+        return UIGraphicsImageRenderer(size: size, format: format).image { ctx in
+            let cg = ctx.cgContext
+            cg.setFillColor(UIColor.white.cgColor)
+            cg.fill(CGRect(origin: .zero, size: size))
+            // Scale down a standard A4-proportion rect so template proportions match the actual page
+            let pageSize = CGSize(width: 595, height: 793)
+            cg.saveGState()
+            cg.scaleBy(x: size.width / pageSize.width, y: size.height / pageSize.height)
+            StrokeRenderer.drawTemplate(style, in: CGRect(origin: .zero, size: pageSize), context: cg, infiniteBoard: false, nightPaper: false)
+            cg.restoreGState()
+        }
+    }
+}
+
+// MARK: - In-Note Deep Template Picker Sheet (Single-Page Override + All-Pages + Custom PDF/Image)
+
+struct NoteTemplatePickerSheet: View {
+    @ObservedObject private var templateStore = CustomTemplateStore.shared
+    @Environment(\.dismiss) private var dismiss
+
+    let isWhiteboard: Bool
+    let targetPageIndex: Int
+    let totalPages: Int
+    let initialStyle: PaperStyle
+    let hasPageOverride: Bool
+    let onApply: (_ style: PaperStyle, _ applyToAllPages: Bool) -> Void
+    let onClearOverride: (() -> Void)?
+
+    @State private var draftStyle: PaperStyle
+    @State private var applyToAllPages: Bool
+    @State private var selectedCategory: TemplateCategory = .all
+    @State private var customColor: Color = .white
+    @State private var showingFileImporter = false
+    @State private var showingPhotoPicker = false
+    @State private var importError: String?
+    @State private var savedDefaultFeedback = false
+
+    init(
+        isWhiteboard: Bool,
+        targetPageIndex: Int,
+        totalPages: Int,
+        initialStyle: PaperStyle,
+        hasPageOverride: Bool,
+        defaultSinglePage: Bool = false,
+        onApply: @escaping (_ style: PaperStyle, _ applyToAllPages: Bool) -> Void,
+        onClearOverride: (() -> Void)? = nil
+    ) {
+        self.isWhiteboard = isWhiteboard
+        self.targetPageIndex = targetPageIndex
+        self.totalPages = totalPages
+        self.initialStyle = initialStyle
+        self.hasPageOverride = hasPageOverride
+        self.onApply = onApply
+        self.onClearOverride = onClearOverride
+        _draftStyle = State(initialValue: initialStyle)
+        _applyToAllPages = State(initialValue: isWhiteboard ? true : !defaultSinglePage)
+        _customColor = State(initialValue: Color(hex: initialStyle.backgroundHex))
+    }
+
+    private var availableBuiltIns: [PageTemplate] {
+        let base = isWhiteboard ? PageTemplate.whiteboardCases : PageTemplate.builtInCases
+        switch selectedCategory {
+        case .all: return base
+        case .custom: return []
+        default: return base.filter { $0.category == selectedCategory }
+        }
+    }
+
+    private var showCustomSection: Bool {
+        !isWhiteboard && (selectedCategory == .all || selectedCategory == .custom)
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    // 1) Scope selector (GoodNotes / Notability style: This Page vs All Pages)
+                    if !isWhiteboard && totalPages > 1 {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Picker("应用范围", selection: $applyToAllPages) {
+                                Text("仅当前页（第 \(targetPageIndex + 1) 页）").tag(false)
+                                Text("应用到全部 \(totalPages) 页").tag(true)
+                            }
+                            .pickerStyle(.segmented)
+
+                            if hasPageOverride && !applyToAllPages, let onClearOverride {
+                                Button {
+                                    onClearOverride()
+                                    dismiss()
+                                } label: {
+                                    Label("恢复本页跟随全本默认模板", systemImage: "arrow.uturn.backward")
+                                        .font(.caption)
+                                }
+                                .foregroundStyle(.secondary)
+                            }
+                        }
+                        .padding(.horizontal)
+                    }
+
+                    // 2) Paper Background Color & Line Spacing Bar
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack {
+                            Text("纸张底色")
+                                .font(.subheadline.weight(.semibold))
+                            Spacer()
+                            ColorPicker("自定义", selection: $customColor, supportsOpacity: false)
+                                .labelsHidden()
+                                .onChange(of: customColor) { newColor in
+                                    if let hex = UIColor(newColor).hexString {
+                                        draftStyle.backgroundHex = hex
+                                    }
+                                }
+                        }
+
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 12) {
+                                ForEach(PaperColorPreset.presets) { preset in
+                                    let active = draftStyle.backgroundHex.caseInsensitiveCompare(preset.hex) == .orderedSame
+                                    Button {
+                                        draftStyle.backgroundHex = preset.hex
+                                        customColor = Color(hex: preset.hex)
+                                    } label: {
+                                        VStack(spacing: 4) {
+                                            Circle()
+                                                .fill(Color(hex: preset.hex))
+                                                .frame(width: 34, height: 34)
+                                                .overlay(
+                                                    Circle().strokeBorder(
+                                                        active ? Color.markAccent : Color.primary.opacity(0.22),
+                                                        lineWidth: active ? 2.5 : 1
+                                                    )
+                                                )
+                                                .shadow(color: .black.opacity(0.08), radius: 2, y: 1)
+                                            Text(preset.name)
+                                                .font(.caption2)
+                                                .foregroundStyle(active ? Color.markAccent : .secondary)
+                                        }
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+
+                        if draftStyle.template != .none && draftStyle.template != .custom {
+                            Divider()
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack {
+                                    Text("行距 / 格距")
+                                        .font(.subheadline.weight(.semibold))
+                                    Spacer()
+                                    Text("\(Int(round(draftStyle.lineSpacing))) pt")
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                    ForEach([("紧凑", 20.0), ("标准", 28.0), ("宽松", 36.0)], id: \.0) { label, val in
+                                        Button(label) {
+                                            draftStyle.lineSpacing = val
+                                        }
+                                        .font(.caption2.weight(.medium))
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 3)
+                                        .background(
+                                            abs(draftStyle.lineSpacing - val) < 1
+                                                ? Color.markAccent.opacity(0.18)
+                                                : Color.secondary.opacity(0.12),
+                                            in: Capsule()
+                                        )
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                                Slider(value: $draftStyle.lineSpacing, in: 16...48, step: 2)
+                                    .tint(Color.markAccent)
+                            }
+                        }
+                    }
+                    .padding(14)
+                    .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .padding(.horizontal)
+
+                    // 3) Category filter chips
+                    if !isWhiteboard {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(TemplateCategory.allCases) { cat in
+                                    let active = selectedCategory == cat
+                                    Button {
+                                        selectedCategory = cat
+                                    } label: {
+                                        Text(cat.rawValue)
+                                            .font(.subheadline.weight(active ? .semibold : .regular))
+                                            .padding(.horizontal, 14)
+                                            .padding(.vertical, 7)
+                                            .background(active ? Color.markAccent : Color.secondary.opacity(0.12), in: Capsule())
+                                            .foregroundStyle(active ? .white : .primary)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(.horizontal)
+                        }
+                    }
+
+                    // 4) Built-in Templates Grid
+                    if !availableBuiltIns.isEmpty {
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 108, maximum: 140), spacing: 14)], spacing: 16) {
+                            ForEach(availableBuiltIns) { tpl in
+                                var previewStyle = draftStyle
+                                let _ = { previewStyle.template = tpl; previewStyle.customTemplateID = nil }()
+                                let selected = draftStyle.template == tpl && draftStyle.customTemplateID == nil
+                                Button {
+                                    draftStyle.template = tpl
+                                    draftStyle.customTemplateID = nil
+                                } label: {
+                                    PaperStylePreviewCard(
+                                        style: previewStyle,
+                                        title: tpl.title,
+                                        isSelected: selected
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.horizontal)
+                    }
+
+                    // 5) Custom Imported PDF / Image Templates
+                    if showCustomSection {
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack {
+                                Text("我的自定义模板")
+                                    .font(.subheadline.weight(.semibold))
+                                Spacer()
+                                Button {
+                                    showingFileImporter = true
+                                } label: {
+                                    Label("导入 PDF / 图片", systemImage: "doc.badge.plus")
+                                        .font(.caption.weight(.semibold))
+                                }
+                                .buttonStyle(.bordered)
+                                .tint(Color.markAccent)
+
+                                Button {
+                                    showingPhotoPicker = true
+                                } label: {
+                                    Label("从相册", systemImage: "photo.badge.plus")
+                                        .font(.caption.weight(.semibold))
+                                }
+                                .buttonStyle(.bordered)
+                            }
+
+                            if templateStore.items.isEmpty {
+                                Text("可导入任意 PDF 或图片作为常用纸张背景，导入后将长期保存在模板库中。")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(14)
+                                    .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+                            } else {
+                                LazyVGrid(columns: [GridItem(.adaptive(minimum: 108, maximum: 140), spacing: 14)], spacing: 16) {
+                                    ForEach(templateStore.items) { custom in
+                                        let style = PaperStyle(
+                                            template: .custom,
+                                            backgroundHex: draftStyle.backgroundHex,
+                                            lineSpacing: draftStyle.lineSpacing,
+                                            customTemplateID: custom.id
+                                        )
+                                        let selected = draftStyle.template == .custom && draftStyle.customTemplateID == custom.id
+                                        Button {
+                                            draftStyle.template = .custom
+                                            draftStyle.customTemplateID = custom.id
+                                        } label: {
+                                            PaperStylePreviewCard(
+                                                style: style,
+                                                title: custom.name,
+                                                isSelected: selected,
+                                                subtitle: custom.isPDF ? "PDF 矢量" : "图片"
+                                            )
+                                        }
+                                        .buttonStyle(.plain)
+                                        .contextMenu {
+                                            Button(role: .destructive) {
+                                                templateStore.delete(custom)
+                                                if draftStyle.customTemplateID == custom.id {
+                                                    draftStyle.template = .lined
+                                                    draftStyle.customTemplateID = nil
+                                                }
+                                            } label: {
+                                                Label("删除自定义模板", systemImage: "trash")
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .padding(.horizontal)
+                    }
+
+                    // 6) Save as Default convenience action
+                    Button {
+                        CustomTemplateStore.saveDefaultPaperStyle(draftStyle, board: isWhiteboard)
+                        savedDefaultFeedback = true
+                    } label: {
+                        HStack {
+                            Image(systemName: savedDefaultFeedback ? "checkmark.circle.fill" : "star")
+                            Text(savedDefaultFeedback
+                                 ? "已设为新建\(isWhiteboard ? "白板" : "笔记")默认模板"
+                                 : "将此配置设为新建\(isWhiteboard ? "白板" : "笔记")默认模板")
+                        }
+                        .font(.subheadline.weight(.medium))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 11)
+                        .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.horizontal)
+                    .padding(.bottom, 16)
+                }
+                .padding(.top, 12)
+            }
+            .background(Color(uiColor: .systemGroupedBackground))
+            .navigationTitle(isWhiteboard ? "白板背景与网格" : "纸张与模板")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("应用") {
+                        onApply(draftStyle, applyToAllPages)
+                        dismiss()
+                    }
+                    .fontWeight(.semibold)
+                }
+            }
+            .fileImporter(
+                isPresented: $showingFileImporter,
+                allowedContentTypes: [.pdf, .image],
+                allowsMultipleSelection: false
+            ) { result in
+                switch result {
+                case .success(let urls):
+                    if let url = urls.first {
+                        do {
+                            let item = try templateStore.importTemplate(from: url)
+                            draftStyle.template = .custom
+                            draftStyle.customTemplateID = item.id
+                            selectedCategory = .custom
+                        } catch {
+                            importError = error.localizedDescription
+                        }
+                    }
+                case .failure(let error):
+                    importError = error.localizedDescription
+                }
+            }
+            .sheet(isPresented: $showingPhotoPicker) {
+                PhotoLibraryPicker(
+                    selectionLimit: 1,
+                    onPick: { images in
+                        guard let image = images.first else { return }
+                        do {
+                            let item = try templateStore.importImageTemplate(image, name: "图片模板 \(templateStore.items.count + 1)")
+                            draftStyle.template = .custom
+                            draftStyle.customTemplateID = item.id
+                            selectedCategory = .custom
+                        } catch {
+                            importError = error.localizedDescription
+                        }
+                    },
+                    onError: { msg in importError = msg }
+                )
+                .ignoresSafeArea()
+            }
+            .alert("导入失败", isPresented: Binding(get: { importError != nil }, set: { if !$0 { importError = nil } })) {
+                Button("好", role: .cancel) { importError = nil }
+            } message: {
+                Text(importError ?? "")
+            }
+        }
+        .tint(Color.markAccent)
+    }
+}
+
+// MARK: - Settings → 笔记编辑器 → 模板 (Full Template Manager)
+
+struct TemplateManagerSettingsView: View {
+    @ObservedObject private var templateStore = CustomTemplateStore.shared
+    @State private var noteDefault: PaperStyle = CustomTemplateStore.defaultPaperStyle(board: false)
+    @State private var boardDefault: PaperStyle = CustomTemplateStore.defaultPaperStyle(board: true)
+    @State private var editingTargetBoard: Bool? = nil
+    @State private var showingFileImporter = false
+    @State private var showingPhotoPicker = false
+    @State private var renamingTarget: CustomTemplateItem? = nil
+    @State private var renameText = ""
+    @State private var importError: String?
+
+    var body: some View {
+        Form {
+            Section {
+                HStack(spacing: 18) {
+                    Button {
+                        editingTargetBoard = false
+                    } label: {
+                        PaperStylePreviewCard(
+                            style: noteDefault,
+                            title: "默认笔记纸张",
+                            isSelected: false,
+                            subtitle: styleSummary(noteDefault)
+                        )
+                        .frame(width: 132)
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        editingTargetBoard = true
+                    } label: {
+                        PaperStylePreviewCard(
+                            style: boardDefault,
+                            title: "默认白板背景",
+                            isSelected: false,
+                            subtitle: styleSummary(boardDefault)
+                        )
+                        .frame(width: 132)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 8)
+            } header: {
+                Text("新建文档默认纸张")
+            } footer: {
+                Text("点击上方卡片可自定义新建笔记与白板的默认模板、纸张底色与行距。")
+            }
+
+            Section {
+                Button {
+                    showingFileImporter = true
+                } label: {
+                    Label("从「文件」导入 PDF / 图片模板", systemImage: "doc.badge.plus")
+                }
+                Button {
+                    showingPhotoPicker = true
+                } label: {
+                    Label("从「相册」导入图片模板", systemImage: "photo.badge.plus")
+                }
+
+                if templateStore.items.isEmpty {
+                    Text("尚未导入自定义模板。支持导入任意 PDF（保留高清矢量）或图片，在笔记内可针对单页或整本随时套用。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(templateStore.items) { item in
+                        HStack(spacing: 12) {
+                            PaperTemplateThumbnailView(style: PaperStyle(template: .custom, customTemplateID: item.id))
+                                .frame(width: 42, height: 56)
+                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.primary.opacity(0.15), lineWidth: 0.8))
+
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(item.name).font(.subheadline.weight(.medium))
+                                Text(item.isPDF ? "PDF 矢量模板" : "图片模板")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("重命名") {
+                                renamingTarget = item
+                                renameText = item.name
+                            }
+                            .font(.caption)
+                            .buttonStyle(.bordered)
+                        }
+                        .swipeActions {
+                            Button(role: .destructive) {
+                                templateStore.delete(item)
+                            } label: {
+                                Label("删除", systemImage: "trash")
+                            }
+                        }
+                    }
+                }
+            } header: {
+                Text("我的自定义模板库（\(templateStore.items.count)）")
+            }
+        }
+        .navigationTitle("模板与纸张")
+        .sheet(isPresented: Binding(get: { editingTargetBoard != nil }, set: { if !$0 { editingTargetBoard = nil } })) {
+            if let isBoard = editingTargetBoard {
+                NoteTemplatePickerSheet(
+                    isWhiteboard: isBoard,
+                    targetPageIndex: 0,
+                    totalPages: 1,
+                    initialStyle: isBoard ? boardDefault : noteDefault,
+                    hasPageOverride: false
+                ) { style, _ in
+                    CustomTemplateStore.saveDefaultPaperStyle(style, board: isBoard)
+                    if isBoard { boardDefault = style } else { noteDefault = style }
+                }
+            }
+        }
+        .fileImporter(isPresented: $showingFileImporter, allowedContentTypes: [.pdf, .image], allowsMultipleSelection: false) { result in
+            if case .success(let urls) = result, let url = urls.first {
+                do { _ = try templateStore.importTemplate(from: url) }
+                catch { importError = error.localizedDescription }
+            }
+        }
+        .sheet(isPresented: $showingPhotoPicker) {
+            PhotoLibraryPicker(
+                selectionLimit: 1,
+                onPick: { images in
+                    guard let image = images.first else { return }
+                    do { _ = try templateStore.importImageTemplate(image, name: "相册模板 \(templateStore.items.count + 1)") }
+                    catch { importError = error.localizedDescription }
+                },
+                onError: { msg in importError = msg }
+            )
+            .ignoresSafeArea()
+        }
+        .alert("重命名模板", isPresented: Binding(get: { renamingTarget != nil }, set: { if !$0 { renamingTarget = nil } })) {
+            TextField("模板名称", text: $renameText)
+            Button("保存") {
+                if let target = renamingTarget {
+                    templateStore.rename(target, to: renameText)
+                }
+                renamingTarget = nil
+            }
+            Button("取消", role: .cancel) { renamingTarget = nil }
+        }
+        .alert("导入失败", isPresented: Binding(get: { importError != nil }, set: { if !$0 { importError = nil } })) {
+            Button("好", role: .cancel) { importError = nil }
+        } message: {
+            Text(importError ?? "")
+        }
+    }
+
+    private func styleSummary(_ style: PaperStyle) -> String {
+        if style.template == .custom, let id = style.customTemplateID,
+           let item = templateStore.item(for: id) {
+            return item.name
+        }
+        let colorName = PaperColorPreset.presets.first { $0.hex.caseInsensitiveCompare(style.backgroundHex) == .orderedSame }?.name ?? "自定义色"
+        return "\(style.template.title) · \(colorName)"
+    }
+}
+
+// MARK: - Page #Tags Editor Sheet
+
+struct PageTagsEditorSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let pageNumber: Int
+    let isWhiteboard: Bool
+    @State var tags: [String]
+    let suggestedTags: [String]
+    let onSave: ([String]) -> Void
+
+    @State private var newTagInput = ""
+
+    private let builtInPresets = ["必考", "错题", "公式", "重点", "复习", "课堂", "待整理", "实验"]
+
+    private var allPresets: [String] {
+        var merged = builtInPresets
+        for s in suggestedTags where !merged.contains(s) {
+            merged.append(s)
+        }
+        return merged
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("当前已添加标签") {
+                    if tags.isEmpty {
+                        Text("暂未添加标签，可在下方快捷点选或输入新标签。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        FlowTagChips(tags: tags, removable: true) { tag in
+                            tags.removeAll { $0 == tag }
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
+
+                Section("新建标签") {
+                    HStack {
+                        Text("#").foregroundStyle(.secondary)
+                        TextField("输入标签名（如：高数、期中）", text: $newTagInput)
+                            .submitLabel(.done)
+                            .onSubmit(addInputTag)
+                        Button("添加", action: addInputTag)
+                            .disabled(newTagInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+
+                Section("常用学习标签") {
+                    FlowTagChips(tags: allPresets, selectedTags: Set(tags), removable: false) { tag in
+                        if let idx = tags.firstIndex(of: tag) {
+                            tags.remove(at: idx)
+                        } else {
+                            tags.append(tag)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+            }
+            .navigationTitle(isWhiteboard ? "白板标签" : "第 \(pageNumber) 页标签")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") {
+                        addInputTag()
+                        onSave(tags)
+                        dismiss()
+                    }
+                    .fontWeight(.semibold)
+                }
+            }
+        }
+        .tint(Color.markAccent)
+    }
+
+    private func addInputTag() {
+        let cleaned = newTagInput
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "#", with: "")
+        guard !cleaned.isEmpty else { return }
+        if !tags.contains(cleaned) {
+            tags.append(cleaned)
+        }
+        newTagInput = ""
+    }
+}
+
+private struct FlowTagChips: View {
+    let tags: [String]
+    var selectedTags: Set<String> = []
+    let removable: Bool
+    let onTap: (String) -> Void
+
+    var body: some View {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 84), spacing: 8)], alignment: .leading, spacing: 8) {
+            ForEach(tags, id: \.self) { tag in
+                let active = removable || selectedTags.contains(tag)
+                Button {
+                    onTap(tag)
+                } label: {
+                    HStack(spacing: 4) {
+                        Text("#\(tag)")
+                            .font(.caption.weight(.medium))
+                            .lineLimit(1)
+                        if removable {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 9, weight: .bold))
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(active ? Color.markAccent.opacity(0.16) : Color.secondary.opacity(0.10), in: Capsule())
+                    .overlay(Capsule().strokeBorder(active ? Color.markAccent.opacity(0.55) : Color.clear, lineWidth: 1))
+                    .foregroundStyle(active ? Color.markAccent : .primary)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+}
+
+private extension UIColor {
+    var hexString: String? {
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        guard getRed(&r, green: &g, blue: &b, alpha: &a) else { return nil }
+        return String(format: "#%02X%02X%02X", Int(round(r * 255)), Int(round(g * 255)), Int(round(b * 255)))
+    }
+}

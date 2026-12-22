@@ -587,11 +587,38 @@ final class EditorViewModel: ObservableObject {
     }
 
     func setTemplate(_ template: PageTemplate) {
+        var style = ink.documentPaperStyle
+        style.template = template
+        if template != .custom { style.customTemplateID = nil }
+        setPaperStyle(style, forPage: nil)
+    }
+
+    func setPaperStyle(_ style: PaperStyle, forPage page: Int?) {
         let finishTrace = traceMutation()
         defer { finishTrace() }
         snapshotForUndo()
-        ink.template = template
-        bumpAllPageRevisions()
+        ink.setPaperStyle(style, for: page)
+        if let page {
+            _ = bumpPageRevision(page)
+        } else {
+            bumpAllPageRevisions()
+        }
+        inkVersion += 1
+        persistInk()
+    }
+
+    func clearPaperStyleOverride(for page: Int) {
+        let finishTrace = traceMutation()
+        defer { finishTrace() }
+        snapshotForUndo()
+        ink.pagePaperStyles.removeValue(forKey: String(page))
+        _ = bumpPageRevision(page)
+        inkVersion += 1
+        persistInk()
+    }
+
+    func setTags(_ tags: [String], for page: Int) {
+        ink.setTags(tags, for: page)
         inkVersion += 1
         persistInk()
     }
@@ -2019,8 +2046,9 @@ final class EditorViewModel: ObservableObject {
                 cg.drawPDFPage(pdfPage)
                 cg.restoreGState()
             }
-            StrokeRenderer.drawPage(template: source.template, content: source.content(for: page),
-                                    layers: source.layers, in: pageRect, cullRect: region, context: cg)
+            StrokeRenderer.drawPage(template: source.effectivePaperStyle(for: page).template, content: source.content(for: page),
+                                    layers: source.layers, in: pageRect, cullRect: region, context: cg,
+                                    paperStyle: source.effectivePaperStyle(for: page))
         }
     }
 

@@ -50,8 +50,10 @@ struct EditorView: View {
     let store: DocumentStore
 
     @State private var beginRecording = false
-    init(item: LibraryItem, store: DocumentStore, startRecording: Bool = false) {
+    private let initialPage: Int?
+    init(item: LibraryItem, store: DocumentStore, startRecording: Bool = false, initialPage: Int? = nil) {
         _beginRecording = State(initialValue: startRecording)
+        self.initialPage = initialPage
         self.store = store
         _initialModel = StateObject(wrappedValue: EditorViewModel(item: item, store: store))
         _initialAudio = StateObject(wrappedValue: AudioService(folder: store.audioFolderURL(for: item)))
@@ -135,6 +137,11 @@ struct EditorView: View {
             if !recorded {
                 recorded = true
                 store.recordOpening(primaryViewModel.item)
+                if let targetPage = initialPage, targetPage > 0, !primaryViewModel.item.isWhiteboard {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                        primaryViewModel.goToPage(targetPage)
+                    }
+                }
             }
             primaryViewModel.replayAudio = primaryAudio
             if beginRecording {
@@ -332,6 +339,9 @@ private struct EditorWorkspaceView: View {
     @State private var sidebarTab = 0
     @State private var showingAddOutline = false
     @State private var newOutlineTitle = ""
+    @State private var templatePickerPage: Int? = nil
+    @State private var templatePickerSingleDefault = false
+    @State private var tagEditorPage: Int? = nil
     @State private var containerWidth: CGFloat = 1200
     @State private var splitVertical: Bool = false
 
@@ -604,6 +614,36 @@ private struct EditorWorkspaceView: View {
         }
         .sheet(item: $conversion) { request in
             WritingConversion(request: request)
+        }
+        .sheet(isPresented: Binding(get: { templatePickerPage != nil }, set: { if !$0 { templatePickerPage = nil } })) {
+            let targetPage = templatePickerPage ?? activeViewModel.currentPage
+            NoteTemplatePickerSheet(
+                isWhiteboard: activeViewModel.item.isWhiteboard,
+                targetPageIndex: targetPage,
+                totalPages: activeViewModel.pageCount,
+                initialStyle: activeViewModel.ink.effectivePaperStyle(for: targetPage),
+                hasPageOverride: activeViewModel.ink.pagePaperStyles[String(targetPage)] != nil,
+                defaultSinglePage: templatePickerSingleDefault,
+                onApply: { style, applyAll in
+                    activeViewModel.setPaperStyle(style, forPage: applyAll ? nil : targetPage)
+                },
+                onClearOverride: {
+                    activeViewModel.clearPaperStyleOverride(for: targetPage)
+                }
+            )
+            .presentationDetents([.large])
+        }
+        .sheet(isPresented: Binding(get: { tagEditorPage != nil }, set: { if !$0 { tagEditorPage = nil } })) {
+            let targetPage = tagEditorPage ?? activeViewModel.currentPage
+            PageTagsEditorSheet(
+                pageNumber: targetPage + 1,
+                isWhiteboard: activeViewModel.item.isWhiteboard,
+                tags: activeViewModel.ink.tags(for: targetPage),
+                suggestedTags: GlobalSearchService.shared.allTagSummaries(for: store.items).map(\.tag)
+            ) { updated in
+                activeViewModel.setTags(updated, for: targetPage)
+            }
+            .presentationDetents([.medium, .large])
         }
         .alert("出错了", isPresented: Binding(
             get: { activeViewModel.errorMessage != nil },
@@ -1017,110 +1057,117 @@ private struct EditorWorkspaceView: View {
             }
             .accessibilityLabel("偏好与工具栏设置")
 
-            // 3) Page / Canvas menu
+            // 3) Page / Canvas menu (reorganized into 4 clean logical groups)
             Menu {
-                Section {
+                Section("纸张与内容") {
+                    Button {
+                        templatePickerSingleDefault = false
+                        templatePickerPage = activeViewModel.currentPage
+                    } label: {
+                        Label(activeViewModel.item.isWhiteboard ? "白板背景与网格…" : "纸张与模板…",
+                              systemImage: "square.grid.3x3")
+                    }
+                    Button {
+                        tagEditorPage = activeViewModel.currentPage
+                    } label: {
+                        let pageTags = activeViewModel.ink.tags(for: activeViewModel.currentPage)
+                        Label(pageTags.isEmpty ? "管理本页标签 (#)" : "本页标签（\(pageTags.count)）",
+                              systemImage: "number")
+                    }
+                    Button {
+                        withAnimation(.spring(response: 0.36, dampingFraction: 0.86, blendDuration: 0.12)) {
+                            showingThumbnails = false
+                            showingSearch.toggle()
+                        }
+                    } label: {
+                        Label("搜索文本与手写", systemImage: "magnifyingglass")
+                    }
+                    if activeViewModel.currentPageHasTapes {
+                        Button {
+                            activeViewModel.revealAllTapes(revealed: !activeViewModel.allCurrentTapesRevealed)
+                        } label: {
+                            Label(activeViewModel.allCurrentTapesRevealed ? "全部遮盖胶带" : "全部揭示胶带",
+                                  systemImage: activeViewModel.allCurrentTapesRevealed ? "eye.slash" : "eye")
+                        }
+                    }
+                    if !activeViewModel.item.isWhiteboard {
+                        Menu {
+                            Button { activeViewModel.addBlankPageAfterCurrent() } label: {
+                                Label("添加空白页（在后面）", systemImage: "doc.badge.plus")
+                            }
+                            Button { activeViewModel.duplicateCurrentPage() } label: {
+                                Label("复制当前页（含批注）", systemImage: "doc.on.doc")
+                            }
+                            Button { activeViewModel.toggleBookmarkCurrentPage() } label: {
+                                Label(activeViewModel.ink.bookmarks.contains {
+                                          $0.page == activeViewModel.currentPage
+                                      } ? "移除本页页签" : "为本页添加页签",
+                                      systemImage: "bookmark")
+                            }
+                            Button { showingAddOutline = true } label: {
+                                Label("添加大纲条目", systemImage: "list.bullet.indent")
+                            }
+                            Divider()
+                            Button(role: .destructive) {
+                                confirmingDeletePage = true
+                            } label: {
+                                Label("删除当前页", systemImage: "trash")
+                            }
+                        } label: {
+                            Label("页面操作", systemImage: "doc.on.doc")
+                        }
+                    }
+                }
+
+                Section("导入与导出") {
                     Button {
                         showingInNoteImporter = true
                     } label: {
                         Label("导入文件", systemImage: "square.and.arrow.down")
                     }
                     Button(action: quickPDF) {
-                        Label(quickExporting ? "正在导出…" : "快速导出",systemImage: "square.and.arrow.up")
-                        Text("PDF，所有页面")
+                        Label(quickExporting ? "正在导出…" : "快速导出 PDF", systemImage: "square.and.arrow.up")
                     }.disabled(quickExporting)
                     Button { showingExportOptions = true } label: {
-                        Label("导出为…",systemImage: "square.and.arrow.up.on.square")
+                        Label("导出为…（PDF / PNG / .mark）", systemImage: "square.and.arrow.up.on.square")
                     }
                     Button(action: quickMark) {
                         Label("导出 .mark 源文件", systemImage: "doc.zipper")
                     }.disabled(quickExporting)
                 }
-                Section {
+
+                Section("辅助与笔记") {
                     Toggle(isOn: $alignObjects) {
                         Label("智能对齐参考线", systemImage: "align.horizontal.center")
                     }
-                    Button { showingGlobalSettings = true } label: { Label("笔记设置",systemImage: "gearshape") }
-                    Button { details = true } label: { Label("笔记信息",systemImage:"info.circle") }
-                    Button { history = true } label: { Label("版本历史",systemImage:"clock.arrow.circlepath") }
+                    Button { history = true } label: { Label("版本历史", systemImage: "clock.arrow.circlepath") }
+                    Button { details = true } label: { Label("笔记信息", systemImage: "info.circle") }
+                    Button { showingGlobalSettings = true } label: { Label("笔记设置", systemImage: "gearshape") }
                 }
-                Divider()
-                if !activeViewModel.item.isWhiteboard {
-                    Button { activeViewModel.addBlankPageAfterCurrent() } label: {
-                        Label("添加页面（在后面）", systemImage: "doc.badge.plus")
-                    }
-                    Button { activeViewModel.duplicateCurrentPage() } label: {
-                        Label("复制当前页（含批注）", systemImage: "doc.on.doc")
-                    }
-                    Button { activeViewModel.toggleBookmarkCurrentPage() } label: {
-                        Label(activeViewModel.ink.bookmarks.contains {
-                                  $0.page == activeViewModel.currentPage
-                              } ? "移除本页页签" : "为本页添加页签",
-                              systemImage: "bookmark")
-                    }
-                    Button { showingAddOutline = true } label: {
-                        Label("添加大纲条目", systemImage: "list.bullet.indent")
-                    }
+
+                Section {
                     Button(role: .destructive) {
-                        confirmingDeletePage = true
+                        confirmingClearPage = true
                     } label: {
-                        Label("删除当前页", systemImage: "trash")
+                        Label(activeViewModel.item.isWhiteboard ? "清空当前图层白板" : "清空本页批注",
+                              systemImage: "xmark.circle")
                     }
-                    Divider()
-                }
-                Menu {
-                    ForEach(PageTemplate.allCases) { template in
-                        Button {
-                            activeViewModel.setTemplate(template)
-                        } label: {
-                            if activeViewModel.ink.template == template {
-                                Label(template.title, systemImage: "checkmark")
-                            } else {
-                                Text(template.title)
-                            }
-                        }
-                    }
-                } label: {
-                    Label(activeViewModel.item.isWhiteboard ? "白板背景网格" : "纸张模板",
-                          systemImage: "square.grid.3x3")
-                }
-                Button {
-                    withAnimation(.spring(response: 0.36, dampingFraction: 0.86, blendDuration: 0.12)) {
-                        showingThumbnails = false
-                        showingSearch.toggle()
-                    }
-                } label: {
-                    Label("搜索文本与手写内容", systemImage: "magnifyingglass")
-                }
-                if activeViewModel.currentPageHasTapes {
                     Button {
-                        activeViewModel.revealAllTapes(revealed: !activeViewModel.allCurrentTapesRevealed)
+                        let model = activeViewModel
+                        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                        preparingDiagnostics = true
+                        Task { @MainActor in
+                        do {
+                            let url = try await model.diagnosticArchive()
+                            exportPayload = ExportActivityPayload(urls: [url], temporary: true)
+                        } catch {
+                            model.errorMessage = "无法生成诊断日志：\(error.localizedDescription)"
+                        }
+                        preparingDiagnostics = false
+                        }
                     } label: {
-                        Label(activeViewModel.allCurrentTapesRevealed ? "全部遮盖胶带" : "全部揭示胶带",
-                              systemImage: activeViewModel.allCurrentTapesRevealed ? "eye.slash" : "eye")
-                    }
-                }
-                Button {
-                    let model = activeViewModel
-                    UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
-                    preparingDiagnostics = true
-                    Task { @MainActor in
-                    do {
-                        let url = try await model.diagnosticArchive()
-                        exportPayload = ExportActivityPayload(urls: [url], temporary: true)
-                    } catch {
-                        model.errorMessage = "无法生成诊断日志：\(error.localizedDescription)"
-                    }
-                    preparingDiagnostics = false
-                    }
-                } label: {
-                    Label(preparingDiagnostics ? "正在打包…" : "导出诊断日志", systemImage: "waveform.path.ecg")
-                }.disabled(preparingDiagnostics)
-                Button(role: .destructive) {
-                    confirmingClearPage = true
-                } label: {
-                    Label(activeViewModel.item.isWhiteboard ? "清空当前图层白板" : "清空本页批注",
-                          systemImage: "xmark.circle")
+                        Label(preparingDiagnostics ? "正在打包…" : "导出诊断日志", systemImage: "waveform.path.ecg")
+                    }.disabled(preparingDiagnostics)
                 }
             } label: {
                 Image(systemName: "ellipsis.circle")
@@ -1197,6 +1244,18 @@ private struct EditorWorkspaceView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Button {
+                    _ = activeAudio.addBookmark()
+                } label: {
+                    Label("打点\(activeAudio.liveRecordingBookmarks.isEmpty ? "" : " (\(activeAudio.liveRecordingBookmarks.count))")",
+                          systemImage: "bookmark.fill")
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(Color.orange.opacity(0.18), in: Capsule())
+                        .foregroundStyle(.orange)
+                }
+                .buttonStyle(.plain)
+                Button {
                     activeAudio.stopRecording()
                 } label: {
                     Label("停止", systemImage: "stop.fill")
@@ -1207,7 +1266,7 @@ private struct EditorWorkspaceView: View {
                         .foregroundStyle(.white)
                 }
                 .buttonStyle(.plain)
-            } else if activeAudio.playingURL != nil {
+            } else if let playing = activeAudio.currentPlayingRecording {
                 Button { activeAudio.togglePausePlayback() } label: {
                     Image(systemName: activeAudio.isPaused ? "play.fill" : "pause.fill")
                         .font(.system(size: 14, weight: .semibold))
@@ -1218,46 +1277,89 @@ private struct EditorWorkspaceView: View {
                 Button { activeAudio.skip(by: -10) } label: {
                     Image(systemName: "gobackward.10")
                         .font(.system(size: 14))
-                        .frame(width: 26, height: 28)
+                        .frame(width: 24, height: 28)
                 }
                 .buttonStyle(.plain)
 
                 Text(formatTime(activeAudio.playbackTime))
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.secondary)
-                    .frame(width: 38, alignment: .trailing)
+                    .frame(width: 36, alignment: .trailing)
 
-                Slider(
-                    value: Binding(
-                        get: { activeAudio.playbackTime },
-                        set: { activeAudio.seek(to: $0) }
-                    ),
-                    in: 0...max(0.1, activeAudio.playbackDuration)
-                )
-                .tint(Color.markAccent)
-                .frame(width: 150)
+                ZStack(alignment: .leading) {
+                    Slider(
+                        value: Binding(
+                            get: { activeAudio.playbackTime },
+                            set: { activeAudio.seek(to: $0) }
+                        ),
+                        in: 0...max(0.1, activeAudio.playbackDuration)
+                    )
+                    .tint(Color.markAccent)
+
+                    GeometryReader { geo in
+                        let dur = max(0.1, activeAudio.playbackDuration)
+                        ForEach(activeAudio.bookmarks(for: playing)) { mark in
+                            let ratio = min(max(0, mark.time / dur), 1)
+                            Circle()
+                                .fill(Color.orange)
+                                .frame(width: 6, height: 6)
+                                .offset(x: max(0, geo.size.width * ratio - 3), y: 1)
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    .frame(height: 8)
+                    .offset(y: -10)
+                }
+                .frame(width: 142)
 
                 Text(formatTime(activeAudio.playbackDuration))
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.secondary)
-                    .frame(width: 38, alignment: .leading)
+                    .frame(width: 36, alignment: .leading)
 
                 Button { activeAudio.skip(by: 10) } label: {
                     Image(systemName: "goforward.10")
                         .font(.system(size: 14))
-                        .frame(width: 26, height: 28)
+                        .frame(width: 24, height: 28)
                 }
                 .buttonStyle(.plain)
 
                 Button { activeAudio.cyclePlaybackRate() } label: {
                     Text(activeAudio.formattedPlaybackRate)
                         .font(.caption2.monospacedDigit().weight(.semibold))
-                        .padding(.horizontal, 8)
+                        .padding(.horizontal, 7)
                         .padding(.vertical, 4)
                         .background(Color.secondary.opacity(0.15), in: Capsule())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("切换播放倍速")
+
+                Button { _ = activeAudio.addBookmark() } label: {
+                    Image(systemName: "bookmark.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.orange)
+                        .frame(width: 24, height: 26)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("添加重点书签")
+
+                Button { activeAudio.voiceEnhancementEnabled.toggle() } label: {
+                    Image(systemName: "waveform.badge.minus")
+                        .font(.system(size: 13))
+                        .foregroundStyle(activeAudio.voiceEnhancementEnabled ? Color.markAccent : .secondary)
+                        .frame(width: 24, height: 26)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(activeAudio.voiceEnhancementEnabled ? "已开启人声降噪" : "开启人声降噪")
+
+                Button { showingAudio = true } label: {
+                    Image(systemName: "captions.bubble")
+                        .font(.system(size: 13))
+                        .foregroundStyle(!activeAudio.transcript(for: playing).isEmpty ? Color.markAccent : .primary)
+                        .frame(width: 24, height: 26)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("查看书签与离线字幕轴")
 
                 Button { activeAudio.stopPlayback() } label: {
                     Image(systemName: "xmark.circle.fill")
@@ -1327,7 +1429,7 @@ private struct EditorWorkspaceView: View {
                 .accessibilityLabel("录音")
                 .popover(isPresented: $showingAudio) {
                     AudioNotesView(audio: activeAudio)
-                        .frame(width: 360, height: 430)
+                        .frame(width: 410, height: 530)
                 }
 
                 Button {
@@ -2277,6 +2379,16 @@ private struct EditorWorkspaceView: View {
                                         .foregroundStyle(.orange)
                                 }
                                 Text("\(page + 1)")
+                                let pTags = activeViewModel.ink.tags(for: page)
+                                if let firstTag = pTags.first {
+                                    Text("#\(firstTag)\(pTags.count > 1 ? " +\(pTags.count - 1)" : "")")
+                                        .font(.system(size: 9, weight: .medium))
+                                        .foregroundStyle(Color.markAccent)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(Color.markAccent.opacity(0.14), in: Capsule())
+                                        .lineLimit(1)
+                                }
                             }
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(page == activeViewModel.currentPage
@@ -2300,6 +2412,18 @@ private struct EditorWorkspaceView: View {
 
     @ViewBuilder
     private func pageManagerMenuItems(for page: Int, pageID: UUID, isBookmarked: Bool) -> some View {
+        Button {
+            templatePickerSingleDefault = true
+            templatePickerPage = page
+        } label: {
+            Label("更改此页纸张模板…", systemImage: "square.grid.3x3")
+        }
+        Button {
+            tagEditorPage = page
+        } label: {
+            Label("管理此页标签 (#)…", systemImage: "number")
+        }
+        Divider()
         Button { activeViewModel.insertBlankPage(afterID: pageID) } label: {
             Label("在后面添加空白页", systemImage: "doc.badge.plus")
         }
@@ -2953,7 +3077,7 @@ struct EditorSettingsSheet: View {
                     case .editor:
                         Section("文档默认设置") {
                             NavigationLink("默认标题") { TitlePreferences() }
-                            NavigationLink("模板") { TemplatePreferences() }
+                            NavigationLink("模板") { TemplateManagerSettingsView() }
                             NavigationLink("文本框纸") { BoxDefaults(settings:$settings,paper:true) }
                             Picker("默认笔记视图",selection:$singlePage) {
                                 Text("无缝").tag(false)
@@ -3132,129 +3256,7 @@ struct ExportActivityPayload: Identifiable {
 
 // MARK: - Audio Notes
 
-struct AudioNotesView: View {
-    @ObservedObject var audio: AudioService
-
-    var body: some View {
-        VStack(spacing: 14) {
-            HStack {
-                Text("录音笔记")
-                    .font(.headline)
-                if audio.isRecording {
-                    Spacer()
-                    Text(String(format: "正在录音 %02d:%02d",
-                                Int(audio.recordingElapsed) / 60,
-                                Int(audio.recordingElapsed) % 60))
-                        .font(.caption.monospacedDigit().weight(.semibold))
-                        .foregroundStyle(.red)
-                }
-            }
-            Button {
-                audio.toggleRecording()
-            } label: {
-                Label(audio.isRecording ? "停止录音" : "开始录音",
-                      systemImage: audio.isRecording ? "stop.circle.fill" : "record.circle")
-                    .font(.headline)
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 10)
-                    .background(audio.isRecording ? Color.red : Color.markButton,
-                                in: Capsule())
-                    .foregroundStyle(.white)
-            }
-            Text("录音时正常书写；回放时，录到那个时刻写下的笔画会发光高亮。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-            if let error = audio.errorMessage {
-                Text(error)
-                    .font(.caption)
-                    .foregroundStyle(.red)
-                    .multilineTextAlignment(.center)
-            }
-            if audio.playingURL != nil {
-                VStack(spacing: 8) {
-                    HStack(spacing: 12) {
-                        Button { audio.skip(by: -10) } label: {
-                            Image(systemName: "gobackward.10").font(.title3)
-                        }.buttonStyle(.plain)
-                        Button { audio.togglePausePlayback() } label: {
-                            Image(systemName: audio.isPaused ? "play.circle.fill" : "pause.circle.fill")
-                                .font(.title)
-                                .foregroundStyle(Color.markAccent)
-                        }.buttonStyle(.plain)
-                        Button { audio.skip(by: 10) } label: {
-                            Image(systemName: "goforward.10").font(.title3)
-                        }.buttonStyle(.plain)
-                        Spacer()
-                        Menu {
-                            ForEach(AudioService.supportedRates, id: \.self) { rate in
-                                Button {
-                                    audio.setPlaybackRate(rate)
-                                } label: {
-                                    let label = rate == 1.0 ? "1.0x（正常）" : String(format: "%.2gx", rate)
-                                    if abs(audio.playbackRate - rate) < 0.05 {
-                                        Label(label, systemImage: "checkmark")
-                                    } else {
-                                        Text(label)
-                                    }
-                                }
-                            }
-                        } label: {
-                            Text("倍速 \(audio.formattedPlaybackRate)")
-                                .font(.caption.weight(.semibold))
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 5)
-                                .background(Color.secondary.opacity(0.14), in: Capsule())
-                        }
-                    }
-                    Slider(
-                        value: Binding(
-                            get: { audio.playbackTime },
-                            set: { audio.seek(to: $0) }
-                        ),
-                        in: 0...max(0.1, audio.playbackDuration)
-                    )
-                    .tint(Color.markAccent)
-                }
-                .padding(10)
-                .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
-            }
-
-            List {
-                ForEach(audio.recordings) { recording in
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(recording.startedAt.formatted(
-                                date: .abbreviated, time: .shortened))
-                                .font(.subheadline)
-                            Text("时长 \(max(1, Int(round(recording.duration)))) 秒")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Button {
-                            audio.togglePlayback(recording)
-                        } label: {
-                            Image(systemName: audio.playingURL == recording.url && !audio.isPaused
-                                  ? "pause.circle.fill" : "play.circle.fill")
-                                .font(.title2)
-                        }
-                        .buttonStyle(.plain)
-                        Button(role: .destructive) {
-                            audio.delete(recording)
-                        } label: {
-                            Image(systemName: "trash")
-                        }
-                        .buttonStyle(.plain)
-                        .padding(.leading, 8)
-                    }
-                }
-            }
-            .listStyle(.plain)
-        }
-        .padding()
-    }
-}
+// AudioNotesView moved to AudioNotesViews.swift (upgraded with bookmarks, EQ noise reduction & offline Speech transcript).
 
 // MARK: - Search (PDF text + TextBoxes + Handwriting OCR with region focus)
 

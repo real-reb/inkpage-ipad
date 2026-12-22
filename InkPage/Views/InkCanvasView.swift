@@ -237,7 +237,20 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private(set) var zoomRenderScale: CGFloat = 1.0
 
     var template: PageTemplate = .none {
-        didSet { if template != oldValue { invalidateCache() } }
+        didSet {
+            if template != oldValue {
+                if paperStyle.template != template { paperStyle.template = template }
+                invalidateCache()
+            }
+        }
+    }
+    var paperStyle: PaperStyle = PaperStyle() {
+        didSet {
+            if paperStyle != oldValue {
+                if template != paperStyle.template { template = paperStyle.template }
+                invalidateCache()
+            }
+        }
     }
     var searchHighlightRects: [CGRect] = [] {
         didSet {
@@ -439,12 +452,14 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         pageSize: CGSize,
         content: PageContent,
         template: PageTemplate,
+        paperStyle: PaperStyle? = nil,
         layers: [InkLayer],
         night: Bool,
         scale: CGFloat
     ) {
+        let style = paperStyle ?? PaperStyle(template: template)
         guard pageSize.width > 1, pageSize.height > 1 else { return }
-        guard !content.isEmpty || template != .none else { return }
+        guard !content.isEmpty || style.template != .none || !style.isDefaultWhiteBackground else { return }
         let keyStr = preloadCacheKey(noteID: noteID, pageIndex: pageIndex, night: night)
         let nsKey = keyStr as NSString
         if let existing = preloadedPDFInkCache.object(forKey: nsKey),
@@ -481,14 +496,16 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             ctx.scaleBy(x: effScaleX, y: -effScaleY)
             UIGraphicsPushContext(ctx)
             StrokeRenderer.drawPage(
-                template: template,
+                template: style.template,
                 content: NightPaper.page(content, night),
                 layers: layers,
                 in: worldRect,
                 cullRect: worldRect,
                 context: ctx,
                 includeGrain: true,
-                infiniteBoard: false
+                infiniteBoard: false,
+                paperStyle: style,
+                nightPaper: night
             )
             UIGraphicsPopContext()
             if let cgImage = ctx.makeImage() {
@@ -564,7 +581,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         mb.render(scene: MetalWhiteboardView.SceneState(
             content: content,
             erasingStrokes: erasingList,
-            template: template,
+            template: paperStyle.template,
+            paperStyle: paperStyle,
             layers: layers,
             cameraOffset: cameraOffset,
             zoom: scaleX,
@@ -622,7 +640,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
         pdfAsyncRenderInFlight = true
         let ox = offsetX, oy = offsetY, sx = scaleX, sy = scaleY
-        let tpl = template
+        let tpl = paperStyle.template
+        let pStyle = paperStyle
         let lyr = layers
         let isNight = night
         var visible = content
@@ -678,7 +697,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 infiniteBoard: false,
                 dimmedStrokeIDs: dimStrokes,
                 dimmedTapeIDs: dimTapes,
-                dimmedMarkupIDs: dimMarkups
+                dimmedMarkupIDs: dimMarkups,
+                paperStyle: pStyle,
+                nightPaper: isNight
             )
             UIGraphicsPopContext()
             let cgImage = ctx.makeImage()
@@ -3286,17 +3307,21 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private func resolveTap(at anchor: CGPoint, pencil: Bool, model: EditorViewModel) {
         if let centerButton, !centerButton.isHidden, centerButton.frame.contains(anchor) { return }
         let point = pagePoint(from: anchor)
-        if let frame = replayFrame, let audio = replayAudio {
+        // Notability Tap-to-Listen: tapping any stroke written during a recording jumps audio directly to that second!
+        if let audio = replayAudio, audio.tapToListenEnabled,
+           (replayFrame != nil || audio.playingURL != nil || (settingsProvider().selectedTool == .hand && !audio.recordings.isEmpty)) {
+            let tolerance = Double(10 / max(0.01, scaleX * zoomRenderScale))
             for stroke in content.strokes.reversed() {
-                guard let t = frame.offset(stroke), let first = stroke.points.first,
+                guard let first = stroke.points.first,
                       layers.first(where: { $0.id == stroke.layerID })?.visible != false else { continue }
-                let tolerance = stroke.baseWidth * 0.5 + Double(8 / max(0.01, scaleX * zoomRenderScale))
-                let hit = Double(hypot(point.x - first.cgPoint.x, point.y - first.cgPoint.y)) <= tolerance ||
+                let strokeDate = stroke.writtenAt ?? stroke.createdAt
+                let hitRadius = stroke.baseWidth * 0.5 + tolerance
+                let hit = Double(hypot(point.x - first.cgPoint.x, point.y - first.cgPoint.y)) <= hitRadius ||
                     zip(stroke.points, stroke.points.dropFirst()).contains { pair in
-                        BrushMath.distance(from: point, toSegment: pair.0.cgPoint, pair.1.cgPoint) <= tolerance
+                        BrushMath.distance(from: point, toSegment: pair.0.cgPoint, pair.1.cgPoint) <= hitRadius
                     }
-                if hit {
-                    audio.seek(to: t)
+                if hit, audio.seekToStrokeTimestamp(strokeDate) {
+                    alignHaptic.selectionChanged()
                     return
                 }
             }
@@ -3808,13 +3833,15 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 drawBoardCells(context,visible:content,area:cull)
             } else {
                 StrokeRenderer.drawPage(
-                    template: template,
+                    template: paperStyle.template,
                     content: NightPaper.page(visible,night),
                     layers: layers,
                     in: worldRect,
                     cullRect: cull,
                     context: context,
-                    includeGrain: true, infiniteBoard:isInfiniteWhiteboard, replay: replayFrame
+                    includeGrain: true, infiniteBoard:isInfiniteWhiteboard, replay: replayFrame,
+                    paperStyle: paperStyle,
+                    nightPaper: night
                 )
             }
             context.restoreGState()
@@ -4284,23 +4311,27 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             if viewportIndex == nil { viewportIndex = EraseGrid(visible.strokes) }
             if let viewportIndex { visible.strokes = viewportIndex.visible(in:clip.insetBy(dx:-80,dy:-80)) }
         }
-        return { [offsetX,offsetY,scaleX,scaleY,template,layers,isInfiniteWhiteboard,night] in
+        let pStyle = paperStyle
+        return { [offsetX,offsetY,scaleX,scaleY,pStyle,layers,isInfiniteWhiteboard,night] in
             renderer.image { rendererContext in
                 let context = rendererContext.cgContext
                 context.translateBy(x: -area.minX, y: -area.minY)
                 if isInfiniteWhiteboard {
-                    (night ? UIColor.black : UIColor.white).setFill()
+                    let bgColor: UIColor = night ? .black : (pStyle.isDefaultWhiteBackground ? .white : UIColor(hex: pStyle.backgroundHex))
+                    bgColor.setFill()
                     context.fill(area)
                 }
                 context.translateBy(x: offsetX, y: offsetY)
                 context.scaleBy(x: scaleX, y: scaleY)
                 StrokeRenderer.drawPage(
-                    template: template,
+                    template: pStyle.template,
                     content: NightPaper.page(visible,night),
                     layers: layers,
                     in: worldRect,
                     cullRect: clip,
-                    context: context, includeGrain: true, infiniteBoard:isInfiniteWhiteboard
+                    context: context, includeGrain: true, infiniteBoard:isInfiniteWhiteboard,
+                    paperStyle: pStyle,
+                    nightPaper: night
                 )
             }
         }

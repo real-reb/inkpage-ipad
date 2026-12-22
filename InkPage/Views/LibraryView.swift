@@ -93,6 +93,7 @@ private struct FolderChip: View {
 struct LibraryView: View {
     @AppStorage("hideStatusBar") private var hideStatusBar = false
     @EnvironmentObject private var store: DocumentStore
+    @ObservedObject private var searchIndex = GlobalSearchService.shared
     @State private var showingImporter = false
     @State private var pendingImportRequest: ImportRequest?
     @State private var showingSidebar = true
@@ -104,7 +105,7 @@ struct LibraryView: View {
     @State private var sortMode: LibrarySortMode = .modifiedDesc
     @State private var isHome = true
     @State private var isListMode = false
-    private var home: Bool { isHome && selectedFolder == nil && searchText.isEmpty }
+    private var home: Bool { isHome && selectedFolder == nil && selectedTag == nil && searchText.isEmpty }
     @State private var isSelecting = false
     @State private var selectedItemIDs: Set<UUID> = []
     @State private var confirmingBatchDelete = false
@@ -117,6 +118,7 @@ struct LibraryView: View {
     @State private var deleteTarget: LibraryItem?
     @State private var searchText = ""
     @State private var selectedFolder: String? // nil = 全部笔记
+    @State private var selectedTag: String? = nil // non-nil = #标签 聚合视图
     @State private var expandedFolders: Set<String> = []
     @State private var showingNewFolder = false
     @State private var newFolderName = ""
@@ -131,14 +133,25 @@ struct LibraryView: View {
 
     private let columns = [GridItem(.adaptive(minimum: 225, maximum: 280), spacing: 20)]
     @State private var quickItem: LibraryItem?
+    @State private var quickInitialPage: Int? = nil
     @State private var openQuickItem = false
     @State private var wantsRecording = false
 
-    private func openNew(_ item: LibraryItem?, record: Bool = false) {
+    private func openNew(_ item: LibraryItem?, record: Bool = false, page: Int? = nil) {
         guard let item else { return }
         quickItem = item
+        quickInitialPage = page
         wantsRecording = record
         openQuickItem = true
+    }
+
+    private var globalSearchHits: [GlobalSearchService.SearchHit] {
+        guard !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return [] }
+        return searchIndex.search(query: searchText, in: store.items)
+    }
+
+    private var tagSummaries: [GlobalSearchService.TagSummary] {
+        searchIndex.allTagSummaries(for: store.items)
     }
 
     private enum NotesTab: String, CaseIterable { case all = "所有笔记", recent = "最近", stars = "收藏", loose = "未归档" }
@@ -275,7 +288,16 @@ struct LibraryView: View {
             }
             #endif
             .navigationDestination(isPresented: $openQuickItem) {
-                if let quickItem { EditorView(item: quickItem, store: store, startRecording: wantsRecording).onAppear { remember(quickItem) } }
+                if let quickItem {
+                    EditorView(item: quickItem, store: store, startRecording: wantsRecording, initialPage: quickInitialPage)
+                        .onAppear { remember(quickItem) }
+                }
+            }
+            .onAppear {
+                searchIndex.refreshIndex(for: store.items, store: store, runBackgroundOCR: true)
+            }
+            .onChange(of: store.items.count) { _ in
+                searchIndex.refreshIndex(for: store.items, store: store, runBackgroundOCR: true)
             }
             .fileImporter(isPresented: $showingImporter,
                           allowedContentTypes: [.pdf, .markableDocument],
@@ -518,7 +540,7 @@ struct LibraryView: View {
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
                     .foregroundStyle(.secondary)
-                TextField("搜索笔记标题", text: $searchText)
+                TextField("搜索标题、PDF、手写、#标签、转写", text: $searchText)
                     .textFieldStyle(.plain)
                 if !searchText.isEmpty {
                     Button { searchText = "" } label: {
@@ -544,6 +566,7 @@ struct LibraryView: View {
                     Button {
                         isHome = true
                         selectedFolder = nil
+                        selectedTag = nil
                         searchText = ""
                         isSelecting = false
                         selectedItemIDs.removeAll()
@@ -585,6 +608,62 @@ struct LibraryView: View {
                                 insertion: .opacity.combined(with: .move(edge: .top)).combined(with: .scale(scale: 0.97, anchor: .top)),
                                 removal: .opacity.combined(with: .move(edge: .top))
                             ))
+                    }
+
+                    // Page #Tags Aggregation Section (Noteful style)
+                    HStack {
+                        Text("标签")
+                            .font(.subheadline.bold())
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        if searchIndex.isIndexingOCR {
+                            ProgressView().controlSize(.mini)
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.top, 14)
+                    .padding(.bottom, 4)
+
+                    if tagSummaries.isEmpty {
+                        Text("在笔记页面中添加 #标签 后将自动聚合在此")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 4)
+                    } else {
+                        ForEach(tagSummaries) { summary in
+                            let isTagActive = (selectedTag == summary.tag)
+                            Button {
+                                isHome = false
+                                selectedFolder = nil
+                                selectedTag = summary.tag
+                                searchText = ""
+                                isSelecting = false
+                                selectedItemIDs.removeAll()
+                            } label: {
+                                HStack(spacing: 10) {
+                                    Image(systemName: "number")
+                                        .font(.caption.weight(.bold))
+                                        .foregroundStyle(Color.markAccent)
+                                        .frame(width: 22)
+                                    Text(summary.tag)
+                                        .font(.subheadline.weight(isTagActive ? .semibold : .regular))
+                                        .lineLimit(1)
+                                    Spacer()
+                                    Text("\(summary.pageCount)")
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                                .padding(.horizontal, 12)
+                                .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
+                                .background(
+                                    Color.markAccent.opacity(isTagActive ? 0.14 : 0),
+                                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                )
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
                     }
                 }
                 .animation(.spring(response: 0.34, dampingFraction: 0.84), value: expandedFolders)
@@ -677,7 +756,7 @@ struct LibraryView: View {
     private func folderRow(title: String, path: String?, color: Color,
                            indent: CGFloat, count: Int,
                            expandable: Bool) -> some View {
-        let selected = !home && selectedFolder == path
+        let selected = !home && selectedTag == nil && selectedFolder == path
         return HStack(spacing: 10) {
             Image(systemName: path == nil ? "tray.full.fill" : "folder.fill")
                 .font(.system(size: 14))
@@ -738,6 +817,7 @@ struct LibraryView: View {
         .modifier(FolderDragHandle(path:path,title:title,color:color,make:provider,types:[dragType],receiver:receiver))
         .onTapGesture {
             isHome = false
+            selectedTag = nil
             selectedFolder = path
             if expandable, let path, !expandedFolders.contains(path) {
                 withAnimation(.spring(response: 0.34, dampingFraction: 0.84)) {
@@ -808,7 +888,7 @@ struct LibraryView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel(showingSidebar ? "收起侧栏" : "展开侧栏")
 
-                Text(home ? "" : selectedFolder?.components(separatedBy: "/").last ?? tab.rawValue)
+                Text(home ? "" : (selectedTag.map { "#\($0)" } ?? selectedFolder?.components(separatedBy: "/").last ?? tab.rawValue))
                     .font(.system(size: 32, weight: .bold))
                     .lineLimit(1)
 
@@ -893,8 +973,12 @@ struct LibraryView: View {
             .padding(.top, 20)
             .padding(.bottom, 14)
 
-            if !home && !isHome && selectedFolder == nil { tabs }
-            if home {
+            if !home && !isHome && selectedFolder == nil && selectedTag == nil && searchText.isEmpty { tabs }
+            if let activeTag = selectedTag, searchText.isEmpty {
+                taggedPagesContent(tag: activeTag)
+            } else if !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                globalSearchResultsContent
+            } else if home {
                 ScrollView {
                     VStack(spacing: 20) {
                         Image("HomeMark").resizable().scaledToFit().frame(width:74,height:80).accessibilityHidden(true)
@@ -923,6 +1007,164 @@ struct LibraryView: View {
         }
     }
 
+    // MARK: - Cross-Notebook Global Search Results (Titles + Handwriting OCR + PDF + TextBox + #Tags + Transcripts)
+
+    private var globalSearchResultsContent: some View {
+        let hits = globalSearchHits
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                if let ocrNote = searchIndex.ocrProgressText {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text(ocrNote).font(.caption).foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 26)
+                }
+
+                if !visibleItems.isEmpty {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text("匹配的笔记本（\(visibleItems.count)）")
+                            .font(.headline)
+                            .padding(.horizontal, 26)
+                        LazyVGrid(columns: columns, spacing: 22) {
+                            ForEach(visibleItems) { item in
+                                noteLink(item) {
+                                    DocumentCard(item: item, selectionState: nil)
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 26)
+                    }
+                }
+
+                if !hits.isEmpty {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("跨笔记本正文 / 手写 / 标签 / 转写匹配（\(hits.count)）")
+                            .font(.headline)
+                            .padding(.horizontal, 26)
+
+                        LazyVStack(spacing: 10) {
+                            ForEach(hits) { hit in
+                                Button {
+                                    openNew(hit.item, page: hit.pageIndex)
+                                } label: {
+                                    HStack(spacing: 12) {
+                                        Label(hit.kind.rawValue, systemImage: hit.kind.systemImage)
+                                            .font(.caption2.weight(.semibold))
+                                            .padding(.horizontal, 9)
+                                            .padding(.vertical, 5)
+                                            .background(Color.markAccent.opacity(0.14), in: Capsule())
+                                            .foregroundStyle(Color.markAccent)
+
+                                        VStack(alignment: .leading, spacing: 3) {
+                                            HStack(spacing: 6) {
+                                                Text(hit.item.title)
+                                                    .font(.subheadline.weight(.semibold))
+                                                    .foregroundStyle(.primary)
+                                                    .lineLimit(1)
+                                                Text(hit.item.isWhiteboard ? "白板" : "第 \(hit.pageIndex + 1) 页")
+                                                    .font(.caption2.weight(.medium))
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                            Text(hit.snippet)
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(2)
+                                        }
+                                        Spacer()
+                                        Image(systemName: "chevron.right")
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(.tertiary)
+                                    }
+                                    .padding(12)
+                                    .background(Color(uiColor: .secondarySystemGroupedBackground),
+                                                in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.horizontal, 26)
+                    }
+                }
+
+                if visibleItems.isEmpty && hits.isEmpty {
+                    VStack(spacing: 12) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 38))
+                            .foregroundStyle(.secondary)
+                        Text("未在标题、PDF、手写、标签或转写中找到「\(searchText)」")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 60)
+                }
+            }
+            .padding(.bottom, 30)
+        }
+    }
+
+    // MARK: - Page #Tags Aggregation Hub (Noteful style)
+
+    private func taggedPagesContent(tag: String) -> some View {
+        let refs = searchIndex.pages(withTag: tag, in: store.items)
+        return ScrollView {
+            if refs.isEmpty {
+                VStack(spacing: 12) {
+                    Image(systemName: "number")
+                        .font(.system(size: 38))
+                        .foregroundStyle(.secondary)
+                    Text("标签 #\(tag) 下暂无页面")
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 60)
+            } else {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 195, maximum: 250), spacing: 18)], spacing: 20) {
+                    ForEach(refs) { ref in
+                        Button {
+                            openNew(ref.item, page: ref.pageIndex)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 8) {
+                                TaggedPagePreviewImage(item: ref.item, pageIndex: ref.pageIndex, store: store)
+                                    .aspectRatio(0.75, contentMode: .fit)
+                                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                            .strokeBorder(Color.primary.opacity(0.10), lineWidth: 1)
+                                    )
+                                    .shadow(color: .black.opacity(0.08), radius: 4, y: 2)
+
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(ref.item.title)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                    HStack(spacing: 6) {
+                                        Text(ref.item.isWhiteboard ? "白板" : "第 \(ref.pageIndex + 1) 页")
+                                            .font(.caption2.weight(.medium))
+                                            .foregroundStyle(.secondary)
+                                        Spacer()
+                                        Text(ref.tags.prefix(2).map { "#\($0)" }.joined(separator: " "))
+                                            .font(.caption2)
+                                            .foregroundStyle(Color.markAccent)
+                                            .lineLimit(1)
+                                    }
+                                }
+                            }
+                            .padding(10)
+                            .background(Color(uiColor: .secondarySystemGroupedBackground),
+                                        in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 26)
+                .padding(.bottom, 30)
+            }
+        }
+    }
+
     private var quickActions: some View {
         VStack(alignment: .leading, spacing: 12) {
             let folder = selectedFolder ?? "未分类"
@@ -935,7 +1177,7 @@ struct LibraryView: View {
                 }
                 Button { showingImporter = true } label: { Label("导入", systemImage: "square.and.arrow.down").frame(maxWidth: .infinity, minHeight: 34) }
                 Menu {
-                    ForEach(PageTemplate.allCases) { template in
+                    ForEach(PageTemplate.builtInCases) { template in
                         Button(template.title) { openNew(store.createNotebook(template: template, folder: folder)) }
                     }
                 } label: { Label("模板", systemImage: "square.grid.2x2").frame(maxWidth: .infinity, minHeight: 34) }
@@ -948,7 +1190,8 @@ struct LibraryView: View {
     private var folderLinks: some View {
         ForEach(children, id: \.self) { path in
             Button {
-                selectedFolder = path
+                selectedTag = nil
+            selectedFolder = path
                 expandedFolders.insert(path)
             } label: {
                 HStack {
@@ -1179,7 +1422,7 @@ struct LibraryView: View {
                 } label: {
                     Label("使用默认模板", image: "CreationMenuDefault")
                 }
-                ForEach(PageTemplate.allCases) { template in
+                ForEach(PageTemplate.builtInCases) { template in
                     Button {
                         openNew(store.createNotebook(
                             template: template,
@@ -1224,9 +1467,10 @@ struct LibraryView: View {
     private func creationMenuImage(for template: PageTemplate) -> String {
         switch template {
         case .none: return "CreationMenuBlank"
-        case .lined: return "CreationMenuLined"
-        case .grid: return "CreationMenuGrid"
+        case .lined, .cornell, .twoColumn, .ebbinghaus: return "CreationMenuLined"
+        case .grid, .cartesian, .logGraph: return "CreationMenuGrid"
         case .dotted: return "CreationMenuDotted"
+        case .custom: return "CreationMenuDefault"
         }
     }
 
@@ -1453,6 +1697,41 @@ struct DocumentScannerView: UIViewControllerRepresentable {
             _ controller: VNDocumentCameraViewController,
             didFailWithError error: Error) {
             onFinish([])
+        }
+    }
+}
+
+private struct TaggedPagePreviewImage: View {
+    let item: LibraryItem
+    let pageIndex: Int
+    let store: DocumentStore
+    @State private var image: UIImage?
+
+    var body: some View {
+        ZStack {
+            Color(uiColor: .systemBackground)
+            if let image {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                ProgressView()
+            }
+        }
+        .task(id: "\(item.id.uuidString)#\(pageIndex)#\(item.modifiedAt.timeIntervalSince1970)") {
+            let capturedItem = item
+            let capturedPage = pageIndex
+            let capturedStore = store
+            let rendered = await Task.detached(priority: .userInitiated) { () -> UIImage? in
+                let ink = capturedStore.loadInk(for: capturedItem)
+                if capturedItem.isWhiteboard {
+                    return capturedStore.renderWhiteboardThumbnail(ink: ink, maxWidth: 420)
+                }
+                return capturedStore.renderPageImage(item: capturedItem, ink: ink, page: capturedPage, scale: 0.75, includeBackground: true)
+            }.value
+            await MainActor.run {
+                self.image = rendered
+            }
         }
     }
 }
