@@ -113,16 +113,22 @@ enum StrokeRenderer {
                 if dimmed {
                     context.saveGState()
                     context.setAlpha(CGFloat(layer.opacity) * 0.20)
+                    context.beginTransparencyLayer(auxiliaryInfo: nil)
                 }
-                defer { if dimmed { context.restoreGState() } }
+                defer {
+                    if dimmed {
+                        context.endTransparencyLayer()
+                        context.restoreGState()
+                    }
+                }
                 let effOpacity = CGFloat(layer.opacity) * (dimmed ? 0.20 : 1.0)
                 guard let replay, let onset = replay.offset(stroke),
                       replay.elapsed - onset < (stroke.points.last?.time ?? 0) else {
                     if stroke.tool == .pencil, [7,8,9].contains(stroke.inkVersion ?? 0), stroke.shapeKind == nil {
                         if infiniteBoard {
-                            drawDust(stroke,context:context,opacity:effOpacity)
+                            drawDust(stroke,context:context,opacity: dimmed ? 1.0 : effOpacity)
                         } else {
-                            paintGraphite(stroke,context,effOpacity)
+                            paintGraphite(stroke,context, dimmed ? 1.0 : effOpacity)
                         }
                         return
                     }
@@ -163,9 +169,16 @@ enum StrokeRenderer {
                 let box = markup.unionBounds
                 if let visibleRect, !box.isNull, !box.intersects(visibleRect) { continue }
                 let dimmed = dimmedMarkupIDs.contains(markup.id)
-                if dimmed { context.saveGState(); context.setAlpha(CGFloat(layer.opacity) * 0.20) }
+                if dimmed {
+                    context.saveGState()
+                    context.setAlpha(CGFloat(layer.opacity) * 0.20)
+                    context.beginTransparencyLayer(auxiliaryInfo: nil)
+                }
                 drawPDFMarkup(markup, context: context)
-                if dimmed { context.restoreGState() }
+                if dimmed {
+                    context.endTransparencyLayer()
+                    context.restoreGState()
+                }
             }
             if content.ranked {
                 var order: [UUID:Int] = [:]

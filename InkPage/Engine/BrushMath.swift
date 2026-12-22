@@ -190,6 +190,166 @@ enum BrushMath {
         )
     }
 
+    /// Centripetal Catmull-Rom spline (Barry-Goldman, α = 0.5).
+    /// Guaranteed cusp-free and loop-free even across uneven 240Hz sample spacing.
+    static func centripetalCatmullRom(_ p0: InkPoint, _ p1: InkPoint,
+                                      _ p2: InkPoint, _ p3: InkPoint, _ u: Double) -> InkPoint {
+        @inline(__always)
+        func knot(_ ti: Double, _ a: InkPoint, _ b: InkPoint) -> Double {
+            ti + sqrt(max(hypot(b.x - a.x, b.y - a.y), 1e-4))
+        }
+        let t0 = 0.0
+        let t1 = knot(t0, p0, p1)
+        let t2 = knot(t1, p1, p2)
+        let t3 = knot(t2, p2, p3)
+        let t = t1 + u * (t2 - t1)
+
+        @inline(__always)
+        func interp(_ ax: Double, _ ay: Double, _ bx: Double, _ by: Double,
+                    _ ta: Double, _ tb: Double) -> (Double, Double) {
+            let span = tb - ta
+            guard abs(span) > 1e-6 else { return (ax, ay) }
+            let w = (t - ta) / span
+            return (ax * (1.0 - w) + bx * w, ay * (1.0 - w) + by * w)
+        }
+
+        let a1 = interp(p0.x, p0.y, p1.x, p1.y, t0, t1)
+        let a2 = interp(p1.x, p1.y, p2.x, p2.y, t1, t2)
+        let a3 = interp(p2.x, p2.y, p3.x, p3.y, t2, t3)
+        let b1 = interp(a1.0, a1.1, a2.0, a2.1, t0, t2)
+        let b2 = interp(a2.0, a2.1, a3.0, a3.1, t1, t3)
+        let c = interp(b1.0, b1.1, b2.0, b2.1, t1, t2)
+
+        return InkPoint(
+            x: c.0,
+            y: c.1,
+            pressure: clamp(lerp(p1.pressure, p2.pressure, u), 0, 1),
+            altitude: lerp(p1.altitude, p2.altitude, u),
+            azimuth: lerp(p1.azimuth, p2.azimuth, u),
+            time: lerp(p1.time, p2.time, u)
+        )
+    }
+
+    /// Plan B arc-length-invariant corner-locked curve fairing computed online on a local slice.
+    /// Eliminates multi-sample straight-chord kinks on continuous curves (radius 1.6pt, strength 0.32)
+    /// while 100% locking sharp intentional bends (>= 46°) and stroke endpoints.
+    static func fairLocalSlice(real: [InkPoint], start: Int, end: Int, baseWidth: Double) -> (offset: Int, points: [InkPoint]) {
+        guard real.count >= 4 else { return (0, real) }
+        let pad = 12
+        let lo = max(0, start - pad)
+        let hi = min(real.count - 1, end + pad)
+        let sliceCount = hi - lo + 1
+        guard sliceCount >= 4 else { return (lo, Array(real[lo...hi])) }
+
+        let radius = max(0.8, 1.6 * max(0.85, baseWidth))
+        let strength = 0.32
+        let fullRad = 22.0 * .pi / 180.0
+        let lockRad = 46.0 * .pi / 180.0
+        let maxShift = max(0.35, baseWidth * 0.55)
+
+        var s = [Double](repeating: 0, count: sliceCount)
+        for k in 1..<sliceCount {
+            let prev = real[lo + k - 1]
+            let curr = real[lo + k]
+            s[k] = s[k - 1] + hypot(curr.x - prev.x, curr.y - prev.y)
+        }
+        let totalS = s[sliceCount - 1]
+        guard totalS >= 1.5 else { return (lo, Array(real[lo...hi])) }
+
+        var cornerProtect = [Double](repeating: 0, count: sliceCount)
+        if lo == 0 { cornerProtect[0] = 1.0 }
+        if hi == real.count - 1 { cornerProtect[sliceCount - 1] = 1.0 }
+
+        let probe = radius * 0.85
+        for k in 1..<(sliceCount - 1) {
+            let a = real[lo + k - 1], b = real[lo + k], c = real[lo + k + 1]
+            let v1x = b.x - a.x, v1y = b.y - a.y
+            let v2x = c.x - b.x, v2y = c.y - b.y
+            let m1 = hypot(v1x, v1y), m2 = hypot(v2x, v2y)
+            let tLocal: Double = (m1 > 0.15 && m2 > 0.15)
+                ? acos(clamp((v1x * v2x + v1y * v2y) / (m1 * m2), -1, 1))
+                : 0.0
+
+            var li = k
+            while li > 0 && s[k] - s[li] < probe { li -= 1 }
+            var ri = k
+            while ri < sliceCount - 1 && s[ri] - s[k] < probe { ri += 1 }
+            let u1x = b.x - real[lo + li].x, u1y = b.y - real[lo + li].y
+            let u2x = real[lo + ri].x - b.x, u2y = real[lo + ri].y - b.y
+            let um1 = hypot(u1x, u1y), um2 = hypot(u2x, u2y)
+            let tPhys: Double = (um1 > 0.2 && um2 > 0.2)
+                ? acos(clamp((u1x * u2x + u1y * u2y) / (um1 * um2), -1, 1))
+                : 0.0
+
+            cornerProtect[k] = smoothstep(fullRad, lockRad, max(tLocal, tPhys))
+        }
+
+        var propagated = cornerProtect
+        let nearCorner = radius * 0.45
+        for k in 1..<(sliceCount - 1) where cornerProtect[k] > 0.5 {
+            let minJ = max(1, k - 4), maxJ = min(sliceCount - 2, k + 4)
+            for j in minJ...maxJ {
+                let ds = abs(s[j] - s[k])
+                if ds < nearCorner {
+                    let falloff = 1.0 - ds / nearCorner
+                    propagated[j] = max(propagated[j], cornerProtect[k] * falloff * 0.85)
+                }
+            }
+        }
+
+        var out = Array(real[lo...hi])
+        let sigma = radius * 0.55
+        let inv2s2 = 1.0 / max(1e-6, 2.0 * sigma * sigma)
+        let evalLo = max(1, start - 2 - lo)
+        let evalHi = min(sliceCount - 2, end + 2 - lo)
+        if evalLo <= evalHi {
+            for k in evalLo...evalHi {
+                var wEff = strength * (1.0 - propagated[k])
+                if wEff <= 1e-4 { continue }
+                if lo == 0 {
+                    wEff *= smoothstep(0.0, radius, s[k])
+                }
+                if hi == real.count - 1 {
+                    wEff *= smoothstep(0.0, radius, totalS - s[k])
+                }
+                if wEff <= 1e-4 { continue }
+
+                var wxSum = 0.0, wySum = 0.0, wtSum = 0.0
+                var j = k
+                while j >= 0 && s[k] - s[j] <= radius {
+                    let ds = s[k] - s[j]
+                    let g = exp(-ds * ds * inv2s2)
+                    wxSum += real[lo + j].x * g
+                    wySum += real[lo + j].y * g
+                    wtSum += g
+                    if j < k && cornerProtect[j] > 0.75 { break }
+                    j -= 1
+                }
+                j = k + 1
+                while j < sliceCount && s[j] - s[k] <= radius {
+                    let ds = s[j] - s[k]
+                    let g = exp(-ds * ds * inv2s2)
+                    wxSum += real[lo + j].x * g
+                    wySum += real[lo + j].y * g
+                    wtSum += g
+                    if cornerProtect[j] > 0.75 { break }
+                    j += 1
+                }
+                guard wtSum > 1e-6 else { continue }
+                var dx = (wxSum / wtSum - real[lo + k].x) * wEff
+                var dy = (wySum / wtSum - real[lo + k].y) * wEff
+                let shift = hypot(dx, dy)
+                if shift > maxShift {
+                    dx *= maxShift / shift
+                    dy *= maxShift / shift
+                }
+                out[k].x = real[lo + k].x + dx
+                out[k].y = real[lo + k].y + dy
+            }
+        }
+        return (lo, out)
+    }
+
     // MARK: Ribbon polygon
 
     static func widths(for stroke: InkStroke, resampled points: [InkPoint]) -> [Double] {

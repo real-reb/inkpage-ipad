@@ -2080,8 +2080,8 @@ private struct EditorWorkspaceView: View {
                         PageOverview(model:activeViewModel, jump:{ result in
                             activeViewModel.pendingOverview = result
                             overview = false
-                        }, actions:{ page,marked in
-                            AnyView(Group { pageManagerMenuItems(for:page,isBookmarked:marked) })
+                        }, actions:{ page, pageID, marked in
+                            AnyView(Group { pageManagerMenuItems(for: page, pageID: pageID, isBookmarked: marked) })
                         })
                     }
                 }
@@ -2179,9 +2179,9 @@ private struct EditorWorkspaceView: View {
                                 }
                                 .buttonStyle(.plain)
 
-                                // Notability-style per-page Page Manager menu
+                                // Notability-style per-page Page Manager menu (UUID-bound to prevent stale UIMenu index!)
                                 Menu {
-                                    pageManagerMenuItems(for: page, isBookmarked: isBookmarked)
+                                    pageManagerMenuItems(for: page, pageID: entry.id, isBookmarked: isBookmarked)
                                 } label: {
                                     Image(systemName: "ellipsis")
                                         .font(.system(size: 11, weight: .bold))
@@ -2190,6 +2190,7 @@ private struct EditorWorkspaceView: View {
                                         .background(.ultraThinMaterial, in: Circle())
                                         .shadow(color: .black.opacity(0.12), radius: 2, y: 1)
                                 }
+                                .id("\(entry.id.uuidString)-\(page)-\(activeViewModel.pageSession.uuidString)")
                                 .padding(6)
                             }
 
@@ -2222,33 +2223,33 @@ private struct EditorWorkspaceView: View {
     }
 
     @ViewBuilder
-    private func pageManagerMenuItems(for page: Int, isBookmarked: Bool) -> some View {
-        Button { activeViewModel.insertBlankPage(after: page) } label: {
+    private func pageManagerMenuItems(for page: Int, pageID: UUID, isBookmarked: Bool) -> some View {
+        Button { activeViewModel.insertBlankPage(afterID: pageID) } label: {
             Label("在后面添加空白页", systemImage: "doc.badge.plus")
         }
-        Button { activeViewModel.duplicatePage(at: page) } label: {
+        Button { activeViewModel.duplicatePage(withID: pageID) } label: {
             Label("复制此页", systemImage: "doc.on.doc")
         }
         if page > 0 {
-            Button { activeViewModel.movePage(from: page, to: page - 1) } label: {
+            Button { activeViewModel.movePage(withID: pageID, offset: -1) } label: {
                 Label("上移一页", systemImage: "arrow.up")
             }
         }
         if page + 1 < activeViewModel.pageCount {
-            Button { activeViewModel.movePage(from: page, to: page + 1) } label: {
+            Button { activeViewModel.movePage(withID: pageID, offset: 1) } label: {
                 Label("下移一页", systemImage: "arrow.down")
             }
         }
-        Button { activeViewModel.toggleBookmark(page: page) } label: {
+        Button { activeViewModel.toggleBookmark(pageID: pageID) } label: {
             Label(isBookmarked ? "移除书签" : "添加书签", systemImage: isBookmarked ? "bookmark.slash" : "bookmark")
         }
         Divider()
-        Button(role: .destructive) { activeViewModel.clearPage(at: page) } label: {
+        Button(role: .destructive) { activeViewModel.clearPage(withID: pageID) } label: {
             Label("清空此页批注", systemImage: "xmark.circle")
         }
         if activeViewModel.pageCount > 1 {
-            Button(role: .destructive) { activeViewModel.deletePage(at: page) } label: {
-                Label("删除此页", systemImage: "trash")
+            Button(role: .destructive) { activeViewModel.deletePage(withID: pageID) } label: {
+                Label("删除第 \(page + 1) 页", systemImage: "trash")
             }
         }
     }
@@ -3712,7 +3713,7 @@ struct PalettePanel: View {
 private struct PageOverview: View {
     @ObservedObject var model: EditorViewModel
     let jump: (EditorViewModel.OverviewJump)->Void
-    let actions: (Int,Bool)->AnyView
+    let actions: (Int,UUID,Bool)->AnyView
     @Environment(\.dismiss) private var dismiss
     @State private var markedOnly = false
     @State private var selecting = false
@@ -3764,7 +3765,7 @@ private struct PageOverview: View {
                     LazyVGrid(columns:[GridItem(.adaptive(minimum:170),spacing:22)],spacing:22) {
                         ForEach(entries) { entry in
                             let page = entry.page
-                            tile(page)
+                            tile(page, pageID: entry.id)
                                 .sweepItem(page,enabled:selecting)
                                 .modifier(PageReorder(model:model,page:page,isLast:page == model.pageCount - 1,chosen:chosen,isGrid:true) { moved in
                                     chosen = selecting ? moved : []
@@ -3813,7 +3814,7 @@ private struct PageOverview: View {
         }
     }
 
-    private func tile(_ page:Int) -> some View {
+    private func tile(_ page:Int, pageID: UUID) -> some View {
         let marked = model.ink.bookmarks.contains { $0.page == page }
         let selected = selecting ? chosen.contains(page) : model.currentPage == page
         return VStack(spacing:5) {
@@ -3837,9 +3838,10 @@ private struct PageOverview: View {
             }
             .overlay(alignment:.bottomLeading) {
                 if !selecting {
-                    Menu { actions(page,marked) } label: {
+                    Menu { actions(page, pageID, marked) } label: {
                         Image(systemName:"ellipsis.circle").font(.title2).foregroundStyle(.black).background(.white,in:Circle()).frame(width:40,height:40)
                     }
+                    .id("\(pageID.uuidString)-\(page)-\(model.pageSession.uuidString)")
                 } else if selected {
                     Image(systemName:"checkmark.circle.fill").font(.title).foregroundStyle(.teal).padding(6).allowsHitTesting(false)
                 }

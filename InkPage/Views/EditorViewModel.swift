@@ -112,6 +112,42 @@ final class EditorViewModel: ObservableObject {
         return UUID()
     }
 
+    func pageIndex(for id: UUID) -> Int? {
+        pageIDs.firstIndex(of: id)
+    }
+
+    func deletePage(withID id: UUID) {
+        guard let idx = pageIndex(for: id) else { return }
+        deletePage(at: idx)
+    }
+
+    func clearPage(withID id: UUID) {
+        guard let idx = pageIndex(for: id) else { return }
+        clearPage(at: idx)
+    }
+
+    func duplicatePage(withID id: UUID) {
+        guard let idx = pageIndex(for: id) else { return }
+        duplicatePage(at: idx)
+    }
+
+    func insertBlankPage(afterID id: UUID) {
+        guard let idx = pageIndex(for: id) else { return }
+        insertBlankPage(after: idx)
+    }
+
+    func movePage(withID id: UUID, offset: Int) {
+        guard let idx = pageIndex(for: id) else { return }
+        let dest = idx + offset
+        guard dest >= 0, dest < pageCount else { return }
+        movePage(from: idx, to: dest)
+    }
+
+    func toggleBookmark(pageID id: UUID) {
+        guard let idx = pageIndex(for: id) else { return }
+        toggleBookmark(page: idx)
+    }
+
     private func syncPageIDs(to count: Int) {
         let target = max(1, count)
         if pageIDs.count < target {
@@ -681,7 +717,7 @@ final class EditorViewModel: ObservableObject {
             errorMessage = store.errorMessage ?? "添加页面失败。"
             return
         }
-        if !automatic { ink.insertPage(at: index + 1) }
+        if !automatic || index + 1 < pageCount { ink.insertPage(at: index + 1) }
         document = newDocument
         pageCount = newDocument.pageCount
         item.pageCount = newDocument.pageCount
@@ -700,14 +736,15 @@ final class EditorViewModel: ObservableObject {
     }
 
     func deletePage(at index: Int) {
-        let finishTrace = traceMutation()
+        let finishTrace = traceMutation("deletePage(at:\(index))")
         defer { finishTrace() }
         guard !item.isWhiteboard else { return }
         guard pageCount > 1 else {
             errorMessage = "至少保留一页。"
             return
         }
-        guard index >= 0, index < pageCount else { return }
+        guard index >= 0, index < pageCount, index < (document?.pageCount ?? pageCount) else { return }
+        trace.add("deletePageTarget", "index=\(index) total=\(pageCount)", index)
         snapshotPageOperationForUndo(targetPage: index)
         guard let newDocument = store.deletePage(in: item, at: index) else {
             _ = undoStack.popLast()

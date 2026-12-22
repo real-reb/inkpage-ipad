@@ -756,7 +756,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             gpuInk = view
         }
         let stroke = makeStroke(points:livePoints,tool:tool,settings:settings)
-        let area = usesMetalWhiteboard ? bounds : surface.bounds
+        let area = usesMetalWhiteboard ? bounds : (surface.bounds.isEmpty ? bounds : surface.bounds)
         let density = usesMetalWhiteboard ? (window?.screen.scale ?? UIScreen.main.scale) : surface.contentScaleFactor
         let activeOpacity = CGFloat(layers.first(where: { $0.id == activeLayerID })?.opacity ?? 1.0)
         usingGPU = gpuInk?.update(NightPaper.stroke(stroke,night),predictions:predictions,area:area,
@@ -2765,10 +2765,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             path = UIBezierPath(ovalIn:box.insetBy(dx:r*0.33,dy:r*0.33))
         case .eraser:
             if settings.eraserMode == .whole {
-                // Whole-stroke eraser hover preview: blank paper-colored circle (dark-mode inverted)
+                // Whole-stroke eraser hover preview: pure blank circle (no outer outline), dark-mode inverted
                 cursor.fillColor = (night ? UIColor.black : UIColor.white).cgColor
-                cursor.strokeColor = (night ? UIColor.systemGray : UIColor.systemGray2).cgColor
-                cursor.lineWidth = 1.25 / zoomRenderScale
+                cursor.strokeColor = UIColor.clear.cgColor
+                cursor.lineWidth = 0
             } else {
                 cursor.fillColor = UIColor.white.withAlphaComponent(0.45).cgColor
                 cursor.strokeColor = UIColor.darkGray.cgColor
@@ -3717,21 +3717,36 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
         if beam.rim.superlayer == nil {
-            let color = laserColor(settings).cgColor
-            beam.glow.fillColor = color
-            beam.glow.shadowOpacity = 0.95
-            beam.glow.shadowOffset = .zero
-            beam.glow.shadowColor = color
-            beam.glow.shadowRadius = diameter * 0.65
-            beam.rim.fillColor = color
+            let color = laserColor(settings)
+            // Pure-vector 3-tier concentric round-capped strokes (NO CoreAnimation shadowOpacity tile clipping!)
+            // Layered across trailsGlowLayer < trailsRimLayer < trailsCoreLayer so overlapping strokes fuse seamlessly.
+            beam.glow.fillColor = nil
+            beam.glow.strokeColor = color.withAlphaComponent(0.26).cgColor
+            beam.glow.lineCap = .round
+            beam.glow.lineJoin = .round
+            beam.glow.shadowOpacity = 0
+
+            beam.rim.fillColor = nil
+            beam.rim.strokeColor = color.cgColor
+            beam.rim.lineCap = .round
+            beam.rim.lineJoin = .round
             beam.rim.shadowOpacity = 0
-            beam.core.fillColor = UIColor.white.cgColor
+
+            beam.core.fillColor = nil
+            beam.core.strokeColor = UIColor.white.cgColor
+            beam.core.lineCap = .round
+            beam.core.lineJoin = .round
+            beam.core.shadowOpacity = 0
+
+            let layerScale = max(window?.screen.scale ?? UIScreen.main.scale, min(surface.contentScaleFactor, 4.0))
             for part in [beam.glow, beam.rim, beam.core] {
-                part.contentsScale = surface.contentScaleFactor
+                part.contentsScale = layerScale
+                part.masksToBounds = false
             }
             if settings.laserMode == .dot {
                 beam.isTrail = false
                 beam.root.opacity = 1
+                beam.root.masksToBounds = false
                 layer.addSublayer(beam.root)
                 beam.root.setAffineTransform(CGAffineTransform(a:scaleX,b:0,c:0,d:scaleY,tx:offsetX,ty:offsetY))
                 beam.root.addSublayer(beam.glow)
@@ -3745,49 +3760,34 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 trailsCoreLayer.addSublayer(beam.core)
             }
         }
+        beam.glow.lineWidth = diameter * 1.92
+        beam.rim.lineWidth = diameter
+        beam.core.lineWidth = diameter * 0.36
+        let path = CGMutablePath()
         if beam.samples.count == 1 {
             let p = head.cgPoint
-            func dot(_ r:CGFloat) -> CGPath {
-                CGPath(ellipseIn:CGRect(x:p.x-r,y:p.y-r,width:2*r,height:2*r),transform:nil)
-            }
-            let outer = dot(diameter/2)
-            beam.glow.path = outer
-            beam.rim.path = outer
-            beam.core.path = dot(diameter*0.18)
+            path.move(to: p)
+            path.addLine(to: CGPoint(x: p.x + 0.01, y: p.y))
         } else {
-            var stroke = makeStroke(points:beam.samples,tool:.aeroPen,settings:settings)
-            stroke.lineStyle = .variable
-            stroke.baseWidth = diameter
-            stroke.landingWidthRatio = 1
-            let edge = CGMutablePath(), core = CGMutablePath()
-            let transform = CGAffineTransform.identity
-            func add(_ pts:[InkPoint],_ widths:[Double],_ outer:CGMutablePath,_ inner:CGMutablePath) {
-                guard pts.count > 1 else { return }
-                outer.addLines(between:BrushMath.ribbonPolygon(points:pts,widths:widths),transform:transform)
-                outer.closeSubpath()
-                inner.addLines(between:BrushMath.ribbonPolygon(points:pts,widths:widths.map { $0 * 0.34 }),transform:transform)
-                inner.closeSubpath()
-            }
-            beam.stream.mesh(stroke,predictions:[],append:{ pts,w in
-                add(pts,w,beam.edgePrefix,beam.corePrefix)
-            },tail:{ pts,w in add(pts,w,edge,core) })
-            edge.addPath(beam.edgePrefix)
-            core.addPath(beam.corePrefix)
-            // Keep the original contact covered when the filtered ribbon replaces the first dot.
-            if let start = beam.samples.first?.cgPoint {
-                func cap(_ path: CGMutablePath, _ radius: CGFloat) {
-                    path.move(to:CGPoint(x:start.x+radius,y:start.y))
-                    path.addArc(center:start,radius:radius,startAngle:0,endAngle: -2 * .pi,clockwise:true)
-                    path.closeSubpath()
+            let pts = beam.samples
+            path.move(to: pts[0].cgPoint)
+            if pts.count == 2 {
+                path.addLine(to: pts[1].cgPoint)
+            } else {
+                // Smooth quadratic midpoint spline: zero bowtie twists, zero start/end truncation!
+                for i in 1..<(pts.count - 1) {
+                    let mid = CGPoint(
+                        x: (pts[i].x + pts[i + 1].x) * 0.5,
+                        y: (pts[i].y + pts[i + 1].y) * 0.5
+                    )
+                    path.addQuadCurve(to: mid, control: pts[i].cgPoint)
                 }
-                cap(edge, diameter * 0.5)
-                cap(core, diameter * 0.17)
+                path.addLine(to: pts[pts.count - 1].cgPoint)
             }
-            beam.glow.path = edge
-            beam.rim.path = edge
-            beam.core.path = core
         }
-        beam.glow.shadowPath = beam.glow.path
+        beam.glow.path = path
+        beam.rim.path = path
+        beam.core.path = path
     }
 
     private func endLaserTouch() {

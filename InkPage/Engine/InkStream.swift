@@ -174,9 +174,19 @@ final class InkStream {
                               predictions: [InkPoint], finished: Bool, state: inout State, grain: inout [CGPath],
                               sink: MeshSink? = nil) -> CGPath {
         let real = stroke.points
+        let faired = (stroke.tool != .shape && stroke.shapeKind == nil && real.count >= 4)
+            ? BrushMath.fairLocalSlice(real: real, start: start, end: min(end, real.count - 1), baseWidth: stroke.baseWidth)
+            : (offset: 0, points: real)
         func sample(_ index: Int) -> InkPoint {
             let i = max(0, min(index, real.count + predictions.count - 1))
-            return i < real.count ? real[i] : predictions[i - real.count]
+            if i < real.count {
+                let local = i - faired.offset
+                if local >= 0 && local < faired.points.count {
+                    return faired.points[local]
+                }
+                return real[i]
+            }
+            return predictions[i - real.count]
         }
         let style = stroke.lineStyle ?? .variable
         let variable = style == .variable && (stroke.tool != .highlighter || stroke.inkVersion == 5 || stroke.centeredPressure == true)
@@ -185,19 +195,34 @@ final class InkStream {
         var points = [sample(start)]
         var widths = [Double]()
         var lengths = [phase]
+        let sharpSplineRad = 75.0 * .pi / 180.0
+        let angleStepRad = 8.0 * .pi / 180.0
         for i in start..<end {
             let a = sample(i-1), b = sample(i), c = sample(i+1), d = sample(i+2)
             let distance = hypot(c.x-b.x, c.y-b.y)
-            let resolution = variable ? min(step,0.55) : step
-            let n = max(1, min(48, Int(ceil(distance / resolution))))
-            let dot = (b.x-a.x)*(c.x-b.x) + (b.y-a.y)*(c.y-b.y)
-            let corner = dot < 0 || distance < 0.25
+            let v1x = b.x - a.x, v1y = b.y - a.y
+            let v2x = c.x - b.x, v2y = c.y - b.y
+            let v3x = d.x - c.x, v3y = d.y - c.y
+            let m1 = hypot(v1x, v1y), m2 = hypot(v2x, v2y), m3 = hypot(v3x, v3y)
+            let turn1 = (m1 > 1e-4 && m2 > 1e-4) ? acos(BrushMath.clamp((v1x*v2x + v1y*v2y) / (m1*m2), -1, 1)) : 0.0
+            let turn2 = (m2 > 1e-4 && m3 > 1e-4) ? acos(BrushMath.clamp((v2x*v3x + v2y*v3y) / (m2*m3), -1, 1)) : 0.0
+            let localTurn = max(turn1, turn2)
+            let isSharp = localTurn >= sharpSplineRad
+            let resolution = variable ? min(step, 0.22) : min(step, 0.45)
+            let nDist = Int(ceil(distance / resolution))
+            let nAng = (distance > 0.08 && !isSharp) ? Int(ceil(localTurn / angleStepRad)) : 1
+            let n = max(1, min(48, max(nDist, nAng)))
             for j in 1...n {
                 let t = Double(j) / Double(n)
-                var p = j == n ? c : BrushMath.catmullRom(a, b, c, d, t)
-                if j != n {
-                    // Limit overshoot around short hooks and direction reversals.
-                    let limit = distance * (corner ? 0.035 : 0.14)
+                var p: InkPoint
+                if j == n {
+                    p = c
+                } else if isSharp {
+                    // Keep intentional sharp corners crisp with zero overshoot.
+                    p = BrushMath.interpolatePoint(b, c, t: t)
+                } else {
+                    p = BrushMath.centripetalCatmullRom(a, b, c, d, t)
+                    let limit = distance * 0.35
                     let x = b.x + (c.x-b.x)*t, y = b.y + (c.y-b.y)*t
                     p.x = BrushMath.clamp(p.x, x-limit, x+limit)
                     p.y = BrushMath.clamp(p.y, y-limit, y+limit)
@@ -346,7 +371,7 @@ final class InkStream {
                 let mix = BrushMath.smoothstep(0, max(1,stroke.baseWidth*1.5), lengths[i])
                 w = BrushMath.lerp(stroke.baseWidth * ratio, w, mix)
             }
-            widths.append(max(min(0.2,stroke.baseWidth*0.4),w))
+            widths.append(max(min(0.25, stroke.baseWidth * 0.42), w))
         }
         if stroke.tool == .inkFeather && stroke.inkVersion != 6 {
             grain = featherDeposits(stroke, points: points, widths: widths)

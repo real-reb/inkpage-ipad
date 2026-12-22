@@ -653,7 +653,9 @@ final class MetalWhiteboardView: UIView {
                 guard let mesh = cachedStrokeMesh(for: s, device: res.device),
                       mesh.worldBounds.intersects(visibleWorld) else { return }
                 let rgba = MetalLiveInkView.resolvedRGBA(for: s, layerOpacity: effOpacity)
-                if mesh.isTranslucent && unionJobs.count < maxScratchSlots {
+                // Route ALL translucent or 20%-dimmed eraser-hover strokes through unionScratch
+                // so overlapping capsule joints composite uniformly at 20% opacity (matching audio replay)!
+                if (mesh.isTranslucent || rgba.a < 0.995) && unionJobs.count < maxScratchSlots {
                     // Merge adjacent translucent strokes that share the exact same color & alpha into one union pass!
                     if let lastCmd = commands.last,
                        case .unionScratch(let slot, let existingAlpha) = lastCmd,
