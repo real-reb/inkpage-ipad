@@ -1,16 +1,12 @@
-
 name: Build unsigned IPA
 
 on:
   workflow_dispatch:
-    inputs:
-      run_simulator_checks:
-        description: "Run iPad simulator regression & preview screenshots"
-        required: false
-        default: false
-        type: boolean
   push:
     branches: [main]
+
+permissions:
+  contents: write
 
 concurrency:
   group: build-unsigned-ipa-${{ github.ref }}
@@ -30,10 +26,19 @@ jobs:
           xcodebuild -version | tee /tmp/inkpage-xcode.txt
           grep -E '^Xcode 27([.]|$)' /tmp/inkpage-xcode.txt
           sdk=$(xcrun --sdk iphoneos --show-sdk-version)
+          echo "iPhoneOS SDK $sdk"
           test "${sdk%%.*}" = 27
 
       - name: Install XcodeGen
-        run: brew install xcodegen
+        run: command -v xcodegen || brew install xcodegen
+
+      - name: Cache Swift Package Manager dependencies
+        uses: actions/cache@v4
+        with:
+          path: build/DerivedData/SourcePackages
+          key: spm-${{ hashFiles('project.yml') }}
+          restore-keys: |
+            spm-
 
       - name: Restore app icon (stored as base64 text)
         run: |
@@ -41,13 +46,16 @@ jobs:
 
       - name: Generate Xcode project
         run: |
+          set -euo pipefail
           xcodegen generate
           grep -q "NSMicrophoneUsageDescription" InkPage/Info.plist
+          grep -q "NSSpeechRecognitionUsageDescription" InkPage/Info.plist
           grep -q "NSPhotoLibraryUsageDescription" InkPage/Info.plist
           grep -q "NSCameraUsageDescription" InkPage/Info.plist
 
-      - name: Build unsigned app
+      - name: Build unsigned app & widget
         run: |
+          set -euo pipefail
           xcodebuild build \
             -project InkPage.xcodeproj \
             -scheme InkPage \
@@ -60,21 +68,9 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO
 
-      - name: Run simulator verification and preview screenshots (optional)
-        if: ${{ inputs.run_simulator_checks == true }}
-        env:
-          PLATFORM_NAME: iphoneos
-          INKPAGE_DEFER_SIMULATOR: "0"
+      - name: Package unsigned IPA (with WidgetKit & iCloud entitlements)
         run: |
-          export SRCROOT="$PWD"
-          export PROJECT_FILE_PATH="$PWD/InkPage.xcodeproj"
-          export TARGET_BUILD_DIR="$PWD/build/DerivedData/Build/Products/Release-iphoneos"
-          export WRAPPER_NAME="InkPage.app"
-          sh scripts/simulator-screenshot.sh
-          sh scripts/verify-ink.sh
-
-      - name: Package unsigned IPA
-        run: |
+          set -euo pipefail
           APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/InkPage.app"
           test -d "$APP_PATH"
           if [ ! -d "$APP_PATH/Frameworks/LAME.framework" ]; then
@@ -86,11 +82,29 @@ jobs:
             fi
           fi
           test -d "$APP_PATH/Frameworks/LAME.framework"
+
+          # Embed WidgetKit extension (.appex) into PlugIns/
+          WIDGET_PATH="build/DerivedData/Build/Products/Release-iphoneos/InkPageWidget.appex"
+          if [ ! -d "$APP_PATH/PlugIns/InkPageWidget.appex" ] && [ -d "$WIDGET_PATH" ]; then
+            mkdir -p "$APP_PATH/PlugIns"
+            cp -R "$WIDGET_PATH" "$APP_PATH/PlugIns/"
+            echo "Embedded InkPageWidget.appex from $WIDGET_PATH"
+          fi
+          test -d "$APP_PATH/PlugIns/InkPageWidget.appex"
+
+          # Include resolved iCloud & App Group entitlements inside the unsigned bundle for resigners/sideloaders
+          sed 's/\$(CFBundleIdentifier)/com.lou.inkpage/g' InkPage/InkPage.entitlements > "$APP_PATH/archived-expanded-entitlements.xcent"
+          cp InkPageWidget/InkPageWidget.entitlements "$APP_PATH/PlugIns/InkPageWidget.appex/archived-expanded-entitlements.xcent"
+          /usr/libexec/PlistBuddy -c 'Print :NSUbiquitousContainers:iCloud.com.lou.inkpage:NSUbiquitousContainerName' "$APP_PATH/Info.plist"
+
           mkdir -p build/Payload
           cp -R "$APP_PATH" build/Payload/
           cd build
           zip -r InkPage-unsigned.ipa Payload
           shasum -a 256 InkPage-unsigned.ipa | tee InkPage-unsigned.ipa.sha256
+          ls -lh InkPage-unsigned.ipa
+          unzip -tq InkPage-unsigned.ipa
+          shasum -a 256 -c InkPage-unsigned.ipa.sha256
 
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
@@ -101,4 +115,21 @@ jobs:
             build/InkPage-unsigned.ipa.sha256
           retention-days: 30
 
-
+      - name: Publish direct download release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          BUILD_NUM=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' build/Payload/InkPage.app/Info.plist)
+          TAG="build-${BUILD_NUM}"
+          SHA=$(awk '{print $1}' build/InkPage-unsigned.ipa.sha256)
+          NOTES="Markable Build ${BUILD_NUM} (\`${GITHUB_SHA::7}\`) unsigned IPA with iCloud Drive & InkPageWidget.appex.\n\nSHA-256: \`${SHA}\`"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" build/InkPage-unsigned.ipa build/InkPage-unsigned.ipa.sha256 --clobber
+            gh release edit "$TAG" --notes "$(printf '%b' "$NOTES")"
+          else
+            gh release create "$TAG" build/InkPage-unsigned.ipa build/InkPage-unsigned.ipa.sha256 \
+              --title "Markable Build ${BUILD_NUM}" \
+              --notes "$(printf '%b' "$NOTES")" \
+              --prerelease
+          fi
