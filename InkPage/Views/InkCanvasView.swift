@@ -4149,10 +4149,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             return
         }
 
-        drawBeamTail(beam, diameter: diameter, pencil: touches.first?.type == .pencil)
+        drawBeamTail(beam, settings: settings, diameter: diameter, pencil: touches.first?.type == .pencil)
     }
 
-    private func drawBeamTail(_ beam: Beam, diameter: CGFloat, pencil: Bool) {
+    private func drawBeamTail(_ beam: Beam, settings: ToolSettings, diameter: CGFloat, pencil: Bool) {
         let factors: [CGFloat] = [1, 0.42]
         let pad = max(8.0, diameter * 2.8)
         let ox = beam.origin.x, oy = beam.origin.y
@@ -4245,7 +4245,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             beam.origin = beam.samples[0].cgPoint
             // Drop the duplicated prefix before this transaction is displayed.
             for part in parts { part.path = nil; part.shadowPath = nil }
-            drawBeamTail(beam, diameter: diameter, pencil: pencil)
+            drawBeamTail(beam, settings: settings, diameter: diameter, pencil: pencil)
         }
     }
 
