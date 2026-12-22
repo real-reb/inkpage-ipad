@@ -1,6 +1,7 @@
 import Foundation
 import PDFKit
 import UIKit
+import WidgetKit
 
 /// Local-first library: each document is a folder containing the original
 /// `document.pdf` plus a vector-ink sidecar `ink.json`. Nothing leaves the
@@ -11,6 +12,7 @@ final class DocumentStore: ObservableObject {
     @Published var errorMessage: String?
     @Published var pendingExternalImport: ImportRequest?
     @Published var pendingOpenItemID: UUID?
+    @Published var pendingOpenAutoRecord = false
     @Published var externalReloadNoteID: (id: UUID, targetPage: Int, token: UUID)?
     var onLocalMutation: (() -> Void)?
     private var isReloadingFromCloud = false
@@ -328,6 +330,7 @@ final class DocumentStore: ObservableObject {
         }
         items.sort { $0.modifiedAt > $1.modifiedAt }
         saveIndex()
+        syncWidgetSnapshot()
     }
 
     // MARK: Create / import / delete
@@ -667,6 +670,22 @@ final class DocumentStore: ObservableObject {
             items = active
             recentlyDeleted = removed
         } catch { errorMessage = "无法保存笔记列表：\(error.localizedDescription)" }
+        syncWidgetSnapshot()
+    }
+
+    func syncWidgetSnapshot() {
+        let snapshot = items.prefix(12).map {
+            WidgetNoteEntry(
+                id: $0.id,
+                title: $0.title,
+                folder: $0.folder,
+                pageCount: $0.pageCount,
+                isWhiteboard: $0.isWhiteboard,
+                modifiedAt: $0.modifiedAt
+            )
+        }
+        WidgetSharedStore.save(snapshot)
+        WidgetCenter.shared.reloadAllTimelines()
     }
 
     func delete(_ item: LibraryItem) {

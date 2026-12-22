@@ -325,6 +325,8 @@ private struct EditorWorkspaceView: View {
     @State private var overview = false
     @State private var showingThumbnails = false
     @State private var showingAudio = false
+    @State private var showingPlaybackSettingsPopover = false
+    @State private var showingTranscriptSidebar = false
     @State private var showingSearch = false
     @State private var showingExportOptions = false
     @State private var showingPhotoPicker = false
@@ -361,7 +363,7 @@ private struct EditorWorkspaceView: View {
                     }
                 }
                 .onChange(of:secondarySession?.id) { _ in ratio = 0.5; reversed = false; dragOrigin = nil }
-                .ignoresSafeArea(edges: .bottom)
+                .ignoresSafeArea(edges: [.top, .bottom])
 
                 // Single unified top chrome, floating audio bar, zoom indicator, gesture toast, and page pill.
                 GeometryReader { chrome in
@@ -463,7 +465,20 @@ private struct EditorWorkspaceView: View {
                 }
             }
 
-            if showingSearch {
+            if showingTranscriptSidebar {
+                Divider()
+                    .transition(.opacity)
+                TranscriptSidebarView(audio: activeAudio) {
+                    withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                        showingTranscriptSidebar = false
+                    }
+                }
+                .frame(width: 320)
+                .transition(.asymmetric(
+                    insertion: .move(edge: .trailing).combined(with: .opacity),
+                    removal: .move(edge: .trailing).combined(with: .opacity)
+                ))
+            } else if showingSearch {
                 Divider()
                     .transition(.opacity)
                 SearchView(viewModel: activeViewModel, showing: $showingSearch)
@@ -492,6 +507,7 @@ private struct EditorWorkspaceView: View {
         .environment(\.glassSurfaceOpacity, settings.glassOpacity)
         .animation(.spring(response: 0.36, dampingFraction: 0.86, blendDuration: 0.12), value: showingThumbnails)
         .animation(.spring(response: 0.36, dampingFraction: 0.86, blendDuration: 0.12), value: showingSearch)
+        .animation(.spring(response: 0.36, dampingFraction: 0.86, blendDuration: 0.12), value: showingTranscriptSidebar)
         .fileImporter(isPresented: $showingInNoteImporter,
                       allowedContentTypes: [.pdf, .markableDocument],
                       allowsMultipleSelection: true) { result in
@@ -553,6 +569,7 @@ private struct EditorWorkspaceView: View {
         // NOTE: Do NOT attach `.animation(..., value: isSelectionToolbarVisible)` or `isShowingZoomBadge`
         // on the outer workspace view, preventing SwiftUI transaction storms into UIViewRepresentable!
         .navigationBarHidden(true)
+        .toolbar(.hidden, for: .navigationBar)
         .statusBarHidden(hideStatusBar)
         .sheet(item: $exportPayload) { payload in
             ActivityView(items: payload.urls, cleanup: payload.temporary ? payload.urls.first : nil)
@@ -1129,11 +1146,8 @@ private struct EditorWorkspaceView: View {
                         Label(quickExporting ? "正在导出…" : "快速导出 PDF", systemImage: "square.and.arrow.up")
                     }.disabled(quickExporting)
                     Button { showingExportOptions = true } label: {
-                        Label("导出为…（PDF / PNG / .mark）", systemImage: "square.and.arrow.up.on.square")
+                        Label("导出为…", systemImage: "square.and.arrow.up.on.square")
                     }
-                    Button(action: quickMark) {
-                        Label("导出 .mark 源文件", systemImage: "doc.zipper")
-                    }.disabled(quickExporting)
                 }
 
                 Section("辅助与笔记") {
@@ -1194,8 +1208,10 @@ private struct EditorWorkspaceView: View {
                 withAnimation(.spring(response: 0.36, dampingFraction: 0.86, blendDuration: 0.12)) {
                     if showingSearch {
                         showingSearch = false
+                        showingTranscriptSidebar = false
                         showingThumbnails = true
                     } else {
+                        showingTranscriptSidebar = false
                         showingThumbnails.toggle()
                     }
                 }
@@ -1352,14 +1368,39 @@ private struct EditorWorkspaceView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel(activeAudio.voiceEnhancementEnabled ? "已开启人声降噪" : "开启人声降噪")
 
-                Button { showingAudio = true } label: {
+                Button {
+                    withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                        showingThumbnails = false
+                        showingSearch = false
+                        showingTranscriptSidebar.toggle()
+                    }
+                } label: {
                     Image(systemName: "captions.bubble")
                         .font(.system(size: 13))
-                        .foregroundStyle(!activeAudio.transcript(for: playing).isEmpty ? Color.markAccent : .primary)
+                        .foregroundStyle(showingTranscriptSidebar || !activeAudio.transcript(for: playing).isEmpty ? Color.markAccent : .primary)
                         .frame(width: 24, height: 26)
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("查看书签与离线字幕轴")
+                .accessibilityLabel("打开或关闭转录字幕侧栏")
+
+                Button { showingPlaybackSettingsPopover = true } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .font(.system(size: 15))
+                        .foregroundStyle(.primary)
+                        .frame(width: 26, height: 26)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("调谐、音量增强与回放设置")
+                .popover(isPresented: $showingPlaybackSettingsPopover) {
+                    AudioNotesView(audio: activeAudio) {
+                        withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                            showingThumbnails = false
+                            showingSearch = false
+                            showingTranscriptSidebar = true
+                        }
+                    }
+                    .frame(width: 360, height: 480)
+                }
 
                 Button { activeAudio.stopPlayback() } label: {
                     Image(systemName: "xmark.circle.fill")
@@ -1428,13 +1469,19 @@ private struct EditorWorkspaceView: View {
                 }
                 .accessibilityLabel("录音")
                 .popover(isPresented: $showingAudio) {
-                    AudioNotesView(audio: activeAudio)
-                        .frame(width: 410, height: 530)
+                    AudioNotesView(audio: activeAudio) {
+                        withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                            showingThumbnails = false
+                            showingSearch = false
+                            showingTranscriptSidebar = true
+                        }
+                    }
+                    .frame(width: 360, height: 480)
                 }
 
                 Button {
                     withAnimation(.easeOut(duration: 0.22)) {
-                        if !showingSearch { showingThumbnails = false }
+                        if !showingSearch { showingThumbnails = false; showingTranscriptSidebar = false }
                         showingSearch.toggle()
                     }
                 } label: {
@@ -3005,6 +3052,7 @@ struct EditorSettingsSheet: View {
     @AppStorage("sharpMedia") private var sharpMedia = false
     @AppStorage("alignObjects") private var alignObjects = true
     @AppStorage("snapToGrid") private var snapToGrid = false
+    @AppStorage("audioTapToListen") private var audioTapToListen = true
     @State private var pane = Pane.editor
 
     var body: some View {
@@ -3112,6 +3160,7 @@ struct EditorSettingsSheet: View {
                             .pickerStyle(.menu)
                             Toggle("智能对齐参考线", isOn: $alignObjects)
                             Toggle("吸附到纸张网格/横线", isOn: $snapToGrid)
+                            Toggle("点笔迹跳转录音", isOn: $audioTapToListen)
                             Toggle("显示状态栏",isOn:Binding(get:{ !hideStatusBar },set:{ hideStatusBar = !$0 }))
                         }
                         Section("页面") {
@@ -3639,14 +3688,9 @@ struct LayersPanel: View {
                 }
                 .buttonStyle(.plain)
 
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(layer.name)
-                        .font(.body.weight(active ? .semibold : .regular))
-                        .lineLimit(1)
-                    Text("\(viewModel.layerContentCount(layer)) 个元素")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
+                Text(layer.name)
+                    .font(.body.weight(active ? .semibold : .regular))
+                    .lineLimit(1)
                 Spacer()
                 Button {
                     var copy = layer

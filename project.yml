@@ -25,7 +25,10 @@ targets:
         excludes:
           - Engine/InkShaders.metal
           - InkPage.entitlements
+      - path: Shared
     dependencies:
+      - target: InkPageWidget
+        embed: true
       - package: SwiftMath
       - package: GoogleMLKit
         product: MLKitDigitalInkRecognition
@@ -42,7 +45,7 @@ targets:
         TARGETED_DEVICE_FAMILY: "2"
         SWIFT_VERSION: "5.0"
         MARKETING_VERSION: "1.2"
-        CURRENT_PROJECT_VERSION: "62"
+        CURRENT_PROJECT_VERSION: "63"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         GENERATE_INFOPLIST_FILE: "NO"
         INFOPLIST_FILE: InkPage/Info.plist
@@ -51,6 +54,29 @@ targets:
         CODE_SIGN_STYLE: Automatic
         LD_RUNPATH_SEARCH_PATHS: ["$(inherited)", "@executable_path/Frameworks"]
         OTHER_LDFLAGS: ["$(inherited)", "-ObjC", "-all_load"]
+  InkPageWidget:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: InkPageWidget
+        excludes:
+          - InkPageWidget.entitlements
+      - path: Shared
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.lou.inkpage.widget
+        PRODUCT_NAME: InkPageWidget
+        TARGETED_DEVICE_FAMILY: "2"
+        SWIFT_VERSION: "5.0"
+        MARKETING_VERSION: "1.2"
+        CURRENT_PROJECT_VERSION: "63"
+        GENERATE_INFOPLIST_FILE: "NO"
+        INFOPLIST_FILE: InkPageWidget/Info.plist
+        CODE_SIGN_ENTITLEMENTS: InkPageWidget/InkPageWidget.entitlements
+        SKIP_INSTALL: "YES"
+        APPLICATION_EXTENSION_API_ONLY: "YES"
+        CODE_SIGN_STYLE: Automatic
+        LD_RUNPATH_SEARCH_PATHS: ["$(inherited)", "@executable_path/Frameworks", "@executable_path/../../Frameworks"]
 schemes:
   InkPage:
     build:

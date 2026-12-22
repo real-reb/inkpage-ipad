@@ -241,11 +241,11 @@ enum BrushMath {
         let sliceCount = hi - lo + 1
         guard sliceCount >= 4 else { return (lo, Array(real[lo...hi])) }
 
-        let radius = max(0.8, 1.6 * max(0.85, baseWidth))
-        let strength = 0.32
+        let radius = max(0.95, 1.9 * max(0.85, baseWidth))
+        let strength = 0.40
         let fullRad = 22.0 * .pi / 180.0
-        let lockRad = 46.0 * .pi / 180.0
-        let maxShift = max(0.35, baseWidth * 0.55)
+        let lockRad = 48.0 * .pi / 180.0
+        let maxShift = max(0.42, baseWidth * 0.60)
 
         var s = [Double](repeating: 0, count: sliceCount)
         for k in 1..<sliceCount {
@@ -387,13 +387,23 @@ enum BrushMath {
 
     static func ribbonPolygon(points: [InkPoint], widths: [Double]) -> [CGPoint] {
         guard points.count >= 2, points.count == widths.count else { return [] }
+        // Cumulative arc-length for jitter-free physical-window tangent estimation (eliminates sawtooth edges).
+        var arc = [Double](repeating: 0, count: points.count)
+        for i in 1..<points.count {
+            arc[i] = arc[i - 1] + hypot(points[i].x - points[i - 1].x, points[i].y - points[i - 1].y)
+        }
         var left: [CGPoint] = []
         var right: [CGPoint] = []
         left.reserveCapacity(points.count)
         right.reserveCapacity(points.count)
+        let span = 1.25
         for i in points.indices {
-            let prev = points[max(i - 1, 0)]
-            let next = points[min(i + 1, points.count - 1)]
+            var lo = i
+            while lo > 0 && arc[i] - arc[lo] < span { lo -= 1 }
+            var hi = i
+            while hi < points.count - 1 && arc[hi] - arc[i] < span { hi += 1 }
+            let prev = points[lo]
+            let next = points[hi]
             var dx = next.x - prev.x
             var dy = next.y - prev.y
             let length = max(hypot(dx, dy), 0.0001)
@@ -687,12 +697,12 @@ enum FlowBezier {
             // InkFeather upright mode: up to ~4x-5x expressive dynamic range
             pressureGain = (1.0 - 0.68 * fp) + 2.35 * fp * tanhNorm
         } else {
-            // Build 29 calibrated Aero Fountain Pen & upgraded Fountain Pen: crisp ~2.5x natural flex
-            pressureGain = (1.0 - 0.55 * fp) + 1.35 * fp * tanhNorm
+            // Calibrated to Notability plump organic fountain pen curve (solid readable thin strokes + expressive bold downstrokes)
+            pressureGain = (1.0 - 0.42 * fp) + 1.18 * fp * tanhNorm
         }
-        let vHat = BrushMath.clamp(velocity / 1400.0, 0, 1)
-        let velocityFactor = max(0.65, 1.0 - lambdaV * vHat)
-        return max(min(0.2, w0 * 0.4), w0 * pressureGain * velocityFactor)
+        let vHat = BrushMath.clamp(velocity / 1600.0, 0, 1)
+        let velocityFactor = max(0.80, 1.0 - lambdaV * vHat)
+        return max(min(0.28, w0 * 0.46), w0 * pressureGain * velocityFactor)
     }
 
     /// Module 3: Elliptical nib projection.
@@ -721,9 +731,9 @@ enum FlowBezier {
         let releaseDrive = BrushMath.smoothstep(0.02, 0.18, pressureDrop)
         let flickIntensity = max(speedDrive, releaseDrive * 0.85)
         guard flickIntensity > 0.05 else { return 1.0 }
-        // Fast flick: higher exponent -> sharper crisp tip; gentle lift: softer rounding
-        let beta = BrushMath.lerp(0.55, 1.55, t * flickIntensity)
-        let minTipRatio = BrushMath.lerp(0.88, 0.12, t * flickIntensity)
+        // Fast flick: smooth rounded calligraphic taper (never needle-thin rat tails)
+        let beta = BrushMath.lerp(0.55, 1.30, t * flickIntensity)
+        let minTipRatio = BrushMath.lerp(0.92, 0.36, t * flickIntensity)
         return BrushMath.lerp(minTipRatio, 1.0, pow(u, beta))
     }
 

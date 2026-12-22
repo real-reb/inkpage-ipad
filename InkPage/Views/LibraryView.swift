@@ -269,9 +269,11 @@ struct LibraryView: View {
             .statusBarHidden(hideStatusBar)
             .onChange(of: store.pendingOpenItemID) { id in
                 guard let id, let target = store.items.first(where: { $0.id == id }) else { return }
+                let shouldRecord = store.pendingOpenAutoRecord
                 store.pendingOpenItemID = nil
+                store.pendingOpenAutoRecord = false
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                    openNew(target)
+                    openNew(target, record: shouldRecord)
                 }
             }
             #if targetEnvironment(simulator)

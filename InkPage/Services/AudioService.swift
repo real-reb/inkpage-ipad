@@ -29,18 +29,56 @@ final class AudioService: NSObject, ObservableObject {
     @Published var recordingElapsed: TimeInterval = 0
     @Published var errorMessage: String?
 
+    enum TuningPreset: String, CaseIterable, Identifiable {
+        case standard = "默认"
+        case vocalClarity = "人声清晰"
+        case distantLecture = "教室远场"
+        case cleanNoise = "深度降噪"
+        var id: String { rawValue }
+    }
+
     /// Voice enhancement / noise reduction toggle (applies live to playback EQ and to recording session).
     @Published var voiceEnhancementEnabled: Bool {
         didSet {
             UserDefaults.standard.set(voiceEnhancementEnabled, forKey: "audioVoiceEnhancement")
-            eqNode.bypass = !voiceEnhancementEnabled
+            updateEQState()
         }
     }
 
-    /// Tap-to-Listen: tapping any stroke jumps audio playback directly to the second it was written.
-    @Published var tapToListenEnabled: Bool {
+    /// Distant-voice volume boost (0.0 ... 1.0 -> 0 ... +14 dB real-time gain boost).
+    @Published var volumeBoost: Double {
         didSet {
-            UserDefaults.standard.set(tapToListenEnabled, forKey: "audioTapToListen")
+            UserDefaults.standard.set(volumeBoost, forKey: "audioVolumeBoost")
+            updateEQState()
+        }
+    }
+
+    /// 3-band Notability-style Audio Tuning EQ (-12 ... +12 dB).
+    @Published var tuningBass: Double {
+        didSet {
+            UserDefaults.standard.set(tuningBass, forKey: "audioTuningBass")
+            updateEQState()
+        }
+    }
+    @Published var tuningMid: Double {
+        didSet {
+            UserDefaults.standard.set(tuningMid, forKey: "audioTuningMid")
+            updateEQState()
+        }
+    }
+    @Published var tuningTreble: Double {
+        didSet {
+            UserDefaults.standard.set(tuningTreble, forKey: "audioTuningTreble")
+            updateEQState()
+        }
+    }
+
+    /// Tap-to-Listen: managed in Settings → 笔记编辑器 (default true).
+    var tapToListenEnabled: Bool {
+        get { UserDefaults.standard.object(forKey: "audioTapToListen") as? Bool ?? true }
+        set {
+            UserDefaults.standard.set(newValue, forKey: "audioTapToListen")
+            objectWillChange.send()
         }
     }
 
@@ -80,7 +118,7 @@ final class AudioService: NSObject, ObservableObject {
     private let engine = AVAudioEngine()
     private let playerNode = AVAudioPlayerNode()
     private let timePitch = AVAudioUnitTimePitch()
-    private let eqNode = AVAudioUnitEQ(numberOfBands: 3)
+    private let eqNode = AVAudioUnitEQ(numberOfBands: 5)
     private var engineConfigured = false
     private var activeAudioFile: AVAudioFile?
     private var seekBaseTime: TimeInterval = 0
@@ -90,7 +128,10 @@ final class AudioService: NSObject, ObservableObject {
     init(folder: URL) {
         self.folder = folder
         self.voiceEnhancementEnabled = UserDefaults.standard.object(forKey: "audioVoiceEnhancement") as? Bool ?? true
-        self.tapToListenEnabled = UserDefaults.standard.object(forKey: "audioTapToListen") as? Bool ?? true
+        self.volumeBoost = UserDefaults.standard.double(forKey: "audioVolumeBoost")
+        self.tuningBass = UserDefaults.standard.double(forKey: "audioTuningBass")
+        self.tuningMid = UserDefaults.standard.double(forKey: "audioTuningMid")
+        self.tuningTreble = UserDefaults.standard.double(forKey: "audioTuningTreble")
         super.init()
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         configureEQBands()
@@ -104,28 +145,75 @@ final class AudioService: NSObject, ObservableObject {
         engine.stop()
     }
 
+    func applyTuningPreset(_ preset: TuningPreset) {
+        switch preset {
+        case .standard:
+            voiceEnhancementEnabled = false
+            tuningBass = 0; tuningMid = 0; tuningTreble = 0
+        case .vocalClarity:
+            voiceEnhancementEnabled = true
+            tuningBass = -3; tuningMid = 4.5; tuningTreble = 3.5
+        case .distantLecture:
+            voiceEnhancementEnabled = true
+            tuningBass = -6; tuningMid = 6.5; tuningTreble = 4.5
+            volumeBoost = max(volumeBoost, 0.72)
+        case .cleanNoise:
+            voiceEnhancementEnabled = true
+            tuningBass = -8; tuningMid = 3.0; tuningTreble = -2.0
+        }
+    }
+
     private func configureEQBands() {
         // Band 0: High-pass filter @ 115 Hz — strips AC hum, desk bumps, and low rumble
         let hp = eqNode.bands[0]
         hp.filterType = .highPass
         hp.frequency = 115
-        hp.bypass = false
 
-        // Band 1: Vocal presence boost @ 2600 Hz — sharpens speech consonants & clarity
-        let vocal = eqNode.bands[1]
-        vocal.filterType = .parametric
-        vocal.frequency = 2600
-        vocal.bandwidth = 1.2
-        vocal.gain = 5.5
-        vocal.bypass = false
+        // Band 1: Low-shelf Bass tuning @ 220 Hz
+        let bass = eqNode.bands[1]
+        bass.filterType = .lowShelf
+        bass.frequency = 220
 
-        // Band 2: Low-pass filter @ 7200 Hz — trims high-frequency ambient hiss
-        let lp = eqNode.bands[2]
+        // Band 2: Parametric Vocal Midrange @ 1400 Hz
+        let mid = eqNode.bands[2]
+        mid.filterType = .parametric
+        mid.frequency = 1400
+        mid.bandwidth = 1.4
+
+        // Band 3: Parametric Speech Clarity / Treble @ 3200 Hz
+        let treble = eqNode.bands[3]
+        treble.filterType = .parametric
+        treble.frequency = 3200
+        treble.bandwidth = 1.2
+
+        // Band 4: Low-pass filter @ 7400 Hz — trims high-frequency ambient hiss
+        let lp = eqNode.bands[4]
         lp.filterType = .lowPass
-        lp.frequency = 7200
-        lp.bypass = false
+        lp.frequency = 7400
 
-        eqNode.bypass = !voiceEnhancementEnabled
+        updateEQState()
+    }
+
+    private func updateEQState() {
+        let nr = voiceEnhancementEnabled
+        eqNode.bands[0].bypass = !nr
+        eqNode.bands[4].bypass = !nr
+
+        eqNode.bands[1].gain = Float(tuningBass)
+        eqNode.bands[1].bypass = abs(tuningBass) < 0.1
+
+        let midGain = Float(tuningMid) + (nr ? 2.5 : 0)
+        eqNode.bands[2].gain = midGain
+        eqNode.bands[2].bypass = abs(midGain) < 0.1
+
+        let trebleGain = Float(tuningTreble) + (nr ? 3.0 : 0)
+        eqNode.bands[3].gain = trebleGain
+        eqNode.bands[3].bypass = abs(trebleGain) < 0.1
+
+        let boostDB = Float(max(0, min(1, volumeBoost)) * 14.0)
+        eqNode.globalGain = boostDB
+        let needsEQ = nr || boostDB > 0.1 || abs(tuningBass) >= 0.1 || abs(tuningMid) >= 0.1 || abs(tuningTreble) >= 0.1
+        eqNode.bypass = !needsEQ
     }
 
     private func ensureEngineGraph(format: AVAudioFormat) {
@@ -144,7 +232,7 @@ final class AudioService: NSObject, ObservableObject {
         engine.connect(timePitch, to: eqNode, format: format)
         engine.connect(eqNode, to: engine.mainMixerNode, format: format)
         timePitch.rate = playbackRate
-        eqNode.bypass = !voiceEnhancementEnabled
+        updateEQState()
     }
 
     // MARK: - Reload & Metadata Sidecar (.meta.json)

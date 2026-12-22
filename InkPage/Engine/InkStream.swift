@@ -289,25 +289,32 @@ final class InkStream {
         let taperAmount = rounded ? min(0.32, amount * 0.38) : amount
         let live = rounded ? 0.90 : 0.55 * motion
         let strength = lift ? short * taperAmount * (finished ? 1 : live) : 0
-        let flowTaperParam = stroke.flowTaper ?? (stroke.tool == .aeroPen ? 0.70 : (stroke.tool == .inkFeather ? 0.55 : sharp))
-        for (i,p) in points.enumerated() {
-            let a = points[max(0,i-1)]
-            let b = i == points.count-1 ? sample(end+1) : points[i+1]
-            let v = hypot(b.x-a.x, b.y-a.y) / max(0.001, b.time-a.time)
-            let direction = atan2(b.y-a.y, b.x-a.x)
+        let flowTaperParam = stroke.flowTaper ?? (stroke.tool == .aeroPen ? 0.34 : (stroke.tool == .inkFeather ? 0.55 : sharp))
+        let tangentSpan = max(1.2, stroke.baseWidth * 1.15)
+        for (i, p) in points.enumerated() {
+            // Physical arc-length window for tangent & velocity kills sub-point micro-jitter sawteeth!
+            var lo = i
+            while lo > 0 && (lengths[i] - lengths[lo]) < tangentSpan { lo -= 1 }
+            var hi = i
+            while hi < points.count - 1 && (lengths[hi] - lengths[i]) < tangentSpan { hi += 1 }
+            let a = points[lo]
+            let b = (hi == points.count - 1 && hi == i) ? sample(end + 1) : points[hi]
+            let dt = max(0.002, b.time - a.time)
+            let v = hypot(b.x - a.x, b.y - a.y) / dt
+            let direction = atan2(b.y - a.y, b.x - a.x)
             var w: Double
             if isFlowBezier {
                 let dampedNib = state.nibDamper.update(
                     azimuth: p.azimuth,
                     altitude: p.altitude,
-                    followRoll: stroke.tool == .aeroPen || stroke.followsPencil == true
+                    followRoll: stroke.followsPencil == true
                 )
                 switch stroke.tool {
                 case .aeroPen:
-                    let flex = stroke.flowFlex ?? 0.55
-                    let chisel = stroke.flowChisel ?? 0.30
+                    let flex = stroke.flowFlex ?? 0.54
+                    let chisel = stroke.flowChisel ?? 0.08
                     w = FlowBezier.baseWidth(w0: stroke.baseWidth, pressure: p.pressure,
-                                             velocity: v, flex: flex, lambdaV: 0.14, centered:stroke.centeredPressure == true) * FlowBezier.chiselFactor(direction: direction, nibAngle: dampedNib, chisel: chisel)
+                                             velocity: v, flex: flex, lambdaV: 0.08, centered: stroke.centeredPressure == true) * FlowBezier.chiselFactor(direction: direction, nibAngle: dampedNib, chisel: chisel)
                 case .inkFeather:
                     let flex = stroke.flowFlex ?? 0.78
                     let tiltShade = stroke.flowTiltShade ?? 0.68
@@ -315,15 +322,15 @@ final class InkStream {
                                              velocity: v, flex: flex, lambdaV: 0.10, highDynamic: true) * FlowBezier.featherTiltGain(altitude: p.altitude, tiltShade: tiltShade)
                     if stroke.inkVersion == 6 {
                         let down = (sin(direction) + 1) * 0.5
-                        w *= 0.55 + 0.43*down
+                        w *= 0.55 + 0.43 * down
                     }
                 default:
                     // Upgraded Fountain Pen (FlowBezier engine)
                     let flex = stroke.flowFlex ?? stroke.pressureSensitivity
-                    let chisel = stroke.flowChisel ?? (stroke.followsPencil == true ? 0.28 : 0.12)
+                    let chisel = stroke.flowChisel ?? (stroke.followsPencil == true ? 0.16 : 0.08)
                     w = FlowBezier.baseWidth(w0: stroke.baseWidth, pressure: p.pressure,
                                              velocity: v, flex: flex,
-                                             lambdaV: stroke.velocityThinning ? 0.14 : 0.05, centered:stroke.centeredPressure == true) * FlowBezier.chiselFactor(direction: direction, nibAngle: dampedNib, chisel: chisel)
+                                             lambdaV: stroke.velocityThinning ? 0.08 : 0.04, centered: stroke.centeredPressure == true) * FlowBezier.chiselFactor(direction: direction, nibAngle: dampedNib, chisel: chisel)
                 }
             } else {
                 w = BrushMath.width(for: stroke, point: p, direction: direction, velocity: v)
@@ -332,16 +339,16 @@ final class InkStream {
                 w = stroke.baseWidth * ratio
             }
             if let old = state.width {
-                let dist = i == 0 ? 0 : lengths[i]-lengths[i-1]
-                let factor = 1 - exp(-dist / (w > old ? 2.6 : 1.6))
-                w = old + (w-old)*factor
+                let dist = i == 0 ? 0 : lengths[i] - lengths[i - 1]
+                let factor = 1 - exp(-dist / (w > old ? 2.9 : 2.1))
+                w = old + (w - old) * factor
             }
             state.width = w
             if isFlowBezier {
                 let light = 1 - BrushMath.smoothstep(0.03, 0.35, p.pressure)
                 let entry = 1 - BrushMath.smoothstep(0, max(1, stroke.baseWidth * 1.4), lengths[i])
                 if stroke.tool != .highlighter {
-                    w *= 1 - 0.28 * flowTaperParam * light * entry
+                    w *= 1 - 0.18 * flowTaperParam * light * entry
                 }
                 if lift && taper > 0.1 {
                     let distFromEnd = state.length - lengths[i]

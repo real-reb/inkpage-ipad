@@ -414,6 +414,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private var pdfAsyncRenderInFlight = false
     private var awaitingAsyncPDFCommit = false
     private var awaitingMetalHandoff = false
+    private var awaitingSurfaceHandoff = false
+    private var handoffCPUStroke: InkStroke?
     private var gpuHandoffToken: UInt64 = 0
     private var staticInkReady = false
 
@@ -569,9 +571,15 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             onPresented?()
             return
         }
-        let needsSurfaceOverlay = (!usingGPU && (!livePoints.isEmpty || tapePoints.count > 1))
+        let needsSurfaceOverlay = (!usingGPU && (!livePoints.isEmpty || tapePoints.count > 1 || awaitingSurfaceHandoff))
         if surface.isHidden == needsSurfaceOverlay {
             surface.isHidden = !needsSurfaceOverlay
+            if needsSurfaceOverlay {
+                // Full-rect display prevents stale backing-store pixels from the previous pencil stroke ghosting on touchdown!
+                surface.setNeedsDisplay()
+            } else {
+                surface.layer.contents = nil
+            }
         }
         let erasingList: [InkStroke]? = (isErasing && eraseGrid != nil)
             ? eraseGrid!.visible(in: visibleWorldRect.insetBy(dx: -80, dy: -80))
@@ -3902,6 +3910,13 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
         if let snapped = snapPreview, !usesMetalWhiteboard {
             StrokeRenderer.draw(NightPaper.stroke(snapped,night), context: context, cacheGeometry: false)
+        } else if snapPreview == nil, !usingGPU, livePoints.isEmpty, let handoff = handoffCPUStroke {
+            let stroke = NightPaper.stroke(handoff, night)
+            if stroke.tool == .pencil {
+                StrokeRenderer.drawDust(stroke, context: context, opacity: CGFloat(layers.first(where: { $0.id == stroke.layerID })?.opacity ?? 1))
+            } else {
+                StrokeRenderer.draw(stroke, context: context, cacheGeometry: false)
+            }
         } else if snapPreview == nil, !usingGPU, !livePoints.isEmpty, currentTool.isDrawingTool {
             let stroke = NightPaper.stroke(makeStroke(points: livePoints, tool: currentTool, settings: settings),night)
             if currentTool == .pencil {
@@ -3942,7 +3957,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
     private final class Beam {
         let root = CALayer()
-        let glow = CAShapeLayer()
+        let glowOuter = CAShapeLayer()
+        let glowMid = CAShapeLayer()
+        let glowInner = CAShapeLayer()
         let rim = CAShapeLayer()
         let core = CAShapeLayer()
         let stream = InkStream()
@@ -3952,10 +3969,12 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         var isTrail = false
     }
     private var beam: Beam?
-    // Every trail in this page shares one fade clock and 3 unified z-tiers (glow < rim < core)
-    // so overlapping laser strokes fuse automatically into one outer envelope without rim covering prior cores!
+    // Every trail shares one fade clock and 5 unified z-tiers (glowOuter < glowMid < glowInner < rim < core)
+    // Restores the rich, bright luminous neon glow while guaranteeing seamless outer-envelope fusion with zero overlap & zero clipping!
     private let trails = CALayer()
-    private let trailsGlowLayer = CALayer()
+    private let trailsGlowOuterLayer = CALayer()
+    private let trailsGlowMidLayer = CALayer()
+    private let trailsGlowInnerLayer = CALayer()
     private let trailsRimLayer = CALayer()
     private let trailsCoreLayer = CALayer()
     private var fadeGeneration = 0
@@ -3974,15 +3993,19 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         if CACurrentMediaTime() >= expires {
-            trailsGlowLayer.sublayers = nil
+            trailsGlowOuterLayer.sublayers = nil
+            trailsGlowMidLayer.sublayers = nil
+            trailsGlowInnerLayer.sublayers = nil
             trailsRimLayer.sublayers = nil
             trailsCoreLayer.sublayers = nil
         }
         trails.removeAnimation(forKey:"fade")
         trails.opacity = 1
-        if trailsGlowLayer.superlayer !== trails {
+        if trailsGlowOuterLayer.superlayer !== trails {
             trails.sublayers = nil
-            trails.addSublayer(trailsGlowLayer)
+            trails.addSublayer(trailsGlowOuterLayer)
+            trails.addSublayer(trailsGlowMidLayer)
+            trails.addSublayer(trailsGlowInnerLayer)
             trails.addSublayer(trailsRimLayer)
             trails.addSublayer(trailsCoreLayer)
         }
@@ -4018,28 +4041,20 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         defer { CATransaction.commit() }
         if beam.rim.superlayer == nil {
             let color = laserColor(settings)
-            // Pure-vector 3-tier concentric round-capped strokes (NO CoreAnimation shadowOpacity tile clipping!)
-            // Layered across trailsGlowLayer < trailsRimLayer < trailsCoreLayer so overlapping strokes fuse seamlessly.
-            beam.glow.fillColor = nil
-            beam.glow.strokeColor = color.withAlphaComponent(0.26).cgColor
-            beam.glow.lineCap = .round
-            beam.glow.lineJoin = .round
-            beam.glow.shadowOpacity = 0
-
-            beam.rim.fillColor = nil
+            // Rich 5-tier Gaussian-feathered neon bloom + blazing white core.
+            // Each tier sits on its own shared z-layer so crossing strokes fuse into a unified outer envelope!
+            beam.glowOuter.strokeColor = color.withAlphaComponent(0.14).cgColor
+            beam.glowMid.strokeColor = color.withAlphaComponent(0.28).cgColor
+            beam.glowInner.strokeColor = color.withAlphaComponent(0.52).cgColor
             beam.rim.strokeColor = color.cgColor
-            beam.rim.lineCap = .round
-            beam.rim.lineJoin = .round
-            beam.rim.shadowOpacity = 0
-
-            beam.core.fillColor = nil
             beam.core.strokeColor = UIColor.white.cgColor
-            beam.core.lineCap = .round
-            beam.core.lineJoin = .round
-            beam.core.shadowOpacity = 0
 
             let layerScale = max(window?.screen.scale ?? UIScreen.main.scale, min(surface.contentScaleFactor, 4.0))
-            for part in [beam.glow, beam.rim, beam.core] {
+            for part in [beam.glowOuter, beam.glowMid, beam.glowInner, beam.rim, beam.core] {
+                part.fillColor = nil
+                part.lineCap = .round
+                part.lineJoin = .round
+                part.shadowOpacity = 0
                 part.contentsScale = layerScale
                 part.masksToBounds = false
             }
@@ -4049,20 +4064,26 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 beam.root.masksToBounds = false
                 layer.addSublayer(beam.root)
                 beam.root.setAffineTransform(CGAffineTransform(a:scaleX,b:0,c:0,d:scaleY,tx:offsetX,ty:offsetY))
-                beam.root.addSublayer(beam.glow)
+                beam.root.addSublayer(beam.glowOuter)
+                beam.root.addSublayer(beam.glowMid)
+                beam.root.addSublayer(beam.glowInner)
                 beam.root.addSublayer(beam.rim)
                 beam.root.addSublayer(beam.core)
             } else {
                 beam.isTrail = true
                 beginTrail()
-                trailsGlowLayer.addSublayer(beam.glow)
+                trailsGlowOuterLayer.addSublayer(beam.glowOuter)
+                trailsGlowMidLayer.addSublayer(beam.glowMid)
+                trailsGlowInnerLayer.addSublayer(beam.glowInner)
                 trailsRimLayer.addSublayer(beam.rim)
                 trailsCoreLayer.addSublayer(beam.core)
             }
         }
-        beam.glow.lineWidth = diameter * 1.92
-        beam.rim.lineWidth = diameter
-        beam.core.lineWidth = diameter * 0.36
+        beam.glowOuter.lineWidth = diameter * 2.85
+        beam.glowMid.lineWidth = diameter * 2.15
+        beam.glowInner.lineWidth = diameter * 1.52
+        beam.rim.lineWidth = diameter * 1.02
+        beam.core.lineWidth = diameter * 0.46
         let path = CGMutablePath()
         if beam.samples.count == 1 {
             let p = head.cgPoint
@@ -4085,7 +4106,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 path.addLine(to: pts[pts.count - 1].cgPoint)
             }
         }
-        beam.glow.path = path
+        beam.glowOuter.path = path
+        beam.glowMid.path = path
+        beam.glowInner.path = path
         beam.rim.path = path
         beam.core.path = path
     }
@@ -4102,7 +4125,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let generation = fadeGeneration
         CATransaction.setCompletionBlock { [weak self] in
             guard let self, self.fadeGeneration == generation else { return }
-            self.trailsGlowLayer.sublayers = nil
+            self.trailsGlowOuterLayer.sublayers = nil
+            self.trailsGlowMidLayer.sublayers = nil
+            self.trailsGlowInnerLayer.sublayers = nil
             self.trailsRimLayer.sublayers = nil
             self.trailsCoreLayer.sublayers = nil
             self.trails.removeFromSuperlayer()
@@ -4356,18 +4381,33 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             appendingInk = true
             content.strokes.append(stroke)
             appendingInk = false
-            // Keep gpuInk visible until MetalWhiteboardView's command buffer actually presents,
-            // eliminating any 1-frame disappearance flicker on pen lift!
+            // Keep live overlay (GPU gpuInk OR CPU surface for Pencil) visible until MetalWhiteboardView's
+            // command buffer actually presents — completely eliminates both 1-frame flicker and ghosting!
             livePoints = []
             gpuHandoffToken &+= 1
             let token = gpuHandoffToken
             awaitingMetalHandoff = usingGPU
+            if !usingGPU && stroke.tool == .pencil {
+                awaitingSurfaceHandoff = true
+                handoffCPUStroke = stroke
+            } else {
+                awaitingSurfaceHandoff = false
+                handoffCPUStroke = nil
+            }
             renderMetalWhiteboard { [weak self] in
                 guard let self, self.gpuHandoffToken == token else { return }
                 self.awaitingMetalHandoff = false
-                if self.livePoints.isEmpty && self.usingGPU {
-                    self.gpuInk?.clear()
-                    self.usingGPU = false
+                self.awaitingSurfaceHandoff = false
+                self.handoffCPUStroke = nil
+                if self.livePoints.isEmpty {
+                    if self.usingGPU {
+                        self.gpuInk?.clear()
+                        self.usingGPU = false
+                    }
+                    if !self.surface.isHidden {
+                        self.surface.isHidden = true
+                        self.surface.layer.contents = nil
+                    }
                 }
             }
             return
@@ -4659,7 +4699,13 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         lastMoveTime = touch.timestamp
         gpuHandoffToken &+= 1
         awaitingMetalHandoff = false
+        awaitingSurfaceHandoff = false
+        handoffCPUStroke = nil
         awaitingAsyncPDFCommit = false
+        if usesMetalWhiteboard && (currentTool == .pencil || currentTool == .tape) {
+            surface.layer.contents = nil
+            surface.setNeedsDisplay()
+        }
         if usingGPU {
             // Finish the preceding vector handoff before recycling the drawable.
             if !usesMetalWhiteboard { surface.layer.displayIfNeeded() }
@@ -5309,13 +5355,16 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         editingShapePoints = []
         tapePoints = []
         if usesMetalWhiteboard {
-            surface.isHidden = true
+            if !awaitingSurfaceHandoff {
+                surface.isHidden = true
+                surface.layer.contents = nil
+            }
             if usingGPU && !awaitingMetalHandoff {
                 gpuInk?.clear()
                 usingGPU = false
             }
             if wasLasso { updateOutline() }
-            else if !awaitingMetalHandoff { renderMetalWhiteboard() }
+            else if !awaitingMetalHandoff && !awaitingSurfaceHandoff { renderMetalWhiteboard() }
             inkDamage = .null
             return
         }

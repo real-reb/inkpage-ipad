@@ -95,6 +95,17 @@
 			<string>Markable</string>
 		</dict>
 	</dict>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>com.lou.inkpage</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>markable</string>
+			</array>
+		</dict>
+	</array>
 	<key>CFBundleDocumentTypes</key>
 	<array>
 		<dict>

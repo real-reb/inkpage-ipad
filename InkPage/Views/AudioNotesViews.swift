@@ -1,21 +1,341 @@
 import SwiftUI
 
-/// Upgraded Notability-style Audio Notes + Bookmarks + Voice Noise Reduction + Offline Speech Transcript panel.
+/// Notability-style clean Audio Popover (Screenshot 1):
+/// Recordings list + Playback Settings (Audio Tuning / Playback Speed) + Volume Boost slider ("放大自远处录制的音频").
+/// Noise reduction, bookmarks, and transcript live cleanly in the playback bar & collapsible right sidebar.
 struct AudioNotesView: View {
     @ObservedObject var audio: AudioService
+    @Environment(\.dismiss) private var dismiss
+    var onOpenTranscript: (() -> Void)? = nil
 
-    @State private var selectedTab: PanelTab = .recordings
+    @State private var isEditingList = false
+
+    private var rateDisplayName: String {
+        abs(audio.playbackRate - 1.0) < 0.02 ? "正常" : audio.formattedPlaybackRate
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    // Record / Stop Pill
+                    Button {
+                        audio.toggleRecording()
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: audio.isRecording ? "stop.circle.fill" : "record.circle")
+                                .font(.body.weight(.semibold))
+                            Text(audio.isRecording
+                                 ? "停止录音（\(formatTime(audio.recordingElapsed))）"
+                                 : "开始新录音")
+                                .font(.subheadline.weight(.semibold))
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 11)
+                        .background(audio.isRecording ? Color.red : Color.markButton,
+                                    in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .foregroundStyle(.white)
+                    }
+                    .buttonStyle(.plain)
+
+                    if let error = audio.errorMessage {
+                        Text(error)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+
+                    // Recordings list (clean Notability cards)
+                    if !audio.recordings.isEmpty {
+                        VStack(spacing: 8) {
+                            ForEach(Array(audio.recordings.enumerated()), id: \.element.id) { idx, recording in
+                                let isPlayingThis = audio.playingURL == recording.url && !audio.isPaused
+                                let number = audio.recordings.count - idx
+                                HStack(spacing: 12) {
+                                    if isEditingList {
+                                        Button(role: .destructive) {
+                                            audio.delete(recording)
+                                        } label: {
+                                            Image(systemName: "minus.circle.fill")
+                                                .font(.title3)
+                                                .foregroundStyle(.red)
+                                        }
+                                        .buttonStyle(.plain)
+                                    } else {
+                                        Button {
+                                            audio.togglePlayback(recording)
+                                        } label: {
+                                            Image(systemName: isPlayingThis ? "pause.circle" : "play.circle")
+                                                .font(.title2)
+                                                .foregroundStyle(isPlayingThis ? Color.markAccent : .primary)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("录音 \(number)")
+                                            .font(.subheadline.weight(.semibold))
+                                        Text("\(max(1, Int(round(recording.duration))))秒  \(recording.startedAt.formatted(date: .numeric, time: .shortened))")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 11)
+                                .background(Color(uiColor: .secondarySystemGroupedBackground),
+                                            in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    if !isEditingList {
+                                        audio.togglePlayback(recording)
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        Text("暂无录音。点击上方「开始新录音」，录音时书写的笔迹将自动与音频同步。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(12)
+                            .background(Color(uiColor: .secondarySystemGroupedBackground),
+                                        in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+
+                    // 回放设置 (Playback Settings — matching Screenshot 1)
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("回放设置")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .padding(.leading, 4)
+
+                        VStack(spacing: 0) {
+                            NavigationLink {
+                                AudioTuningView(audio: audio)
+                            } label: {
+                                HStack {
+                                    Text("调谐")
+                                        .font(.body)
+                                        .foregroundStyle(.primary)
+                                    Spacer()
+                                    if audio.voiceEnhancementEnabled {
+                                        Text("已调谐")
+                                            .font(.caption)
+                                            .foregroundStyle(Color.markAccent)
+                                    }
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.tertiary)
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 13)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+
+                            Divider().padding(.leading, 14)
+
+                            Menu {
+                                ForEach(AudioService.supportedRates, id: \.self) { rate in
+                                    Button {
+                                        audio.setPlaybackRate(rate)
+                                    } label: {
+                                        let label = abs(rate - 1.0) < 0.02 ? "正常 (1.0x)" : String(format: "%.2gx", rate)
+                                        if abs(audio.playbackRate - rate) < 0.04 {
+                                            Label(label, systemImage: "checkmark")
+                                        } else {
+                                            Text(label)
+                                        }
+                                    }
+                                }
+                            } label: {
+                                HStack {
+                                    Text("回放速度")
+                                        .font(.body)
+                                        .foregroundStyle(.primary)
+                                    Spacer()
+                                    Text(rateDisplayName)
+                                        .font(.subheadline)
+                                        .foregroundStyle(.secondary)
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.tertiary)
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 13)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+
+                            if let onOpenTranscript {
+                                Divider().padding(.leading, 14)
+                                Button {
+                                    dismiss()
+                                    onOpenTranscript()
+                                } label: {
+                                    HStack {
+                                        Text("查看转录字幕侧栏")
+                                            .font(.body)
+                                            .foregroundStyle(.primary)
+                                        Spacer()
+                                        Image(systemName: "sidebar.right")
+                                            .font(.subheadline)
+                                            .foregroundStyle(Color.markAccent)
+                                    }
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 13)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .background(Color(uiColor: .secondarySystemGroupedBackground),
+                                    in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+
+                    // 音量增强 (Distant Voice Volume Boost — matching Screenshot 1)
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("音量增强")
+                                .font(.subheadline.weight(.semibold))
+                                .padding(.leading, 4)
+                            Spacer()
+                            if audio.volumeBoost > 0.02 {
+                                Text("+\(Int(round(audio.volumeBoost * 14))) dB")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(Color.markAccent)
+                            }
+                        }
+
+                        HStack(spacing: 12) {
+                            Image(systemName: "speaker.wave.1")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                            Slider(value: $audio.volumeBoost, in: 0...1)
+                                .tint(Color.markAccent)
+                            Image(systemName: "speaker.wave.3")
+                                .font(.subheadline)
+                                .foregroundStyle(.primary)
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 12)
+                        .background(Color(uiColor: .secondarySystemGroupedBackground),
+                                    in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                        Text("放大自远处录制的音频")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .padding(.leading, 4)
+                    }
+                }
+                .padding(16)
+            }
+            .background(Color(uiColor: .systemGroupedBackground))
+            .navigationTitle("录音")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button { dismiss() } label: {
+                        Image(systemName: "xmark")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    if !audio.recordings.isEmpty {
+                        Button(isEditingList ? "完成" : "编辑") {
+                            isEditingList.toggle()
+                        }
+                    }
+                }
+            }
+        }
+        .tint(Color.markAccent)
+    }
+
+    private func formatTime(_ seconds: TimeInterval) -> String {
+        let total = max(0, Int(seconds))
+        return String(format: "%02d:%02d", total / 60, total % 60)
+    }
+}
+
+// MARK: - Audio Tuning Subview (调谐: Presets + Noise Reduction + 3-Band EQ)
+
+struct AudioTuningView: View {
+    @ObservedObject var audio: AudioService
+
+    var body: some View {
+        Form {
+            Section("快捷场景预设") {
+                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
+                    ForEach(AudioService.TuningPreset.allCases) { preset in
+                        Button {
+                            audio.applyTuningPreset(preset)
+                        } label: {
+                            Text(preset.rawValue)
+                                .font(.subheadline.weight(.medium))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 9)
+                                .background(Color.markAccent.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+                                .foregroundStyle(Color.markAccent)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.vertical, 4)
+            }
+
+            Section {
+                Toggle("人声降噪（滤除环境底噪与嘶声）", isOn: $audio.voiceEnhancementEnabled)
+            } footer: {
+                Text("开启后实时启用 115Hz 高通滤波、人声清晰度增强与高频降噪，同时在下次录音时启用语音降噪采集。")
+            }
+
+            Section("三段均衡器调谐") {
+                eqSlider(title: "低频（减噪/浑厚）", value: $audio.tuningBass)
+                eqSlider(title: "中频（人声主体）", value: $audio.tuningMid)
+                eqSlider(title: "高频（吐字清晰度）", value: $audio.tuningTreble)
+            }
+
+            Section {
+                Button("重置调谐参数") {
+                    audio.applyTuningPreset(.standard)
+                    audio.volumeBoost = 0
+                }
+                .foregroundStyle(.red)
+            }
+        }
+        .navigationTitle("调谐")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func eqSlider(title: String, value: Binding<Double>) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(title).font(.subheadline)
+                Spacer()
+                Text(String(format: "%+.1f dB", value.wrappedValue))
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            Slider(value: value, in: -12...12, step: 0.5)
+                .tint(Color.markAccent)
+        }
+        .padding(.vertical, 2)
+    }
+}
+
+// MARK: - Collapsible Right-Side Transcript & Bookmarks Sidebar (Screenshot 2)
+
+struct TranscriptSidebarView: View {
+    @ObservedObject var audio: AudioService
+    let onClose: () -> Void
+
     @State private var selectedRecordingID: String?
-    @State private var transcriptSearch = ""
+    @State private var searchText = ""
     @State private var editingBookmark: (recording: AudioService.Recording, bookmark: AudioBookmark)?
     @State private var bookmarkNameDraft = ""
 
-    private enum PanelTab: String, CaseIterable {
-        case recordings = "录音与书签"
-        case transcript = "离线字幕轴"
-    }
-
-    private var activeFocusRecording: AudioService.Recording? {
+    private var activeRecording: AudioService.Recording? {
         if let playing = audio.currentPlayingRecording { return playing }
         if let id = selectedRecordingID, let match = audio.recordings.first(where: { $0.id == id }) {
             return match
@@ -23,329 +343,131 @@ struct AudioNotesView: View {
         return audio.recordings.first
     }
 
+    private func recordingIndexTitle(_ rec: AudioService.Recording) -> String {
+        if let idx = audio.recordings.firstIndex(where: { $0.id == rec.id }) {
+            return "录音 \(audio.recordings.count - idx)"
+        }
+        return "录音"
+    }
+
     var body: some View {
-        VStack(spacing: 12) {
-            // Header + Recording Action
+        VStack(spacing: 0) {
+            // Top bar matching Screenshot 2: `<` (recording switcher), `转录 v`, `X`
             HStack(spacing: 10) {
-                Text("录音与转写")
-                    .font(.headline)
+                Menu {
+                    if audio.recordings.isEmpty {
+                        Text("暂无录音")
+                    } else {
+                        ForEach(audio.recordings) { rec in
+                            Button {
+                                selectedRecordingID = rec.id
+                            } label: {
+                                let title = "\(recordingIndexTitle(rec)) · \(formatTime(rec.duration))"
+                                if activeRecording?.id == rec.id {
+                                    Label(title, systemImage: "checkmark")
+                                } else {
+                                    Text(title)
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    Image(systemName: "chevron.left")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .frame(width: 32, height: 32)
+                        .background(Color(uiColor: .secondarySystemGroupedBackground), in: Circle())
+                }
+
                 Spacer()
-                if audio.isRecording {
-                    HStack(spacing: 5) {
-                        Circle().fill(.red).frame(width: 8, height: 8)
-                        Text(formatTime(audio.recordingElapsed))
-                            .font(.caption.monospacedDigit().weight(.semibold))
-                            .foregroundStyle(.red)
+
+                Menu {
+                    Button {
+                        audio.transcriptLocale = "zh-CN"
+                    } label: {
+                        if audio.transcriptLocale == "zh-CN" {
+                            Label("中文（设备离线）", systemImage: "checkmark")
+                        } else {
+                            Text("中文（设备离线）")
+                        }
+                    }
+                    Button {
+                        audio.transcriptLocale = "en-US"
+                    } label: {
+                        if audio.transcriptLocale == "en-US" {
+                            Label("English（设备离线）", systemImage: "checkmark")
+                        } else {
+                            Text("English（设备离线）")
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text("转录")
+                            .font(.headline)
+                            .foregroundStyle(.primary)
+                        Image(systemName: "chevron.down")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
                     }
                 }
-            }
 
-            HStack(spacing: 10) {
-                Button {
-                    audio.toggleRecording()
-                } label: {
-                    Label(audio.isRecording ? "停止录音" : "开始录音",
-                          systemImage: audio.isRecording ? "stop.circle.fill" : "record.circle")
+                Spacer()
+
+                Button(action: onClose) {
+                    Image(systemName: "xmark")
                         .font(.subheadline.weight(.semibold))
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 9)
-                        .background(audio.isRecording ? Color.red : Color.markButton, in: Capsule())
-                        .foregroundStyle(.white)
+                        .foregroundStyle(.primary)
+                        .frame(width: 32, height: 32)
+                        .background(Color(uiColor: .secondarySystemGroupedBackground), in: Circle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("关闭转录侧栏")
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 14)
+            .padding(.bottom, 10)
 
-                if audio.isRecording || audio.playingURL != nil {
-                    Button {
-                        _ = audio.addBookmark()
-                    } label: {
-                        Label("打点重点", systemImage: "bookmark.fill")
-                            .font(.subheadline.weight(.semibold))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 9)
-                            .background(Color.orange.opacity(0.16), in: Capsule())
-                            .foregroundStyle(.orange)
+            // Search bar matching Screenshot 2
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                TextField("搜索", text: $searchText)
+                    .font(.subheadline)
+                    .textFieldStyle(.plain)
+                if !searchText.isEmpty {
+                    Button { searchText = "" } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
                     }
                     .buttonStyle(.plain)
                 }
             }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(Color(uiColor: .secondarySystemGroupedBackground), in: Capsule())
+            .padding(.horizontal, 14)
+            .padding(.bottom, 12)
 
-            // Feature toggles: Voice Noise Reduction + Tap-to-Listen
-            HStack(spacing: 10) {
-                Toggle(isOn: $audio.voiceEnhancementEnabled) {
-                    Label("人声降噪", systemImage: "waveform.badge.minus")
-                        .font(.caption.weight(.medium))
-                }
-                .toggleStyle(.button)
-                .tint(Color.markAccent)
-
-                Toggle(isOn: $audio.tapToListenEnabled) {
-                    Label("点字跳播", systemImage: "hand.tap")
-                        .font(.caption.weight(.medium))
-                }
-                .toggleStyle(.button)
-                .tint(Color.markAccent)
-            }
-
-            if let error = audio.errorMessage {
-                Text(error)
-                    .font(.caption)
-                    .foregroundStyle(.red)
-                    .multilineTextAlignment(.center)
-            }
-
-            // Active playback scrubber with bookmark pins + 0.75x-2.0x speed
-            if let playing = audio.currentPlayingRecording {
-                VStack(spacing: 8) {
-                    HStack(spacing: 10) {
-                        Button { audio.skip(by: -10) } label: {
-                            Image(systemName: "gobackward.10").font(.body)
-                        }.buttonStyle(.plain)
-                        Button { audio.togglePausePlayback() } label: {
-                            Image(systemName: audio.isPaused ? "play.circle.fill" : "pause.circle.fill")
-                                .font(.title2)
-                                .foregroundStyle(Color.markAccent)
-                        }.buttonStyle(.plain)
-                        Button { audio.skip(by: 10) } label: {
-                            Image(systemName: "goforward.10").font(.body)
-                        }.buttonStyle(.plain)
-
-                        Text("\(formatTime(audio.playbackTime)) / \(formatTime(audio.playbackDuration))")
-                            .font(.caption2.monospacedDigit())
+            if let recording = activeRecording {
+                // Recording Header + Offline Transcribe Action
+                HStack(alignment: .center) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(recordingIndexTitle(recording))
+                            .font(.subheadline.weight(.semibold))
+                        Text(recording.startedAt.formatted(date: .abbreviated, time: .shortened))
+                            .font(.caption2)
                             .foregroundStyle(.secondary)
-
-                        Spacer()
-
-                        Menu {
-                            ForEach(AudioService.supportedRates, id: \.self) { rate in
-                                Button {
-                                    audio.setPlaybackRate(rate)
-                                } label: {
-                                    let label = rate == 1.0 ? "1.0x（正常）" : String(format: "%.2gx", rate)
-                                    if abs(audio.playbackRate - rate) < 0.04 {
-                                        Label(label, systemImage: "checkmark")
-                                    } else {
-                                        Text(label)
-                                    }
-                                }
-                            }
-                        } label: {
-                            Text(audio.formattedPlaybackRate)
-                                .font(.caption.monospacedDigit().weight(.semibold))
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 4)
-                                .background(Color.secondary.opacity(0.14), in: Capsule())
-                        }
                     }
-
-                    // Scrubber with golden bookmark markers
-                    ZStack(alignment: .leading) {
-                        Slider(
-                            value: Binding(
-                                get: { audio.playbackTime },
-                                set: { audio.seek(to: $0) }
-                            ),
-                            in: 0...max(0.1, audio.playbackDuration)
-                        )
-                        .tint(Color.markAccent)
-
-                        GeometryReader { geo in
-                            let dur = max(0.1, audio.playbackDuration)
-                            ForEach(audio.bookmarks(for: playing)) { mark in
-                                let ratio = min(max(0, mark.time / dur), 1)
-                                Circle()
-                                    .fill(Color.orange)
-                                    .frame(width: 7, height: 7)
-                                    .offset(x: max(0, geo.size.width * ratio - 3.5), y: 1)
-                                    .allowsHitTesting(false)
-                            }
-                        }
-                        .frame(height: 10)
-                        .offset(y: -11)
-                    }
-                }
-                .padding(10)
-                .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
-            }
-
-            // Tab Switcher: Recordings & Bookmarks vs Offline Speech Transcript
-            Picker("", selection: $selectedTab) {
-                ForEach(PanelTab.allCases, id: \.self) { tab in
-                    Text(tab.rawValue).tag(tab)
-                }
-            }
-            .pickerStyle(.segmented)
-
-            if selectedTab == .recordings {
-                recordingsAndBookmarksSection
-            } else {
-                offlineTranscriptSection
-            }
-        }
-        .padding(14)
-        .alert("重命名重点书签", isPresented: Binding(get: { editingBookmark != nil }, set: { if !$0 { editingBookmark = nil } })) {
-            TextField("书签标题", text: $bookmarkNameDraft)
-            Button("保存") {
-                if let pair = editingBookmark {
-                    audio.renameBookmark(pair.bookmark.id, to: bookmarkNameDraft, for: pair.recording)
-                }
-                editingBookmark = nil
-            }
-            Button("取消", role: .cancel) { editingBookmark = nil }
-        }
-    }
-
-    // MARK: - Tab 1: Recordings & Bookmarks
-
-    private var recordingsAndBookmarksSection: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 10) {
-                if audio.isRecording && !audio.liveRecordingBookmarks.isEmpty {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("本次录音重点打点")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.orange)
-                        ForEach(audio.liveRecordingBookmarks) { mark in
-                            HStack {
-                                Image(systemName: "bookmark.fill").foregroundStyle(.orange).font(.caption)
-                                Text(mark.label).font(.caption)
-                                Spacer()
-                                Text(formatTime(mark.time)).font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
-                            }
-                            .padding(.horizontal, 10).padding(.vertical, 5)
-                            .background(Color.orange.opacity(0.09), in: RoundedRectangle(cornerRadius: 8))
-                        }
-                    }
-                }
-
-                if audio.recordings.isEmpty {
-                    Text("录音时正常书写；回放时开启「点字跳播」，轻点页面上任意一笔即可精准跳播到写下那一笔的时刻。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 24)
-                } else {
-                    ForEach(audio.recordings) { recording in
-                        let isPlayingThis = audio.playingURL == recording.url && !audio.isPaused
-                        let marks = audio.bookmarks(for: recording)
-                        let segCount = audio.transcript(for: recording).count
-
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack(spacing: 10) {
-                                Button {
-                                    selectedRecordingID = recording.id
-                                    audio.togglePlayback(recording)
-                                } label: {
-                                    Image(systemName: isPlayingThis ? "pause.circle.fill" : "play.circle.fill")
-                                        .font(.title2)
-                                        .foregroundStyle(Color.markAccent)
-                                }
-                                .buttonStyle(.plain)
-
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(recording.startedAt.formatted(date: .abbreviated, time: .shortened))
-                                        .font(.subheadline.weight(.medium))
-                                    HStack(spacing: 8) {
-                                        Text("时长 \(formatTime(recording.duration))")
-                                        if !marks.isEmpty {
-                                            Text("· \(marks.count) 重点").foregroundStyle(.orange)
-                                        }
-                                        if segCount > 0 {
-                                            Text("· 已转写").foregroundStyle(Color.markAccent)
-                                        }
-                                    }
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                }
-
-                                Spacer()
-
-                                Button {
-                                    selectedRecordingID = recording.id
-                                    selectedTab = .transcript
-                                    if segCount == 0 {
-                                        audio.transcribe(recording)
-                                    }
-                                } label: {
-                                    Image(systemName: "captions.bubble")
-                                        .font(.body)
-                                        .foregroundStyle(segCount > 0 ? Color.markAccent : .secondary)
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel("离线语音转文字")
-
-                                Button(role: .destructive) {
-                                    audio.delete(recording)
-                                } label: {
-                                    Image(systemName: "trash")
-                                        .font(.subheadline)
-                                }
-                                .buttonStyle(.plain)
-                            }
-
-                            if !marks.isEmpty {
-                                ScrollView(.horizontal, showsIndicators: false) {
-                                    HStack(spacing: 6) {
-                                        ForEach(marks) { mark in
-                                            Button {
-                                                audio.jump(to: mark, in: recording)
-                                            } label: {
-                                                HStack(spacing: 4) {
-                                                    Image(systemName: "bookmark.fill").font(.system(size: 10))
-                                                    Text(mark.label).lineLimit(1)
-                                                    Text(formatTime(mark.time)).monospacedDigit().opacity(0.75)
-                                                }
-                                                .font(.caption2.weight(.medium))
-                                                .padding(.horizontal, 8)
-                                                .padding(.vertical, 4)
-                                                .background(Color.orange.opacity(0.14), in: Capsule())
-                                                .foregroundStyle(.orange)
-                                            }
-                                            .buttonStyle(.plain)
-                                            .contextMenu {
-                                                Button("重命名") {
-                                                    editingBookmark = (recording, mark)
-                                                    bookmarkNameDraft = mark.label
-                                                }
-                                                Button("删除书签", role: .destructive) {
-                                                    audio.deleteBookmark(mark.id, for: recording)
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        .padding(10)
-                        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
-                    }
-                }
-            }
-        }
-    }
-
-    // MARK: - Tab 2: Offline Speech-to-Text Interactive Subtitle Timeline
-
-    private var offlineTranscriptSection: some View {
-        VStack(spacing: 8) {
-            if let recording = activeFocusRecording {
-                HStack(spacing: 8) {
-                    Picker("识别语言", selection: $audio.transcriptLocale) {
-                        Text("中文").tag("zh-CN")
-                        Text("English").tag("en-US")
-                    }
-                    .pickerStyle(.segmented)
-                    .frame(width: 136)
-
                     Spacer()
-
                     Button {
                         audio.transcribe(recording)
                     } label: {
                         if audio.isTranscribing && audio.transcribingRecordingID == recording.id {
-                            HStack(spacing: 6) {
+                            HStack(spacing: 5) {
                                 ProgressView().controlSize(.small)
-                                Text("转写中…")
+                                Text("转写中")
                             }
                         } else {
                             Label(audio.transcript(for: recording).isEmpty ? "离线转文字" : "重新转写",
@@ -357,39 +479,100 @@ struct AudioNotesView: View {
                     .tint(Color.markAccent)
                     .disabled(audio.isTranscribing)
                 }
+                .padding(.horizontal, 14)
+                .padding(.bottom, 8)
 
                 if let status = audio.transcriptStatusMessage {
                     Text(status)
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 14)
+                        .padding(.bottom, 6)
                 }
 
-                let segments = audio.transcript(for: recording)
-                if !segments.isEmpty {
-                    HStack(spacing: 6) {
-                        Image(systemName: "magnifyingglass").font(.caption).foregroundStyle(.secondary)
-                        TextField("搜索字幕关键词…", text: $transcriptSearch)
-                            .font(.caption)
-                            .textFieldStyle(.plain)
-                        if !transcriptSearch.isEmpty {
-                            Button { transcriptSearch = "" } label: {
-                                Image(systemName: "xmark.circle.fill").font(.caption).foregroundStyle(.secondary)
-                            }.buttonStyle(.plain)
+                if let err = audio.errorMessage {
+                    Text(err)
+                        .font(.caption2)
+                        .foregroundStyle(.red)
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+                        .padding(.horizontal, 14)
+                        .padding(.bottom, 6)
+                }
+
+                // Bookmarks strip (if any)
+                let marks = audio.bookmarks(for: recording)
+                if !marks.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(marks) { mark in
+                                Button {
+                                    audio.jump(to: mark, in: recording)
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "bookmark.fill").font(.system(size: 10))
+                                        Text(mark.label).lineLimit(1)
+                                        Text(formatTime(mark.time)).monospacedDigit().opacity(0.78)
+                                    }
+                                    .font(.caption2.weight(.medium))
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 5)
+                                    .background(Color.orange.opacity(0.14), in: Capsule())
+                                    .foregroundStyle(.orange)
+                                }
+                                .buttonStyle(.plain)
+                                .contextMenu {
+                                    Button("重命名") {
+                                        editingBookmark = (recording, mark)
+                                        bookmarkNameDraft = mark.label
+                                    }
+                                    Button("删除书签", role: .destructive) {
+                                        audio.deleteBookmark(mark.id, for: recording)
+                                    }
+                                }
+                            }
                         }
+                        .padding(.horizontal, 14)
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(Color.secondary.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
+                    .padding(.bottom, 8)
+                }
 
-                    let filtered = transcriptSearch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        ? segments
-                        : segments.filter { $0.text.localizedCaseInsensitiveContains(transcriptSearch) }
-                    let activeID = audio.activeTranscriptSegmentID(for: recording)
+                Divider()
 
+                // Interactive Timestamped Subtitle Timeline
+                let segments = audio.transcript(for: recording)
+                let filtered = searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? segments
+                    : segments.filter { $0.text.localizedCaseInsensitiveContains(searchText) }
+                let activeID = audio.activeTranscriptSegmentID(for: recording)
+
+                if segments.isEmpty {
+                    Spacer()
+                    VStack(spacing: 10) {
+                        Image(systemName: "captions.bubble")
+                            .font(.system(size: 32))
+                            .foregroundStyle(.secondary)
+                        Text("点击上方「离线转文字」")
+                            .font(.subheadline.weight(.medium))
+                        Text("使用 iOS 设备端 Speech 框架免费生成时间戳字幕，点任意句子即可跳转音频与同步笔迹。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                    }
+                    .padding(24)
+                    Spacer()
+                } else if filtered.isEmpty {
+                    Spacer()
+                    Text("未找到包含「\(searchText)」的字幕")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                } else {
                     ScrollViewReader { proxy in
                         ScrollView {
-                            LazyVStack(alignment: .leading, spacing: 6) {
+                            LazyVStack(alignment: .leading, spacing: 8) {
                                 ForEach(filtered) { seg in
                                     let isActive = seg.id == activeID
                                     Button {
@@ -400,56 +583,64 @@ struct AudioNotesView: View {
                                             if audio.isPaused { audio.togglePausePlayback() }
                                         }
                                     } label: {
-                                        HStack(alignment: .top, spacing: 8) {
+                                        VStack(alignment: .leading, spacing: 4) {
                                             Text(formatTime(seg.startTime))
                                                 .font(.caption2.monospacedDigit().weight(.semibold))
-                                                .foregroundStyle(isActive ? .white : Color.markAccent)
-                                                .padding(.horizontal, 6)
-                                                .padding(.vertical, 2)
-                                                .background(
-                                                    isActive ? Color.markAccent : Color.markAccent.opacity(0.14),
-                                                    in: Capsule()
-                                                )
+                                                .foregroundStyle(isActive ? Color.markAccent : .secondary)
                                             Text(seg.text)
-                                                .font(.caption)
+                                                .font(.subheadline)
                                                 .foregroundStyle(.primary)
                                                 .multilineTextAlignment(.leading)
                                                 .frame(maxWidth: .infinity, alignment: .leading)
                                         }
-                                        .padding(8)
+                                        .padding(10)
                                         .background(
-                                            isActive ? Color.markAccent.opacity(0.12) : Color(uiColor: .secondarySystemGroupedBackground),
-                                            in: RoundedRectangle(cornerRadius: 9)
+                                            isActive ? Color.markAccent.opacity(0.13) : Color(uiColor: .secondarySystemGroupedBackground),
+                                            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        )
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                .strokeBorder(isActive ? Color.markAccent.opacity(0.45) : Color.clear, lineWidth: 1)
                                         )
                                     }
                                     .buttonStyle(.plain)
                                     .id(seg.id)
                                 }
                             }
+                            .padding(14)
                         }
                         .onChange(of: activeID) { newID in
-                            if let newID, transcriptSearch.isEmpty {
+                            if let newID, searchText.isEmpty {
                                 withAnimation(.easeInOut(duration: 0.25)) {
                                     proxy.scrollTo(newID, anchor: .center)
                                 }
                             }
                         }
                     }
-                } else {
-                    Text("点击右上角「离线转文字」，调用 iOS 原生 Speech 框架在本地免费生成带时间戳的字幕轴，点任意一句话即可跳转音频与同步笔迹。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 24)
                 }
             } else {
-                Text("暂无录音，先录制一段课堂或会议录音吧。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 28)
+                Spacer()
+                VStack(spacing: 10) {
+                    Image(systemName: "mic.slash")
+                        .font(.system(size: 30))
+                        .foregroundStyle(.secondary)
+                    Text("当前笔记暂无录音")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
             }
+        }
+        .background(Color(uiColor: .systemBackground))
+        .alert("重命名重点书签", isPresented: Binding(get: { editingBookmark != nil }, set: { if !$0 { editingBookmark = nil } })) {
+            TextField("书签标题", text: $bookmarkNameDraft)
+            Button("保存") {
+                if let pair = editingBookmark {
+                    audio.renameBookmark(pair.bookmark.id, to: bookmarkNameDraft, for: pair.recording)
+                }
+                editingBookmark = nil
+            }
+            Button("取消", role: .cancel) { editingBookmark = nil }
         }
     }
 

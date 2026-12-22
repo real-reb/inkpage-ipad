@@ -57,6 +57,18 @@ workflows:
           fi
         fi
         test -d "$APP_PATH/Frameworks/LAME.framework"
+        # Ensure WidgetKit extension (.appex) is embedded in PlugIns/
+        WIDGET_PATH="build/DerivedData/Build/Products/Release-iphoneos/InkPageWidget.appex"
+        if [ ! -d "$APP_PATH/PlugIns/InkPageWidget.appex" ] && [ -d "$WIDGET_PATH" ]; then
+          mkdir -p "$APP_PATH/PlugIns"
+          cp -R "$WIDGET_PATH" "$APP_PATH/PlugIns/"
+          echo "Embedded InkPageWidget.appex from $WIDGET_PATH"
+        fi
+        test -d "$APP_PATH/PlugIns/InkPageWidget.appex"
+        # Include resolved iCloud & App Group entitlements inside the unsigned bundle for resigners/sideloaders
+        sed 's/\$(CFBundleIdentifier)/com.lou.inkpage/g' InkPage/InkPage.entitlements > "$APP_PATH/archived-expanded-entitlements.xcent"
+        cp InkPageWidget/InkPageWidget.entitlements "$APP_PATH/PlugIns/InkPageWidget.appex/archived-expanded-entitlements.xcent"
+        /usr/libexec/PlistBuddy -c 'Print :NSUbiquitousContainers:iCloud.com.lou.inkpage:NSUbiquitousContainerName' "$APP_PATH/Info.plist"
         mkdir -p build/Payload
         cp -R "$APP_PATH" build/Payload/
         cd build

@@ -70,6 +70,35 @@ struct InkPageApp: App {
                     }
                 }
                 .onOpenURL { url in
+                    if url.scheme?.lowercased() == "markable" {
+                        let host = (url.host ?? "").lowercased()
+                        switch host {
+                        case "new-note":
+                            if let item = store.createNotebook(template: CustomTemplateStore.defaultPaperStyle(board: false).template) {
+                                store.pendingOpenAutoRecord = false
+                                store.pendingOpenItemID = item.id
+                            }
+                        case "new-whiteboard":
+                            if let item = store.createWhiteboard(template: CustomTemplateStore.defaultPaperStyle(board: true).template) {
+                                store.pendingOpenAutoRecord = false
+                                store.pendingOpenItemID = item.id
+                            }
+                        case "record":
+                            if let item = store.createNotebook(template: CustomTemplateStore.defaultPaperStyle(board: false).template) {
+                                store.pendingOpenAutoRecord = true
+                                store.pendingOpenItemID = item.id
+                            }
+                        case "note":
+                            let idStr = url.pathComponents.last ?? ""
+                            if let uuid = UUID(uuidString: idStr) {
+                                store.pendingOpenAutoRecord = false
+                                store.pendingOpenItemID = uuid
+                            }
+                        default:
+                            break
+                        }
+                        return
+                    }
                     let ext = url.pathExtension.lowercased()
                     if ext == "mark" {
                         if let imported = store.importMarkArchive(from: url) {

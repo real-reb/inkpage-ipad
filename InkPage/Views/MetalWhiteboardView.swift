@@ -1029,11 +1029,24 @@ vertex InkRaster wbInkVertex(uint i [[vertex_id]],
     return out;
 }
 
+static inline float sdUnevenCapsuleWB(float2 p, float h, float r1, float r2) {
+    if (h < 0.0001f) { return length(p) - max(r1, r2); }
+    float b = (r1 - r2) / h;
+    if (abs(b) >= 0.999f) {
+        return min(length(p) - r1, length(p - float2(h, 0.0f)) - r2);
+    }
+    float2 q = float2(abs(p.y), p.x);
+    float a = sqrt(max(1.0f - b * b, 0.0f));
+    float k = dot(q, float2(-b, a));
+    if (k < 0.0f) return length(q) - r1;
+    if (k > a * h) return length(q - float2(0.0f, h)) - r2;
+    return dot(q, float2(a, b)) - r1;
+}
+
 fragment float4 wbInkAlphaFragment(InkRaster in [[stage_in]], constant StrokeUniforms &u [[buffer(1)]]) {
-    float x = clamp(in.uv.x, 0.0f, in.shape.x);
-    float radius = mix(in.shape.y, in.shape.z, x / max(in.shape.x, 0.0001f));
-    float d = length(in.uv - float2(x, 0.0f)) - radius;
-    float a = saturate(0.5f - d / max(fwidth(d), 0.00001f));
+    float d = sdUnevenCapsuleWB(in.uv, in.shape.x, in.shape.y, in.shape.z);
+    float fw = max(fwidth(d), 0.00001f);
+    float a = smoothstep(0.55f * fw, -0.55f * fw, d);
     if (a <= 0.001f) { discard_fragment(); }
     if (u.style.x > 0.02f) {
         float2 cell = floor(in.page * float2(3.0f, 7.0f));
@@ -1045,10 +1058,9 @@ fragment float4 wbInkAlphaFragment(InkRaster in [[stage_in]], constant StrokeUni
 }
 
 fragment float4 wbInkUnionFragment(InkRaster in [[stage_in]], constant StrokeUniforms &u [[buffer(1)]]) {
-    float x = clamp(in.uv.x, 0.0f, in.shape.x);
-    float radius = mix(in.shape.y, in.shape.z, x / max(in.shape.x, 0.0001f));
-    float d = length(in.uv - float2(x, 0.0f)) - radius;
-    float a = saturate(0.5f - d / max(fwidth(d), 0.00001f));
+    float d = sdUnevenCapsuleWB(in.uv, in.shape.x, in.shape.y, in.shape.z);
+    float fw = max(fwidth(d), 0.00001f);
+    float a = smoothstep(0.55f * fw, -0.55f * fw, d);
     if (a <= 0.001f) { discard_fragment(); }
     if (u.style.x > 0.02f) {
         float2 cell = floor(in.page * float2(3.0f, 7.0f));
