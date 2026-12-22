@@ -2772,6 +2772,8 @@ private struct BoxPaperPreview: View {
 
 struct EditorSettingsSheet: View {
     @EnvironmentObject private var library: DocumentStore
+    @EnvironmentObject private var cloudSync: CloudSyncService
+    @EnvironmentObject private var subscription: SubscriptionManager
     @AppStorage("autoExtendPages") private var autoExtendPages = true
     @AppStorage("pullExtendPages") private var pullExtendPages = true
     @AppStorage("appearanceMode") private var appearanceMode = 0
@@ -2783,12 +2785,16 @@ struct EditorSettingsSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.horizontalSizeClass) private var sizeClass
     private enum Pane: String, CaseIterable {
-        case editor = "笔记编辑器", appearance = "外观", toolbar = "工具栏", about = "关于应用", deleted = "最近删除"
-        var icon:String {
+        case editor = "笔记编辑器", appearance = "外观", toolbar = "工具栏",
+             backup = "备份设置", subscription = "管理订阅",
+             deleted = "最近删除", about = "关于应用"
+        var icon: String {
             switch self {
             case .editor: return "square.and.pencil"
             case .appearance: return "paintpalette"
             case .toolbar: return "slider.horizontal.3"
+            case .backup: return "icloud"
+            case .subscription: return "crown"
             case .deleted: return "trash"
             case .about: return "info.circle"
             }
@@ -2832,7 +2838,31 @@ struct EditorSettingsSheet: View {
                 }.padding(.horizontal,wide ? 16 : 4).padding(.top,24)
                 }
                 .safeAreaInset(edge:.bottom,spacing:0) {
-                    VStack(alignment:.leading,spacing:12) {
+                    VStack(alignment:.leading,spacing:10) {
+                        Button {
+                            pane = .subscription
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image("PlusBadge")
+                                    .resizable()
+                                    .scaledToFit()
+                                    .frame(height: 18)
+                                if wide {
+                                    Text(subscription.isPlusActive ? "Plus 已激活" : "升级 Plus")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                }
+                                Spacer(minLength: 0)
+                                Image(systemName: "chevron.right")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
+                            .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Color.primary.opacity(0.08), lineWidth: 0.7))
+                        }
+                        .buttonStyle(.plain)
                         Divider()
                         Text(version).font(.caption).foregroundStyle(.secondary)
                             .fixedSize(horizontal:false,vertical:true)
@@ -2907,6 +2937,10 @@ struct EditorSettingsSheet: View {
                             LabeledContent("导航栏与工具栏不透明度", value: "\(Int(settings.glassOpacity*100))%")
                             Slider(value: $settings.glassOpacity, in: 0.14...0.85).accessibilityLabel("不透明度")
                         }
+                    case .backup:
+                        BackupSettingsPane()
+                    case .subscription:
+                        SubscriptionManagementPane()
                     case .deleted:
                         if library.recentlyDeleted.isEmpty {
                             Text("没有最近删除的笔记").foregroundStyle(.secondary)
@@ -2915,7 +2949,10 @@ struct EditorSettingsSheet: View {
                             DeletedNoteRow(library:library,item:item)
                         }
                     case .about:
-                        Section("Markable") { Text(version) }
+                        Section("Markable") {
+                            Text(version)
+                            LabeledContent("会员计划", value: subscription.planDisplayName)
+                        }
                     case .toolbar:
                         toolbarRows
                     }

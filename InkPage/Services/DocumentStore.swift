@@ -12,8 +12,11 @@ final class DocumentStore: ObservableObject {
     @Published var pendingExternalImport: ImportRequest?
     @Published var pendingOpenItemID: UUID?
     @Published var externalReloadNoteID: (id: UUID, targetPage: Int, token: UUID)?
+    var onLocalMutation: (() -> Void)?
+    private var isReloadingFromCloud = false
 
     private let fileManager = FileManager.default
+    var localLibraryRootURL: URL { libraryURL }
     private var libraryURL: URL {
         let documents = fileManager.urls(for: .documentDirectory, in: .userDomainMask)[0]
         return documents.appendingPathComponent("InkPageLibrary", isDirectory: true)
@@ -47,6 +50,7 @@ final class DocumentStore: ObservableObject {
     private func saveFolders() {
         if let data = try? JSONEncoder().encode(folders) {
             try? data.write(to: foldersURL, options: .atomic)
+            if !isReloadingFromCloud { onLocalMutation?() }
         }
     }
 
@@ -297,9 +301,17 @@ final class DocumentStore: ObservableObject {
         items = decoded.filter { $0.deletedAt == nil }.sorted { $0.modifiedAt > $1.modifiedAt }
     }
 
+    func reloadLibraryFromDiskSilently() {
+        isReloadingFromCloud = true
+        defer { isReloadingFromCloud = false }
+        loadIndex()
+        loadFolders()
+    }
+
     private func saveIndex() {
         if let data = try? JSONEncoder().encode(items + recentlyDeleted) {
             try? data.write(to: indexURL, options: .atomic)
+            if !isReloadingFromCloud { onLocalMutation?() }
         }
     }
 
@@ -707,6 +719,7 @@ final class DocumentStore: ObservableObject {
     func saveInk(_ ink: DocumentInkData, for item: LibraryItem) throws {
         let data = try JSONEncoder().encode(ink)
         try data.write(to: inkURL(for: item), options: .atomic)
+        if !isReloadingFromCloud { onLocalMutation?() }
     }
 
     func touch(_ item: LibraryItem, pageCount: Int) {

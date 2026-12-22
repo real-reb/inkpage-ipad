@@ -7,6 +7,8 @@ struct InkPageApp: App {
     @Environment(\.scenePhase) private var phase
     @AppStorage("appearanceMode") private var appearanceMode = 0
     @StateObject private var store = DocumentStore()
+    @StateObject private var cloudSync = CloudSyncService()
+    @StateObject private var subscription = SubscriptionManager()
 
     /// Immediately synchronizes UIKit windows and all presented system popups/sheets/alerts/menus
     /// with the selected Light/Dark/System appearance mode.
@@ -35,17 +37,24 @@ struct InkPageApp: App {
                 }
             }
                 .environmentObject(store)
+                .environmentObject(cloudSync)
+                .environmentObject(subscription)
                 .preferredColorScheme(appearanceMode == 0 ? nil : (appearanceMode == 1 ? .light : .dark))
                 .onAppear {
                     Self.applyAppearance(appearanceMode)
                     UIApplication.shared.isIdleTimerDisabled = keepAwake && phase == .active
+                    cloudSync.attach(to: store)
                 }
                 .onChange(of: appearanceMode) { mode in
                     Self.applyAppearance(mode)
                 }
                 .onChange(of:keepAwake) { enabled in UIApplication.shared.isIdleTimerDisabled = enabled && phase == .active }
                 .onChange(of:phase) { state in
-                    if state == .active { Self.applyAppearance(appearanceMode) }
+                    if state == .active {
+                        Self.applyAppearance(appearanceMode)
+                        cloudSync.handleSceneDidBecomeActive()
+                        Task { await subscription.refreshEntitlements(userInitiated: false) }
+                    }
                     UIApplication.shared.isIdleTimerDisabled = keepAwake && state == .active
                 }
                 .task {
