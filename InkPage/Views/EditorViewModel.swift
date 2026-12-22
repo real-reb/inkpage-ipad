@@ -986,6 +986,156 @@ final class EditorViewModel: ObservableObject {
         selection = moved
     }
 
+    enum MultiObjectAlignment: String, CaseIterable, Identifiable {
+        case left, centerX, right, top, centerY, bottom, distributeH, distributeV
+        var id: String { rawValue }
+        var title: String {
+            switch self {
+            case .left: return "左对齐"
+            case .centerX: return "水平居中"
+            case .right: return "右对齐"
+            case .top: return "顶端对齐"
+            case .centerY: return "垂直居中"
+            case .bottom: return "底端对齐"
+            case .distributeH: return "水平等距分布"
+            case .distributeV: return "垂直等距分布"
+            }
+        }
+        var systemImage: String {
+            switch self {
+            case .left: return "align.horizontal.left"
+            case .centerX: return "align.horizontal.center"
+            case .right: return "align.horizontal.right"
+            case .top: return "align.vertical.top"
+            case .centerY: return "align.vertical.center"
+            case .bottom: return "align.vertical.bottom"
+            case .distributeH: return "rectangle.split.3x1"
+            case .distributeV: return "rectangle.split.1x2"
+            }
+        }
+    }
+
+    /// Number of independently alignable objects (texts, images, shapes) in the current selection.
+    var selectedAlignableCount: Int {
+        guard let sel = selection else { return 0 }
+        let page = ink.content(for: sel.pageIndex)
+        let shapes = page.strokes.filter { sel.strokeIDs.contains($0.id) && ($0.shapeKind != nil || $0.tool == .shape) }.count
+        return sel.textIDs.count + sel.imageIDs.count + shapes
+    }
+
+    /// Align or evenly distribute 2+ selected objects (Notability + GoodNotes multi-object layout).
+    func alignSelectedObjects(_ mode: MultiObjectAlignment) {
+        guard var sel = selection else { return }
+        enum TargetKind { case text(UUID), image(UUID), shape(UUID) }
+        struct AlignItem { let kind: TargetKind; let rect: CGRect }
+
+        let before = ink.content(for: sel.pageIndex)
+        var items: [AlignItem] = []
+        for t in before.texts where sel.textIDs.contains(t.id) {
+            items.append(AlignItem(kind: .text(t.id), rect: StrokeRenderer.actualTextRect(t)))
+        }
+        for img in before.images where sel.imageIDs.contains(img.id) {
+            let r = StrokeRenderer.rotatedBounds(CGRect(x: img.x, y: img.y, width: img.width, height: img.height), img.rotation)
+            items.append(AlignItem(kind: .image(img.id), rect: r))
+        }
+        for s in before.strokes where sel.strokeIDs.contains(s.id) && (s.shapeKind != nil || s.tool == .shape) {
+            items.append(AlignItem(kind: .shape(s.id), rect: InkGeometry.strokeBounds(s)))
+        }
+        guard items.count >= 2 else { return }
+        if (mode == .distributeH || mode == .distributeV) && items.count < 3 { return }
+
+        let unionRect = items.map(\.rect).reduce(CGRect.null) { $0.union($1) }
+        guard !unionRect.isNull, !unionRect.isEmpty else { return }
+
+        var deltas: [UUID: CGPoint] = [:]
+        func idOf(_ k: TargetKind) -> UUID {
+            switch k { case .text(let id), .image(let id), .shape(let id): return id }
+        }
+
+        switch mode {
+        case .left:
+            for item in items { deltas[idOf(item.kind)] = CGPoint(x: unionRect.minX - item.rect.minX, y: 0) }
+        case .centerX:
+            for item in items { deltas[idOf(item.kind)] = CGPoint(x: unionRect.midX - item.rect.midX, y: 0) }
+        case .right:
+            for item in items { deltas[idOf(item.kind)] = CGPoint(x: unionRect.maxX - item.rect.maxX, y: 0) }
+        case .top:
+            for item in items { deltas[idOf(item.kind)] = CGPoint(x: 0, y: unionRect.minY - item.rect.minY) }
+        case .centerY:
+            for item in items { deltas[idOf(item.kind)] = CGPoint(x: 0, y: unionRect.midY - item.rect.midY) }
+        case .bottom:
+            for item in items { deltas[idOf(item.kind)] = CGPoint(x: 0, y: unionRect.maxY - item.rect.maxY) }
+        case .distributeH:
+            let sorted = items.sorted { $0.rect.minX < $1.rect.minX }
+            let totalWidth = sorted.reduce(CGFloat(0)) { $0 + $1.rect.width }
+            let span = (sorted.last!.rect.maxX - sorted.first!.rect.minX) - totalWidth
+            let gap = span / CGFloat(sorted.count - 1)
+            var cursor = sorted.first!.rect.minX
+            for item in sorted {
+                deltas[idOf(item.kind)] = CGPoint(x: cursor - item.rect.minX, y: 0)
+                cursor += item.rect.width + gap
+            }
+        case .distributeV:
+            let sorted = items.sorted { $0.rect.minY < $1.rect.minY }
+            let totalHeight = sorted.reduce(CGFloat(0)) { $0 + $1.rect.height }
+            let span = (sorted.last!.rect.maxY - sorted.first!.rect.minY) - totalHeight
+            let gap = span / CGFloat(sorted.count - 1)
+            var cursor = sorted.first!.rect.minY
+            for item in sorted {
+                deltas[idOf(item.kind)] = CGPoint(x: 0, y: cursor - item.rect.minY)
+                cursor += item.rect.height + gap
+            }
+        }
+
+        let finishTrace = traceMutation()
+        defer { finishTrace() }
+        var newUnion = CGRect.null
+        mutateContent(page: sel.pageIndex) { content in
+            content.texts = content.texts.map { text in
+                guard let d = deltas[text.id] else { return text }
+                var copy = text
+                copy.x += Double(d.x)
+                copy.y += Double(d.y)
+                newUnion = newUnion.union(StrokeRenderer.actualTextRect(copy))
+                return copy
+            }
+            content.images = content.images.map { img in
+                guard let d = deltas[img.id] else { return img }
+                var copy = img
+                copy.x += Double(d.x)
+                copy.y += Double(d.y)
+                newUnion = newUnion.union(StrokeRenderer.rotatedBounds(CGRect(x: copy.x, y: copy.y, width: copy.width, height: copy.height), copy.rotation))
+                return copy
+            }
+            content.strokes = content.strokes.map { stroke in
+                guard let d = deltas[stroke.id] else { return stroke }
+                var copy = stroke
+                copy.points = stroke.points.map {
+                    var pt = $0; pt.x += Double(d.x); pt.y += Double(d.y); return pt
+                }
+                newUnion = newUnion.union(InkGeometry.strokeBounds(copy))
+                return copy
+            }
+        }
+        // Include any non-shape strokes/tapes that were also part of the selection bounds
+        let updatedPage = ink.content(for: sel.pageIndex)
+        for s in updatedPage.strokes where sel.strokeIDs.contains(s.id) && s.shapeKind == nil && s.tool != .shape {
+            newUnion = newUnion.union(InkGeometry.strokeBounds(s))
+        }
+        for t in updatedPage.tapes where sel.tapeIDs.contains(t.id) {
+            newUnion = newUnion.union(InkGeometry.bounds(of: t.points.map(\.cgPoint)))
+        }
+        if !newUnion.isNull {
+            sel.bounds = newUnion
+        }
+        selection = sel
+        if let canvas = selectionCanvas, canvas.pageIndex == sel.pageIndex {
+            canvas.content = updatedPage
+            canvas.adoptSelection(sel)
+            canvas.refresh()
+        }
+    }
+
     func deleteSelection() {
         let finishTrace = traceMutation()
         defer { finishTrace() }

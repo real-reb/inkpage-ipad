@@ -241,6 +241,7 @@ private struct SelectionAnchor<Content: View>: View {
 private struct EditorWorkspaceView: View {
     @AppStorage("toolbarTopInset") private var toolbarTopInset = 24.0
     @AppStorage("hideStatusBar") private var hideStatusBar = false
+    @AppStorage("alignObjects") private var alignObjects = true
     @ObservedObject var activeViewModel: EditorViewModel
     @ObservedObject var activeAudio: AudioService
     @ObservedObject var primaryViewModel: EditorViewModel
@@ -1036,6 +1037,9 @@ private struct EditorWorkspaceView: View {
                     }.disabled(quickExporting)
                 }
                 Section {
+                    Toggle(isOn: $alignObjects) {
+                        Label("智能对齐参考线", systemImage: "align.horizontal.center")
+                    }
                     Button { showingGlobalSettings = true } label: { Label("笔记设置",systemImage: "gearshape") }
                     Button { details = true } label: { Label("笔记信息",systemImage:"info.circle") }
                     Button { history = true } label: { Label("版本历史",systemImage:"clock.arrow.circlepath") }
@@ -2031,6 +2035,43 @@ private struct EditorWorkspaceView: View {
             }
             HStack(spacing: 0) { editButtons }.buttonStyle(SelectionActionStyle())
             stepButtons
+            if activeViewModel.selectedAlignableCount >= 2 {
+                Menu {
+                    Section("对齐") {
+                        ForEach([EditorViewModel.MultiObjectAlignment.left, .centerX, .right, .top, .centerY, .bottom]) { mode in
+                            Button {
+                                activeViewModel.alignSelectedObjects(mode)
+                            } label: {
+                                Label(mode.title, systemImage: mode.systemImage)
+                            }
+                        }
+                    }
+                    if activeViewModel.selectedAlignableCount >= 3 {
+                        Section("等距分布") {
+                            Button {
+                                activeViewModel.alignSelectedObjects(.distributeH)
+                            } label: {
+                                Label(EditorViewModel.MultiObjectAlignment.distributeH.title,
+                                      systemImage: EditorViewModel.MultiObjectAlignment.distributeH.systemImage)
+                            }
+                            Button {
+                                activeViewModel.alignSelectedObjects(.distributeV)
+                            } label: {
+                                Label(EditorViewModel.MultiObjectAlignment.distributeV.title,
+                                      systemImage: EditorViewModel.MultiObjectAlignment.distributeV.systemImage)
+                            }
+                        }
+                    }
+                } label: {
+                    Text("对齐")
+                        .font(.system(size: 15))
+                        .frame(width: 50, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .menuStyle(.button)
+                .buttonStyle(.plain)
+                .accessibilityLabel("对齐与分布")
+            }
             if activeViewModel.selection?.strokeIDs.isEmpty == false {
                 Button("转换") { activeViewModel.isSelectionToolbarVisible = false; convertWriting() }.buttonStyle(SelectionActionStyle())
             }
@@ -2838,6 +2879,8 @@ struct EditorSettingsSheet: View {
     @AppStorage("singlePage") private var singlePage = false
     @AppStorage("swipeUndo") private var swipeUndo = false
     @AppStorage("sharpMedia") private var sharpMedia = false
+    @AppStorage("alignObjects") private var alignObjects = true
+    @AppStorage("snapToGrid") private var snapToGrid = false
     @State private var pane = Pane.editor
 
     var body: some View {
@@ -2943,6 +2986,8 @@ struct EditorSettingsSheet: View {
                                 Text("直角").tag(true)
                             }
                             .pickerStyle(.menu)
+                            Toggle("智能对齐参考线", isOn: $alignObjects)
+                            Toggle("吸附到纸张网格/横线", isOn: $snapToGrid)
                             Toggle("显示状态栏",isOn:Binding(get:{ !hideStatusBar },set:{ hideStatusBar = !$0 }))
                         }
                         Section("页面") {

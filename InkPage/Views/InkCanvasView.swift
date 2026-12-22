@@ -877,9 +877,22 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         for part in [selectionFrame, knobs, rotationIcon] { layer.addSublayer(part) }
         for part in [navigationLayer, dragLayer, outline, selectionFrame, knobs, rotationIcon,
                      shapePreviewLayer, eraserCursorLayer, pdfTextSelectionFillLayer, pdfTextSelectionHandlesLayer,
-                     pdfSmartHighlightPreviewLayer] as [CALayer] {
+                     pdfSmartHighlightPreviewLayer, alignSolidLayer, alignDashedLayer, alignSpacingLayer] as [CALayer] {
             part.actions = noActions
         }
+        alignSolidLayer.fillColor = nil
+        alignSolidLayer.strokeColor = UIColor.systemTeal.cgColor
+        alignSolidLayer.zPosition = 170
+        alignDashedLayer.fillColor = nil
+        alignDashedLayer.strokeColor = UIColor.systemTeal.withAlphaComponent(0.88).cgColor
+        alignDashedLayer.zPosition = 170
+        alignSpacingLayer.fillColor = nil
+        alignSpacingLayer.strokeColor = UIColor.systemOrange.withAlphaComponent(0.92).cgColor
+        alignSpacingLayer.zPosition = 171
+        for guideLayer in [alignSolidLayer, alignDashedLayer, alignSpacingLayer] {
+            layer.addSublayer(guideLayer)
+        }
+        addSubview(rotationBadgeLabel)
         eraserCursorLayer.strokeColor = UIColor.systemGray.cgColor
         eraserCursorLayer.fillColor = UIColor.systemGray.withAlphaComponent(0.10).cgColor
         eraserCursorLayer.lineWidth = 1.2
@@ -917,6 +930,28 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private let pdfSmartHighlightPreviewLayer = CAShapeLayer()
     private let pdfTextSelectionFillLayer = CAShapeLayer()
     private let pdfTextSelectionHandlesLayer = CAShapeLayer()
+
+    // Smart Object & Shape Alignment Guides (Notability + GoodNotes 6)
+    private let alignSolidLayer = CAShapeLayer()
+    private let alignDashedLayer = CAShapeLayer()
+    private let alignSpacingLayer = CAShapeLayer()
+    private let rotationBadgeLabel: UILabel = {
+        let label = UILabel()
+        label.font = .monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
+        label.textColor = .white
+        label.backgroundColor = UIColor(red: 0.02, green: 0.40, blue: 0.47, alpha: 0.92)
+        label.textAlignment = .center
+        label.layer.cornerRadius = 10
+        label.layer.masksToBounds = true
+        label.isHidden = true
+        label.isUserInteractionEnabled = false
+        return label
+    }()
+    private var alignmentCandidates: [CGRect] = []
+    private var lastSnapKeyX: String?
+    private var lastSnapKeyY: String?
+    private var lastSnapAngleDeg: Int?
+    private let alignHaptic = UISelectionFeedbackGenerator()
 
     // Native PDF text smart-highlight & text-tool selection state
     private var highlightGlyphs:[Int:CGRect] = [:]
@@ -1381,6 +1416,137 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }
     }
 
+    // MARK: - Smart Alignment Guide Helpers
+
+    private var alignmentPageBounds: CGRect? {
+        isInfiniteWhiteboard ? nil : CGRect(origin: .zero, size: pageSize)
+    }
+
+    private var effectiveAlignZoomScale: CGFloat {
+        max(0.25, scaleX * max(1, zoomRenderScale))
+    }
+
+    private func collectAlignmentCandidates(excludingSelection sel: LassoSelection? = nil, excludingTextID: UUID? = nil) -> [CGRect] {
+        var rects: [CGRect] = []
+        let clipWorld: CGRect? = isInfiniteWhiteboard ? visibleWorldRect.insetBy(dx: -420, dy: -420) : nil
+        for text in content.texts {
+            if let excludingTextID, text.id == excludingTextID { continue }
+            if let sel, sel.textIDs.contains(text.id) { continue }
+            guard isEditable(text.layerID) else { continue }
+            let r = StrokeRenderer.actualTextRect(text)
+            if let clipWorld, !r.intersects(clipWorld) { continue }
+            rects.append(r)
+        }
+        for image in content.images {
+            if let sel, sel.imageIDs.contains(image.id) { continue }
+            guard isEditable(image.layerID) else { continue }
+            let r = StrokeRenderer.rotatedBounds(CGRect(x: image.x, y: image.y, width: image.width, height: image.height), image.rotation)
+            if let clipWorld, !r.intersects(clipWorld) { continue }
+            rects.append(r)
+        }
+        for stroke in content.strokes where stroke.shapeKind != nil || stroke.tool == .shape {
+            if let sel, sel.strokeIDs.contains(stroke.id) { continue }
+            guard isEditable(stroke.layerID) else { continue }
+            let r = InkGeometry.strokeBounds(stroke)
+            if let clipWorld, !r.intersects(clipWorld) { continue }
+            rects.append(r)
+        }
+        return rects
+    }
+
+    private func renderAlignmentGuides(_ guides: [AlignmentGuideEngine.GuideLine]) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        if guides.isEmpty {
+            alignSolidLayer.path = nil
+            alignDashedLayer.path = nil
+            alignSpacingLayer.path = nil
+            return
+        }
+        let unit = 1.0 / max(zoomRenderScale, 0.5)
+        let solidPath = CGMutablePath()
+        let dashedPath = CGMutablePath()
+        let spacingPath = CGMutablePath()
+        let tick = 4.0 * unit
+        for g in guides {
+            let p1 = viewPoint(fromPage: g.start)
+            let p2 = viewPoint(fromPage: g.end)
+            switch g.style {
+            case .edgeSolid:
+                solidPath.move(to: p1)
+                solidPath.addLine(to: p2)
+            case .centerDashed:
+                dashedPath.move(to: p1)
+                dashedPath.addLine(to: p2)
+            case .spacing:
+                spacingPath.move(to: p1)
+                spacingPath.addLine(to: p2)
+                if g.orientation == .horizontal {
+                    spacingPath.move(to: CGPoint(x: p1.x, y: p1.y - tick))
+                    spacingPath.addLine(to: CGPoint(x: p1.x, y: p1.y + tick))
+                    spacingPath.move(to: CGPoint(x: p2.x, y: p2.y - tick))
+                    spacingPath.addLine(to: CGPoint(x: p2.x, y: p2.y + tick))
+                } else {
+                    spacingPath.move(to: CGPoint(x: p1.x - tick, y: p1.y))
+                    spacingPath.addLine(to: CGPoint(x: p1.x + tick, y: p1.y))
+                    spacingPath.move(to: CGPoint(x: p2.x - tick, y: p2.y))
+                    spacingPath.addLine(to: CGPoint(x: p2.x + tick, y: p2.y))
+                }
+            }
+        }
+        alignSolidLayer.lineWidth = unit * 1.15
+        alignDashedLayer.lineWidth = unit * 1.15
+        alignDashedLayer.lineDashPattern = [NSNumber(value: Double(4.5 * unit)), NSNumber(value: Double(3.5 * unit))]
+        alignSpacingLayer.lineWidth = unit * 1.25
+        alignSolidLayer.path = solidPath.isEmpty ? nil : solidPath
+        alignDashedLayer.path = dashedPath.isEmpty ? nil : dashedPath
+        alignSpacingLayer.path = spacingPath.isEmpty ? nil : spacingPath
+    }
+
+    private func clearAlignmentGuides() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        alignSolidLayer.path = nil
+        alignDashedLayer.path = nil
+        alignSpacingLayer.path = nil
+        CATransaction.commit()
+        rotationBadgeLabel.isHidden = true
+        lastSnapKeyX = nil
+        lastSnapKeyY = nil
+        lastSnapAngleDeg = nil
+    }
+
+    private func fireSnapHapticIfNeeded(keyX: String?, keyY: String?) {
+        let newX = (keyX != nil && keyX != lastSnapKeyX)
+        let newY = (keyY != nil && keyY != lastSnapKeyY)
+        if newX || newY {
+            alignHaptic.selectionChanged()
+        }
+        lastSnapKeyX = keyX
+        lastSnapKeyY = keyY
+    }
+
+    private func showRotationBadge(degrees: Int?, rawRadians: CGFloat, at pageCenter: CGPoint) {
+        var deg = Int(round(rawRadians * 180.0 / .pi))
+        while deg > 180 { deg -= 360 }
+        while deg <= -180 { deg += 360 }
+        let shown = degrees ?? deg
+        rotationBadgeLabel.text = "\(shown)°"
+        rotationBadgeLabel.backgroundColor = degrees != nil
+            ? UIColor(red: 0.02, green: 0.48, blue: 0.56, alpha: 0.96)
+            : UIColor.label.withAlphaComponent(0.76)
+        let unit = 1.0 / max(zoomRenderScale, 0.5)
+        rotationBadgeLabel.font = .monospacedDigitSystemFont(ofSize: 12 * unit, weight: .semibold)
+        rotationBadgeLabel.layer.cornerRadius = 10 * unit
+        let w = 48 * unit
+        let h = 22 * unit
+        let vp = viewPoint(fromPage: pageCenter)
+        rotationBadgeLabel.frame = CGRect(x: vp.x - w * 0.5, y: vp.y - h * 0.5, width: w, height: h)
+        rotationBadgeLabel.isHidden = false
+        bringSubviewToFront(rotationBadgeLabel)
+    }
+
     private let selectionFrame = CAShapeLayer()
     private let knobs = CAShapeLayer()
     private let rotationIcon = CALayer()
@@ -1419,7 +1585,16 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private func previewTransform(at point: CGPoint) {
         let x = point.x-transformCenter.x, y = point.y-transformCenter.y
         let u = moveStart.x-transformCenter.x, v = moveStart.y-transformCenter.y
-        if handle == .rotate { dragAngle = atan2(y,x)-atan2(v,u) }
+        if handle == .rotate {
+            let rawAngle = atan2(y, x) - atan2(v, u)
+            let snap = AlignmentGuideEngine.snapRotation(rawAngle)
+            dragAngle = snap.radians
+            showRotationBadge(degrees: snap.snappedDegrees, rawRadians: dragAngle, at: transformCenter)
+            if let deg = snap.snappedDegrees, deg != lastSnapAngleDeg {
+                alignHaptic.selectionChanged()
+            }
+            lastSnapAngleDeg = snap.snappedDegrees
+        }
         else { dragScale = min(8, max(0.1, hypot(x,y)/max(0.01,hypot(u,v)))) }
         dragY = dragScale
         if handle == .resize, let selection, selection.count == 1, let id = selection.textIDs.first,
@@ -2356,6 +2531,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             dragBox = CGRect(origin: textOrigin, size: CGSize(width: textWidth, height: editor.bounds.height / unit))
             isDraggingTextBox = true
             textBackdrop?.isHidden = true
+            alignmentCandidates = collectAlignmentCandidates(excludingTextID: textModel?.editingText?.id)
+            lastSnapKeyX = nil
+            lastSnapKeyY = nil
+            alignHaptic.prepare()
         }
         guard let start = dragBox else { return }
         let finishing = [.ended, .failed, .cancelled].contains(pan.state)
@@ -2364,6 +2543,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 dragBox = nil
                 isDraggingTextBox = false
                 textActionBarHidden = false
+                clearAlignmentGuides()
+                alignmentCandidates = []
                 positionText(editor)
                 installTextBarDismissWatcher()
             }
@@ -2373,7 +2554,18 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let x = delta.x / scaleX, y = delta.y / scaleY
         let tag = pan.view?.tag ?? 0
         if tag == 0 {
-            textOrigin = CGPoint(x: start.minX + x, y: start.minY + y)
+            let rawOrigin = CGPoint(x: start.minX + x, y: start.minY + y)
+            let movingRect = CGRect(origin: rawOrigin, size: start.size)
+            let snap = AlignmentGuideEngine.snapMove(
+                movingRect: movingRect,
+                candidates: alignmentCandidates,
+                pageBounds: alignmentPageBounds,
+                template: template,
+                zoomScale: effectiveAlignZoomScale
+            )
+            textOrigin = CGPoint(x: rawOrigin.x + snap.delta.x, y: rawOrigin.y + snap.delta.y)
+            renderAlignmentGuides(snap.guides)
+            fireSnapHapticIfNeeded(keyX: snap.snapKeyX, keyY: snap.snapKeyY)
         } else {
             let left = tag == 1 || tag == 3, top = tag <= 2
             let c = cos(textAngle), d = sin(textAngle)
@@ -2385,6 +2577,21 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             let u = left ? start.width - textWidth : 0
             let v = top ? start.height - boxHeight : 0
             textOrigin = CGPoint(x: start.minX + u * c - v * d, y: start.minY + u * d + v * c)
+            if abs(textAngle) < 0.01 {
+                let rawRect = CGRect(x: textOrigin.x, y: textOrigin.y, width: textWidth, height: boxHeight)
+                let snap = AlignmentGuideEngine.snapResize(
+                    rect: rawRect,
+                    movingLeft: left,
+                    movingTop: top,
+                    candidates: alignmentCandidates,
+                    pageBounds: alignmentPageBounds,
+                    zoomScale: effectiveAlignZoomScale
+                )
+                textOrigin = snap.rect.origin
+                textWidth = snap.rect.width
+                boxHeight = max(fit.height / unit, snap.rect.height)
+                renderAlignmentGuides(snap.guides)
+            }
         }
         positionText(editor)
     }
@@ -3975,6 +4182,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
     private func beginDrag(_ selected: LassoSelection) {
         textModel?.isSelectionToolbarVisible = false
+        alignmentCandidates = collectAlignmentCandidates(excludingSelection: selected)
+        lastSnapKeyX = nil
+        lastSnapKeyY = nil
+        lastSnapAngleDeg = nil
+        alignHaptic.prepare()
         let area = selected.bounds.insetBy(dx: -48, dy: -48)
         let format = UIGraphicsImageRendererFormat()
         format.scale = min(surface.contentScaleFactor * scaleX, 1440 / max(area.width, area.height))
@@ -4584,7 +4796,23 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     invalidateCache()
                 }
                 if handle != nil { previewTransform(at: point); return }
-                moveOffset = CGPoint(x: point.x - moveStart.x, y: point.y - moveStart.y)
+                let rawOffset = CGPoint(x: point.x - moveStart.x, y: point.y - moveStart.y)
+                if let sel = selection, !sel.isEmpty {
+                    let movingRect = sel.bounds.offsetBy(dx: rawOffset.x, dy: rawOffset.y)
+                    let snap = AlignmentGuideEngine.snapMove(
+                        movingRect: movingRect,
+                        candidates: alignmentCandidates,
+                        pageBounds: alignmentPageBounds,
+                        template: template,
+                        zoomScale: effectiveAlignZoomScale
+                    )
+                    moveOffset = CGPoint(x: rawOffset.x + snap.delta.x, y: rawOffset.y + snap.delta.y)
+                    renderAlignmentGuides(snap.guides)
+                    fireSnapHapticIfNeeded(keyX: snap.snapKeyX, keyY: snap.snapKeyY)
+                } else {
+                    moveOffset = rawOffset
+                    clearAlignmentGuides()
+                }
                 translateDrag(moveOffset)
                 return
             } else if isPendingOutsideLasso {
@@ -4612,15 +4840,25 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             updateOutline()
             return
         case .shape:
-            shapeCurrent = point
+            var targetPoint = point
             if let start = shapeStart {
+                if settings.shapeKind == .line || settings.shapeKind == .arrow {
+                    let snapped = AlignmentGuideEngine.snapLineEndpoint(from: start, to: point)
+                    targetPoint = snapped.point
+                    renderAlignmentGuides(snapped.guide.map { [$0] } ?? [])
+                } else {
+                    clearAlignmentGuides()
+                }
+                shapeCurrent = targetPoint
                 let previewPts = InkGeometry.shapePoints(
                     kind: settings.shapeKind,
-                    from: start, to: point,
+                    from: start, to: targetPoint,
                     roundedCorners: settings.shapeRoundedCorners
                 )
                 let previewStroke = makeShapeStroke(points: previewPts, kind: settings.shapeKind, rounded: settings.shapeRoundedCorners, settings: settings)
                 renderShapePreviewLayer(stroke: previewStroke)
+            } else {
+                shapeCurrent = point
             }
             return
         case .tape:
@@ -4835,13 +5073,18 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             }
         case .shape:
             renderShapePreviewLayer(stroke: nil)
+            clearAlignmentGuides()
             if let start = shapeStart {
+                var targetPoint = point
+                if settings.shapeKind == .line || settings.shapeKind == .arrow {
+                    targetPoint = AlignmentGuideEngine.snapLineEndpoint(from: start, to: point).point
+                }
                 let points = InkGeometry.shapePoints(
                     kind: settings.shapeKind,
-                    from: start, to: point,
+                    from: start, to: targetPoint,
                     roundedCorners: settings.shapeRoundedCorners
                 )
-                if hypot(point.x - start.x, point.y - start.y) > 6 {
+                if hypot(targetPoint.x - start.x, targetPoint.y - start.y) > 6 {
                     let stroke = makeShapeStroke(
                         points: points,
                         kind: settings.shapeKind,
@@ -5028,6 +5271,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         shapeStart = nil
         shapeCurrent = nil
         renderShapePreviewLayer(stroke: nil)
+        clearAlignmentGuides()
+        alignmentCandidates = []
         activeShapeVertexIndex = nil
         editingShapeBase = nil
         editingShapePoints = []
