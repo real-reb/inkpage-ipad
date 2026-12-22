@@ -6,6 +6,11 @@ import UIKit
 /// even when dragged partially outside a PDF page's bounds. Once deselected,
 /// touches outside page bounds naturally ignore any off-page overflow.
 final class InkPDFView: PDFView {
+    var updateWritingInset: (() -> Void)?
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        updateWritingInset?()
+    }
     var canvasesProvider: (() -> [InkCanvasView])?
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
         if let canvases = canvasesProvider?() {
@@ -114,6 +119,20 @@ struct PDFCanvasView: UIViewRepresentable {
         let pencilInteraction = UIPencilInteraction()
         pencilInteraction.delegate = context.coordinator
         pdfView.addInteraction(pencilInteraction)
+        var positionFirstPage = UserDefaults.standard.array(forKey: "reader."+viewModel.item.id.uuidString) == nil && (viewModel.requestedPage ?? 0) == 0
+        pdfView.updateWritingInset = { [weak pdfView, weak coordinator = context.coordinator] in
+            guard let view = pdfView, let scroll = coordinator?.configuredScroll,
+                  !scroll.isZooming, !scroll.isDragging, !scroll.isDecelerating,
+                  view.bounds.height > 0, let first = view.document?.page(at: 0) else { return }
+            let height = view.convert(first.bounds(for: view.displayBox), from: first).height
+            guard height.isFinite, height > 0 else { return }
+            let top = round(height * 0.2)
+            let initial = positionFirstPage
+            positionFirstPage = false
+            if abs(scroll.contentInset.top - top) > 0.5 { scroll.contentInset.top = top }
+            if initial { scroll.contentOffset.y = -scroll.adjustedContentInset.top }
+        }
+        pdfView.setNeedsLayout()
         viewModel.linkedPDFs.add(pdfView)
         if let a = UserDefaults.standard.array(forKey:"reader."+viewModel.item.id.uuidString) as? [Double], a.count == 4,
            viewModel.requestedPage == nil, let page = pdfView.document?.page(at:Int(a[0])) {
@@ -708,12 +727,22 @@ struct PDFCanvasView: UIViewRepresentable {
                 ring.strokeColor = pdfView.tintColor.cgColor
                 pullHint.layer.addSublayer(ring)
             }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
             ring.strokeEnd = min(1, fingerPull / max(1, threshold))
-            if isHorizontal {
-                let x = first ? 24 : max(24, pdfView.bounds.width - 216)
-                pullHint.frame = CGRect(x: x, y: pdfView.bounds.midY - 18, width: 192, height: 36)
-            } else {
-                pullHint.frame = CGRect(x: pdfView.bounds.midX - 96, y: first ? 98 : pdfView.bounds.height - 82, width: 192, height: 36)
+            CATransaction.commit()
+            if let page = pdfView.document?.page(at: first ? 0 : model.pageCount - 1) {
+                let pageFrame = pdfView.convert(page.bounds(for: pdfView.displayBox), from: page)
+                let visible = pageFrame.intersection(pdfView.bounds)
+                let center = visible.isNull ? CGPoint(x: pdfView.bounds.midX, y: pdfView.bounds.midY)
+                    : CGPoint(x: visible.midX, y: visible.midY)
+                if isHorizontal {
+                    pullHint.frame = CGRect(x: first ? pageFrame.minX - 204 : pageFrame.maxX + 12,
+                                            y: center.y - 18, width: 192, height: 36)
+                } else {
+                    pullHint.frame = CGRect(x: center.x - 96, y: first ? pageFrame.minY - 54 : pageFrame.maxY + 18,
+                                            width: 192, height: 36)
+                }
             }
             let pct = Int(min(100, round(fingerPull / max(1, threshold) * 100)))
             pullHint.text = "    " + (next == 0 ? "滑动添加(\(pct)%)" : "松开") + (first ? "上一页" : "下一页")
@@ -728,7 +757,7 @@ struct PDFCanvasView: UIViewRepresentable {
         }
 
         private var viewportObservation: NSKeyValueObservation?
-        private weak var configuredScroll: UIScrollView?
+        fileprivate weak var configuredScroll: UIScrollView?
         func configureGestures(_ pdfView: PDFView, force: Bool = false) {
             guard let viewModel else { return }
             let settings = viewModel.settings

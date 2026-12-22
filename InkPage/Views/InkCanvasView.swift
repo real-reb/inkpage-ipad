@@ -618,7 +618,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             searchHighlights: searchHighlightRects,
             dimmedStrokeIDs: hoveredWholeEraseStrokeIDs,
             dimmedTapeIDs: hoveredWholeEraseTapeIDs, replay: replayFrame
-        ), pencilHandoff: handoffCPUStroke?.tool == .pencil, onPresented: onPresented)
+        ), onPresented: onPresented)
     }
 
     private func updateEraserCursorLayer(center: CGPoint?, settings: ToolSettings?) {
@@ -747,8 +747,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     self.gpuInk?.clear()
                     self.usingGPU = false
                 }
-                CATransaction.commit()
                 self.requestInkDisplay()
+                self.surface.layer.displayIfNeeded()
+                CATransaction.commit()
             }
         }
     }
@@ -3831,7 +3832,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 context.translateBy(x: offsetX, y: offsetY)
                 context.scaleBy(x: scaleX, y: scaleY)
                 for entry in pendingInk where rect.intersects(entry.1) {
+                    context.saveGState()
+                    context.setAlpha(CGFloat(layers.first(where: { $0.id == entry.0.layerID })?.opacity ?? 1))
                     StrokeRenderer.draw(NightPaper.stroke(entry.0, night), context: context)
+                    context.restoreGState()
                 }
                 context.restoreGState()
             }
@@ -4545,8 +4549,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             appendingInk = true
             content.strokes.append(stroke)
             appendingInk = false
-            // Keep live overlay (GPU gpuInk OR CPU surface for Pencil) visible until MetalWhiteboardView's
-            // command buffer actually presents — completely eliminates both 1-frame flicker and ghosting!
+            // Keep the preview until the board schedules its replacement in the same transaction.
             livePoints = []
             gpuHandoffToken &+= 1
             let token = gpuHandoffToken
@@ -4612,7 +4615,13 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 scheduleAsyncPDFInkRender()
             }
         } else {
-            if !isInfiniteWhiteboard && usingGPU {
+            // Keep the finished stroke independent of the next live drawable while
+            // the background page composite catches up (including CPU brushes).
+            if !isInfiniteWhiteboard && staticInkReady && !staticInkLayer.isHidden && replayFrame == nil && !directViewportDraw {
+                let area = damage(stroke.points[...], width: stroke.baseWidth)
+                pendingInk.append((stroke, area))
+                requestInkDisplay(area.union(inkDamage))
+            } else if !isInfiniteWhiteboard && usingGPU {
                 awaitingAsyncPDFCommit = true
             }
             content.strokes.append(stroke)

@@ -397,6 +397,7 @@ private struct EditorWorkspaceView: View {
                     .onChange(of:chrome.safeAreaInsets.top) { inset in
                         if !hideStatusBar && inset > 0 { toolbarTopInset = Double(inset) }
                     }
+                    if !focused { movablePalette(in: chrome) }
                 }
                 if activeViewModel.selection != nil && activeViewModel.isSelectionToolbarVisible {
                     GeometryReader { geo in
@@ -1009,7 +1010,7 @@ private struct EditorWorkspaceView: View {
                         Spacer(minLength: 8)
                         rightNavCapsule(compactExport: true)
                     }
-                    toolPalette
+                    Color.clear.frame(height: paletteY < 0.15 ? max(40, paletteSize.height) : 0).allowsHitTesting(false)
                 }
             } else {
                 ZStack(alignment: .top) {
@@ -1018,7 +1019,7 @@ private struct EditorWorkspaceView: View {
                         Spacer(minLength: 0)
                         rightNavCapsule(compactExport: compactExport)
                     }
-                    toolPalette
+                    Color.clear.frame(height: paletteY < 0.15 ? max(40, paletteSize.height) : 0).allowsHitTesting(false)
                 }
             }
         }
@@ -1312,6 +1313,43 @@ private struct EditorWorkspaceView: View {
 
     // MARK: - Floating Notability-Style Toolbox
 
+    @AppStorage("palette.relativeX") private var paletteX = 0.5
+    @AppStorage("palette.relativeY") private var paletteY = 0.0
+    @State private var paletteSize = CGSize.zero
+    @GestureState private var paletteDrag = CGSize.zero
+
+    private func movablePalette(in chrome: GeometryProxy) -> some View {
+        let top = 6 + (hideStatusBar ? max(0, CGFloat(toolbarTopInset) - chrome.safeAreaInsets.top) : 0)
+        let inset = top + (containerWidth < 960 ? 50 : 0)
+        let travelX = max(0, chrome.size.width - paletteSize.width - 24)
+        let travelY = max(0, chrome.size.height - inset - paletteSize.height - 14)
+        let x = min(travelX, max(0, CGFloat(paletteX) * travelX + paletteDrag.width))
+        let y = min(travelY, max(0, CGFloat(paletteY) * travelY + paletteDrag.height))
+        return toolPalette
+            .background(GeometryReader { proxy in
+                Color.clear.onAppear { paletteSize = proxy.size }
+                    .onChange(of: proxy.size) { paletteSize = $0 }
+            })
+            .overlay(alignment: .leading) {
+                Image(systemName: "line.3.horizontal")
+                    .font(.system(size: 13, weight: .bold)).foregroundStyle(.secondary)
+                    .frame(width: 32, height: 40).contentShape(Rectangle())
+                    .accessibilityLabel("拖动工具栏，双击复位")
+                    .gesture(DragGesture(minimumDistance: 3, coordinateSpace: .global)
+                        .updating($paletteDrag) { value, state, _ in state = value.translation }
+                        .onEnded { value in
+                            if travelX > 0 {
+                                paletteX = min(1, max(0, paletteX + Double(value.translation.width / travelX)))
+                            }
+                            if travelY > 0 {
+                                paletteY = min(1, max(0, paletteY + Double(value.translation.height / travelY)))
+                            }
+                        })
+                    .onTapGesture(count: 2) { paletteX = 0.5; paletteY = 0 }
+            }
+            .position(x: 12 + paletteSize.width / 2 + x, y: inset + paletteSize.height / 2 + y)
+    }
+
     private var toolPalette: some View {
         VStack(spacing: 7) {
             // Row 1: Customizable ordered visible tools + Insert Image + Audio
@@ -1528,7 +1566,8 @@ private struct EditorWorkspaceView: View {
                 }
             }
         }
-        .padding(.horizontal, 12)
+        .padding(.leading, 32)
+        .padding(.trailing, 12)
         .padding(.vertical, 3)
         .liquidGlass(cornerRadius: 22, interactive: false)
         .animation(.easeOut(duration: 0.20), value: tool)

@@ -201,7 +201,6 @@ final class MetalWhiteboardView: UIView {
     private static let objectRenderQueue = DispatchQueue(label: "com.lou.inkpage.wbObjects", qos: .userInitiated)
 
     private var latestScene: SceneState?
-    private var pendingPencilHandoff = false
     private var pendingPresentedCallbacks: [() -> Void] = []
     private var needsRedraw = false
     private var link: CADisplayLink?
@@ -235,10 +234,9 @@ final class MetalWhiteboardView: UIView {
         pendingAsyncObjects.removeAll()
     }
 
-    func render(scene: SceneState, pencilHandoff: Bool, onPresented: (() -> Void)? = nil) {
+    func render(scene: SceneState, onPresented: (() -> Void)? = nil) {
         latestScene = scene
         if let onPresented {
-            pendingPencilHandoff = pendingPencilHandoff || pencilHandoff
             pendingPresentedCallbacks.append(onPresented)
         }
         needsRedraw = true
@@ -617,7 +615,7 @@ final class MetalWhiteboardView: UIView {
             return
         }
         // Atomically exchange the translucent preview and committed texture.
-        let handoff = pendingPencilHandoff
+        let handoff = !pendingPresentedCallbacks.isEmpty
         if metal.presentsWithTransaction != handoff { metal.presentsWithTransaction = handoff }
         guard let drawable = metal.nextDrawable() else {
             frameSemaphore.signal()
@@ -716,7 +714,7 @@ final class MetalWhiteboardView: UIView {
                 let item = RasterItem.stroke(rawStroke)
                 guard item.worldRect.intersects(visibleWorld),
                       let tex = cachedObjectTexture(for: item, screenScale: screenScale, zoom: zoom,
-                                                    night: scene.night, isNavigating: scene.isNavigating && !(handoff && rawStroke.tool == .pencil),
+                                                    night: scene.night, isNavigating: scene.isNavigating && !handoff,
                                                     device: res.device) else { return }
                 commands.append(.objectQuad(texture: tex.texture, rect: tex.worldRect, alpha: Float(effOpacity)))
             }
@@ -962,7 +960,6 @@ final class MetalWhiteboardView: UIView {
         encoder.endEncoding()
         let sem = frameSemaphore
         let callbacks = pendingPresentedCallbacks
-        pendingPencilHandoff = false
         pendingPresentedCallbacks.removeAll(keepingCapacity: true)
         command.addCompletedHandler { _ in sem.signal() }
         if handoff {
@@ -974,11 +971,6 @@ final class MetalWhiteboardView: UIView {
             callbacks.forEach { $0() }
             CATransaction.commit()
         } else {
-            if !callbacks.isEmpty {
-                drawable.addPresentedHandler { _ in
-                    DispatchQueue.main.async { callbacks.forEach { $0() } }
-                }
-            }
             command.present(drawable)
             command.commit()
         }

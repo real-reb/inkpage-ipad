@@ -149,7 +149,7 @@ final class MetalLiveInkView: UIView {
             metal.device = device
             metal.isOpaque = false
             metal.maximumDrawableCount = 3
-            metal.presentsWithTransaction = false
+            metal.presentsWithTransaction = !hasPresented
             metal.framebufferOnly = true
             metal.pixelFormat = .bgra8Unorm
             metal.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
@@ -229,6 +229,9 @@ final class MetalLiveInkView: UIView {
             scheduleDisplayLink()
             return
         }
+        if metal.presentsWithTransaction == hasPresented {
+            metal.presentsWithTransaction = !hasPresented
+        }
         guard let drawable = metal.nextDrawable() else {
             frameSemaphore.signal()
             scheduleDisplayLink()
@@ -272,6 +275,11 @@ final class MetalLiveInkView: UIView {
                     encoder.setVertexBuffer(buffer, offset: 0, index: 0)
                     encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: tail.count)
                     rentedTailBuffer = buffer
+                } else {
+                    encoder.endEncoding()
+                    frameSemaphore.signal()
+                    fallback?()
+                    return
                 }
             }
         }
@@ -286,9 +294,15 @@ final class MetalLiveInkView: UIView {
                 }
             }
         }
-        // Zero-stall asynchronous presentation (presentsWithTransaction = false, NO waitUntilScheduled!).
-        command.present(drawable)
-        command.commit()
+        if !hasPresented {
+            // Reveal a recycled layer only alongside the new stroke's first drawable.
+            command.commit()
+            command.waitUntilScheduled()
+            drawable.present()
+        } else {
+            command.present(drawable)
+            command.commit()
+        }
         hasPresented = true
         if isHidden { isHidden = false }
     }
