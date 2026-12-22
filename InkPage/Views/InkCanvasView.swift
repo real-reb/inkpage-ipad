@@ -2250,6 +2250,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 control.layer.borderWidth = 0.6
                 control.layer.borderColor = UIColor.separator.withAlphaComponent(0.5).cgColor
                 control.accessibilityLabel = "拖动文本框"
+                control.addTarget(self, action: #selector(toggleTextActionBarFromHandle), for: .touchUpInside)
             } else {
                 let dot = UIGraphicsImageRenderer(size: CGSize(width: 11, height: 11)).image { _ in
                     self.selectionTint.setFill()
@@ -2285,15 +2286,87 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
 
     private var dragBox: CGRect?
+    private var isDraggingTextBox = false
+    private var textActionBarHidden = false
+    private var textOpenTool: ToolKind?
+
+    private final class TextBarDismissWatcher: UIGestureRecognizer {
+        weak var owner: InkCanvasView?
+
+        override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+            super.touchesBegan(touches, with: event)
+            guard let owner, let panel = owner.textBackdrop, !panel.isHidden else {
+                state = .failed
+                return
+            }
+            let hitPanel = touches.contains { touch in
+                panel.bounds.insetBy(dx: -4, dy: -4).contains(touch.location(in: panel))
+            }
+            let hitControl = touches.contains { touch in
+                owner.editorControls.contains { ctrl in
+                    !ctrl.isHidden && ctrl.bounds.insetBy(dx: -8, dy: -8).contains(touch.location(in: ctrl))
+                }
+            }
+            if !hitPanel && !hitControl {
+                owner.hideTextActionBar()
+            }
+            state = .failed
+        }
+    }
+
+    private var textBarDismissWatcher: TextBarDismissWatcher?
+
+    private func installTextBarDismissWatcher() {
+        removeTextBarDismissWatcher()
+        guard let win = window else { return }
+        let watcher = TextBarDismissWatcher()
+        watcher.owner = self
+        watcher.cancelsTouchesInView = false
+        watcher.delaysTouchesBegan = false
+        watcher.delaysTouchesEnded = false
+        win.addGestureRecognizer(watcher)
+        textBarDismissWatcher = watcher
+    }
+
+    private func removeTextBarDismissWatcher() {
+        if let watcher = textBarDismissWatcher {
+            watcher.view?.removeGestureRecognizer(watcher)
+            textBarDismissWatcher = nil
+        }
+    }
+
+    func hideTextActionBar() {
+        textActionBarHidden = true
+        textBackdrop?.isHidden = true
+    }
+
+    @objc private func toggleTextActionBarFromHandle() {
+        guard let editor = inlineText, !isDraggingTextBox else { return }
+        textActionBarHidden.toggle()
+        positionText(editor)
+        if !textActionBarHidden {
+            installTextBarDismissWatcher()
+        }
+    }
+
     @objc private func adjustText(_ pan: UIPanGestureRecognizer) {
         guard !textLocked, let editor = inlineText else { return }
         if pan.state == .began {
             let unit = max(0.001, scaleX * max(1, zoomRenderScale))
             dragBox = CGRect(origin: textOrigin, size: CGSize(width: textWidth, height: editor.bounds.height / unit))
+            isDraggingTextBox = true
+            textBackdrop?.isHidden = true
         }
         guard let start = dragBox else { return }
+        let finishing = [.ended, .failed, .cancelled].contains(pan.state)
         defer {
-            if [.ended, .failed, .cancelled].contains(pan.state) { dragBox = nil }
+            if finishing {
+                dragBox = nil
+                isDraggingTextBox = false
+                textActionBarHidden = false
+                positionText(editor)
+                installTextBarDismissWatcher()
+            }
         }
         guard pan.state == .changed || pan.state == .ended else { return }
         let delta = pan.translation(in: self)
@@ -2328,7 +2401,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             } else if selection != nil { adoptSelection(nil) }
         }
         guard let editor = inlineText else { return }
-        if model.editingTextPage != pageIndex {
+        let toolSwitched = (textOpenTool != nil && model.settings.selectedTool != textOpenTool)
+        if model.editingTextPage != pageIndex || toolSwitched {
             DispatchQueue.main.async { editor.resignFirstResponder() }
         } else { positionText(editor) }
     }
@@ -2394,6 +2468,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         textLocked = existing?.locked == true
         forceKeepEmptyText = false
         forceDeleteActiveText = false
+        isDraggingTextBox = false
+        textActionBarHidden = false
+        textOpenTool = model.settings.selectedTool
         let editor = BoxEditor()
         editor.paper = existing?.paper ?? BoxPaper.current
         editor.spellCheckingType = UserDefaults.standard.bool(forKey: "box.noSpell") ? .no : .yes
@@ -2429,6 +2506,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         addSubview(editor)
         installTextTools(editor)
         positionText(editor)
+        installTextBarDismissWatcher()
         if existing != nil { invalidateCache() }
         editor.becomeFirstResponder()
         if existing != nil, !textLocked,
@@ -2441,8 +2519,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private var editorLayoutScale: CGFloat = 1
     private var editorLayoutDensity: CGFloat = 1
 
-    /// Updates ONLY the floating action bar & handles during pan/zoom without closing the text editor.
-    /// Keeps action bar size constant in screen points; only closes selection if the text box is pushed off-screen.
+    /// Hides the floating action bar during scroll/pan/zoom while keeping the text box alive (never deletes on scroll/zoom).
     private func repositionTextChromeDuringNavigation(_ editor: UITextView) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -2454,29 +2531,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             editor.transform = CGAffineTransform(rotationAngle: textAngle).scaledBy(x: ratio / d, y: ratio / d)
         }
         let unit = 1 / max(0.05, zoomRenderScale)
-        if let window {
-            let editorInWin = editor.convert(editor.bounds, to: window)
-            let safeWin = window.bounds.inset(by: UIEdgeInsets(top: 72, left: 8, bottom: 72, right: 8))
-            if editorInWin.intersection(safeWin).isEmpty {
-                // Box squeezed completely outside usable viewport -> gracefully close selection.
-                DispatchQueue.main.async { [weak editor] in editor?.resignFirstResponder() }
-                return
-            }
-        }
+        textActionBarHidden = true
         if let panel = textBackdrop {
-            panel.isHidden = false
-            let winArea = window.map { convert($0.bounds, from: $0) }
-            let w = min(420, max(220, ((winArea?.width ?? bounds.width) / unit) - 24))
-            panel.bounds = CGRect(x: 0, y: 0, width: w, height: 44)
-            panel.transform = CGAffineTransform(scaleX: unit, y: unit)
-            let center = editor.convert(CGPoint(x: editor.bounds.width / 2, y: 0), to: self)
-            let y = center.y - 68 * unit
-            let topLimit = (winArea?.minY ?? bounds.minY) + 90 * unit
-            panel.center = CGPoint(
-                x: center.x,
-                y: y > topLimit ? y : editor.frame.maxY + 34 * unit
-            )
-            textActions?.frame = panel.bounds.insetBy(dx: 6, dy: 2)
+            panel.isHidden = true
         }
         for control in editorControls {
             let x = control.tag == 0 ? editor.bounds.width * 0.5 : (control.tag % 2 == 0 ? editor.bounds.width : 0)
@@ -2521,6 +2578,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         if editor.contentOffset != .zero { editor.setContentOffset(.zero, animated: false) }
         let unit = 1 / zoomRenderScale
         if let panel = textBackdrop {
+            let shouldHide = isDraggingTextBox || textActionBarHidden
+            panel.isHidden = shouldHide
             let winArea = window.map { convert($0.bounds, from: $0) }
             let w = min(420, max(220, ((winArea?.width ?? bounds.width) / unit) - 24))
             panel.bounds = CGRect(x: 0, y: 0, width: w, height: 44)
@@ -2596,6 +2655,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         forceKeepEmptyText = false
         forceDeleteActiveText = false
         textLocked = false
+        isDraggingTextBox = false
+        textActionBarHidden = false
+        textOpenTool = nil
+        removeTextBarDismissWatcher()
         invalidateCache()
         surface.layer.displayIfNeeded()
         textView.removeFromSuperview()
@@ -2621,7 +2684,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
 
     override func willMove(toWindow newWindow: UIWindow?) {
-        if newWindow == nil { inlineText?.resignFirstResponder() }
+        if newWindow == nil {
+            removeTextBarDismissWatcher()
+            inlineText?.resignFirstResponder()
+        }
         super.willMove(toWindow: newWindow)
     }
 
@@ -4731,6 +4797,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                         currentSelection.bounds = currentSelection.bounds.offsetBy(dx: dx, dy: dy)
                         selection = currentSelection
                         onSelectionMoved?(pageIndex, currentSelection, dx, dy)
+                        onSelectionTappedInside?()
                     } else {
                         invalidateCache()
                     }

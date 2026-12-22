@@ -235,6 +235,9 @@ struct PDFCanvasView: UIViewRepresentable {
                 if view is InkCanvasView { return }
                 target = view.superview
             }
+            if viewModel?.showTextEditor == true {
+                UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+            }
             if viewModel?.selection != nil { viewModel?.clearSelection() }
         }
 

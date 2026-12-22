@@ -95,6 +95,9 @@ final class EditorViewModel: ObservableObject {
         didSet {
             if oldValue.selectedTool != settings.selectedTool {
                 if settings.selectedTool == .eraser { toolBeforeEraser = oldValue.selectedTool }
+                if showTextEditor {
+                    UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                }
                 trace.add("tool", settings.selectedTool.rawValue, currentPage)
             }
             if !isSyncingSettings {
@@ -1436,8 +1439,7 @@ final class EditorViewModel: ObservableObject {
         let finishTrace = traceMutation()
         defer { finishTrace() }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let hasStyle = paper?.hasVisibleDecoration == true
-        let shouldKeep = !trimmed.isEmpty || preserveEmpty || hasStyle || locked
+        let shouldKeep = !trimmed.isEmpty || preserveEmpty
         var savedID: UUID? = nil
         if let editing = editingText {
             mutateContent(page: editingTextPage) { content in
