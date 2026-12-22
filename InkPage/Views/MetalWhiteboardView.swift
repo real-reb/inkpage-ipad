@@ -25,6 +25,7 @@ final class MetalWhiteboardView: UIView {
         var searchHighlights: [CGRect]
         var dimmedStrokeIDs: Set<UUID> = []
         var dimmedTapeIDs: Set<UUID> = []
+        var replay: InkReplay? = nil
     }
 
     private struct TemplateUniforms {
@@ -53,6 +54,16 @@ final class MetalWhiteboardView: UIView {
         let fingerprint: Int
         let buffer: MTLBuffer
         let vertexCount: Int
+        var endTimes: [Float] = []
+
+        func prefixCount(at time: Double) -> Int {
+            var lower = 0, upper = endTimes.count
+            while lower < upper {
+                let mid = (lower + upper) / 2
+                if endTimes[mid] <= Float(time) { lower = mid + 1 } else { upper = mid }
+            }
+            return min(vertexCount, lower * 6)
+        }
         let worldBounds: CGRect
         let isTranslucent: Bool
         let grain: Float
@@ -229,7 +240,12 @@ final class MetalWhiteboardView: UIView {
             pendingPresentedCallbacks.append(onPresented)
         }
         needsRedraw = true
-        drawIfPossible()
+        // A replay tick and a camera change can arrive in the same display interval.
+        if scene.replay != nil && onPresented == nil {
+            scheduleRedraw()
+        } else {
+            drawIfPossible()
+        }
     }
 
     private func scheduleRedraw() {
@@ -295,11 +311,12 @@ final class MetalWhiteboardView: UIView {
         var vertices = [InkGPUVertex]()
         // Generous world-space AA padding so capsules remain anti-aliased even at 15% zoom.
         let padding = max(3.5, stroke.baseWidth * 0.25)
-        stream.mesh(stroke, predictions: [], finished: true, append: { pts, widths in
+        var times = [Float]()
+        let collect: InkStream.MeshSink = { pts, widths in
             MetalLiveInkView.appendCapsules(pts, widths, padding: padding, into: &vertices)
-        }, tail: { pts, widths in
-            MetalLiveInkView.appendCapsules(pts, widths, padding: padding, into: &vertices)
-        })
+            for point in pts.dropFirst(pts.count == 1 ? 0 : 1) { times.append(Float(point.time)) }
+        }
+        stream.mesh(stroke, predictions: [], finished: true, append: collect, tail: collect)
         guard !vertices.isEmpty else { return nil }
         let byteLen = vertices.count * MemoryLayout<InkGPUVertex>.stride
         guard let buffer = device.makeBuffer(bytes: vertices, length: byteLen, options: .storageModeShared) else {
@@ -319,6 +336,7 @@ final class MetalWhiteboardView: UIView {
             isTranslucent: isTranslucent,
             grain: grain
         )
+        mesh.endTimes = times
         strokeCache[stroke.id] = mesh
         return mesh
     }
@@ -569,7 +587,7 @@ final class MetalWhiteboardView: UIView {
     // MARK: - Main Render Pass (< 0.5 ms CPU)
 
     private enum DrawCommand {
-        case directStroke(mesh: CachedStrokeMesh, r: Float, g: Float, b: Float, alpha: Float)
+        case directStroke(mesh: CachedStrokeMesh, count: Int, r: Float, g: Float, b: Float, alpha: Float)
         case unionScratch(slot: Int, alpha: Float)
         case objectQuad(texture: MTLTexture, rect: CGRect, alpha: Float)
     }
@@ -577,7 +595,7 @@ final class MetalWhiteboardView: UIView {
     private struct UnionPassJob {
         let slot: Int
         let colorHex: String
-        let items: [(mesh: CachedStrokeMesh, r: Float, g: Float, b: Float)]
+        var items: [(mesh: CachedStrokeMesh, r: Float, g: Float, b: Float)]
     }
 
     private func drawIfPossible() {
@@ -648,11 +666,21 @@ final class MetalWhiteboardView: UIView {
 
         func appendStroke(_ rawStroke: InkStroke, layerOpacity: CGFloat) {
             if let excluded, excluded.strokeIDs.contains(rawStroke.id) { return }
-            let effOpacity = scene.dimmedStrokeIDs.contains(rawStroke.id) ? layerOpacity * 0.20 : layerOpacity
+            var effOpacity = scene.dimmedStrokeIDs.contains(rawStroke.id) ? layerOpacity * 0.20 : layerOpacity
+            let normalOpacity = effOpacity
+            var cursor: Double?
+            if let replay = scene.replay, let onset = replay.offset(rawStroke) {
+                let duration = max(0.001, rawStroke.points.last?.time ?? 0)
+                let progress = min(1, max(0, (replay.elapsed - onset) / duration))
+                if progress < 1 { cursor = replay.elapsed - onset }
+                effOpacity *= CGFloat(0.2 + 0.8 * progress)
+            }
             let s = NightPaper.stroke(rawStroke, scene.night)
             if Self.isDirectVectorStroke(s) {
                 guard let mesh = cachedStrokeMesh(for: s, device: res.device),
                       mesh.worldBounds.intersects(visibleWorld) else { return }
+                let progressive = cursor != nil && !mesh.isTranslucent && normalOpacity >= 0.995
+                if progressive { effOpacity = normalOpacity * 0.2 }
                 let rgba = MetalLiveInkView.resolvedRGBA(for: s, layerOpacity: effOpacity)
                 // Route ALL translucent or 20%-dimmed eraser-hover strokes through unionScratch
                 // so overlapping capsule joints composite uniformly at 20% opacity (matching audio replay)!
@@ -663,9 +691,7 @@ final class MetalWhiteboardView: UIView {
                        abs(existingAlpha - Float(rgba.a)) < 0.005,
                        slot == unionJobs.count - 1,
                        unionJobs[slot].colorHex == s.colorHex {
-                        let prev = unionJobs[slot]
-                        unionJobs[slot] = UnionPassJob(slot: slot, colorHex: s.colorHex,
-                                                       items: prev.items + [(mesh, rgba.r, rgba.g, rgba.b)])
+                        unionJobs[slot].items.append((mesh, rgba.r, rgba.g, rgba.b))
                     } else {
                         let slot = unionJobs.count
                         unionJobs.append(UnionPassJob(slot: slot, colorHex: s.colorHex,
@@ -673,7 +699,13 @@ final class MetalWhiteboardView: UIView {
                         commands.append(.unionScratch(slot: slot, alpha: Float(rgba.a)))
                     }
                 } else {
-                    commands.append(.directStroke(mesh: mesh, r: rgba.r, g: rgba.g, b: rgba.b, alpha: Float(rgba.a)))
+                    commands.append(.directStroke(mesh: mesh, count: mesh.vertexCount, r: rgba.r, g: rgba.g, b: rgba.b, alpha: Float(rgba.a)))
+                }
+                if progressive, let cursor, cursor > 0 {
+                    let count = mesh.prefixCount(at: cursor)
+                    if count > 0 {
+                        commands.append(.directStroke(mesh: mesh, count: count, r: rgba.r, g: rgba.g, b: rgba.b, alpha: 1))
+                    }
                 }
             } else {
                 let item = RasterItem.stroke(rawStroke)
@@ -850,7 +882,7 @@ final class MetalWhiteboardView: UIView {
 
         for cmd in commands {
             switch cmd {
-            case .directStroke(let mesh, let r, let g, let b, let alpha):
+            case .directStroke(let mesh, let count, let r, let g, let b, let alpha):
                 if activePipelineTag != 1 {
                     encoder.setRenderPipelineState(res.strokeAlphaPipeline)
                     activePipelineTag = 1
@@ -863,7 +895,7 @@ final class MetalWhiteboardView: UIView {
                 encoder.setVertexBuffer(mesh.buffer, offset: 0, index: 0)
                 encoder.setVertexBytes(&u, length: MemoryLayout<StrokeUniforms>.stride, index: 1)
                 encoder.setFragmentBytes(&u, length: MemoryLayout<StrokeUniforms>.stride, index: 1)
-                encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: mesh.vertexCount)
+                encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: count)
 
             case .unionScratch(let slot, let alpha):
                 guard slot < scratchTextures.count else { continue }

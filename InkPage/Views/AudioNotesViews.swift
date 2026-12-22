@@ -53,14 +53,9 @@ struct AudioNotesView: View {
                                         }
                                         .buttonStyle(.plain)
                                     } else {
-                                        Button {
-                                            audio.togglePlayback(recording)
-                                        } label: {
-                                            Image(systemName: isPlayingThis ? "pause.circle" : "play.circle")
-                                                .font(.title2)
-                                                .foregroundStyle(isPlayingThis ? Color.markAccent : .primary)
-                                        }
-                                        .buttonStyle(.plain)
+                                        Image(systemName: isPlayingThis ? "pause.circle" : "play.circle")
+                                            .font(.title2)
+                                            .foregroundStyle(isPlayingThis ? Color.markAccent : .primary)
                                     }
 
                                     VStack(alignment: .leading, spacing: 2) {
@@ -100,6 +95,7 @@ struct AudioNotesView: View {
                                     if armedID == recording.id { withAnimation { armedID = nil } }
                                     else if !isEditingList {
                                         audio.togglePlayback(recording)
+                                        if !audio.isPaused { dismiss() }
                                     }
                                 }
                             }
@@ -686,9 +682,10 @@ struct FloatingAudioBarView: View {
     @Binding var showingPlaybackSettingsPopover: Bool
     let onOpenTranscript: () -> Void
     let onToggleTranscript: () -> Void
+    @State private var scrubTime: Double?
 
     var body: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 6) {
             if audio.isRecording {
                 Circle()
                     .fill(Color.red)
@@ -726,7 +723,7 @@ struct FloatingAudioBarView: View {
                 Button { audio.togglePausePlayback() } label: {
                     Image(systemName: (audio.isPaused || audio.hasFinishedPlayback) ? "play.fill" : "pause.fill")
                         .font(.system(size: 14, weight: .semibold))
-                        .frame(width: 30, height: 30)
+                        .frame(width: 36, height: 40)
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
@@ -734,7 +731,7 @@ struct FloatingAudioBarView: View {
                 Button { audio.skip(by: -10) } label: {
                     Image(systemName: "gobackward.10")
                         .font(.system(size: 14))
-                        .frame(width: 26, height: 30)
+                        .frame(width: 34, height: 40)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -747,10 +744,16 @@ struct FloatingAudioBarView: View {
                 ZStack(alignment: .leading) {
                     Slider(
                         value: Binding(
-                            get: { clock.playbackTime },
-                            set: { audio.seek(to: $0) }
+                            get: { scrubTime ?? clock.playbackTime },
+                            set: { scrubTime = $0 }
                         ),
-                        in: 0...max(0.1, audio.playbackDuration)
+                        in: 0...max(0.1, audio.playbackDuration),
+                        onEditingChanged: { editing in
+                            if !editing, let time = scrubTime {
+                                scrubTime = nil
+                                audio.seek(to: time)
+                            }
+                        }
                     )
                     .tint(Color.markAccent)
 
@@ -769,7 +772,7 @@ struct FloatingAudioBarView: View {
                     .offset(y: -10)
                     .allowsHitTesting(false)
                 }
-                .frame(width: 142)
+                .frame(minWidth: 68, idealWidth: 142, maxWidth: 180)
 
                 Text(formatTime(audio.playbackDuration))
                     .font(.caption2.monospacedDigit())
@@ -779,7 +782,7 @@ struct FloatingAudioBarView: View {
                 Button { audio.skip(by: 10) } label: {
                     Image(systemName: "goforward.10")
                         .font(.system(size: 14))
-                        .frame(width: 26, height: 30)
+                        .frame(width: 34, height: 40)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -798,7 +801,7 @@ struct FloatingAudioBarView: View {
                     Image(systemName: "bookmark.fill")
                         .font(.system(size: 12))
                         .foregroundStyle(.orange)
-                        .frame(width: 26, height: 28)
+                        .frame(width: 34, height: 40)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -808,7 +811,7 @@ struct FloatingAudioBarView: View {
                     Image(systemName: "waveform.badge.minus")
                         .font(.system(size: 13))
                         .foregroundStyle(audio.voiceEnhancementEnabled ? Color.markAccent : .secondary)
-                        .frame(width: 26, height: 28)
+                        .frame(width: 34, height: 40)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -820,7 +823,7 @@ struct FloatingAudioBarView: View {
                     Image(systemName: "captions.bubble")
                         .font(.system(size: 13))
                         .foregroundStyle(showingTranscriptSidebar || !audio.transcript(for: playing).isEmpty ? Color.markAccent : .primary)
-                        .frame(width: 26, height: 28)
+                        .frame(width: 34, height: 40)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -830,7 +833,7 @@ struct FloatingAudioBarView: View {
                     Image(systemName: "ellipsis.circle")
                         .font(.system(size: 15))
                         .foregroundStyle(.primary)
-                        .frame(width: 28, height: 28)
+                        .frame(width: 34, height: 40)
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
@@ -848,16 +851,17 @@ struct FloatingAudioBarView: View {
                     Image(systemName: "xmark.circle.fill")
                         .font(.system(size: 17))
                         .foregroundStyle(.secondary)
-                        .frame(width: 30, height: 30)
+                        .frame(width: 36, height: 40)
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("关闭回放")
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 6)
-        .liquidGlass(cornerRadius: 999, interactive: false)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 3)
+        .background(.regularMaterial, in: Capsule())
+        .contentShape(Capsule())
         .transition(.opacity.combined(with: .move(edge: .top)))
     }
 

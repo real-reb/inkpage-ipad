@@ -842,7 +842,7 @@ struct ToolSettings: Codable, Equatable {
     var laserMode: LaserPointerMode = .trail
     var fingerDrawing: Bool = false        // default: finger scrolls, pencil draws
     var palmRejection: Bool = true         // optional palm / accidental zoom rejection
-    var twoFingerUndoEnabled: Bool = true  // Notability 2-finger tap undo / 3-finger tap redo
+    var twoFingerUndoEnabled: Bool = false  // Notability 2-finger tap undo / 3-finger tap redo
     var shapeKind: ShapeKind = .rectangle
     var shapeRoundedCorners: Bool = false  // sharp vs rounded corners for rectangle/triangle
     var shapeSnapEnabled: Bool = true      // draw-and-hold shape recognition
@@ -942,7 +942,7 @@ struct ToolSettings: Codable, Equatable {
         laserMode = try c.decodeIfPresent(LaserPointerMode.self, forKey: .laserMode) ?? .trail
         fingerDrawing = try c.decodeIfPresent(Bool.self, forKey: .fingerDrawing) ?? false
         palmRejection = try c.decodeIfPresent(Bool.self, forKey: .palmRejection) ?? true
-        twoFingerUndoEnabled = try c.decodeIfPresent(Bool.self, forKey: .twoFingerUndoEnabled) ?? true
+        twoFingerUndoEnabled = try c.decodeIfPresent(Bool.self, forKey: .twoFingerUndoEnabled) ?? false
         shapeKind = try c.decodeIfPresent(ShapeKind.self, forKey: .shapeKind) ?? .rectangle
         shapeRoundedCorners = try c.decodeIfPresent(Bool.self, forKey: .shapeRoundedCorners) ?? false
         shapeSnapEnabled = try c.decodeIfPresent(Bool.self, forKey: .shapeSnapEnabled) ?? true

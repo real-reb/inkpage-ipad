@@ -279,7 +279,18 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     weak var replayAudio: AudioService? {
         didSet {
             guard oldValue !== replayAudio else { return }
-            replaySubscription = replayAudio?.replay.sink { [weak self] in self?.replayFrame = $0 }
+            replayIntervals = nil
+            replaySubscription = replayAudio?.replay.sink { [weak self] frame in
+                guard let self else { return }
+                if self.replayFrame?.start != frame?.start && self.intervalStart != frame?.start {
+                    self.intervalStart = frame?.start
+                    self.replayIntervals = nil
+                }
+                // Pages without synchronized handwriting keep their normal backing.
+                if let frame, !self.intervals(for: frame).isEmpty {
+                    self.replayFrame = frame
+                } else if self.replayFrame != nil { self.replayFrame = nil }
+            }
             if replayAudio == nil { replayFrame = nil }
         }
     }
@@ -308,21 +319,16 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         return result
     }
 
-    private var lastReplayDrawTime: CFTimeInterval = 0
+    private var intervalStart: Date?
 
     private var replayFrame: InkReplay? {
         didSet {
             guard let old = oldValue, let frame = replayFrame, old.start == frame.start else {
                 replayIntervals = nil
-                lastReplayDrawTime = 0
                 invalidateCache()
                 return
             }
-            // Never fight active finger pan/pinch gestures with CPU redraws!
-            if isNavigatingWhiteboard { return }
-            let now = CACurrentMediaTime()
-            if now - lastReplayDrawTime < 0.065 { return }
-            lastReplayDrawTime = now
+            guard window != nil else { return }
             let low = min(old.elapsed, frame.elapsed), high = max(old.elapsed, frame.elapsed)
             var dirty = CGRect.null
             let entries = intervals(for: frame)
@@ -337,7 +343,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 let stroke = content.strokes[entry.strokeIndex]
                 dirty = dirty.union(viewRect(fromPage: InkGeometry.strokeBounds(stroke)))
             }
-            if !dirty.isNull { requestInkDisplay(dirty.insetBy(dx: -6, dy: -6)) }
+            if !dirty.isNull {
+                if usesMetalWhiteboard { renderMetalWhiteboard() }
+                else { requestInkDisplay(dirty.insetBy(dx: -6, dy: -6)) }
+            }
         }
     }
 
@@ -553,7 +562,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private var cpuOnly = false
 
     private var usesMetalWhiteboard: Bool {
-        isInfiniteWhiteboard && window != nil && MetalWhiteboardView.isSupported && replayFrame == nil
+        isInfiniteWhiteboard && window != nil && MetalWhiteboardView.isSupported
     }
 
     private func ensureMetalBoardIfNeeded() -> MetalWhiteboardView? {
@@ -608,7 +617,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             excludedSelection: excluded,
             searchHighlights: searchHighlightRects,
             dimmedStrokeIDs: hoveredWholeEraseStrokeIDs,
-            dimmedTapeIDs: hoveredWholeEraseTapeIDs
+            dimmedTapeIDs: hoveredWholeEraseTapeIDs, replay: replayFrame
         ), onPresented: onPresented)
     }
 
@@ -3829,8 +3838,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             var visible = content
             if !isErasing && visible.strokes.count >= 24 {
                 if viewportIndex == nil { viewportIndex = EraseGrid(visible.strokes) }
-                let area = CGRect(origin:pagePoint(from:surface.bounds.origin),
-                                  size:CGSize(width:surface.bounds.width/scaleX,height:surface.bounds.height/scaleY))
+                let region = replayFrame == nil ? surface.bounds : rect
+                let area = CGRect(origin:pagePoint(from:region.origin),
+                                  size:CGSize(width:region.width/scaleX,height:region.height/scaleY))
                 if let viewportIndex { visible.strokes = viewportIndex.visible(in:area.insetBy(dx:-80,dy:-80)) }
             }
             if inlineText != nil, let id = textModel?.editingText?.id {
@@ -3970,17 +3980,13 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
     }
 
-    // MARK: - GoodNotes-style Laser Pointer (120fps pure-vector GPU CAShapeLayers: zero offscreen shadow blur, outer-envelope fusion)
-
+    // MARK: - Laser pointer
     private final class Beam {
         let root = CALayer()
-        let glowOuter = CAShapeLayer()
-        let glowMid = CAShapeLayer()
-        let glowInner = CAShapeLayer()
         let rim = CAShapeLayer()
         let core = CAShapeLayer()
         var samples = [InkPoint]()
-        let outlines = (0..<5).map { _ in CGMutablePath() }
+        var outlines = (0..<2).map { _ in CGMutablePath() }
         var origin: CGPoint = .zero
         var localContentBox: CGRect = .null
         var layerBounds: CGRect = .null
@@ -3989,22 +3995,17 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         var isTrail = false
         var dotBuilt = false
 
-        var parts: [CAShapeLayer] { [glowOuter, glowMid, glowInner, rim, core] }
+        var parts: [CAShapeLayer] { [rim, core] }
     }
     private var beam: Beam?
-    // Every trail in this page shares one fade clock and unified z-tiers (glowOuter < glowMid < glowInner < rim < core)
-    // so overlapping laser strokes fuse automatically into one luminous outer envelope with ZERO offscreen shadow blur!
     private let trails = CALayer()
-    private let trailsGlowOuterLayer = CALayer()
-    private let trailsGlowMidLayer = CALayer()
-    private let trailsGlowInnerLayer = CALayer()
     private let trailsRimLayer = CALayer()
     private let trailsCoreLayer = CALayer()
     private var fadeGeneration = 0
     private var expires: CFTimeInterval = 0
 
     private var trailTiers: [CALayer] {
-        [trailsGlowOuterLayer, trailsGlowMidLayer, trailsGlowInnerLayer, trailsRimLayer, trailsCoreLayer]
+        [trailsRimLayer, trailsCoreLayer]
     }
 
     private func syncTrails() {
@@ -4024,7 +4025,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }
         trails.removeAnimation(forKey:"fade")
         trails.opacity = 1
-        if trailsGlowOuterLayer.superlayer !== trails {
+        if trailsRimLayer.superlayer !== trails {
             trails.sublayers = nil
             for tier in trailTiers { trails.addSublayer(tier) }
         }
@@ -4085,11 +4086,6 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             let color = laserColor(settings)
             let cgColor = color.cgColor
             beam.origin = head.cgPoint
-            // 5-tier pure-vector concentric neon glow: matches Gaussian bloom + unified outer-envelope fusion
-            // at locked 120 FPS with ZERO CoreAnimation offscreen shadow blur or per-frame path translation!
-            beam.glowOuter.fillColor = color.withAlphaComponent(0.13).cgColor
-            beam.glowMid.fillColor = color.withAlphaComponent(0.25).cgColor
-            beam.glowInner.fillColor = color.withAlphaComponent(0.46).cgColor
             beam.rim.fillColor = cgColor
             beam.core.fillColor = UIColor.white.cgColor
 
@@ -4101,6 +4097,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 part.contentsScale = layerScale
                 part.masksToBounds = false
             }
+            beam.rim.shadowColor = cgColor
+            beam.rim.shadowOffset = .zero
+            beam.rim.shadowRadius = diameter * 0.72
+            beam.rim.shadowOpacity = 0.74
             if isDot {
                 beam.isTrail = false
                 beam.root.opacity = 1
@@ -4117,11 +4117,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             }
         }
 
-        let factors: [CGFloat] = [2.55, 1.90, 1.40, 1.00, 0.42]
+        let factors: [CGFloat] = [1.00, 0.42]
         let pad = max(8.0, diameter * 2.8)
 
         if !beam.isTrail {
-            // Dot mode: build 5 concentric circles ONCE, then move position at O(1) cost (~0.01ms)!
+            // Dot mode: build both circles ONCE, then move position at O(1) cost (~0.01ms)!
             if !beam.dotBuilt {
                 beam.dotBuilt = true
                 let box = CGRect(x: -pad, y: -pad, width: pad * 2, height: pad * 2)
@@ -4129,6 +4129,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     let r = diameter * factor * 0.5
                     part.bounds = box
                     part.path = CGPath(ellipseIn: CGRect(x: -r, y: -r, width: r * 2, height: r * 2), transform: nil)
+                    if part === beam.rim { part.shadowPath = part.path }
                 }
             }
             let pos = CGPoint(x: CGFloat(head.x) - pad, y: CGFloat(head.y) - pad)
@@ -4136,8 +4137,6 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             return
         }
 
-        let ox = beam.origin.x
-        let oy = beam.origin.y
         if beam.samples.count == 1 {
             let dotRect = CGRect(x: -pad, y: -pad, width: pad * 2, height: pad * 2)
             beam.localContentBox = dotRect
@@ -4145,17 +4144,24 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             for (part, factor) in zip(beam.parts, factors) {
                 let r = diameter * factor * 0.5
                 part.path = CGPath(ellipseIn: CGRect(x: -r, y: -r, width: r * 2, height: r * 2), transform: nil)
+                if part === beam.rim { part.shadowPath = part.path }
             }
             return
         }
 
+        drawBeamTail(beam, diameter: diameter, pencil: touches.first?.type == .pencil)
+    }
+
+    private func drawBeamTail(_ beam: Beam, diameter: CGFloat, pencil: Bool) {
+        let factors: [CGFloat] = [1, 0.42]
+        let pad = max(8.0, diameter * 2.8)
+        let ox = beam.origin.x, oy = beam.origin.y
         let start = beam.stableCount
         let end = beam.samples.count - 1
         guard end > start else { return }
         let stable = max(start, end - 8)
         let slice = BrushMath.fairLocalSlice(real: beam.samples, start: start, end: end, baseWidth: Double(diameter))
         let points = slice.points
-        let pencil = touches.first?.type == .pencil
         var widths = [Double]()
         widths.reserveCapacity(end - start + 1)
         for i in start...end {
@@ -4177,7 +4183,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         ensureLaserBounds(beam, covering: newBox, margin: pad)
 
         let parts = beam.parts
-        for index in 0..<5 {
+        for index in parts.indices {
             let factor = Double(factors[index])
             var path = beam.outlines[index]
             for i in 1...(end - start) {
@@ -4206,10 +4212,41 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 if start + i == 1 { cap(a, r) }
                 cap(b, t)
             }
-            parts[index].path = path
+            let part = parts[index]
+            if stable - start > 0 && stable >= 48 {
+                // Freeze only the committed prefix. The last eight samples stay editable.
+                let frozen = CAShapeLayer()
+                frozen.anchorPoint = .zero
+                frozen.bounds = part.bounds
+                frozen.position = part.position
+                frozen.contentsScale = part.contentsScale
+                frozen.fillColor = part.fillColor
+                frozen.path = beam.outlines[index]
+                if part === beam.rim {
+                    frozen.shadowPath = frozen.path
+                    frozen.shadowColor = part.shadowColor
+                    frozen.shadowOffset = .zero
+                    frozen.shadowRadius = part.shadowRadius
+                    frozen.shadowOpacity = part.shadowOpacity
+                }
+                part.superlayer?.insertSublayer(frozen, below: part)
+            }
+            part.path = path
+            if part === beam.rim { part.shadowPath = path }
         }
         beam.stableWidth = widths[stable - start]
         beam.stableCount = stable
+        if stable >= 48 {
+            beam.samples.removeFirst(stable)
+            beam.stableCount = 0
+            beam.outlines = [CGMutablePath(), CGMutablePath()]
+            beam.localContentBox = .null
+            beam.layerBounds = .null
+            beam.origin = beam.samples[0].cgPoint
+            // Drop the duplicated prefix before this transaction is displayed.
+            for part in parts { part.path = nil; part.shadowPath = nil }
+            drawBeamTail(beam, diameter: diameter, pencil: pencil)
+        }
     }
 
     private func endLaserTouch() {

@@ -201,7 +201,7 @@ struct NoteTemplatePickerSheet: View {
                             VStack(spacing: 4) {
                                 Circle()
                                     .fill(Color(hex: preset.hex))
-                                    .frame(width: 34, height: 34)
+                                    .frame(width: 28, height: 28)
                                     .overlay(
                                         Circle().strokeBorder(
                                             active ? Color.markAccent : Color.primary.opacity(0.22),
@@ -229,6 +229,8 @@ struct NoteTemplatePickerSheet: View {
                         Text("\(Int(round(draftStyle.lineSpacing))) pt")
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(.secondary)
+                    }
+                    HStack(spacing: 12) {
                         ForEach([("紧凑", 20.0), ("标准", 28.0), ("宽松", 36.0)], id: \.0) { label, val in
                             Button(label) {
                                 draftStyle.lineSpacing = val
@@ -252,7 +254,6 @@ struct NoteTemplatePickerSheet: View {
         }
         .padding(14)
         .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .padding(.horizontal)
 
     }
 
@@ -263,7 +264,7 @@ struct NoteTemplatePickerSheet: View {
                 let items = templates.filter { $0.category == category && $0 != .lined }
                 if !items.isEmpty {
                     Text(category.rawValue).font(.headline)
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 104), spacing: 16)], spacing: 16) {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 91), spacing: 16)], spacing: 16) {
                         ForEach(items) { template in
                             tile(template, title: template.title)
                         }
@@ -328,11 +329,11 @@ struct NoteTemplatePickerSheet: View {
                     }
 
                     ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 12) {
-                            paperSample.frame(width: 145)
-                            paperControls.frame(minWidth: 400)
+                        HStack(spacing: 16) {
+                            paperSample.frame(width: 138)
+                            paperControls.frame(minWidth: 284, idealWidth: 320, maxWidth: .infinity).layoutPriority(1)
                         }
-                        VStack { paperSample.frame(width: 112); paperControls }
+                        VStack { paperSample.frame(width: 92); paperControls }
                     }.padding(.horizontal)
                     Divider()
                     Text(isWhiteboard ? "白板模板" : "纸张模板").font(.title2.bold()).padding(.horizontal)
