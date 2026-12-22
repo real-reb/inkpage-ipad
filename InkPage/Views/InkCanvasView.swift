@@ -44,11 +44,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
 
     /// Global Apple Pencil activity tracker used by palm rejection across scroll/zoom gestures.
-    static var activePencilTouches: Int = 0
+    private static let activePencils = NSHashTable<UITouch>.weakObjects()
     static var lastPencilActivityUptime: TimeInterval = 0
 
     static var isPencilRecentlyActive: Bool {
-        activePencilTouches > 0
+        activePencils.allObjects.contains { $0.phase != .ended && $0.phase != .cancelled }
     }
 
     var pageIndex: Int = 0
@@ -618,7 +618,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             searchHighlights: searchHighlightRects,
             dimmedStrokeIDs: hoveredWholeEraseStrokeIDs,
             dimmedTapeIDs: hoveredWholeEraseTapeIDs, replay: replayFrame
-        ), onPresented: onPresented)
+        ), pencilHandoff: handoffCPUStroke?.tool == .pencil, onPresented: onPresented)
     }
 
     private func updateEraserCursorLayer(center: CGPoint?, settings: ToolSettings?) {
@@ -1611,6 +1611,26 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             .translatedBy(x: -transformCenter.x, y: -transformCenter.y)
     }
 
+    private func imageCorners(_ sel: LassoSelection) -> [CGPoint]? {
+        guard sel.count == 1, let id = sel.imageIDs.first,
+              let image = content.images.first(where: { $0.id == id }) else { return nil }
+        let transform = CGAffineTransform(translationX: image.x, y: image.y).rotated(by: image.rotation ?? 0)
+        return controls(CGRect(x: 0, y: 0, width: image.width, height: image.height)).map { $0.applying(transform) }
+    }
+
+    private var imageSelected: Bool { selection?.count == 1 && selection?.imageIDs.count == 1 }
+    private var imageAngle: CGFloat {
+        guard imageSelected, lassoPolygon.count >= 4 else { return 0 }
+        return atan2(lassoPolygon[1].y - lassoPolygon[0].y, lassoPolygon[1].x - lassoPolygon[0].x)
+    }
+    private func frameCorners(_ box: CGRect) -> [CGPoint] {
+        guard imageSelected, lassoPolygon.count >= 4 else { return controls(box) }
+        return lassoPolygon.prefix(4).map { viewPoint(fromPage: $0) }
+    }
+    private func oppositeCorner(_ point: CGPoint, box: CGRect) -> CGPoint {
+        let corners = imageSelected ? Array(lassoPolygon.prefix(4)) : controls(box)
+        return corners.max { hypot($0.x-point.x, $0.y-point.y) < hypot($1.x-point.x, $1.y-point.y) } ?? box.origin
+    }
     private var selectionBox: CGRect { viewRect(fromPage: InkGeometry.bounds(of: lassoPolygon)) }
     private func controls(_ box: CGRect) -> [CGPoint] {
         [CGPoint(x: box.minX, y: box.minY), CGPoint(x: box.maxX, y: box.minY),
@@ -1618,6 +1638,12 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
     private func rotationPoint(_ box: CGRect) -> CGPoint {
         let gap = 74 / zoomRenderScale
+        if imageSelected {
+            let c = frameCorners(box)
+            let dx = c[2].x - c[1].x, dy = c[2].y - c[1].y
+            let scale = gap / max(0.001, hypot(dx,dy))
+            return CGPoint(x: (c[2].x+c[3].x)/2 + dx*scale, y: (c[2].y+c[3].y)/2 + dy*scale)
+        }
         return CGPoint(x: box.midX, y: box.maxY + gap < bounds.maxY - 16 / zoomRenderScale
                        ? box.maxY + gap : max(16 / zoomRenderScale, box.minY - gap))
     }
@@ -1627,7 +1653,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let p = viewPoint(fromPage: point)
         func near(_ q: CGPoint) -> Bool { hypot(q.x-p.x,q.y-p.y)*zoomRenderScale < 21 }
         if near(rotationPoint(box)) { return .rotate }
-        return controls(box).contains(where: near) ? .resize : nil
+        return frameCorners(box).contains(where: near) ? .resize : nil
     }
 
     private func previewTransform(at point: CGPoint) {
@@ -1635,9 +1661,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let u = moveStart.x-transformCenter.x, v = moveStart.y-transformCenter.y
         if handle == .rotate {
             let rawAngle = atan2(y, x) - atan2(v, u)
-            let snap = AlignmentGuideEngine.snapRotation(rawAngle)
-            dragAngle = snap.radians
-            showRotationBadge(degrees: snap.snappedDegrees, rawRadians: dragAngle, at: transformCenter)
+            let snap = AlignmentGuideEngine.snapRotation(rawAngle + imageAngle)
+            dragAngle = snap.radians - imageAngle
+            showRotationBadge(degrees: snap.snappedDegrees, rawRadians: snap.radians, at: transformCenter)
             if let deg = snap.snappedDegrees, deg != lastSnapAngleDeg {
                 alignHaptic.selectionChanged()
             }
@@ -2940,6 +2966,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
     override func willMove(toWindow newWindow: UIWindow?) {
         if newWindow == nil {
+            if let touch = activeTouch { touchesCancelled([touch], with: nil) }
+            recordPencilEndIfNeeded()
             removeTextBarDismissWatcher()
             inlineText?.resignFirstResponder()
         }
@@ -3303,7 +3331,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             }
             if let newSelection {
                 rectangleOutline = true
-                lassoPolygon = controls(newSelection.bounds)
+                lassoPolygon = imageCorners(newSelection) ?? controls(newSelection.bounds)
             } else {
                 lassoPolygon = []
             }
@@ -3530,6 +3558,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     /// True if `pagePt` lies inside the active lasso loop or its padded selection bounds.
     func hitTestsActiveSelection(_ pagePt: CGPoint) -> Bool {
         guard let sel = selection, !sel.isEmpty else { return false }
+        if imageSelected { return controlHit(pagePt) != nil || InkGeometry.pointInPolygon(pagePt, polygon: lassoPolygon) }
         return controlHit(pagePt) != nil || sel.bounds.insetBy(dx: -14, dy: -14).contains(pagePt)
             || InkGeometry.pointInPolygon(pagePt, polygon: lassoPolygon)
     }
@@ -4316,10 +4345,13 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 rotationIcon.position = rotationPoint(shapeBox)
                 return
             }
-            selectionFrame.path = CGPath(rect: box, transform: nil)
+            let framePath = CGMutablePath()
+            framePath.addLines(between: frameCorners(box))
+            framePath.closeSubpath()
+            selectionFrame.path = framePath
             selectionFrame.lineWidth = 0.8 / zoomRenderScale
             let dots = CGMutablePath()
-            for p in controls(box) {
+            for p in frameCorners(box) {
                 dots.addEllipse(in: CGRect(x:p.x-r, y:p.y-r, width:2*r, height:2*r))
             }
             knobs.path = dots
@@ -4616,7 +4648,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         if touch.type == .pencil {
             activeTouchIsPencil = true
             startPencilUpdates()
-            Self.activePencilTouches += 1
+            Self.activePencils.add(touch)
             Self.lastPencilActivityUptime = ProcessInfo.processInfo.systemUptime
             onPencilActivity?()
         } else {
@@ -4628,7 +4660,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         if activeTouchIsPencil {
             activeTouchIsPencil = false
             stopPencilUpdates()
-            Self.activePencilTouches = max(0, Self.activePencilTouches - 1)
+            if let activeTouch { Self.activePencils.remove(activeTouch) }
             Self.lastPencilActivityUptime = ProcessInfo.processInfo.systemUptime
             onPencilActivity?()
         }
@@ -4740,6 +4772,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             return
         }
         let settings = settingsProvider()
+        if let active = activeTouch, active.phase == .ended || active.phase == .cancelled {
+            touchesCancelled([active], with: nil)
+        }
         guard activeTouch == nil else { return }
 
         // Intercept finger or Apple Pencil (in Text tool) drag on active native PDF text selection grab handles!
@@ -4785,8 +4820,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     let box = InkGeometry.bounds(of: lassoPolygon)
                     transformCenter = CGPoint(x: box.midX, y: box.midY)
                     if handle == .resize {
-                        transformCenter = CGPoint(x: pt.x < box.midX ? box.maxX : box.minX,
-                                                  y: pt.y < box.midY ? box.maxY : box.minY)
+                        transformCenter = oppositeCorner(pt, box: box)
                     }
                     isMovingSelection = true
                     isPendingOutsideLasso = false
@@ -4879,8 +4913,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 let box = InkGeometry.bounds(of: lassoPolygon)
                 transformCenter = CGPoint(x: box.midX, y: box.midY)
                 if handle == .resize {
-                    transformCenter = CGPoint(x: point.x < box.midX ? box.maxX : box.minX,
-                                              y: point.y < box.midY ? box.maxY : box.minY)
+                    transformCenter = oppositeCorner(point, box: box)
                 }
                 isMovingSelection = true
                 isPendingOutsideLasso = false
@@ -5228,7 +5261,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     previewTransform(at: point)
                     let t = geometryTransform
                     lassoPolygon = lassoPolygon.map { $0.applying(t) }
-                    currentSelection.bounds = currentSelection.bounds.applying(t)
+                    currentSelection.bounds = imageSelected ? InkGeometry.bounds(of: lassoPolygon) : currentSelection.bounds.applying(t)
                     selection = currentSelection
                     textModel?.transformSelection(currentSelection, by: t, scale: dragScale, angle: dragAngle)
                     invalidateCache()
@@ -5399,9 +5432,6 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             if let eraseGrid, eraseGrid.changed { content.strokes = eraseGrid.finalStrokes() }
             onEraseEnded?(pageIndex, content)
         }
-        if isMovingSelection || activeShapeVertexIndex != nil {
-            onSelectionDragActiveChanged?(false)
-        }
         cacheExcludingSelection = false
         invalidateCache()
         finishTouchSession()
@@ -5419,6 +5449,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
 
     private func resetTouchState() {
+        if isMovingSelection || activeShapeVertexIndex != nil || cacheExcludingSelection {
+            cacheExcludingSelection = false
+            onSelectionDragActiveChanged?(false)
+        }
         highlightGlyphs.removeAll(keepingCapacity:true)
         highlightIndex = nil
         lastPulse = nil
@@ -5572,7 +5606,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }
         for image in content.images where !excluded.contains("图片") && isEditable(image.layerID) {
             let rect = StrokeRenderer.rotatedBounds(CGRect(x: image.x, y: image.y, width: image.width, height: image.height), image.rotation)
-            if let hit = InkGeometry.polygonSelectsRect(lassoPolygon, rect: rect) {
+            let transform = CGAffineTransform(translationX: image.x, y: image.y).rotated(by: image.rotation ?? 0)
+            let inverse = transform.inverted()
+            let localRect = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+            if let local = InkGeometry.polygonSelectsRect(lassoPolygon.map { $0.applying(inverse) }, rect: localRect) {
+                let hit = local.applying(transform)
                 hits.append(DiagnosticHit(kind: "image", id: image.id, point: hit))
                 result.imageIDs.insert(image.id)
                 boxes.append(rect)
@@ -5626,6 +5664,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             updateOutline()
         } else {
             result.bounds = boxes.reduce(CGRect.null) { $0.union($1) }
+            if let corners = imageCorners(result) {
+                rectangleOutline = true
+                lassoPolygon = corners
+            }
             textModel?.selectionCanvas = self
             selection = result
             onSelectionChanged?(result)
@@ -5813,7 +5855,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             minWidthFactor: settings.minWidthFactor,
             lineStyle: settings.lineStyle(for: tool),
             highlighterOpacity: tool == .highlighter ? settings.highlighterOpacity : nil,
-            inkVersion: tool == .pencil ? 9 : 2, landingWidthRatio: landingRatio
+            inkVersion: tool == .pencil ? 11 : 2, landingWidthRatio: landingRatio
         )
         if tool == .pencil { stroke.graphiteSeed = graphiteSeed }
         // Build 29 calibrated smooth tanh pressure response (no abrupt centered-linear bend).

@@ -333,7 +333,8 @@ struct WhiteboardCanvasView: UIViewRepresentable {
             if let pan = panGesture {
                 pan.allowedTouchTypes = isHand ? allTouches : directOnly
                 if isDraggingLassoSelection {
-                    pan.isEnabled = false
+                    pan.minimumNumberOfTouches = 2
+                    pan.isEnabled = !palmBlocking
                 } else if isHand {
                     pan.minimumNumberOfTouches = 1
                     pan.isEnabled = true

@@ -3927,12 +3927,25 @@ private struct PageDropReceiver: DropDelegate {
         return (sources, destination)
     }
 
+    private func targetSlot(_ info: DropInfo) -> Int {
+        let slot = computeSlot(info)
+        // The near half of an adjacent tile would otherwise reject the drop.
+        guard resolvedMove(for: slot) == nil, let drag = PageDragContext.shared.activeDrag,
+              !drag.pages.contains(page) else { return slot }
+        return slot == page ? page + 1 : page
+    }
+
+    func validateDrop(info: DropInfo) -> Bool {
+        PageDragContext.shared.activeDrag?.session == model.pageSession &&
+            info.hasItemsConforming(to: [PageDragContext.typeIdentifier])
+    }
+
     func dropEntered(info: DropInfo) {
         _ = dropUpdated(info: info)
     }
 
     func dropUpdated(info: DropInfo) -> DropProposal? {
-        let slot = computeSlot(info)
+        let slot = targetSlot(info)
         if resolvedMove(for: slot) != nil {
             PageDragContext.shared.hoverOwnerPage = page
             if PageDragContext.shared.insertionSlot != slot {
@@ -3943,7 +3956,7 @@ private struct PageDropReceiver: DropDelegate {
         if PageDragContext.shared.hoverOwnerPage == page {
             PageDragContext.shared.insertionSlot = nil
         }
-        return DropProposal(operation: .forbidden)
+        return DropProposal(operation: .cancel)
     }
 
     func dropExited(info: DropInfo) {
@@ -3954,7 +3967,7 @@ private struct PageDropReceiver: DropDelegate {
     }
 
     func performDrop(info: DropInfo) -> Bool {
-        let slot = computeSlot(info)
+        let slot = targetSlot(info)
         PageDragContext.shared.hoverOwnerPage = nil
         PageDragContext.shared.insertionSlot = nil
         defer { PageDragContext.shared.activeDrag = nil }
@@ -4002,11 +4015,8 @@ private struct PageReorder: ViewModifier {
                 PageDragContext.shared.activeDrag = PageDrag(session: model.pageSession, pages: group)
                 PageDragContext.shared.insertionSlot = nil
                 PageDragContext.shared.hoverOwnerPage = nil
-                let provider = NSItemProvider()
-                provider.registerDataRepresentation(forTypeIdentifier: PageDragContext.typeIdentifier, visibility: .ownProcess) { finish in
-                    finish(Data([1]), nil)
-                    return nil
-                }
+                let data = (try? JSONEncoder().encode(PageDrag(session: model.pageSession, pages: group))) ?? Data()
+                let provider = NSItemProvider(item: data as NSData, typeIdentifier: PageDragContext.typeIdentifier)
                 return provider
             } preview: {
                 let ordered = [page] + group.filter { $0 != page }
@@ -4050,9 +4060,13 @@ private struct PageReorder: ViewModifier {
                     }
                 }
             }
+            .padding(isGrid ? 11 : 6)
+            .contentShape(Rectangle())
             .onDrop(of: [PageDragContext.typeIdentifier],
                     delegate: PageDropReceiver(model: model, page: page, isGrid: isGrid,
-                                               itemSize: itemSize, onMove: onMove))
+                                               itemSize: CGSize(width: itemSize.width + (isGrid ? 22 : 12),
+                                                                height: itemSize.height + (isGrid ? 22 : 12)), onMove: onMove))
+            .padding(isGrid ? -11 : -6)
     }
 }
 
