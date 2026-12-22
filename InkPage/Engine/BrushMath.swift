@@ -38,26 +38,26 @@ enum BrushMath {
     static func penWidth(_ stroke: InkStroke, pressure: Double, speed: Double,
                          direction: Double, nib: Double) -> Double {
         let sensitivity = clamp(stroke.flowFlex ?? 0.85, 0, 1) / 0.85
-        let sharp = smoothstep(0.15, 1, stroke.flowTaper ?? 0.25)
-        let p = clamp(pressure, 0.061, 0.46)
-        // Responsive light-to-medium curve with C1-continuous concave soft-knee above 0.20
-        // (eliminates corner/downstroke ballooning on 横-折 while keeping full Notability expressiveness).
+        let sharp = smoothstep(0.25, 1, stroke.flowTaper ?? 0.25)
+        let p = clamp(pressure, 0.055, 0.65)
+        // Notability-calibrated pressure curve: lively light-to-normal range [0.60..1.14],
+        // with C1-continuous concave saturation asymptotically capping around 1.48 so corners (横-折 / waves) never bloat.
         let gain: Double
         if p < 0.08 {
-            let t = (p - 0.061) / 0.019
-            gain = 0.531 + t * t * (0.9315 - 0.5925 * t)
-        } else if p <= 0.20 {
-            gain = 0.87 + 4.5 * (p - 0.08)
+            let t = (p - 0.055) / 0.025
+            gain = 0.60 + t * t * (3 - 2 * t) * 0.26
+        } else if p <= 0.18 {
+            gain = 0.86 + 2.8 * (p - 0.08)
         } else {
-            gain = 1.41 + 0.52 * tanh((p - 0.20) / 0.1155)
+            gain = 1.14 + 0.34 * tanh((p - 0.18) / 0.121)
         }
-        // Normalize velocity to baseWidth so fast flicks thin naturally even when zoomed in (e.g. 600%).
+        // Normalize velocity to baseWidth so fast flicks thin naturally even when zoomed in (e.g. 600%-800%).
         let scaledSpeed = speed * (1.8 / max(0.35, stroke.baseWidth))
-        let motion = smoothstep(120, 1400, scaledSpeed)
-        let thinning = (0.04 + sharp * 0.22) * motion
+        let motion = smoothstep(140, 1500, scaledSpeed)
+        let thinning = (0.03 + sharp * 0.18) * motion
         let flat = FlowBezier.chiselFactor(direction: direction, nibAngle: nib, chisel: stroke.flowChisel ?? 0.0)
         let width = (1 + (gain - 1) * sensitivity) * (1 - thinning) * flat
-        return stroke.baseWidth * max(1 - 0.469 * sensitivity - 0.22 * sharp, width)
+        return stroke.baseWidth * max(1 - 0.40 * sensitivity - 0.20 * sharp, width)
     }
 
     static func entryWidth(_ stroke: InkStroke, _ point: InkPoint) -> Double {

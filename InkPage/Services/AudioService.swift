@@ -19,15 +19,31 @@ final class AudioService: NSObject, ObservableObject {
 
     static let supportedRates: [Float] = [0.75, 1.0, 1.25, 1.5, 2.0]
 
+    /// Isolated high-frequency clock so ticking playbackTime / recordingElapsed
+    /// NEVER forces EditorWorkspaceView.body or canvas views to rebuild 12x/sec!
+    final class PlaybackClock: ObservableObject {
+        @Published var playbackTime: TimeInterval = 0
+        @Published var recordingElapsed: TimeInterval = 0
+    }
+    let clock = PlaybackClock()
+
     @Published var recordings: [Recording] = []
     @Published var isRecording = false
     @Published var playingURL: URL?
     @Published var isPaused = false
-    @Published var playbackTime: TimeInterval = 0
+    @Published var hasFinishedPlayback = false
     @Published var playbackDuration: TimeInterval = 0
     @Published var playbackRate: Float = 1.0
-    @Published var recordingElapsed: TimeInterval = 0
     @Published var errorMessage: String?
+
+    var playbackTime: TimeInterval {
+        get { clock.playbackTime }
+        set { clock.playbackTime = newValue }
+    }
+    var recordingElapsed: TimeInterval {
+        get { clock.recordingElapsed }
+        set { clock.recordingElapsed = newValue }
+    }
 
     enum TuningPreset: String, CaseIterable, Identifiable {
         case standard = "默认"
@@ -599,6 +615,7 @@ final class AudioService: NSObject, ObservableObject {
             playingURL = recording.url
             playbackDuration = totalDuration
             isPaused = false
+            hasFinishedPlayback = false
             errorMessage = nil
 
             scheduleFrom(time: min(max(0, startTime), max(0, totalDuration - 0.05)), autoPlay: true)
@@ -617,6 +634,7 @@ final class AudioService: NSObject, ObservableObject {
 
         scheduleGeneration += 1
         let gen = scheduleGeneration
+        hasFinishedPlayback = false
         playerNode.stop()
         seekBaseTime = Double(startFrame) / sampleRate
         playbackTime = seekBaseTime
@@ -625,21 +643,31 @@ final class AudioService: NSObject, ObservableObject {
             audioFile,
             startingFrame: startFrame,
             frameCount: remaining,
-            at: nil
-        ) { [weak self] in
+            at: nil,
+            completionCallbackType: .dataPlayedBack
+        ) { [weak self] _ in
             DispatchQueue.main.async {
                 guard let self, self.scheduleGeneration == gen, !self.isPaused else { return }
-                // Confirm we actually reached the end rather than a manual stop/seek
-                if self.currentEngineTime >= self.playbackDuration - 0.25 {
-                    self.stopPlayback()
-                }
+                self.handlePlaybackFinished()
             }
         }
         if autoPlay {
             if !engine.isRunning { try? engine.start() }
+            timePitch.rate = playbackRate
             playerNode.play()
             isPaused = false
         }
+        publishReplay()
+    }
+
+    private func handlePlaybackFinished() {
+        guard playingURL != nil else { return }
+        scheduleGeneration += 1
+        playerNode.stop()
+        isPaused = true
+        hasFinishedPlayback = true
+        playbackTime = playbackDuration
+        seekBaseTime = playbackDuration
         publishReplay()
     }
 
@@ -664,6 +692,11 @@ final class AudioService: NSObject, ObservableObject {
             isPaused = true
             publishReplay()
         } else {
+            if hasFinishedPlayback || playbackTime >= max(0.05, playbackDuration - 0.05) {
+                hasFinishedPlayback = false
+                scheduleFrom(time: 0, autoPlay: true)
+                return
+            }
             if !engine.isRunning { try? engine.start() }
             timePitch.rate = playbackRate
             playerNode.play()
@@ -736,12 +769,15 @@ final class AudioService: NSObject, ObservableObject {
     private func startPlaybackTimer() {
         publishReplay()
         timer?.invalidate()
-        let clock = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self] _ in
+        let clock = Timer(timeInterval: 1.0 / 20, repeats: true) { [weak self] _ in
             guard let self, self.playingURL != nil, !self.isPaused else { return }
             let t = self.currentEngineTime
             self.publishReplay()
             if abs(self.playbackTime - t) >= 0.08 {
                 self.playbackTime = t
+            }
+            if t >= self.playbackDuration - 0.02 {
+                self.handlePlaybackFinished()
             }
         }
         timer = clock
@@ -756,6 +792,7 @@ final class AudioService: NSObject, ObservableObject {
         activeAudioFile = nil
         playingURL = nil
         isPaused = false
+        hasFinishedPlayback = false
         playbackTime = 0
         playbackDuration = 0
         seekBaseTime = 0

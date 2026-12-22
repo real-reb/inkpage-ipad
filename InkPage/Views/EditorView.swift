@@ -1261,173 +1261,26 @@ private struct EditorWorkspaceView: View {
     // MARK: - Floating Notability Audio Bar (Recording & Note Replay Playback)
 
     private var floatingAudioBar: some View {
-        HStack(spacing: 10) {
-            if activeAudio.isRecording {
-                Circle()
-                    .fill(Color.red)
-                    .frame(width: 9, height: 9)
-                Text(formatTime(activeAudio.recordingElapsed))
-                    .font(.caption.monospacedDigit().weight(.semibold))
-                    .foregroundStyle(.red)
-                Text("正在录音")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Button {
-                    _ = activeAudio.addBookmark()
-                } label: {
-                    Label("打点\(activeAudio.liveRecordingBookmarks.isEmpty ? "" : " (\(activeAudio.liveRecordingBookmarks.count))")",
-                          systemImage: "bookmark.fill")
-                        .font(.caption.weight(.semibold))
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .background(Color.orange.opacity(0.18), in: Capsule())
-                        .foregroundStyle(.orange)
+        FloatingAudioBarView(
+            audio: activeAudio,
+            clock: activeAudio.clock,
+            showingTranscriptSidebar: $showingTranscriptSidebar,
+            showingPlaybackSettingsPopover: $showingPlaybackSettingsPopover,
+            onOpenTranscript: {
+                withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                    showingThumbnails = false
+                    showingSearch = false
+                    showingTranscriptSidebar = true
                 }
-                .buttonStyle(.plain)
-                Button {
-                    activeAudio.stopRecording()
-                } label: {
-                    Label("停止", systemImage: "stop.fill")
-                        .font(.caption.weight(.semibold))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4)
-                        .background(Color.red, in: Capsule())
-                        .foregroundStyle(.white)
+            },
+            onToggleTranscript: {
+                withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                    showingThumbnails = false
+                    showingSearch = false
+                    showingTranscriptSidebar.toggle()
                 }
-                .buttonStyle(.plain)
-            } else if let playing = activeAudio.currentPlayingRecording {
-                Button { activeAudio.togglePausePlayback() } label: {
-                    Image(systemName: activeAudio.isPaused ? "play.fill" : "pause.fill")
-                        .font(.system(size: 14, weight: .semibold))
-                        .frame(width: 28, height: 28)
-                }
-                .buttonStyle(.plain)
-
-                Button { activeAudio.skip(by: -10) } label: {
-                    Image(systemName: "gobackward.10")
-                        .font(.system(size: 14))
-                        .frame(width: 24, height: 28)
-                }
-                .buttonStyle(.plain)
-
-                Text(formatTime(activeAudio.playbackTime))
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .frame(width: 36, alignment: .trailing)
-
-                ZStack(alignment: .leading) {
-                    Slider(
-                        value: Binding(
-                            get: { activeAudio.playbackTime },
-                            set: { activeAudio.seek(to: $0) }
-                        ),
-                        in: 0...max(0.1, activeAudio.playbackDuration)
-                    )
-                    .tint(Color.markAccent)
-
-                    GeometryReader { geo in
-                        let dur = max(0.1, activeAudio.playbackDuration)
-                        ForEach(activeAudio.bookmarks(for: playing)) { mark in
-                            let ratio = min(max(0, mark.time / dur), 1)
-                            Circle()
-                                .fill(Color.orange)
-                                .frame(width: 6, height: 6)
-                                .offset(x: max(0, geo.size.width * ratio - 3), y: 1)
-                                .allowsHitTesting(false)
-                        }
-                    }
-                    .frame(height: 8)
-                    .offset(y: -10)
-                }
-                .frame(width: 142)
-
-                Text(formatTime(activeAudio.playbackDuration))
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .frame(width: 36, alignment: .leading)
-
-                Button { activeAudio.skip(by: 10) } label: {
-                    Image(systemName: "goforward.10")
-                        .font(.system(size: 14))
-                        .frame(width: 24, height: 28)
-                }
-                .buttonStyle(.plain)
-
-                Button { activeAudio.cyclePlaybackRate() } label: {
-                    Text(activeAudio.formattedPlaybackRate)
-                        .font(.caption2.monospacedDigit().weight(.semibold))
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 4)
-                        .background(Color.secondary.opacity(0.15), in: Capsule())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("切换播放倍速")
-
-                Button { _ = activeAudio.addBookmark() } label: {
-                    Image(systemName: "bookmark.fill")
-                        .font(.system(size: 12))
-                        .foregroundStyle(.orange)
-                        .frame(width: 24, height: 26)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("添加重点书签")
-
-                Button { activeAudio.voiceEnhancementEnabled.toggle() } label: {
-                    Image(systemName: "waveform.badge.minus")
-                        .font(.system(size: 13))
-                        .foregroundStyle(activeAudio.voiceEnhancementEnabled ? Color.markAccent : .secondary)
-                        .frame(width: 24, height: 26)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(activeAudio.voiceEnhancementEnabled ? "已开启人声降噪" : "开启人声降噪")
-
-                Button {
-                    withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
-                        showingThumbnails = false
-                        showingSearch = false
-                        showingTranscriptSidebar.toggle()
-                    }
-                } label: {
-                    Image(systemName: "captions.bubble")
-                        .font(.system(size: 13))
-                        .foregroundStyle(showingTranscriptSidebar || !activeAudio.transcript(for: playing).isEmpty ? Color.markAccent : .primary)
-                        .frame(width: 24, height: 26)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("打开或关闭转录字幕侧栏")
-
-                Button { showingPlaybackSettingsPopover = true } label: {
-                    Image(systemName: "ellipsis.circle")
-                        .font(.system(size: 15))
-                        .foregroundStyle(.primary)
-                        .frame(width: 26, height: 26)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("调谐、音量增强与回放设置")
-                .popover(isPresented: $showingPlaybackSettingsPopover) {
-                    AudioNotesView(audio: activeAudio) {
-                        withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
-                            showingThumbnails = false
-                            showingSearch = false
-                            showingTranscriptSidebar = true
-                        }
-                    }
-                    .frame(width: 360, height: 480)
-                }
-
-                Button { activeAudio.stopPlayback() } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 16))
-                        .foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("关闭回放")
             }
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 6)
-        .liquidGlass(cornerRadius: 999, interactive: false)
-        .transition(.opacity.combined(with: .move(edge: .top)))
+        )
     }
 
     private func formatTime(_ seconds: TimeInterval) -> String {

@@ -96,7 +96,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     // Only re-enter CPU draw(_:) when pan leaves the buffered world region.
     private func positionNavigationLayer() -> Bool {
         guard isNavigatingWhiteboard, !hasActiveTouch, searchHighlightRects.isEmpty,
-              replayFrame == nil, let image = navigationImage?.cgImage else { return false }
+              let image = navigationImage?.cgImage else { return false }
         let density = surface.contentScaleFactor
         if !isBoardPinching {
             guard navigationWorld.contains(visibleWorldRect),
@@ -308,13 +308,21 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         return result
     }
 
+    private var lastReplayDrawTime: CFTimeInterval = 0
+
     private var replayFrame: InkReplay? {
         didSet {
             guard let old = oldValue, let frame = replayFrame, old.start == frame.start else {
                 replayIntervals = nil
+                lastReplayDrawTime = 0
                 invalidateCache()
                 return
             }
+            // Never fight active finger pan/pinch gestures with CPU redraws!
+            if isNavigatingWhiteboard { return }
+            let now = CACurrentMediaTime()
+            if now - lastReplayDrawTime < 0.065 { return }
+            lastReplayDrawTime = now
             let low = min(old.elapsed, frame.elapsed), high = max(old.elapsed, frame.elapsed)
             var dirty = CGRect.null
             let entries = intervals(for: frame)
