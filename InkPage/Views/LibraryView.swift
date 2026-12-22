@@ -112,6 +112,8 @@ struct LibraryView: View {
 
     @State private var libraryInfoTarget: LibraryItem?
     @State private var libraryHistoryTarget: LibraryItem?
+    @State private var exportItem: LibraryItem?
+    @State private var creatingNotebook = false
     @State private var libraryExportPayload: ExportActivityPayload?
     @State private var renameTarget: LibraryItem?
     @State private var renameText = ""
@@ -337,6 +339,19 @@ struct LibraryView: View {
                 case .failure(let error):
                     store.errorMessage = "导入失败：\(error.localizedDescription)"
                 }
+            }
+            .sheet(item: $exportItem) { item in
+                ExportOptionsView(viewModel: EditorViewModel(item: item, store: store)) { urls in
+                    exportItem = nil
+                    if !urls.isEmpty { libraryExportPayload = ExportActivityPayload(urls: urls, temporary: true) }
+                }
+            }
+            .sheet(isPresented: $creatingNotebook) {
+                NoteTemplatePickerSheet(isWhiteboard: false, targetPageIndex: 0, totalPages: 1,
+                    initialStyle: CustomTemplateStore.defaultPaperStyle(board: false), hasPageOverride: false,
+                    creating: true, onApply: { style, _ in
+                        openNew(store.createNotebook(template: style.template, folder: selectedFolder ?? "未分类", paper: style))
+                    })
             }
             .sheet(item: $libraryExportPayload) { payload in
                 ActivityView(items: payload.urls, cleanup: payload.urls.first)
@@ -1184,11 +1199,7 @@ struct LibraryView: View {
                     Label("录制", systemImage: "mic").frame(maxWidth: .infinity, minHeight: 34)
                 }
                 Button { showingImporter = true } label: { Label("导入", systemImage: "square.and.arrow.down").frame(maxWidth: .infinity, minHeight: 34) }
-                Menu {
-                    ForEach(PageTemplate.builtInCases) { template in
-                        Button(template.title) { openNew(store.createNotebook(template: template, folder: folder)) }
-                    }
-                } label: { Label("模板", systemImage: "square.grid.2x2").frame(maxWidth: .infinity, minHeight: 34) }
+                Button { creatingNotebook = true } label: { Label("模板", systemImage: "square.grid.2x2").frame(maxWidth: .infinity, minHeight: 34) }
             }
             .buttonStyle(.bordered)
             .font(.subheadline)
@@ -1393,12 +1404,14 @@ struct LibraryView: View {
         } label: {
             Label("版本历史", systemImage: "clock.arrow.circlepath")
         }
+        Button { exportItem = item } label: {
+            Label("导出为", systemImage: "square.and.arrow.up")
+        }
         Button {
             DispatchQueue.global(qos: .userInitiated).async {
                 let ink = store.loadInk(for: item)
-                var opts = DocumentStore.ExportOptions(pages: [0])
-                opts.asMark = true
-                opts.includeAudio = !store.audioRecordingFiles(for: item).isEmpty
+                let count = item.isWhiteboard ? 1 : (store.loadDocument(for: item)?.pageCount ?? item.pageCount)
+                let opts = DocumentStore.ExportOptions(pages: Array(0..<max(1, count)))
                 let urls = store.exportCustomURLs(item: item, ink: ink, options: opts)
                 DispatchQueue.main.async {
                     if !urls.isEmpty {
@@ -1407,7 +1420,7 @@ struct LibraryView: View {
                 }
             }
         } label: {
-            Label("导出 .mark 备份", systemImage: "doc.zipper")
+            Label("快速导出", systemImage: "doc.richtext")
         }
         Button(role: .destructive) {
             deleteTarget = item
@@ -1424,22 +1437,7 @@ struct LibraryView: View {
             } label: {
                 Label("无限白板", image: "CreationMenuWhiteboard")
             }
-            Menu {
-                Button {
-                    openNew(store.createNotebook(template:EditorDefaults.template(board:false),folder:selectedFolder ?? "未分类"))
-                } label: {
-                    Label("使用默认模板", image: "CreationMenuDefault")
-                }
-                ForEach(PageTemplate.builtInCases) { template in
-                    Button {
-                        openNew(store.createNotebook(
-                            template: template,
-                            folder: selectedFolder ?? "未分类"))
-                    } label: {
-                        Label("\(template.title)笔记", image: creationMenuImage(for: template))
-                    }
-                }
-            } label: {
+            Button { creatingNotebook = true } label: {
                 Label("新建笔记（选纸张）", image: "CreationMenuNewNote")
             }
             Divider()
@@ -1475,7 +1473,7 @@ struct LibraryView: View {
     private func creationMenuImage(for template: PageTemplate) -> String {
         switch template {
         case .none: return "CreationMenuBlank"
-        case .lined, .cornell, .twoColumn, .ebbinghaus: return "CreationMenuLined"
+        case .lined, .cornell, .twoColumn, .ebbinghaus, .legalPad, .mixedLines, .tripleColumn, .checklist, .monthly, .staff: return "CreationMenuLined"
         case .grid, .cartesian, .logGraph: return "CreationMenuGrid"
         case .dotted: return "CreationMenuDotted"
         case .custom: return "CreationMenuDefault"

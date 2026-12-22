@@ -14,7 +14,7 @@ struct PaperStylePreviewCard: View {
         VStack(spacing: 6) {
             ZStack {
                 PaperTemplateThumbnailView(style: style)
-                    .aspectRatio(0.75, contentMode: .fit)
+                    .aspectRatio(style.pageDimensions.width / style.pageDimensions.height, contentMode: .fit)
                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -65,7 +65,8 @@ struct PaperTemplateThumbnailView: View {
     }
 
     private func renderPreview() -> UIImage {
-        let size = CGSize(width: 180, height: 240)
+        let pageSize = style.pageDimensions
+        let size = CGSize(width: 180, height: 180 * pageSize.height / pageSize.width)
         let format = UIGraphicsImageRendererFormat()
         format.scale = 2.0
         format.opaque = true
@@ -74,7 +75,7 @@ struct PaperTemplateThumbnailView: View {
             cg.setFillColor(UIColor.white.cgColor)
             cg.fill(CGRect(origin: .zero, size: size))
             // Scale down a standard A4-proportion rect so template proportions match the actual page
-            let pageSize = CGSize(width: 595, height: 793)
+
             cg.saveGState()
             cg.scaleBy(x: size.width / pageSize.width, y: size.height / pageSize.height)
             StrokeRenderer.drawTemplate(style, in: CGRect(origin: .zero, size: pageSize), context: cg, infiniteBoard: false, nightPaper: false)
@@ -89,6 +90,10 @@ struct NoteTemplatePickerSheet: View {
     @ObservedObject private var templateStore = CustomTemplateStore.shared
     @Environment(\.dismiss) private var dismiss
 
+    let allowsResizing: Bool
+    let onResize: ((PaperStyle, Bool) -> Void)?
+    @State private var sizeChanged = false
+    let creating: Bool
     let isWhiteboard: Bool
     let targetPageIndex: Int
     let totalPages: Int
@@ -99,7 +104,6 @@ struct NoteTemplatePickerSheet: View {
 
     @State private var draftStyle: PaperStyle
     @State private var applyToAllPages: Bool
-    @State private var selectedCategory: TemplateCategory = .all
     @State private var customColor: Color = .white
     @State private var showingFileImporter = false
     @State private var showingPhotoPicker = false
@@ -113,9 +117,15 @@ struct NoteTemplatePickerSheet: View {
         initialStyle: PaperStyle,
         hasPageOverride: Bool,
         defaultSinglePage: Bool = false,
+        creating: Bool = false,
+        allowsResizing: Bool = true,
+        onResize: ((PaperStyle, Bool) -> Void)? = nil,
         onApply: @escaping (_ style: PaperStyle, _ applyToAllPages: Bool) -> Void,
         onClearOverride: (() -> Void)? = nil
     ) {
+        self.creating = creating
+        self.allowsResizing = allowsResizing
+        self.onResize = onResize
         self.isWhiteboard = isWhiteboard
         self.targetPageIndex = targetPageIndex
         self.totalPages = totalPages
@@ -128,17 +138,166 @@ struct NoteTemplatePickerSheet: View {
         _customColor = State(initialValue: Color(hex: initialStyle.backgroundHex))
     }
 
-    private var availableBuiltIns: [PageTemplate] {
-        let base = isWhiteboard ? PageTemplate.whiteboardCases : PageTemplate.builtInCases
-        switch selectedCategory {
-        case .all: return base
-        case .custom: return []
-        default: return base.filter { $0.category == selectedCategory }
-        }
+    private var showCustomSection: Bool { !isWhiteboard }
+
+    private var paperSample: some View {
+        VStack {
+            Text("纸张").font(.caption).foregroundStyle(.secondary)
+            PaperTemplateThumbnailView(style: draftStyle)
+                .shadow(color: .black.opacity(0.12), radius: 6)
+            Text(draftStyle.template.title).font(.subheadline.bold())
+            Capsule().fill(Color.markAccent).frame(width: 60, height: 3)
+        }.padding(10).background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
     }
 
-    private var showCustomSection: Bool {
-        !isWhiteboard && (selectedCategory == .all || selectedCategory == .custom)
+    private var paperControls: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if !isWhiteboard && allowsResizing {
+                if creating || onResize == nil {
+                    Toggle("封面", isOn: Binding(get: { draftStyle.cover == true }, set: { draftStyle.cover = $0 }))
+                }
+                HStack {
+                    Text("纸张尺寸")
+                    Spacer()
+                    Menu {
+                        ForEach(PaperStyle.sizes, id: \.self) { name in
+                            Button(name) {
+                                draftStyle.sheetSize = name
+                                sizeChanged = true
+                            }
+                        }
+                    } label: {
+                        Label(draftStyle.sheetSize ?? "A4", systemImage: "chevron.up.chevron.down")
+                    }
+                }
+                Picker("方向", selection: Binding(get: { draftStyle.landscape == true }, set: { draftStyle.landscape = $0; sizeChanged = true })) {
+                    Text("纵向").tag(false)
+                    Text("横向").tag(true)
+                }.pickerStyle(.segmented)
+                if sizeChanged && onResize != nil {
+                    Text("页面内容会等比缩放并居中，可撤销。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            HStack {
+                Text("纸张底色")
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                ColorPicker("自定义", selection: $customColor, supportsOpacity: false)
+                    .labelsHidden()
+                    .onChange(of: customColor) { newColor in
+                        draftStyle.backgroundHex = UIColor(newColor).hexString
+                    }
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 12) {
+                    ForEach(PaperColorPreset.presets) { preset in
+                        let active = draftStyle.backgroundHex.caseInsensitiveCompare(preset.hex) == .orderedSame
+                        Button {
+                            draftStyle.backgroundHex = preset.hex
+                            customColor = Color(hex: preset.hex)
+                        } label: {
+                            VStack(spacing: 4) {
+                                Circle()
+                                    .fill(Color(hex: preset.hex))
+                                    .frame(width: 34, height: 34)
+                                    .overlay(
+                                        Circle().strokeBorder(
+                                            active ? Color.markAccent : Color.primary.opacity(0.22),
+                                            lineWidth: active ? 2.5 : 1
+                                        )
+                                    )
+                                    .shadow(color: .black.opacity(0.08), radius: 2, y: 1)
+                                Text(preset.name)
+                                    .font(.caption2)
+                                    .foregroundStyle(active ? Color.markAccent : .secondary)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            if draftStyle.template != .none && draftStyle.template != .custom {
+                Divider()
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("行距 / 格距")
+                            .font(.subheadline.weight(.semibold))
+                        Spacer()
+                        Text("\(Int(round(draftStyle.lineSpacing))) pt")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                        ForEach([("紧凑", 20.0), ("标准", 28.0), ("宽松", 36.0)], id: \.0) { label, val in
+                            Button(label) {
+                                draftStyle.lineSpacing = val
+                            }
+                            .font(.caption2.weight(.medium))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(
+                                abs(draftStyle.lineSpacing - val) < 1
+                                    ? Color.markAccent.opacity(0.18)
+                                    : Color.secondary.opacity(0.12),
+                                in: Capsule()
+                            )
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    Slider(value: $draftStyle.lineSpacing, in: 12...64, step: 1)
+                        .tint(Color.markAccent)
+                }
+            }
+        }
+        .padding(14)
+        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .padding(.horizontal)
+
+    }
+
+    private var gallery: some View {
+        let templates = isWhiteboard ? PageTemplate.whiteboardCases : PageTemplate.builtInCases
+        return VStack(alignment: .leading, spacing: 18) {
+            ForEach(TemplateCategory.allCases) { category in
+                let items = templates.filter { $0.category == category && $0 != .lined }
+                if !items.isEmpty {
+                    Text(category.rawValue).font(.headline)
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 104), spacing: 16)], spacing: 16) {
+                        ForEach(items) { template in
+                            tile(template, title: template.title)
+                        }
+                        if category == .basic {
+                            if isWhiteboard { tile(.lined, title: "横线") }
+                            tile(.lined, title: "窄行距", spacing: 20)
+                            tile(.lined, title: "宽行距", spacing: 36)
+                        }
+                        if category == .writing {
+                            tile(.lined, title: "单栏")
+                        }
+                    }
+                }
+            }
+        }.padding().background(Color(uiColor: .secondarySystemGroupedBackground))
+    }
+
+    private func tile(_ template: PageTemplate, title: String, spacing: Double? = nil) -> some View {
+        var preview = draftStyle
+        preview.template = template
+        preview.customTemplateID = nil
+        if let spacing { preview.lineSpacing = spacing }
+        let selected = preview == draftStyle && (template != .lined || spacing != nil || ![20.0, 36.0].contains(preview.lineSpacing))
+        return Button { draftStyle = preview } label: {
+            VStack {
+                PaperStylePreviewCard(style: preview, title: title, isSelected: selected)
+                HStack(spacing: 5) {
+                    ForEach(["#FBF6E8", "#FFFFFF", "#1E1F22"], id: \.self) { hex in
+                        Circle().fill(Color(hex: hex)).frame(width: 10, height: 10)
+                            .overlay(Circle().stroke(Color.secondary.opacity(0.2)))
+                    }
+                }
+            }
+        }.buttonStyle(.plain)
     }
 
     var body: some View {
@@ -168,128 +327,16 @@ struct NoteTemplatePickerSheet: View {
                         .padding(.horizontal)
                     }
 
-                    // 2) Paper Background Color & Line Spacing Bar
-                    VStack(alignment: .leading, spacing: 12) {
-                        HStack {
-                            Text("纸张底色")
-                                .font(.subheadline.weight(.semibold))
-                            Spacer()
-                            ColorPicker("自定义", selection: $customColor, supportsOpacity: false)
-                                .labelsHidden()
-                                .onChange(of: customColor) { newColor in
-                                    draftStyle.backgroundHex = UIColor(newColor).hexString
-                                }
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 12) {
+                            paperSample.frame(width: 145)
+                            paperControls.frame(minWidth: 400)
                         }
-
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 12) {
-                                ForEach(PaperColorPreset.presets) { preset in
-                                    let active = draftStyle.backgroundHex.caseInsensitiveCompare(preset.hex) == .orderedSame
-                                    Button {
-                                        draftStyle.backgroundHex = preset.hex
-                                        customColor = Color(hex: preset.hex)
-                                    } label: {
-                                        VStack(spacing: 4) {
-                                            Circle()
-                                                .fill(Color(hex: preset.hex))
-                                                .frame(width: 34, height: 34)
-                                                .overlay(
-                                                    Circle().strokeBorder(
-                                                        active ? Color.markAccent : Color.primary.opacity(0.22),
-                                                        lineWidth: active ? 2.5 : 1
-                                                    )
-                                                )
-                                                .shadow(color: .black.opacity(0.08), radius: 2, y: 1)
-                                            Text(preset.name)
-                                                .font(.caption2)
-                                                .foregroundStyle(active ? Color.markAccent : .secondary)
-                                        }
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                            }
-                        }
-
-                        if draftStyle.template != .none && draftStyle.template != .custom {
-                            Divider()
-                            VStack(alignment: .leading, spacing: 6) {
-                                HStack {
-                                    Text("行距 / 格距")
-                                        .font(.subheadline.weight(.semibold))
-                                    Spacer()
-                                    Text("\(Int(round(draftStyle.lineSpacing))) pt")
-                                        .font(.caption.monospacedDigit())
-                                        .foregroundStyle(.secondary)
-                                    ForEach([("紧凑", 20.0), ("标准", 28.0), ("宽松", 36.0)], id: \.0) { label, val in
-                                        Button(label) {
-                                            draftStyle.lineSpacing = val
-                                        }
-                                        .font(.caption2.weight(.medium))
-                                        .padding(.horizontal, 8)
-                                        .padding(.vertical, 3)
-                                        .background(
-                                            abs(draftStyle.lineSpacing - val) < 1
-                                                ? Color.markAccent.opacity(0.18)
-                                                : Color.secondary.opacity(0.12),
-                                            in: Capsule()
-                                        )
-                                        .buttonStyle(.plain)
-                                    }
-                                }
-                                Slider(value: $draftStyle.lineSpacing, in: 16...48, step: 2)
-                                    .tint(Color.markAccent)
-                            }
-                        }
-                    }
-                    .padding(14)
-                    .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .padding(.horizontal)
-
-                    // 3) Category filter chips
-                    if !isWhiteboard {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 8) {
-                                ForEach(TemplateCategory.allCases) { cat in
-                                    let active = selectedCategory == cat
-                                    Button {
-                                        selectedCategory = cat
-                                    } label: {
-                                        Text(cat.rawValue)
-                                            .font(.subheadline.weight(active ? .semibold : .regular))
-                                            .padding(.horizontal, 14)
-                                            .padding(.vertical, 7)
-                                            .background(active ? Color.markAccent : Color.secondary.opacity(0.12), in: Capsule())
-                                            .foregroundStyle(active ? .white : .primary)
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                            }
-                            .padding(.horizontal)
-                        }
-                    }
-
-                    // 4) Built-in Templates Grid
-                    if !availableBuiltIns.isEmpty {
-                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 108, maximum: 140), spacing: 14)], spacing: 16) {
-                            ForEach(availableBuiltIns) { tpl in
-                                var previewStyle = draftStyle
-                                let _ = { previewStyle.template = tpl; previewStyle.customTemplateID = nil }()
-                                let selected = draftStyle.template == tpl && draftStyle.customTemplateID == nil
-                                Button {
-                                    draftStyle.template = tpl
-                                    draftStyle.customTemplateID = nil
-                                } label: {
-                                    PaperStylePreviewCard(
-                                        style: previewStyle,
-                                        title: tpl.title,
-                                        isSelected: selected
-                                    )
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                        .padding(.horizontal)
-                    }
+                        VStack { paperSample.frame(width: 112); paperControls }
+                    }.padding(.horizontal)
+                    Divider()
+                    Text(isWhiteboard ? "白板模板" : "纸张模板").font(.title2.bold()).padding(.horizontal)
+                    gallery
 
                     // 5) Custom Imported PDF / Image Templates
                     if showCustomSection {
@@ -386,15 +433,19 @@ struct NoteTemplatePickerSheet: View {
                 .padding(.top, 12)
             }
             .background(Color(uiColor: .systemGroupedBackground))
-            .navigationTitle(isWhiteboard ? "白板背景与网格" : "纸张与模板")
+            .navigationTitle(isWhiteboard ? "白板背景与网格" : "笔记本模板")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("应用") {
-                        onApply(draftStyle, applyToAllPages)
+                    Button(creating ? "创建" : "应用") {
+                        if sizeChanged, let onResize {
+                            onResize(draftStyle, applyToAllPages)
+                        } else {
+                            onApply(draftStyle, applyToAllPages)
+                        }
                         dismiss()
                     }
                     .fontWeight(.semibold)
@@ -412,7 +463,6 @@ struct NoteTemplatePickerSheet: View {
                             let item = try templateStore.importTemplate(from: url)
                             draftStyle.template = .custom
                             draftStyle.customTemplateID = item.id
-                            selectedCategory = .custom
                         } catch {
                             importError = error.localizedDescription
                         }
@@ -430,7 +480,6 @@ struct NoteTemplatePickerSheet: View {
                             let item = try templateStore.importImageTemplate(image, name: "图片模板 \(templateStore.items.count + 1)")
                             draftStyle.template = .custom
                             draftStyle.customTemplateID = item.id
-                            selectedCategory = .custom
                         } catch {
                             importError = error.localizedDescription
                         }
@@ -559,11 +608,11 @@ struct TemplateManagerSettingsView: View {
                     targetPageIndex: 0,
                     totalPages: 1,
                     initialStyle: isBoard ? boardDefault : noteDefault,
-                    hasPageOverride: false
-                ) { style, _ in
+                    hasPageOverride: false,
+                    onApply: { style, _ in
                     CustomTemplateStore.saveDefaultPaperStyle(style, board: isBoard)
                     if isBoard { boardDefault = style } else { noteDefault = style }
-                }
+                })
             }
         }
         .fileImporter(isPresented: $showingFileImporter, allowedContentTypes: [.pdf, .image], allowsMultipleSelection: false) { result in

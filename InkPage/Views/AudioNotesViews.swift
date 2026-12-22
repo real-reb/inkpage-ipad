@@ -8,6 +8,10 @@ struct AudioNotesView: View {
     @Environment(\.dismiss) private var dismiss
     var onOpenTranscript: (() -> Void)? = nil
 
+    @State private var armedID: String?
+    @State private var pendingDeletion: AudioService.Recording?
+    @State private var suppressWarning = false
+    @AppStorage("skipRecordingDeletionWarning") private var skipWarning = false
     @State private var isEditingList = false
 
     private var rateDisplayName: String {
@@ -53,7 +57,7 @@ struct AudioNotesView: View {
                                 HStack(spacing: 12) {
                                     if isEditingList {
                                         Button(role: .destructive) {
-                                            audio.delete(recording)
+                                            withAnimation { armedID = armedID == recording.id ? nil : recording.id }
                                         } label: {
                                             Image(systemName: "minus.circle.fill")
                                                 .font(.title3)
@@ -80,13 +84,33 @@ struct AudioNotesView: View {
                                     }
                                     Spacer()
                                 }
+                                .padding(.trailing, armedID == recording.id ? 84 : 0)
+                                .offset(x: armedID == recording.id ? -34 : 0)
+                                .overlay(alignment: .trailing) {
+                                    if armedID == recording.id {
+                                        Button("确认删除？") {
+                                            if skipWarning {
+                                                armedID = nil
+                                                audio.delete(recording)
+                                            } else {
+                                                suppressWarning = false
+                                                pendingDeletion = recording
+                                            }
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                        .tint(.red)
+                                        .transition(.move(edge: .trailing))
+                                    }
+                                }
+                                .clipped()
                                 .padding(.horizontal, 14)
                                 .padding(.vertical, 11)
                                 .background(Color(uiColor: .secondarySystemGroupedBackground),
                                             in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                                 .contentShape(Rectangle())
                                 .onTapGesture {
-                                    if !isEditingList {
+                                    if armedID == recording.id { withAnimation { armedID = nil } }
+                                    else if !isEditingList {
                                         audio.togglePlayback(recording)
                                     }
                                 }
@@ -243,11 +267,27 @@ struct AudioNotesView: View {
                 ToolbarItem(placement: .primaryAction) {
                     if !audio.recordings.isEmpty {
                         Button(isEditingList ? "完成" : "编辑") {
+                            armedID = nil
                             isEditingList.toggle()
                         }
                     }
                 }
             }
+        }
+        .sheet(item: $pendingDeletion, onDismiss: { armedID = nil }) { recording in
+            VStack(spacing: 22) {
+                Text("录音删除后不可恢复，是否继续？").font(.headline)
+                Toggle("以后不再弹出", isOn: $suppressWarning)
+                HStack {
+                    Button("取消") { pendingDeletion = nil }
+                    Spacer()
+                    Button("继续", role: .destructive) {
+                        skipWarning = suppressWarning
+                        pendingDeletion = nil
+                        audio.delete(recording)
+                    }.buttonStyle(.borderedProminent).tint(.red)
+                }
+            }.padding(28).presentationDetents([.height(240)])
         }
         .tint(Color.markAccent)
     }
@@ -381,36 +421,7 @@ struct TranscriptSidebarView: View {
 
                 Spacer()
 
-                Menu {
-                    Button {
-                        audio.transcriptLocale = "zh-CN"
-                    } label: {
-                        if audio.transcriptLocale == "zh-CN" {
-                            Label("中文（设备离线）", systemImage: "checkmark")
-                        } else {
-                            Text("中文（设备离线）")
-                        }
-                    }
-                    Button {
-                        audio.transcriptLocale = "en-US"
-                    } label: {
-                        if audio.transcriptLocale == "en-US" {
-                            Label("English（设备离线）", systemImage: "checkmark")
-                        } else {
-                            Text("English（设备离线）")
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Text("转录")
-                            .font(.headline)
-                            .foregroundStyle(.primary)
-                        Image(systemName: "chevron.down")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                    }
-                }
-
+                Text("转录 · 自动识别").font(.headline)
                 Spacer()
 
                 Button(action: onClose) {
@@ -450,7 +461,11 @@ struct TranscriptSidebarView: View {
             .padding(.horizontal, 14)
             .padding(.bottom, 12)
 
-            if let recording = activeRecording {
+            if audio.isRecording {
+                ScrollView {
+                    Text(audio.liveTranscript).frame(maxWidth: .infinity, alignment: .leading).padding()
+                }.onAppear { selectedRecordingID = nil }
+            } else if let recording = activeRecording {
                 // Recording Header + Offline Transcribe Action
                 HStack(alignment: .center) {
                     VStack(alignment: .leading, spacing: 2) {
@@ -470,7 +485,7 @@ struct TranscriptSidebarView: View {
                                 Text("转写中")
                             }
                         } else {
-                            Label(audio.transcript(for: recording).isEmpty ? "离线转文字" : "重新转写",
+                            Label("重新转写",
                                   systemImage: "waveform.and.mic")
                         }
                     }
@@ -481,6 +496,9 @@ struct TranscriptSidebarView: View {
                 }
                 .padding(.horizontal, 14)
                 .padding(.bottom, 8)
+                .task(id: recording.id) {
+                    if audio.transcript(for: recording).isEmpty { audio.transcribe(recording) }
+                }
 
                 if let status = audio.transcriptStatusMessage {
                     Text(status)
@@ -554,7 +572,7 @@ struct TranscriptSidebarView: View {
                         Image(systemName: "captions.bubble")
                             .font(.system(size: 32))
                             .foregroundStyle(.secondary)
-                        Text("点击上方「离线转文字」")
+                        Text(audio.isTranscribing ? "正在转录…" : "暂无字幕")
                             .font(.subheadline.weight(.medium))
                         Text("使用 iOS 设备端 Speech 框架免费生成时间戳字幕，点任意句子即可跳转音频与同步笔迹。")
                             .font(.caption)

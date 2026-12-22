@@ -191,7 +191,9 @@ enum StrokeLineStyle: String, Codable, CaseIterable, Identifiable {
 enum TemplateCategory: String, CaseIterable, Identifiable {
     case all = "全部"
     case basic = "基础"
-    case study = "学习规划"
+    case writing = "书写"
+    case study = "计划"
+    case music = "音乐"
     case stem = "理工图表"
     case custom = "自定义"
     var id: String { rawValue }
@@ -199,6 +201,7 @@ enum TemplateCategory: String, CaseIterable, Identifiable {
 
 enum PageTemplate: String, Codable, CaseIterable, Identifiable {
     case none, lined, grid, dotted
+    case legalPad, mixedLines, tripleColumn, checklist, monthly, staff
     case cornell, twoColumn, ebbinghaus, cartesian, logGraph
     case custom
 
@@ -206,6 +209,12 @@ enum PageTemplate: String, Codable, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .none: return "空白"
+        case .legalPad: return "拍纸簿"
+        case .mixedLines: return "单栏混合行距"
+        case .tripleColumn: return "三栏"
+        case .checklist: return "待办事项清单"
+        case .monthly: return "月计划表"
+        case .staff: return "五线谱"
         case .lined: return "横线"
         case .grid: return "方格"
         case .dotted: return "点阵"
@@ -221,7 +230,9 @@ enum PageTemplate: String, Codable, CaseIterable, Identifiable {
     var category: TemplateCategory {
         switch self {
         case .none, .lined, .grid, .dotted: return .basic
-        case .cornell, .twoColumn, .ebbinghaus: return .study
+        case .cornell, .twoColumn, .legalPad, .mixedLines, .tripleColumn: return .writing
+        case .ebbinghaus, .monthly, .checklist: return .study
+        case .staff: return .music
         case .cartesian, .logGraph: return .stem
         case .custom: return .custom
         }
@@ -260,6 +271,27 @@ struct PaperStyle: Codable, Equatable {
     var lineSpacing: Double = 28.0
     var lineColorHex: String? = nil
     var customTemplateID: UUID? = nil
+
+    var sheetSize: String? = nil
+    var landscape: Bool? = nil
+    var cover: Bool? = nil
+    static let sizes = ["A3", "A4", "A5", "A6", "B5", "Letter", "Legal", "3:4", "9:16", "1:1"]
+    var pageDimensions: CGSize {
+        let portrait: CGSize
+        switch sheetSize {
+        case "A3": portrait = CGSize(width: 842, height: 1191)
+        case "A6": portrait = CGSize(width: 298, height: 420)
+        case "B5": portrait = CGSize(width: 499, height: 709)
+        case "Legal": portrait = CGSize(width: 612, height: 1008)
+        case "3:4": portrait = CGSize(width: 612, height: 816)
+        case "9:16": portrait = CGSize(width: 540, height: 960)
+        case "1:1": portrait = CGSize(width: 720, height: 720)
+        case "A5": portrait = CGSize(width: 420, height: 595)
+        case "Letter": portrait = CGSize(width: 612, height: 792)
+        default: portrait = CGSize(width: 595, height: 842)
+        }
+        return landscape == true ? CGSize(width: portrait.height, height: portrait.width) : portrait
+    }
 
     static let defaultNote = PaperStyle(template: .lined, backgroundHex: "#FFFFFF", lineSpacing: 28.0)
     static let defaultBoard = PaperStyle(template: .dotted, backgroundHex: "#FFFFFF", lineSpacing: 28.0)
@@ -839,13 +871,20 @@ struct ToolSettings: Codable, Equatable {
     var glassOpacity: Double = 0.34        // toolbar & navbar glass opacity (lower = more transparent)
     var toolbarOrder: [ToolKind] = ToolKind.allCases
     var hiddenTools: Set<ToolKind> = []
-    // FlowBezier: 流锋钢笔 (Aero Fountain Pen — calibrated to Notability expressive 3x pressure contrast)
-    var penProfileVersion = 7
-    var aeroStability: Double = 0.14
-    var aeroFlex: Double = 0.78            // 0...1 (expressive ~3x Notability contrast)
-    var aeroTaper: Double = 0.34           // 0...1 (clean rounded teardrop tips)
-    var aeroChisel: Double = 0.08          // 0...0.70 (near-round Notability nib)
-    var aeroAutoSmooth: Double = 0.45      // 0...1 (buttery curves, zero fast lag)
+    // Keep these values in one place for new installs, migration and brush reset.
+    private enum PenDefaults {
+        static let stability = 0.07
+        static let flex = 0.85
+        static let taper = 0.25
+        static let chisel = 0.0
+        static let smoothing = 0.30
+    }
+    var penProfileVersion = 8
+    var aeroStability = PenDefaults.stability
+    var aeroFlex = PenDefaults.flex
+    var aeroTaper = PenDefaults.taper
+    var aeroChisel = PenDefaults.chisel
+    var aeroAutoSmooth = PenDefaults.smoothing
     // FlowBezier: 墨羽笔 (InkFeather)
     var featherFlex: Double = 0.84         // 0...1
     var featherInkDensity: Double = 0.89   // 0...1
@@ -927,21 +966,17 @@ struct ToolSettings: Codable, Equatable {
         if normalizedToolbarOrder.allSatisfy({ hiddenTools.contains($0) }) {
             hiddenTools.removeAll()
         }
-        aeroFlex = try c.decodeIfPresent(Double.self, forKey: .aeroFlex) ?? 0.78
-        aeroTaper = try c.decodeIfPresent(Double.self, forKey: .aeroTaper) ?? 0.34
-        aeroChisel = try c.decodeIfPresent(Double.self, forKey: .aeroChisel) ?? 0.08
-        aeroAutoSmooth = try c.decodeIfPresent(Double.self, forKey: .aeroAutoSmooth) ?? 0.45
-        aeroStability = try c.decodeIfPresent(Double.self, forKey: .aeroStability) ?? 0.14
+        aeroFlex = try c.decodeIfPresent(Double.self, forKey: .aeroFlex) ?? PenDefaults.flex
+        aeroTaper = try c.decodeIfPresent(Double.self, forKey: .aeroTaper) ?? PenDefaults.taper
+        aeroChisel = try c.decodeIfPresent(Double.self, forKey: .aeroChisel) ?? PenDefaults.chisel
+        aeroAutoSmooth = try c.decodeIfPresent(Double.self, forKey: .aeroAutoSmooth) ?? PenDefaults.smoothing
+        aeroStability = try c.decodeIfPresent(Double.self, forKey: .aeroStability) ?? PenDefaults.stability
         let decodedProfile = try c.decodeIfPresent(Int.self, forKey: .penProfileVersion) ?? 1
-        if decodedProfile < 7 {
-            // Upgrade to Build 64 Notability-calibrated expressive 3x pressure contrast Fountain Pen profile.
-            aeroStability = 0.14
-            aeroFlex = 0.78
-            aeroTaper = 0.34
-            aeroChisel = 0.08
-            aeroAutoSmooth = 0.45
-            penProfileVersion = 7
+        if decodedProfile < 8 {
+            if aeroTaper == 0.38 { aeroTaper = PenDefaults.taper }
+            if aeroChisel == 0.12 { aeroChisel = PenDefaults.chisel }
         }
+        penProfileVersion = max(8, decodedProfile)
         featherFlex = try c.decodeIfPresent(Double.self, forKey: .featherFlex) ?? 0.84
         featherInkDensity = try c.decodeIfPresent(Double.self, forKey: .featherInkDensity) ?? 0.89
         featherTiltShade = try c.decodeIfPresent(Double.self, forKey: .featherTiltShade) ?? 0.24
@@ -1063,9 +1098,6 @@ struct ToolSettings: Codable, Equatable {
 
     /// One-tap restore to calibrated defaults (Notability-matched for Fountain Pen; FlowBezier defaults for Aero/InkFeather).
     mutating func resetDefaults(for tool: ToolKind) {
-        widths[tool.rawValue] = tool.defaultWidth
-        widthPresets[tool.rawValue] = Self.defaultWidthPresets(for: tool)
-        activeWidthSlot[tool.rawValue] = 1
         lineStyles.removeValue(forKey: tool.rawValue)
         switch tool {
         case .fountainPen:
@@ -1076,11 +1108,11 @@ struct ToolSettings: Codable, Equatable {
             followsPencil = false
             minWidthFactor = 0.25
         case .aeroPen:
-            aeroStability = 0.14
-            aeroFlex = 0.78
-            aeroTaper = 0.34
-            aeroChisel = 0.08
-            aeroAutoSmooth = 0.45
+            aeroStability = PenDefaults.stability
+            aeroFlex = PenDefaults.flex
+            aeroTaper = PenDefaults.taper
+            aeroChisel = PenDefaults.chisel
+            aeroAutoSmooth = PenDefaults.smoothing
         case .inkFeather:
             featherFlex = 0.84
             featherInkDensity = 0.89

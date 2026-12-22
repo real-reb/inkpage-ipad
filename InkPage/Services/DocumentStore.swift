@@ -637,12 +637,14 @@ final class DocumentStore: ObservableObject {
     }
 
     @discardableResult
-    func createNotebook(template: PageTemplate, folder: String = "未分类") -> LibraryItem? {
-        let pageSize = CGSize(width: 595, height: 842) // A4
-        let data = Self.blankPDFData(pageSize: pageSize, pages: 1)
+    func createNotebook(template: PageTemplate, folder: String = "未分类", paper: PaperStyle? = nil) -> LibraryItem? {
+        var style = paper ?? CustomTemplateStore.defaultPaperStyle(board: false)
+        if style.template != template { style.template = template; style.customTemplateID = nil }
+        let count = style.cover == true ? 2 : 1
+        let data = Self.blankPDFData(pageSize: style.pageDimensions, pages: count)
         var item = LibraryItem(
             title: EditorDefaults.title(board:false),
-            pageCount: 1,
+            pageCount: count,
             isNotebook: true,
             isWhiteboard: false,
             folder: folder
@@ -650,9 +652,11 @@ final class DocumentStore: ObservableObject {
         do {
             try fileManager.createDirectory(at: folderURL(for: item), withIntermediateDirectories: true)
             try data.write(to: pdfURL(for: item), options: .atomic)
-            var style = CustomTemplateStore.defaultPaperStyle(board: false)
-            if style.template != template { style.template = template; style.customTemplateID = nil }
-            try saveInk(DocumentInkData(template: style.template, paperStyle: style), for: item)
+            var ink = DocumentInkData(template: style.template, paperStyle: style)
+            if count == 2 {
+                ink.pagePaperStyles["0"] = PaperStyle(template: .none, backgroundHex: "#314E73")
+            }
+            try saveInk(ink, for: item)
         } catch {
             errorMessage = "新建笔记失败：\(error.localizedDescription)"
             return nil

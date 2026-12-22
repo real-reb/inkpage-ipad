@@ -319,8 +319,8 @@ final class EditorViewModel: ObservableObject {
         updateUndoFlags()
     }
 
-    private func snapshotPageOperationForUndo(targetPage: Int) {
-        let pdfData = item.isWhiteboard ? nil : (try? Data(contentsOf: store.pdfURL(for: item)))
+    private func snapshotPageOperationForUndo(targetPage: Int, originalData: Data? = nil) {
+        let pdfData = originalData ?? (item.isWhiteboard ? nil : (try? Data(contentsOf: store.pdfURL(for: item))))
         undoStack.append(UndoEntry(ink: ink, pdfData: pdfData, pageIDs: pageIDs, targetPage: targetPage))
         // Keep at most 6 heavy PDF-bearing page snapshots in memory.
         var pdfSnapshots = 0
@@ -591,6 +591,93 @@ final class EditorViewModel: ObservableObject {
         style.template = template
         if template != .custom { style.customTemplateID = nil }
         setPaperStyle(style, forPage: nil)
+    }
+
+    func paperStyleForPicker(_ index: Int) -> PaperStyle {
+        var style = ink.effectivePaperStyle(for: index)
+        guard item.isNotebook, let size = document?.page(at: index)?.bounds(for: .cropBox).size else { return style }
+        style.landscape = size.width > size.height
+        for name in PaperStyle.sizes {
+            var candidate = style
+            candidate.sheetSize = name
+            if abs(candidate.pageDimensions.width - size.width) < 1,
+               abs(candidate.pageDimensions.height - size.height) < 1 { return candidate }
+        }
+        return style
+    }
+
+    func resizePaper(_ style: PaperStyle, forPage page: Int?) {
+        guard item.isNotebook, !item.isWhiteboard, let source = document,
+              let updated = store.loadDocument(for: item), updated.pageCount == source.pageCount else {
+            errorMessage = "无法读取笔记页面。"
+            return
+        }
+        let target = style.pageDimensions
+        var revised = ink
+        for index in 0..<source.pageCount where page == nil || page == index {
+            guard let original = source.page(at: index) else { errorMessage = "无法读取原页面。"; return }
+            let old = original.bounds(for: .cropBox).size
+            if old == target { continue }
+            guard old.width > 0, old.height > 0, original.annotations.isEmpty else {
+                errorMessage = "页面尺寸无效或含原生 PDF 批注，已取消调整以保留原内容。"
+                return
+            }
+            let scale = min(target.width / old.width, target.height / old.height)
+            let dx = (target.width - old.width * scale) / 2
+            let dy = (target.height - old.height * scale) / 2
+            let transform = CGAffineTransform(a: scale, b: 0, c: 0, d: scale, tx: dx, ty: dy)
+            var content = revised.content(for: index)
+            content.transformAll(by: transform, scale: Double(scale), angle: 0)
+            for n in content.pdfMarkups.indices {
+                content.pdfMarkups[n].rects = content.pdfMarkups[n].rects.map { $0.applying(transform) }
+            }
+            revised.setContent(content, for: index)
+            let renderer = UIGraphicsPDFRenderer(bounds: CGRect(origin: .zero, size: target))
+            let data = renderer.pdfData { output in
+                output.beginPage()
+                let cg = output.cgContext
+                cg.translateBy(x: dx, y: target.height - dy)
+                cg.scaleBy(x: scale, y: -scale)
+                original.draw(with: .cropBox, to: cg)
+            }
+            guard let replacement = PDFDocument(data: data)?.page(at: 0) else {
+                errorMessage = "生成新页面失败。"
+                return
+            }
+            updated.removePage(at: index)
+            updated.insert(replacement, at: index)
+        }
+        revised.setPaperStyle(style, for: page)
+        let url = store.pdfURL(for: item)
+        guard let data = updated.dataRepresentation(), let previous = try? Data(contentsOf: url) else {
+            errorMessage = "无法保存新尺寸。"
+            return
+        }
+        do {
+            try data.write(to: url, options: .atomic)
+            do { try store.saveInk(revised, for: item) }
+            catch {
+                try previous.write(to: url, options: .atomic)
+                throw error
+            }
+        } catch {
+            errorMessage = "调整纸张失败：\(error.localizedDescription)"
+            return
+        }
+        snapshotPageOperationForUndo(targetPage: page ?? currentPage, originalData: previous)
+        waitingForIdle = false
+        saveRevision += 1
+        pendingSave?.cancel()
+        pendingSave = nil
+        selection = nil
+        isSelectionToolbarVisible = false
+        selectionClearToken += 1
+        ink = revised
+        document = updated
+        bumpAllPageRevisions()
+        inkVersion += 1
+        store.touch(item, pageCount: pageCount)
+        goToPage(page ?? currentPage)
     }
 
     func setPaperStyle(_ style: PaperStyle, forPage page: Int?) {

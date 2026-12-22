@@ -817,7 +817,7 @@ final class MetalWhiteboardView: UIView {
             let kind: Float
             switch effectiveTpl {
             case .none, .custom: kind = 0
-            case .lined, .cornell, .twoColumn, .ebbinghaus: kind = 1
+            case .lined, .cornell, .twoColumn, .ebbinghaus, .legalPad, .mixedLines, .tripleColumn, .checklist, .monthly, .staff: kind = 1
             case .grid, .cartesian, .logGraph: kind = 2
             case .dotted: kind = 3
             }
@@ -926,12 +926,10 @@ final class MetalWhiteboardView: UIView {
         let sem = frameSemaphore
         let callbacks = pendingPresentedCallbacks
         pendingPresentedCallbacks.removeAll(keepingCapacity: true)
-        command.addCompletedHandler { _ in
-            sem.signal()
-            if !callbacks.isEmpty {
-                DispatchQueue.main.async {
-                    for cb in callbacks { cb() }
-                }
+        command.addCompletedHandler { _ in sem.signal() }
+        if !callbacks.isEmpty {
+            drawable.addPresentedHandler { _ in
+                DispatchQueue.main.async { callbacks.forEach { $0() } }
             }
         }
         command.present(drawable)

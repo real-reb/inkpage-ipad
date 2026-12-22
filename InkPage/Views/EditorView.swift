@@ -507,9 +507,18 @@ private struct EditorWorkspaceView: View {
         .animation(.spring(response: 0.36, dampingFraction: 0.86, blendDuration: 0.12), value: showingThumbnails)
         .animation(.spring(response: 0.36, dampingFraction: 0.86, blendDuration: 0.12), value: showingSearch)
         .animation(.spring(response: 0.36, dampingFraction: 0.86, blendDuration: 0.12), value: showingTranscriptSidebar)
+        .onChange(of: activeAudio.isRecording) { recording in
+            if recording {
+                showingAudio = false
+                showingSearch = false
+                showingThumbnails = false
+                showingTranscriptSidebar = true
+            }
+        }
         .fileImporter(isPresented: $showingInNoteImporter,
                       allowedContentTypes: [.pdf, .markableDocument],
                       allowsMultipleSelection: true) { result in
+            guard !activeViewModel.item.isWhiteboard else { return }
             switch result {
             case .success(let urls):
                 let markURLs = urls.filter { $0.pathExtension.lowercased() == "mark" }
@@ -638,9 +647,13 @@ private struct EditorWorkspaceView: View {
                 isWhiteboard: activeViewModel.item.isWhiteboard,
                 targetPageIndex: targetPage,
                 totalPages: activeViewModel.pageCount,
-                initialStyle: activeViewModel.ink.effectivePaperStyle(for: targetPage),
+                initialStyle: activeViewModel.paperStyleForPicker(targetPage),
                 hasPageOverride: activeViewModel.ink.pagePaperStyles[String(targetPage)] != nil,
                 defaultSinglePage: templatePickerSingleDefault,
+                allowsResizing: activeViewModel.item.isNotebook,
+                onResize: { style, applyAll in
+                    activeViewModel.resizePaper(style, forPage: applyAll ? nil : targetPage)
+                },
                 onApply: { style, applyAll in
                     activeViewModel.setPaperStyle(style, forPage: applyAll ? nil : targetPage)
                 },
@@ -1137,10 +1150,10 @@ private struct EditorWorkspaceView: View {
                 }
 
                 Section("导入与导出") {
-                    Button {
-                        showingInNoteImporter = true
-                    } label: {
-                        Label("导入文件", systemImage: "square.and.arrow.down")
+                    if !activeViewModel.item.isWhiteboard {
+                        Button { showingInNoteImporter = true } label: {
+                            Label("导入文件", systemImage: "square.and.arrow.down")
+                        }
                     }
                     Button(action: quickPDF) {
                         Label(quickExporting ? "正在导出…" : "快速导出 PDF", systemImage: "square.and.arrow.up")
@@ -3219,7 +3232,7 @@ struct EditorSettingsSheet: View {
                     Button { dismiss() } label: { Image(systemName: "xmark") }.accessibilityLabel("关闭设置")
                 }
             }
-                }
+                }.id(pane.rawValue)
             }
             .background(Color(uiColor:.systemGroupedBackground))
         }

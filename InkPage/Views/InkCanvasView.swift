@@ -623,12 +623,13 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private func scheduleAsyncPDFInkRender(areaOverride: CGRect? = nil, scaleOverride: CGFloat? = nil) {
         guard !isInfiniteWhiteboard, window != nil, !bounds.isEmpty else { return }
         pdfRenderGeneration &+= 1
+        let includedPending = Set(pendingInk.map { $0.0.id })
         let gen = pdfRenderGeneration
         let area = areaOverride ?? surface.bounds
         let targetScale = scaleOverride ?? surface.contentScaleFactor
         guard !area.isEmpty, targetScale > 0.1 else { return }
 
-        if content.isEmpty && template == .none {
+        if content.isEmpty && template == .none && paperStyle.isDefaultWhiteBackground {
             pdfAsyncRenderInFlight = false
             awaitingAsyncPDFCommit = false
             CATransaction.begin()
@@ -717,13 +718,14 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 self.awaitingAsyncPDFCommit = false
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
+                guard let cgImage else { CATransaction.commit(); self.requestInkDisplay(); return }
                 self.staticInkLayer.contents = cgImage
                 self.staticInkLayer.frame = area
                 self.staticInkLayer.contentsScale = targetScale
                 self.staticInkLayer.isHidden = self.isErasing || self.replayFrame != nil
-                self.staticInkReady = (cgImage != nil)
+                self.staticInkReady = true
                 self.cachedImage = nil
-                self.pendingInk = []
+                self.pendingInk.removeAll { includedPending.contains($0.0.id) }
                 if self.usingGPU && self.livePoints.isEmpty {
                     self.gpuInk?.clear()
                     self.usingGPU = false
@@ -746,7 +748,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         if let editor = inlineText {
             repositionTextChromeDuringNavigation(editor)
         }
-        guard !isErasing, (!content.isEmpty || template != .none), !pdfAsyncRenderInFlight else { return }
+        guard !isErasing, (!content.isEmpty || template != .none || !paperStyle.isDefaultWhiteBackground), !pdfAsyncRenderInFlight else { return }
         let visible = convert(window.bounds, from: window).intersection(bounds)
         guard !visible.isEmpty else { return }
         let required = visible.insetBy(dx: -18 / factor, dy: -18 / factor).intersection(bounds)
@@ -3034,12 +3036,13 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             stroke.tiltShading = settings.tiltShading
             stroke.flowFlex = tool == .aeroPen ? settings.aeroFlex : settings.pressureSensitivity
             stroke.flowChisel = tool == .aeroPen ? settings.aeroChisel : (settings.followsPencil ? 0.28 : 0.12)
+            if tool == .aeroPen { stroke.flowTaper = settings.aeroTaper }
             if tool == .inkFeather {
                 stroke.flowFlex = settings.featherFlex
                 stroke.flowTiltShade = settings.featherTiltShade
             }
             if tool == .fountainPen { stroke.inkVersion = 5 }
-            let sample = InkPoint(x: 0, y: 0, pressure: tool == .fountainPen ? 0.08 : 0.28,
+            let sample = InkPoint(x: 0, y: 0, pressure: (tool == .fountainPen || tool == .aeroPen) ? 0.08 : 0.28,
                                   altitude: altitude, azimuth: 0, time: 0)
             width = tool == .fountainPen ? BrushMath.entryWidth(stroke,sample) : BrushMath.width(for: stroke, point: sample, direction: 0, velocity: 0)
             alpha = 1
@@ -3689,12 +3692,18 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         navigationImage = nil
         // Remove the old overlay in the same transaction as its replacement.
         if !isInfiniteWhiteboard { clearNavigationLayer() }
-        pendingInk = []
         cachedImage = nil
         if !isInfiniteWhiteboard && window != nil && !isErasing && replayFrame == nil && !directViewportDraw {
+            // Retain unchanged strokes until the replacement bitmap actually includes them.
+            if !pendingInk.isEmpty {
+                let ids = Set(pendingInk.map { $0.0.id })
+                let retained = content.strokes.filter { ids.contains($0.id) }
+                pendingInk.removeAll { !retained.contains($0.0) }
+            }
             scheduleAsyncPDFInkRender()
             return
         }
+        pendingInk = []
         if !isInfiniteWhiteboard {
             staticInkLayer.isHidden = true
         }
@@ -3963,9 +3972,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let core = CAShapeLayer()
         let stream = InkStream()
         var samples = [InkPoint]()
-        let haloPrefix = CGMutablePath()
-        let edgePrefix = CGMutablePath()
-        let corePrefix = CGMutablePath()
+        let outlines = (0..<4).map { _ in CGMutablePath() }
+        var stableCount = 0
+        var stableWidth: Double?
         var isTrail = false
     }
     private var beam: Beam?
@@ -4115,38 +4124,58 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         beam.glow.shadowRadius = max(2.0, diameter * 0.72)
         let pad = max(20.0, diameter * 3.2)
 
-        // Build ONE silky continuous centerline reusing our Fountain Pen fairing + Centripetal Catmull-Rom curve engine!
-        let centerPath = CGMutablePath()
-        if beam.samples.count == 1 {
-            let p = head.cgPoint
-            centerPath.move(to: p)
-            centerPath.addLine(to: CGPoint(x: p.x + 0.005, y: p.y))
-        } else {
-            let raw = beam.samples
-            let faired = raw.count >= 4
-                ? BrushMath.fairLocalSlice(real: raw, start: 0, end: raw.count - 1, baseWidth: diameter).points
-                : raw
-            let step = max(0.35, diameter * 0.16)
-            centerPath.move(to: faired[0].cgPoint)
-            if faired.count == 2 {
-                centerPath.addLine(to: faired[1].cgPoint)
-            } else {
-                for i in 0..<(faired.count - 1) {
-                    let a = faired[max(0, i - 1)]
-                    let b = faired[i]
-                    let c = faired[i + 1]
-                    let d = faired[min(faired.count - 1, i + 2)]
-                    let dist = hypot(c.x - b.x, c.y - b.y)
-                    let n = max(1, min(16, Int(ceil(dist / step))))
-                    for j in 1...n {
-                        let t = Double(j) / Double(n)
-                        let pt = j == n ? c : BrushMath.centripetalCatmullRom(a, b, c, d, t)
-                        centerPath.addLine(to: pt.cgPoint)
-                    }
-                }
+        if beam.isTrail && beam.samples.count > 1 {
+            let start = beam.stableCount
+            let end = beam.samples.count - 1
+            let stable = max(start,end-12)
+            let slice = BrushMath.fairLocalSlice(real:beam.samples,start:start,end:end,baseWidth:diameter)
+            let points = slice.points
+            let pencil = touches.first?.type == .pencil
+            var widths = [Double]()
+            for i in start...end {
+                let point = points[i-slice.offset]
+                let w = pencil ? FlowBezier.baseWidth(w0:diameter,pressure:point.pressure,velocity:0,flex:settings.aeroFlex) : Double(diameter)
+                let previous = widths.last ?? beam.stableWidth ?? w
+                widths.append(i == start ? previous : previous*0.42+w*0.58)
             }
+            let parts = [(beam.glowHalo,1.65),(beam.glow,1.04),(beam.rim,1.0),(beam.core,0.42)]
+            for (index,pair) in parts.enumerated() {
+                let (part,factor) = pair
+                var path = beam.outlines[index]
+                for i in 1...(end-start) {
+                    if start+i == stable+1 { path = path.mutableCopy() ?? CGMutablePath() }
+                    let a = points[start+i-1-slice.offset].cgPoint
+                    let b = points[start+i-slice.offset].cgPoint
+                    let dx = b.x-a.x, dy = b.y-a.y
+                    let length = hypot(dx,dy)
+                    guard length > 0.0001 else { continue }
+                    let nx = -dy/length, ny = dx/length
+                    let r = CGFloat(widths[i-1]*factor/2), t = CGFloat(widths[i]*factor/2)
+                    path.move(to:CGPoint(x:a.x+nx*r,y:a.y+ny*r))
+                    path.addLine(to:CGPoint(x:b.x+nx*t,y:b.y+ny*t))
+                    path.addLine(to:CGPoint(x:b.x-nx*t,y:b.y-ny*t))
+                    path.addLine(to:CGPoint(x:a.x-nx*r,y:a.y-ny*r))
+                    path.closeSubpath()
+                    func cap(_ p:CGPoint,_ radius:CGFloat) {
+                        path.move(to:CGPoint(x:p.x+radius,y:p.y))
+                        path.addArc(center:p,radius:radius,startAngle:0,endAngle: -2 * .pi,clockwise:true)
+                        path.closeSubpath()
+                    }
+                    if start+i == 1 { cap(a,r) }
+                    cap(b,t)
+                }
+                part.fillColor = part.strokeColor ?? part.fillColor
+                part.strokeColor = nil
+                applyUnclippedStrokedPath(path,to:part,lineWidth:0,padding:pad)
+                if part === beam.glow { part.shadowPath = part.path }
+            }
+            beam.stableWidth = widths[stable-start]
+            beam.stableCount = stable
+            return
         }
-
+        let centerPath = CGMutablePath()
+        centerPath.move(to:head.cgPoint)
+        centerPath.addLine(to:CGPoint(x:head.x+0.005,y:head.y))
         applyUnclippedStrokedPath(centerPath, to: beam.glowHalo, lineWidth: diameter * 1.65, padding: pad)
         applyUnclippedStrokedPath(centerPath, to: beam.glow, lineWidth: diameter * 1.04, padding: pad, setShadowPath: true)
         applyUnclippedStrokedPath(centerPath, to: beam.rim, lineWidth: diameter, padding: pad)
@@ -4426,7 +4455,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             gpuHandoffToken &+= 1
             let token = gpuHandoffToken
             awaitingMetalHandoff = usingGPU
-            if !usingGPU && stroke.tool == .pencil {
+            if !usingGPU {
                 awaitingSurfaceHandoff = true
                 handoffCPUStroke = stroke
             } else {
@@ -5639,7 +5668,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         if touch.type == .pencil, touch.maximumPossibleForce > 0 {
             pressure = BrushMath.clamp(Double(touch.force / touch.maximumPossibleForce), 0.03, 1)
         } else {
-            pressure = 0.5
+            pressure = (lockedTool ?? settings.selectedTool) == .aeroPen ? 0.12 : 0.5
         }
         var x = Double(location.x)
         var y = Double(location.y)
@@ -5735,12 +5764,18 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             let actual = BrushMath.entryWidth(stroke, first) / stroke.baseWidth
             stroke.landingWidthRatio = min(landingRatio ?? actual, actual)
         } else if tool == .aeroPen {
-            stroke.inkVersion = 5
+            stroke.inkVersion = stroke.lineStyle == .variable ? 10 : 5
             stroke.nibAngleDegrees = 35.0
             stroke.flowFlex = settings.aeroFlex
             stroke.flowTaper = settings.aeroTaper
             stroke.flowChisel = settings.aeroChisel
-            if let first = points.first {
+            if stroke.inkVersion == 10 {
+                stroke.landingWidthRatio = nil
+                if let first = points.first {
+                    let ratio = BrushMath.entryWidth(stroke, first) / stroke.baseWidth
+                    stroke.landingWidthRatio = ratio
+                }
+            } else if let first = points.first {
                 let actual = BrushMath.entryWidth(stroke, first) / stroke.baseWidth
                 stroke.landingWidthRatio = min(landingRatio ?? actual, actual)
             }

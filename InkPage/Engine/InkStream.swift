@@ -5,6 +5,7 @@ import UIKit
 final class InkStream {
     private struct State {
         var width: Double?
+        var widthIntegral = 0.0
         var length = 0.0
         var nibDamper = FlowBezierNibDamper(defaultDegrees: 35.0)
     }
@@ -279,7 +280,10 @@ final class InkStream {
         let endChunk = end == real.count + predictions.count - 1
         // Never pinch/shrink variable highlighter tails on lift.
         let lift = stroke.tool != .highlighter && (pen || isFlowBezier) && endChunk && stroke.restedAtLift != true
-        let desired = max(2, stroke.baseWidth * (1.25 + release * 2.2))
+        let profiled = stroke.inkVersion == 10 && stroke.tool == .aeroPen
+        let sensitivity = BrushMath.clamp(stroke.flowFlex ?? 0.85, 0, 1) / 0.85
+        let edge = profiled ? BrushMath.smoothstep(0.25, 1, stroke.flowTaper ?? 0.25) : 0
+        let desired = max(2, stroke.baseWidth * (1.25 + release * (2.2 + 3 * edge)))
         let taper = min(desired, min(state.length * 0.36, state.length - phase))
         let short = BrushMath.smoothstep(1.2, max(4, stroke.baseWidth*2), state.length)
         let amount = min(0.91, (0.24 + 0.68 * sharp) * (0.64 + 0.96 * release))
@@ -310,6 +314,9 @@ final class InkStream {
                     followRoll: stroke.followsPencil == true
                 )
                 switch stroke.tool {
+                case .aeroPen where profiled:
+                    w = BrushMath.penWidth(stroke, pressure: p.pressure, speed: v,
+                                           direction: direction, nib: dampedNib)
                 case .aeroPen:
                     let flex = stroke.flowFlex ?? 0.78
                     let chisel = stroke.flowChisel ?? 0.08
@@ -341,11 +348,32 @@ final class InkStream {
             if let old = state.width {
                 let dist = i == 0 ? 0 : lengths[i] - lengths[i - 1]
                 // Scale width smoothing proportionally to baseWidth so pressure contrast stays crisp even when zoomed in (e.g. 600%)!
-                let tau = max(0.30, stroke.baseWidth * (w > old ? 0.72 : 0.52))
+                let tau = profiled ? max(0.24, stroke.baseWidth * (0.56 - 0.26 * edge))
+                                   : max(0.30, stroke.baseWidth * (w > old ? 0.72 : 0.52))
                 let factor = 1 - exp(-dist / tau)
                 w = old + (w - old) * factor
             }
+            if profiled, i > 0 {
+                state.widthIntegral += 0.5 * ((state.width ?? w) + w) * (lengths[i] - lengths[i - 1])
+            }
             state.width = w
+            if profiled {
+                // Only shape the mutable end. Never feed the taper back into the width filter.
+                let entry = 1 - BrushMath.smoothstep(0, max(1, stroke.baseWidth * (1.2 + edge * 1.6)), lengths[i])
+                w *= 1 - entry * edge * 0.68 * short
+                if lift && taper > 0.1 && state.length - lengths[i] < taper {
+                    let tip = 1 - BrushMath.smoothstep(0, taper, state.length - lengths[i])
+                    let body = state.widthIntegral / max(0.001, lengths[i])
+                    let softness = min(1, sensitivity) * (1 - BrushMath.smoothstep(2.1, 3.2, body / max(0.01, stroke.baseWidth)))
+                    let eased = min(w, body * (1 - 0.20 * softness))
+                    let blend = short * tip * min(1, flowTaperParam * 4)
+                    w = BrushMath.lerp(w, eased, blend)
+                    w *= 1 - short * tip * edge * (0.55 + release * 0.39)
+                }
+                let floorRatio = BrushMath.lerp(1 - 0.469 * sensitivity, 0.065, edge)
+                widths.append(max(stroke.baseWidth * floorRatio, w))
+                continue
+            }
             if isFlowBezier {
                 let light = 1 - BrushMath.smoothstep(0.03, 0.35, p.pressure)
                 let entry = 1 - BrushMath.smoothstep(0, max(1, stroke.baseWidth * 1.4), lengths[i])

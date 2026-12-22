@@ -34,9 +34,32 @@ enum BrushMath {
         return pow(clamp(pressure, 0, 1), gamma)
     }
 
-    // Hover has no force reading. Estimate a light touch, then use actual
-    // pressure when available. A stationary first sample has no velocity boost.
+    // Version 10 stores the profile with the stroke. Older ink keeps its original curve.
+    static func penWidth(_ stroke: InkStroke, pressure: Double, speed: Double,
+                         direction: Double, nib: Double) -> Double {
+        let sensitivity = clamp(stroke.flowFlex ?? 0.85, 0, 1) / 0.85
+        let sharp = smoothstep(0.25, 1, stroke.flowTaper ?? 0.25)
+        let p = clamp(pressure, 0.061, 0.46)
+        // A soft shoulder around normal writing pressure, then extra range for firm strokes.
+        let gain: Double
+        if p < 0.08 {
+            let t = (p - 0.061) / 0.019
+            gain = 0.531 + t * t * (0.9315 - 0.5925 * t)
+        } else {
+            let firm = max(0, p - 0.23)
+            gain = min(3.322, 0.87 + 4.5 * (p - 0.08) + 26.0 * firm * firm)
+        }
+        let motion = smoothstep(120, 1500, speed)
+        let thinning = (0.012 + sharp * 0.21) * motion
+        let flat = FlowBezier.chiselFactor(direction: direction, nibAngle: nib, chisel: stroke.flowChisel ?? 0.0)
+        let width = (1 + (gain - 1) * sensitivity) * (1 - thinning) * flat
+        return stroke.baseWidth * max(1 - 0.469 * sensitivity - 0.25 * sharp, width)
+    }
+
     static func entryWidth(_ stroke: InkStroke, _ point: InkPoint) -> Double {
+        if stroke.inkVersion == 10 {
+            return width(for: stroke, point: point, direction: 0, velocity: 0)
+        }
         var sample = point
         sample.pressure = min(0.16, point.pressure)
         var tip = stroke
@@ -79,6 +102,10 @@ enum BrushMath {
             let minFactor = stroke.minWidthFactor ?? 0.25
             return stroke.baseWidth * (minFactor + (1.6 - minFactor) * p) * nibFactor * velocityFactor
         case .aeroPen:
+            if stroke.inkVersion == 10 {
+                return penWidth(stroke, pressure: point.pressure, speed: velocity,
+                                direction: direction, nib: (stroke.nibAngleDegrees ?? 35) * .pi / 180)
+            }
             let flex = stroke.flowFlex ?? 0.55
             let chisel = stroke.flowChisel ?? 0.30
             let nibAngle = (stroke.nibAngleDegrees ?? 35.0) * .pi / 180.0
@@ -921,7 +948,10 @@ enum InkGeometry {
     }
 
     static func strokeBounds(_ stroke: InkStroke) -> CGRect {
-        let half = BrushMath.effectiveHalfWidth(for: stroke)
+        // Bound the pressure envelope for tile culling without widening eraser hit tests.
+        let half = stroke.inkVersion == 10 && stroke.tool == .aeroPen
+            ? stroke.baseWidth * 0.5 * (1 + 2.322 * BrushMath.clamp(stroke.flowFlex ?? 0.85, 0, 1) / 0.85)
+            : BrushMath.effectiveHalfWidth(for: stroke)
         guard let first = stroke.points.first else { return .null }
         var x0 = first.x, x1 = first.x, y0 = first.y, y1 = first.y
         for point in stroke.points.dropFirst() {

@@ -1084,15 +1084,63 @@ enum StrokeRenderer {
         case .none:
             break
 
+        case .legalPad, .mixedLines, .tripleColumn, .checklist, .monthly, .staff:
+            let area = rect.insetBy(dx: rect.width * 0.06, dy: rect.height * 0.06)
+            func rule(_ x: CGFloat, _ y: CGFloat, _ endX: CGFloat, _ endY: CGFloat) {
+                context.move(to: CGPoint(x: x, y: y))
+                context.addLine(to: CGPoint(x: endX, y: endY))
+            }
+            if style.template == .monthly {
+                let top = area.minY + area.height * 0.08
+                for n in 0...7 {
+                    let x = area.minX + CGFloat(n) * area.width / 7
+                    rule(x, top, x, area.maxY)
+                }
+                for n in 0...6 {
+                    let y = top + CGFloat(n) * (area.maxY - top) / 6
+                    rule(area.minX, y, area.maxX, y)
+                }
+            } else if style.template == .staff {
+                for y in stride(from: area.minY, through: area.maxY - spacing, by: spacing * 2.5) {
+                    for n in 0..<5 {
+                        let line = y + CGFloat(n) * spacing / 4
+                        rule(area.minX, line, area.maxX, line)
+                    }
+                }
+            } else {
+                let columns = style.template == .tripleColumn ? 3 : 1
+                let width = area.width / CGFloat(columns)
+                for y in stride(from: area.minY, through: area.maxY, by: spacing) {
+                    if style.template == .mixedLines && y > area.minY && y < area.midY { continue }
+                    for n in 0..<columns {
+                        let x = area.minX + CGFloat(n) * width
+                        let gap = columns == 1 ? 0 : width * 0.04
+                        rule(x + gap, y, x + width - gap, y)
+                    }
+                    if style.template == .checklist && y > area.minY {
+                        context.addRect(CGRect(x: area.minX + 5, y: y - spacing * 0.7, width: spacing * 0.4, height: spacing * 0.4))
+                    }
+                }
+                if style.template == .legalPad {
+                    context.strokePath()
+                    context.setStrokeColor(accentLineColor.cgColor)
+                    let x = area.minX + area.width * 0.12
+                    rule(x, area.minY, x, area.maxY)
+                }
+            }
+            context.strokePath()
+
         case .lined, .grid:
             let startY = isPagedOrigin
                 ? rect.minY + spacing
                 : floor(rect.minY / spacing) * spacing
             let endY = rect.maxY
+            let inset: CGFloat = !infiniteBoard && style.template == .lined
+                ? rect.width * (UserDefaults.standard.bool(forKey: "narrowMargins") ? 0.025 : 0.06) : 0
             var y = startY
             while y <= endY {
-                context.move(to: CGPoint(x: rect.minX, y: y))
-                context.addLine(to: CGPoint(x: rect.maxX, y: y))
+                context.move(to: CGPoint(x: rect.minX + inset, y: y))
+                context.addLine(to: CGPoint(x: rect.maxX - inset, y: y))
                 y += spacing
             }
             context.strokePath()

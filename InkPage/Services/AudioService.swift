@@ -90,7 +90,92 @@ final class AudioService: NSObject, ObservableObject {
     /// On-device Speech Recognition state.
     @Published var isTranscribing = false
     @Published var transcribingRecordingID: String?
-    @Published var transcriptLocale: String = "zh-CN"
+    @Published private(set) var liveTranscript = ""
+    private var capture: AVAudioEngine?
+    private var liveTasks: [SFSpeechRecognitionTask] = []
+    private var liveResults: [String: SFTranscription] = [:]
+    private var pendingSpeech: [Recording] = []
+    private var automaticLocales: [String] {
+        var languages = ["zh-CN", "en-US"]
+        if let preferred = Locale.preferredLanguages.first,
+           !languages.contains(where: { $0.prefix(2) == preferred.prefix(2) }) {
+            languages.append(preferred)
+        }
+        return languages
+    }
+
+    private static func score(_ result: SFTranscription) -> Double {
+        let parts = result.segments
+        let confidence = parts.reduce(0.0) { $0 + Double($1.confidence) }
+        return confidence / Double(max(1, parts.count)) + min(0.05, Double(parts.count) * 0.003)
+    }
+
+    private func startLiveSpeech(_ url: URL) {
+        liveTranscript = "正在自动识别语言…"
+        liveResults.removeAll()
+        SFSpeechRecognizer.requestAuthorization { [weak self] status in
+            DispatchQueue.main.async {
+                guard let self, self.currentRecordingURL == url else { return }
+                guard status == .authorized else {
+                    self.liveTranscript = "未获语音识别授权，录音仍在继续。"
+                    return
+                }
+                self.attachSpeechInput(url)
+            }
+        }
+    }
+
+    private func attachSpeechInput(_ url: URL) {
+        let inputEngine = AVAudioEngine()
+        let input = inputEngine.inputNode
+        let format = input.outputFormat(forBus: 0)
+        guard format.channelCount > 0, format.sampleRate > 0 else {
+            liveTranscript = "实时转录不可用，将在录音结束后重试。"
+            return
+        }
+        let requests = automaticLocales.compactMap { language -> SFSpeechAudioBufferRecognitionRequest? in
+            guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: language)),
+                  recognizer.isAvailable, recognizer.supportsOnDeviceRecognition else { return nil }
+            let request = SFSpeechAudioBufferRecognitionRequest()
+            request.requiresOnDeviceRecognition = true
+            request.shouldReportPartialResults = true
+            let task = recognizer.recognitionTask(with: request) { [weak self] result, error in
+                DispatchQueue.main.async {
+                    guard let self, self.currentRecordingURL == url else { return }
+                    if let result {
+                        self.liveResults[language] = result.bestTranscription
+                        self.liveTranscript = self.liveResults.values.max { Self.score($0) < Self.score($1) }?.formattedString ?? ""
+                    } else if error != nil && self.liveResults.isEmpty {
+                        self.liveTranscript = "正在录音，结束后将自动补转。"
+                    }
+                }
+            }
+            liveTasks.append(task)
+            return request
+        }
+        guard !requests.isEmpty else {
+            liveTranscript = "请下载设备端语音识别语言包，录音仍在继续。"
+            return
+        }
+        capture = inputEngine
+        input.installTap(onBus: 0, bufferSize: 2048, format: format) { buffer, _ in
+            for request in requests { request.append(buffer) }
+        }
+        do { try inputEngine.start() }
+        catch {
+            stopLiveSpeech()
+            liveTranscript = "实时转录不可用，将在录音结束后重试。"
+        }
+    }
+
+    private func stopLiveSpeech() {
+        capture?.stop()
+        capture?.inputNode.removeTap(onBus: 0)
+        capture = nil
+        liveTasks.forEach { $0.cancel() }
+        liveTasks.removeAll()
+    }
+
     @Published var transcriptStatusMessage: String?
 
     var currentPlayingRecording: Recording? {
@@ -139,6 +224,7 @@ final class AudioService: NSObject, ObservableObject {
     }
 
     deinit {
+        stopLiveSpeech()
         timer?.invalidate()
         recordingTimer?.invalidate()
         speechTask?.cancel()
@@ -286,7 +372,7 @@ final class AudioService: NSObject, ObservableObject {
             at: folder, includingPropertiesForKeys: nil)) ?? []
         var loadedMeta: [String: AudioRecordingMeta] = [:]
         recordings = files
-            .filter { $0.pathExtension.lowercased() == "m4a" }
+            .filter { $0.pathExtension.lowercased() == "m4a" && $0 != currentRecordingURL }
             .compactMap { url in
                 let stamp = url.deletingPathExtension().lastPathComponent
                 guard let interval = TimeInterval(stamp) else { return nil }
@@ -434,6 +520,7 @@ final class AudioService: NSObject, ObservableObject {
                 self.recordingElapsed = 0
                 self.errorMessage = nil
                 self.isRecording = true
+                self.startLiveSpeech(url)
                 self.recordingTimer?.invalidate()
                 self.recordingTimer = Timer.scheduledTimer(
                     withTimeInterval: 0.25, repeats: true
@@ -448,15 +535,25 @@ final class AudioService: NSObject, ObservableObject {
     }
 
     func stopRecording() {
+        let finished = currentRecordingURL
+        stopLiveSpeech()
         recordingTimer?.invalidate()
         recordingTimer = nil
         recorder?.stop()
         recorder = nil
-        if let recURL = currentRecordingURL, !liveRecordingBookmarks.isEmpty {
+        if let recURL = currentRecordingURL, liveResults.isEmpty, !liveRecordingBookmarks.isEmpty {
             var meta = AudioRecordingMeta()
             meta.bookmarks = liveRecordingBookmarks.sorted { $0.time < $1.time }
             saveMeta(meta, for: recURL)
         }
+        if let finished, let best = liveResults.max(by: { Self.score($0.value) < Self.score($1.value) }) {
+            var meta = metadataByID[finished.path] ?? AudioRecordingMeta()
+            meta.bookmarks = liveRecordingBookmarks.sorted { $0.time < $1.time }
+            meta.transcript = Self.groupSegments(best.value)
+            meta.transcriptLocale = best.key
+            saveMeta(meta, for: finished)
+        }
+        liveResults.removeAll()
         currentRecordingURL = nil
         liveRecordingBookmarks = []
         isRecording = false
@@ -464,6 +561,9 @@ final class AudioService: NSObject, ObservableObject {
         currentRecordingStart = nil
         try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
         reload()
+        if let finished, let recording = recordings.first(where: { $0.url == finished }) {
+            transcribe(recording)
+        }
     }
 
     // MARK: - Playback (AVAudioEngine + Real-time EQ Noise Reduction + Pitch-Preserving Speed)
@@ -674,75 +774,71 @@ final class AudioService: NSObject, ObservableObject {
     // MARK: - On-Device Offline Speech-to-Text (`Speech` framework)
 
     func transcribe(_ recording: Recording) {
-        guard !isTranscribing else { return }
-        guard Bundle.main.object(forInfoDictionaryKey: "NSSpeechRecognitionUsageDescription") != nil else {
-            errorMessage = "缺少语音识别权限描述（NSSpeechRecognitionUsageDescription），请重新构建。"
-            return
-        }
+        guard transcribingRecordingID != recording.id, !pendingSpeech.contains(recording) else { return }
+        pendingSpeech.append(recording)
+        nextSpeechJob()
+    }
+
+    private func nextSpeechJob() {
+        guard !isTranscribing, !pendingSpeech.isEmpty else { return }
+        let recording = pendingSpeech.removeFirst()
         isTranscribing = true
         transcribingRecordingID = recording.id
-        transcriptStatusMessage = "正在请求离线语音识别权限…"
-        errorMessage = nil
-
+        transcriptStatusMessage = "正在自动识别语言…"
         SFSpeechRecognizer.requestAuthorization { [weak self] status in
             DispatchQueue.main.async {
                 guard let self else { return }
-                guard status == .authorized else {
-                    self.isTranscribing = false
-                    self.transcribingRecordingID = nil
-                    self.transcriptStatusMessage = nil
-                    self.errorMessage = "未获得语音识别权限，请在 iPad「设置 → 隐私与安全性 → 语音识别」中允许 Markable。"
-                    return
+                if status == .authorized {
+                    self.recognize(recording, languages: self.automaticLocales, best: nil)
+                } else {
+                    self.finishSpeech("请在系统设置中允许语音识别。")
                 }
-                self.runSpeechRecognition(for: recording)
             }
         }
     }
 
-    private func runSpeechRecognition(for recording: Recording) {
-        let locale = Locale(identifier: transcriptLocale)
-        guard let recognizer = SFSpeechRecognizer(locale: locale), recognizer.isAvailable else {
-            isTranscribing = false
-            transcribingRecordingID = nil
-            transcriptStatusMessage = nil
-            errorMessage = "当前语言的离线语音识别器不可用，请在 iPad 系统设置中下载对应语言语音包。"
+    private func finishSpeech(_ message: String?) {
+        speechTask = nil
+        isTranscribing = false
+        transcribingRecordingID = nil
+        transcriptStatusMessage = message
+        nextSpeechJob()
+    }
+
+    private func recognize(_ recording: Recording, languages: [String], best: (String, SFTranscription)?) {
+        guard recordings.contains(where: { $0.id == recording.id }) else { finishSpeech(nil); return }
+        guard let language = languages.first else {
+            guard let best else { finishSpeech("未识别到语音，请检查设备端语言包。"); return }
+            var current = meta(for: recording)
+            current.transcript = Self.groupSegments(best.1)
+            current.transcriptLocale = best.0
+            current.transcribedAt = Date()
+            saveMeta(current, for: recording.url)
+            finishSpeech("转录完成 · " + best.0)
             return
         }
-
+        let rest = Array(languages.dropFirst())
+        guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: language)),
+              recognizer.isAvailable, recognizer.supportsOnDeviceRecognition else {
+            recognize(recording, languages: rest, best: best)
+            return
+        }
         let request = SFSpeechURLRecognitionRequest(url: recording.url)
         request.shouldReportPartialResults = false
         request.addsPunctuation = true
-        if recognizer.supportsOnDeviceRecognition {
-            request.requiresOnDeviceRecognition = true
-            transcriptStatusMessage = "正在设备端离线转写（免费无联网）…"
-        } else {
-            request.requiresOnDeviceRecognition = false
-            transcriptStatusMessage = "正在识别语音并生成字幕轴…"
-        }
-
-        speechTask?.cancel()
+        request.requiresOnDeviceRecognition = true
+        var completed = false
         speechTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
-            guard let self else { return }
-            if let error {
-                DispatchQueue.main.async {
-                    self.isTranscribing = false
-                    self.transcribingRecordingID = nil
-                    self.transcriptStatusMessage = nil
-                    self.errorMessage = "语音转写失败：\(error.localizedDescription)"
-                }
-                return
-            }
-            guard let result, result.isFinal else { return }
-            let grouped = Self.groupSegments(result.bestTranscription)
+            guard error != nil || result?.isFinal == true else { return }
             DispatchQueue.main.async {
-                var currentMeta = self.meta(for: recording)
-                currentMeta.transcript = grouped
-                currentMeta.transcriptLocale = self.transcriptLocale
-                currentMeta.transcribedAt = Date()
-                self.saveMeta(currentMeta, for: recording.url)
-                self.isTranscribing = false
-                self.transcribingRecordingID = nil
-                self.transcriptStatusMessage = grouped.isEmpty ? "未识别到清晰人声" : "已生成 \(grouped.count) 段离线时间戳字幕"
+                guard let self, !completed else { return }
+                completed = true
+                var winner = best
+                if let candidate = result?.bestTranscription, !candidate.formattedString.isEmpty,
+                   Self.score(candidate) > (best.map { Self.score($0.1) } ?? -1) {
+                    winner = (language, candidate)
+                }
+                self.recognize(recording, languages: rest, best: winner)
             }
         }
     }
