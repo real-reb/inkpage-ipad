@@ -244,31 +244,35 @@ struct LibraryView: View {
         return subfolders(of: selectedFolder)
     }
 
+    private var libraryRootContainer: some View {
+        HStack(spacing: 0) {
+            if showingSidebar {
+                sidebar
+                    .frame(width: 310)
+                    .transition(.asymmetric(
+                        insertion: .move(edge: .leading).combined(with: .opacity),
+                        removal: .move(edge: .leading).combined(with: .opacity)
+                    ))
+                Rectangle()
+                    .fill(Color.primary.opacity(0.10))
+                    .frame(width: 0.5)
+                    .ignoresSafeArea()
+                    .transition(.opacity)
+            }
+            mainContent
+        }
+        .clipped()
+        .animation(.spring(response: 0.36, dampingFraction: 0.86, blendDuration: 0.12), value: showingSidebar)
+        .background(Color(uiColor: .systemBackground))
+        .navigationBarHidden(true)
+        .toolbar(.hidden, for: .navigationBar)
+        .toolbarBackground(.hidden, for: .navigationBar)
+        .statusBarHidden(hideStatusBar)
+    }
+
     var body: some View {
         NavigationStack {
-            HStack(spacing: 0) {
-                if showingSidebar {
-                    sidebar
-                        .frame(width: 310)
-                        .transition(.asymmetric(
-                            insertion: .move(edge: .leading).combined(with: .opacity),
-                            removal: .move(edge: .leading).combined(with: .opacity)
-                        ))
-                    Rectangle()
-                        .fill(Color.primary.opacity(0.10))
-                        .frame(width: 0.5)
-                        .ignoresSafeArea()
-                        .transition(.opacity)
-                }
-                mainContent
-            }
-            .clipped()
-            .animation(.spring(response: 0.36, dampingFraction: 0.86, blendDuration: 0.12), value: showingSidebar)
-            .background(Color(uiColor: .systemBackground))
-            .navigationBarHidden(true)
-            .toolbar(.hidden, for: .navigationBar)
-            .toolbarBackground(.hidden, for: .navigationBar)
-            .statusBarHidden(hideStatusBar)
+            libraryRootContainer
             .onChange(of: store.pendingOpenItemID) { id in
                 guard let id, let target = store.items.first(where: { $0.id == id }) else { return }
                 let shouldRecord = store.pendingOpenAutoRecord
