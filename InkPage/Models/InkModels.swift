@@ -380,6 +380,58 @@ struct InkPoint: Codable, Equatable {
     var cgPoint: CGPoint { CGPoint(x: x, y: y) }
 }
 
+enum PencilPressureMode: String, Codable, CaseIterable, Identifiable {
+    case widthAndOpacity
+    case opacityOnly
+    case off
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .widthAndOpacity: return "粗细+浓度"
+        case .opacityOnly: return "仅浓度"
+        case .off: return "关闭"
+        }
+    }
+}
+
+enum PencilGradePreset: String, CaseIterable, Identifiable {
+    case h2 = "2H"
+    case hb = "HB"
+    case b2 = "2B"
+    case b4 = "4B"
+
+    var id: String { rawValue }
+
+    var density: Double {
+        switch self {
+        case .h2: return 0.42
+        case .hb: return 0.65
+        case .b2: return 0.82
+        case .b4: return 1.00
+        }
+    }
+
+    var pressureSensitivity: Double {
+        switch self {
+        case .h2: return 0.45
+        case .hb: return 0.60
+        case .b2: return 0.72
+        case .b4: return 0.85
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .h2: return "硬质浅灰 · 辅助线与工程草图"
+        case .hb: return "硬黑均衡 · 日常笔记与轮廓"
+        case .b2: return "柔和浓黑 · 手写重点与明暗"
+        case .b4: return "深黑粗粒 · 重阴影与侧锋涂抹"
+        }
+    }
+}
+
 struct InkStroke: Codable, Identifiable, Equatable {
     var stackRank: Int? = nil
     var groupID: UUID? = nil
@@ -405,6 +457,8 @@ struct InkStroke: Codable, Identifiable, Equatable {
     var highlighterOpacity: Double? = nil
     var writtenAt: Date? = nil
     var graphiteSeed: UInt32? = nil
+    var pencilOpacity: Double? = nil
+    var pencilPressureMode: PencilPressureMode? = nil
     var inkVersion: Int? = nil
     var calibratedPressure: Bool? = nil // Missing on existing v10 strokes.
     var restedAtLift: Bool? = nil
@@ -850,6 +904,21 @@ struct ToolSettings: Codable, Equatable {
     var textBold: Bool = false
     var favorites: [FavoritePreset?] = [nil, nil, nil]
     var tiltShading: Bool = true           // pencil tilt shading
+    var pencilOpacity: Double = PencilGradePreset.b2.density
+    var pencilPressureSensitivity: Double = PencilGradePreset.b2.pressureSensitivity
+    var pencilPressureMode: PencilPressureMode = .widthAndOpacity
+
+    var activePencilPreset: PencilGradePreset? {
+        PencilGradePreset.allCases.first {
+            abs($0.density - pencilOpacity) < 0.015
+                && abs($0.pressureSensitivity - pencilPressureSensitivity) < 0.015
+        }
+    }
+
+    mutating func applyPencilPreset(_ preset: PencilGradePreset) {
+        pencilOpacity = preset.density
+        pencilPressureSensitivity = preset.pressureSensitivity
+    }
     var minWidthFactor: Double = 0.25      // lightest-pressure width ratio
     static let initialSwatches = ["#1C1C1E","#0A5CFF","#FF3B30","#34C759","#FF9500","#AF52DE"]
     var swatches = ToolSettings.initialSwatches
@@ -917,6 +986,7 @@ struct ToolSettings: Codable, Equatable {
         case excludedKinds, eraserHighlighterOnly, laserMode, fingerDrawing, palmRejection, twoFingerUndoEnabled
         case shapeKind, shapeRoundedCorners, shapeSnapEnabled
         case textBold, favorites, tiltShading, minWidthFactor, recentColors, swatches
+        case pencilOpacity, pencilPressureSensitivity, pencilPressureMode
         case glassOpacity, toolbarOrder, hiddenTools
         case penProfileVersion, aeroStability, aeroFlex, aeroTaper, aeroChisel, aeroAutoSmooth
         case featherFlex, featherInkDensity, featherTiltShade, featherGrain
@@ -951,6 +1021,9 @@ struct ToolSettings: Codable, Equatable {
         let decodedFavorites = try c.decodeIfPresent([FavoritePreset?].self, forKey: .favorites) ?? [nil, nil, nil]
         favorites = decodedFavorites.isEmpty ? [nil, nil, nil] : decodedFavorites
         tiltShading = try c.decodeIfPresent(Bool.self, forKey: .tiltShading) ?? true
+        pencilOpacity = try c.decodeIfPresent(Double.self, forKey: .pencilOpacity) ?? PencilGradePreset.b2.density
+        pencilPressureSensitivity = try c.decodeIfPresent(Double.self, forKey: .pencilPressureSensitivity) ?? PencilGradePreset.b2.pressureSensitivity
+        pencilPressureMode = try c.decodeIfPresent(PencilPressureMode.self, forKey: .pencilPressureMode) ?? .widthAndOpacity
         minWidthFactor = try c.decodeIfPresent(Double.self, forKey: .minWidthFactor) ?? 0.25
         if let saved = try c.decodeIfPresent([String].self, forKey:.swatches), !saved.isEmpty {
             swatches = Array(saved.prefix(6))
