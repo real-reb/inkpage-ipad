@@ -39,6 +39,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             insertSubview(view,at:0)
             paperView = view
         }
+        invalidateSelectionDragCaches()
         clearNavigationLayer()
         invalidateCache()
     }
@@ -247,6 +248,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     var paperStyle: PaperStyle = PaperStyle() {
         didSet {
             if paperStyle != oldValue {
+                invalidateSelectionDragCaches()
                 if template != paperStyle.template { template = paperStyle.template }
                 invalidateCache()
             }
@@ -260,7 +262,12 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }
     }
     var layers: [InkLayer] = [] {
-        didSet { if layers != oldValue { invalidateCache() } }
+        didSet {
+            if layers != oldValue {
+                invalidateSelectionDragCaches()
+                invalidateCache()
+            }
+        }
     }
     var activeLayerID: UUID?
     private var contentRevision: UInt64 = 0
@@ -270,6 +277,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             if !appendingInk { viewportIndex = nil }
             if content != oldValue {
                 contentRevision &+= 1
+                if !applyingLocalSelectionTranslation {
+                    invalidateSelectionDragCaches()
+                }
                 if !isErasing && !appendingInk { invalidateCache() }
             } else if case .awaitingContentChange = selectionCommitState, !isErasing && !appendingInk {
                 selectionCommitState = .awaitingCurrentRender
@@ -434,6 +444,92 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private let staticInkLayer = CALayer()
     private let eraserCursorLayer = CAShapeLayer()
     private static let pdfRenderQueue = DispatchQueue(label: "com.lou.inkpage.pdfInk", qos: .userInitiated, attributes: .concurrent)
+    private let pageRenderQueue = DispatchQueue(label: "com.lou.inkpage.pageInk", qos: .userInitiated)
+    private let pdfRenderGenLock = NSLock()
+    private var latestPDFRenderGeneration = 0
+
+    private struct CachedDragSnapshot {
+        let strokeIDs: Set<UUID>
+        let textIDs: Set<UUID>
+        let imageIDs: Set<UUID>
+        let tapeIDs: Set<UUID>
+        let night: Bool
+        let layers: [InkLayer]
+        let scaleKey: Int
+        let areaSize: CGSize
+        let image: CGImage
+
+        func matches(_ sel: LassoSelection, night: Bool, layers: [InkLayer], scaleKey: Int, areaSize: CGSize) -> Bool {
+            strokeIDs == sel.strokeIDs
+                && textIDs == sel.textIDs
+                && imageIDs == sel.imageIDs
+                && tapeIDs == sel.tapeIDs
+                && self.night == night
+                && self.layers == layers
+                && abs(self.scaleKey - scaleKey) <= max(5, scaleKey / 20)
+                && abs(self.areaSize.width - areaSize.width) < 1.5
+                && abs(self.areaSize.height - areaSize.height) < 1.5
+        }
+    }
+
+    private struct CachedExcludedBackdrop {
+        let strokeIDs: Set<UUID>
+        let textIDs: Set<UUID>
+        let imageIDs: Set<UUID>
+        let tapeIDs: Set<UUID>
+        let night: Bool
+        let layers: [InkLayer]
+        let paperStyle: PaperStyle
+        let area: CGRect
+        let scale: CGFloat
+        let image: CGImage
+
+        func matches(_ sel: LassoSelection, night: Bool, layers: [InkLayer], paperStyle: PaperStyle, area: CGRect, scale: CGFloat) -> Bool {
+            strokeIDs == sel.strokeIDs
+                && textIDs == sel.textIDs
+                && imageIDs == sel.imageIDs
+                && tapeIDs == sel.tapeIDs
+                && self.night == night
+                && self.layers == layers
+                && self.paperStyle == paperStyle
+                && abs(self.area.origin.x - area.origin.x) < 0.5
+                && abs(self.area.origin.y - area.origin.y) < 0.5
+                && abs(self.area.width - area.width) < 0.5
+                && abs(self.area.height - area.height) < 0.5
+                && abs(self.scale - scale) < 0.02
+        }
+    }
+
+    private var cachedDragSnapshot: CachedDragSnapshot?
+    private var cachedExcludedBackdrop: CachedExcludedBackdrop?
+    private var selectionPrewarmToken = 0
+    private var applyingLocalSelectionTranslation = false
+
+    private func invalidateSelectionDragCaches(keepExcludedBackdrop: Bool = false) {
+        selectionPrewarmToken &+= 1
+        cachedDragSnapshot = nil
+        if !keepExcludedBackdrop {
+            cachedExcludedBackdrop = nil
+        }
+    }
+
+    @discardableResult
+    private func bumpPDFRenderGeneration() -> Int {
+        pdfRenderGeneration &+= 1
+        let gen = pdfRenderGeneration
+        pdfRenderGenLock.lock()
+        latestPDFRenderGeneration = gen
+        pdfRenderGenLock.unlock()
+        return gen
+    }
+
+    private func isPDFRenderGenerationCurrent(_ gen: Int) -> Bool {
+        pdfRenderGenLock.lock()
+        let current = (latestPDFRenderGeneration == gen)
+        pdfRenderGenLock.unlock()
+        return current
+    }
+
     private enum SelectionCommitState {
         case none
         case awaitingContentChange(baselineRevision: UInt64)
@@ -678,7 +774,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
     private func scheduleAsyncPDFInkRender(areaOverride: CGRect? = nil, scaleOverride: CGFloat? = nil) {
         guard !isInfiniteWhiteboard, window != nil, !bounds.isEmpty else {
-            pdfRenderGeneration &+= 1
+            bumpPDFRenderGeneration()
             pdfAsyncRenderInFlight = false
             awaitingAsyncPDFCommit = false
             clearDeferredDragPreview()
@@ -687,15 +783,15 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let area = areaOverride ?? surface.bounds
         let targetScale = scaleOverride ?? surface.contentScaleFactor
         guard !area.isEmpty, targetScale > 0.1 else {
-            pdfRenderGeneration &+= 1
+            bumpPDFRenderGeneration()
             pdfAsyncRenderInFlight = false
             awaitingAsyncPDFCommit = false
             clearDeferredDragPreview()
             return
         }
-        pdfRenderGeneration &+= 1
         let includedPending = Set(pendingInk.map { $0.0.id })
-        let gen = pdfRenderGeneration
+        let gen = bumpPDFRenderGeneration()
+        let excludingSelectionSnapshot = cacheExcludingSelection ? selection : nil
         if !cacheExcludingSelection {
             switch selectionCommitState {
             case .awaitingContentChange(let baseline) where contentRevision > baseline:
@@ -754,7 +850,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let dimStrokes = hoveredWholeEraseStrokeIDs
         let dimTapes = hoveredWholeEraseTapeIDs
         let dimMarkups = hoveredWholeEraseMarkupIDs
-        Self.pdfRenderQueue.async { [weak self] in
+        pageRenderQueue.async { [weak self] in
+            guard let self, self.isPDFRenderGenerationCurrent(gen) else { return }
             let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
             guard let space = CGColorSpace(name: CGColorSpace.sRGB),
                   let ctx = CGContext(data: nil, width: pxW, height: pxH, bitsPerComponent: 8,
@@ -792,10 +889,13 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 dimmedTapeIDs: dimTapes,
                 dimmedMarkupIDs: dimMarkups,
                 paperStyle: pStyle,
-                nightPaper: isNight
+                nightPaper: isNight,
+                preferSprites: true
             )
             UIGraphicsPopContext()
+            guard self.isPDFRenderGenerationCurrent(gen) else { return }
             let cgImage = ctx.makeImage()
+            guard self.isPDFRenderGenerationCurrent(gen) else { return }
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.pdfRenderGeneration == gen, !self.isInfiniteWhiteboard else { return }
                 self.pdfAsyncRenderInFlight = false
@@ -809,6 +909,21 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     }
                     self.requestInkDisplay()
                     return
+                }
+                if let excl = excludingSelectionSnapshot, !excl.isEmpty,
+                   dimStrokes.isEmpty, dimTapes.isEmpty, dimMarkups.isEmpty {
+                    self.cachedExcludedBackdrop = CachedExcludedBackdrop(
+                        strokeIDs: excl.strokeIDs,
+                        textIDs: excl.textIDs,
+                        imageIDs: excl.imageIDs,
+                        tapeIDs: excl.tapeIDs,
+                        night: isNight,
+                        layers: lyr,
+                        paperStyle: pStyle,
+                        area: area,
+                        scale: targetScale,
+                        image: cgImage
+                    )
                 }
                 self.staticInkLayer.contents = cgImage
                 self.staticInkLayer.frame = area
@@ -3372,6 +3487,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
     func clearSelection(notify:Bool = true) {
         clearPDFSelectionOverlay()
+        invalidateSelectionDragCaches()
         guard selection != nil || !lassoPolygon.isEmpty || dragLayer.contents != nil else { return }
         selectionCommitState = .none
         UIView.performWithoutAnimation {
@@ -3404,6 +3520,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
     func adoptSelection(_ newSelection: LassoSelection?) {
         selectionCommitState = .none
+        invalidateSelectionDragCaches()
         UIView.performWithoutAnimation {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
@@ -3423,6 +3540,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             updateOutline()
             invalidateCache()
             CATransaction.commit()
+        }
+        if let newSelection, !newSelection.isEmpty {
+            prewarmSelectionDragCaches(for: newSelection)
         }
     }
 
@@ -4555,7 +4675,198 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }
     }
 
-    private func beginDrag(_ selected: LassoSelection) {
+    private func selectionDragScale(for area: CGRect) -> CGFloat {
+        let maxEdge = max(max(area.width, area.height), 1)
+        return max(0.25, min(surface.contentScaleFactor * scaleX, 1024 / maxEdge))
+    }
+
+    /// Background pre-warm of both the dragged selection snapshot and the PDF excluded backdrop
+    /// right after lasso completion, so Drag #1 starts in <0.5ms with zero double-vision ghosting.
+    private func prewarmSelectionDragCaches(for selected: LassoSelection) {
+        guard !selected.isEmpty, window != nil, !bounds.isEmpty else { return }
+        let area = selected.bounds.insetBy(dx: -48, dy: -48)
+        guard area.width > 1, area.height > 1 else { return }
+        let snapScale = selectionDragScale(for: area)
+        let scaleKey = Int((snapScale * 100).rounded())
+        let needSnapshot = !(cachedDragSnapshot?.matches(selected, night: night, layers: layers, scaleKey: scaleKey, areaSize: area.size) ?? false)
+
+        let surfaceArea = surface.bounds
+        let surfaceScale = surface.contentScaleFactor
+        let canPrewarmBackdrop = !isInfiniteWhiteboard && !isErasing && replayFrame == nil && !directViewportDraw
+            && pendingInk.isEmpty && !surfaceArea.isEmpty && surfaceScale > 0.1
+        let needBackdrop = canPrewarmBackdrop
+            && !(cachedExcludedBackdrop?.matches(selected, night: night, layers: layers, paperStyle: paperStyle, area: surfaceArea, scale: surfaceScale) ?? false)
+
+        guard needSnapshot || needBackdrop else { return }
+        selectionPrewarmToken &+= 1
+        let token = selectionPrewarmToken
+
+        let selectedContent = PageContent(
+            strokes: content.strokes.filter { selected.strokeIDs.contains($0.id) },
+            texts: content.texts.filter { selected.textIDs.contains($0.id) },
+            images: content.images.filter { selected.imageIDs.contains($0.id) },
+            tapes: content.tapes.filter { selected.tapeIDs.contains($0.id) }
+        )
+        let lyr = layers
+        let isNight = night
+        let worldRect = visibleWorldRect
+
+        var excludedContent: PageContent?
+        if needBackdrop {
+            var vis = content
+            if inlineText != nil, let id = textModel?.editingText?.id {
+                vis.texts = vis.texts.filter { $0.id != id }
+            }
+            vis.strokes.removeAll { selected.strokeIDs.contains($0.id) }
+            vis.texts.removeAll { selected.textIDs.contains($0.id) }
+            vis.images.removeAll { selected.imageIDs.contains($0.id) }
+            vis.tapes.removeAll { selected.tapeIDs.contains($0.id) }
+            excludedContent = vis
+        }
+        let ox = offsetX, oy = offsetY, sx = scaleX, sy = scaleY
+        let pStyle = paperStyle
+        let pageRect = CGRect(origin: .zero, size: pageSize)
+        let clip = CGRect(origin: pagePoint(from: surfaceArea.origin),
+                          size: CGSize(width: surfaceArea.width / max(sx, 0.0001),
+                                       height: surfaceArea.height / max(sy, 0.0001)))
+
+        pageRenderQueue.async { [weak self] in
+            guard let self else { return }
+            let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+            guard let space = CGColorSpace(name: CGColorSpace.sRGB) else { return }
+
+            var builtSnapshot: CGImage?
+            if needSnapshot {
+                let pxW = max(1, min(1024, Int(ceil(area.width * snapScale))))
+                let pxH = max(1, min(1024, Int(ceil(area.height * snapScale))))
+                let effSX = CGFloat(pxW) / area.width
+                let effSY = CGFloat(pxH) / area.height
+                if let ctx = CGContext(data: nil, width: pxW, height: pxH, bitsPerComponent: 8,
+                                       bytesPerRow: pxW * 4, space: space, bitmapInfo: bitmapInfo) {
+                    ctx.setAllowsAntialiasing(true)
+                    ctx.setShouldAntialias(true)
+                    ctx.clear(CGRect(x: 0, y: 0, width: pxW, height: pxH))
+                    ctx.translateBy(x: 0, y: CGFloat(pxH))
+                    ctx.scaleBy(x: effSX, y: -effSY)
+                    ctx.translateBy(x: -area.minX, y: -area.minY)
+                    UIGraphicsPushContext(ctx)
+                    StrokeRenderer.drawPage(
+                        template: .none,
+                        content: NightPaper.page(selectedContent, isNight),
+                        layers: lyr,
+                        in: worldRect,
+                        cullRect: area,
+                        context: ctx,
+                        includeGrain: true,
+                        infiniteBoard: true,
+                        preferSprites: true
+                    )
+                    UIGraphicsPopContext()
+                    builtSnapshot = ctx.makeImage()
+                }
+            }
+
+            var builtBackdrop: CGImage?
+            if needBackdrop, let excludedContent {
+                let pxW = max(1, min(4096, Int(ceil(surfaceArea.width * surfaceScale))))
+                let pxH = max(1, min(4096, Int(ceil(surfaceArea.height * surfaceScale))))
+                let effSX = CGFloat(pxW) / surfaceArea.width
+                let effSY = CGFloat(pxH) / surfaceArea.height
+                if let ctx = CGContext(data: nil, width: pxW, height: pxH, bitsPerComponent: 8,
+                                       bytesPerRow: pxW * 4, space: space, bitmapInfo: bitmapInfo) {
+                    ctx.setAllowsAntialiasing(true)
+                    ctx.setShouldAntialias(true)
+                    ctx.clear(CGRect(x: 0, y: 0, width: pxW, height: pxH))
+                    ctx.translateBy(x: 0, y: CGFloat(pxH))
+                    ctx.scaleBy(x: effSX, y: -effSY)
+                    ctx.translateBy(x: -surfaceArea.minX, y: -surfaceArea.minY)
+                    ctx.translateBy(x: ox, y: oy)
+                    ctx.scaleBy(x: sx, y: sy)
+                    UIGraphicsPushContext(ctx)
+                    StrokeRenderer.drawPage(
+                        template: pStyle.template,
+                        content: NightPaper.page(excludedContent, isNight),
+                        layers: lyr,
+                        in: pageRect,
+                        cullRect: clip,
+                        context: ctx,
+                        includeGrain: true,
+                        infiniteBoard: false,
+                        paperStyle: pStyle,
+                        nightPaper: isNight,
+                        preferSprites: true
+                    )
+                    UIGraphicsPopContext()
+                    builtBackdrop = ctx.makeImage()
+                }
+            }
+
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.selectionPrewarmToken == token else { return }
+                if let builtSnapshot {
+                    self.cachedDragSnapshot = CachedDragSnapshot(
+                        strokeIDs: selected.strokeIDs,
+                        textIDs: selected.textIDs,
+                        imageIDs: selected.imageIDs,
+                        tapeIDs: selected.tapeIDs,
+                        night: isNight,
+                        layers: lyr,
+                        scaleKey: scaleKey,
+                        areaSize: area.size,
+                        image: builtSnapshot
+                    )
+                }
+                if let builtBackdrop {
+                    self.cachedExcludedBackdrop = CachedExcludedBackdrop(
+                        strokeIDs: selected.strokeIDs,
+                        textIDs: selected.textIDs,
+                        imageIDs: selected.imageIDs,
+                        tapeIDs: selected.tapeIDs,
+                        night: isNight,
+                        layers: lyr,
+                        paperStyle: pStyle,
+                        area: surfaceArea,
+                        scale: surfaceScale,
+                        image: builtBackdrop
+                    )
+                }
+            }
+        }
+    }
+
+    private func applyLocalSelectionTranslation(_ moved: LassoSelection, dx: Double, dy: Double) {
+        applyingLocalSelectionTranslation = true
+        defer { applyingLocalSelectionTranslation = false }
+        var updated = content
+        updated.strokes = updated.strokes.map { stroke in
+            guard moved.strokeIDs.contains(stroke.id) else { return stroke }
+            var copy = stroke
+            copy.points = stroke.points.map {
+                var pt = $0; pt.x += dx; pt.y += dy; return pt
+            }
+            return copy
+        }
+        updated.texts = updated.texts.map { text in
+            guard moved.textIDs.contains(text.id) else { return text }
+            var copy = text; copy.x += dx; copy.y += dy; return copy
+        }
+        updated.images = updated.images.map { image in
+            guard moved.imageIDs.contains(image.id) else { return image }
+            var copy = image; copy.x += dx; copy.y += dy; return copy
+        }
+        updated.tapes = updated.tapes.map { tape in
+            guard moved.tapeIDs.contains(tape.id) else { return tape }
+            var copy = tape
+            copy.points = tape.points.map {
+                var pt = $0; pt.x += dx; pt.y += dy; return pt
+            }
+            return copy
+        }
+        content = updated
+    }
+
+    @discardableResult
+    private func beginDrag(_ selected: LassoSelection) -> Bool {
         selectionCommitState = .none
         textModel?.isSelectionToolbarVisible = false
         alignmentCandidates = collectAlignmentCandidates(excludingSelection: selected)
@@ -4564,19 +4875,63 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         lastSnapAngleDeg = nil
         alignHaptic.prepare()
         let area = selected.bounds.insetBy(dx: -48, dy: -48)
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = min(surface.contentScaleFactor * scaleX, 1440 / max(area.width, area.height))
-        let preview = UIGraphicsImageRenderer(size: area.size, format: format).image { renderer in
-            renderer.cgContext.translateBy(x: -area.minX, y: -area.minY)
-            drawSelectionContent(selected, context: renderer.cgContext)
+        let snapScale = selectionDragScale(for: area)
+        let scaleKey = Int((snapScale * 100).rounded())
+
+        let previewCGImage: CGImage?
+        if let cached = cachedDragSnapshot,
+           cached.matches(selected, night: night, layers: layers, scaleKey: scaleKey, areaSize: area.size) {
+            previewCGImage = cached.image
+        } else {
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = snapScale
+            format.preferredRange = .standard
+            let preview = UIGraphicsImageRenderer(size: area.size, format: format).image { renderer in
+                renderer.cgContext.translateBy(x: -area.minX, y: -area.minY)
+                drawSelectionContent(selected, context: renderer.cgContext, cullRect: area)
+            }
+            previewCGImage = preview.cgImage
+            if let cg = previewCGImage {
+                cachedDragSnapshot = CachedDragSnapshot(
+                    strokeIDs: selected.strokeIDs,
+                    textIDs: selected.textIDs,
+                    imageIDs: selected.imageIDs,
+                    tapeIDs: selected.tapeIDs,
+                    night: night,
+                    layers: layers,
+                    scaleKey: scaleKey,
+                    areaSize: area.size,
+                    image: cg
+                )
+            }
         }
+
+        let matchedBackdrop: CachedExcludedBackdrop? = (!isInfiniteWhiteboard && window != nil && !isErasing
+            && replayFrame == nil && !directViewportDraw && pendingInk.isEmpty
+            && cachedExcludedBackdrop?.matches(selected, night: night, layers: layers, paperStyle: paperStyle, area: surface.bounds, scale: surface.contentScaleFactor) == true)
+            ? cachedExcludedBackdrop : nil
+
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+        if let backdrop = matchedBackdrop {
+            // Atomically swap in the excluded backdrop in the exact same transaction as dragLayer:
+            // eliminates double-vision ghosting and cancels any stale in-flight post-drop render.
+            bumpPDFRenderGeneration()
+            pdfAsyncRenderInFlight = false
+            awaitingAsyncPDFCommit = false
+            staticInkLayer.contents = backdrop.image
+            staticInkLayer.frame = backdrop.area
+            staticInkLayer.contentsScale = backdrop.scale
+            staticInkLayer.isHidden = isErasing || replayFrame != nil
+            staticInkReady = true
+            cachedImage = nil
+        }
         dragLayer.isHidden = false
         dragLayer.setAffineTransform(.identity)
         dragLayer.frame = viewRect(fromPage: area)
-        dragLayer.contents = preview.cgImage
+        dragLayer.contents = previewCGImage
         CATransaction.commit()
+        return matchedBackdrop != nil
     }
 
     private func translateDrag(_ delta: CGPoint) {
@@ -4594,7 +4949,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         CATransaction.commit()
     }
 
-    private func drawSelectionContent(_ selection: LassoSelection, context: CGContext) {
+    private func drawSelectionContent(_ selection: LassoSelection, context: CGContext, cullRect: CGRect? = nil) {
         let selected = PageContent(
             strokes: content.strokes.filter { selection.strokeIDs.contains($0.id) },
             texts: content.texts.filter { selection.textIDs.contains($0.id) },
@@ -4602,7 +4957,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             tapes: content.tapes.filter { selection.tapeIDs.contains($0.id) })
         StrokeRenderer.drawPage(template: .none, content: NightPaper.page(selected,night), layers: layers,
                                 in: visibleWorldRect,
-                                context: context, includeGrain: true)
+                                cullRect: cullRect,
+                                context: context, includeGrain: true,
+                                infiniteBoard: true,
+                                preferSprites: true)
     }
 
     private var previewBusy = false
@@ -5200,10 +5558,12 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             if isMovingSelection {
                 guard lassoMaxViewTravel >= (handle == nil ? 7 : 2.01) else { return }
                 if !cacheExcludingSelection, let selection {
-                    beginDrag(selection)
+                    let appliedBackdrop = beginDrag(selection)
                     cacheExcludingSelection = true
                     onSelectionDragActiveChanged?(true)
-                    invalidateCache()
+                    if !appliedBackdrop {
+                        invalidateCache()
+                    }
                 }
                 if handle != nil { previewTransform(at: point); return }
                 let rawOffset = CGPoint(x: point.x - moveStart.x, y: point.y - moveStart.y)
@@ -5463,9 +5823,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                         lassoPolygon = lassoPolygon.map { CGPoint(x: $0.x + dx, y: $0.y + dy) }
                         currentSelection.bounds = currentSelection.bounds.offsetBy(dx: dx, dy: dy)
                         selection = currentSelection
-                        if canDeferDragClear && onSelectionMoved != nil {
-                            selectionCommitState = .awaitingContentChange(baselineRevision: contentRevision)
+                        if canDeferDragClear {
+                            selectionCommitState = .awaitingCurrentRender
                         }
+                        applyLocalSelectionTranslation(currentSelection, dx: dx, dy: dy)
                         onSelectionMoved?(pageIndex, currentSelection, dx, dy)
                         onSelectionTappedInside?()
                     } else {
@@ -5878,6 +6239,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             textModel?.selectionCanvas = self
             selection = result
             onSelectionChanged?(result)
+            prewarmSelectionDragCaches(for: result)
         }
     }
 

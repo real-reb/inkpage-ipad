@@ -19,12 +19,72 @@ enum StrokeRenderer {
             self.color = color
         }
 
+        func translationOffset(for stroke: InkStroke) -> CGPoint? {
+            if source == stroke { return .zero }
+            guard source.points.count == stroke.points.count,
+                  let a0 = source.points.first,
+                  let b0 = stroke.points.first,
+                  source.tool == stroke.tool,
+                  source.colorHex == stroke.colorHex,
+                  source.baseWidth == stroke.baseWidth,
+                  source.pressureSensitivity == stroke.pressureSensitivity,
+                  source.nibAngleDegrees == stroke.nibAngleDegrees,
+                  source.followsPencil == stroke.followsPencil,
+                  source.tipSharpness == stroke.tipSharpness,
+                  source.velocityThinning == stroke.velocityThinning,
+                  source.tiltShading == stroke.tiltShading,
+                  source.minWidthFactor == stroke.minWidthFactor,
+                  source.shapeKind == stroke.shapeKind,
+                  source.centeredPressure == stroke.centeredPressure,
+                  source.shapeFilled == stroke.shapeFilled,
+                  source.shapeRoundedCorners == stroke.shapeRoundedCorners,
+                  source.lineStyle == stroke.lineStyle,
+                  source.highlighterOpacity == stroke.highlighterOpacity,
+                  source.graphiteSeed == stroke.graphiteSeed,
+                  source.pencilOpacity == stroke.pencilOpacity,
+                  source.inkVersion == stroke.inkVersion,
+                  source.calibratedPressure == stroke.calibratedPressure,
+                  source.restedAtLift == stroke.restedAtLift,
+                  source.landingWidthRatio == stroke.landingWidthRatio,
+                  source.flowFlex == stroke.flowFlex,
+                  source.flowTaper == stroke.flowTaper,
+                  source.flowChisel == stroke.flowChisel,
+                  source.flowInkDensity == stroke.flowInkDensity,
+                  source.flowTiltShade == stroke.flowTiltShade,
+                  source.flowFeatherGrain == stroke.flowFeatherGrain else {
+                return nil
+            }
+            let dx = b0.x - a0.x
+            let dy = b0.y - a0.y
+            for i in 0..<source.points.count {
+                let a = source.points[i]
+                let b = stroke.points[i]
+                if abs((b.x - a.x) - dx) > 1e-4 || abs((b.y - a.y) - dy) > 1e-4 ||
+                   a.pressure != b.pressure || a.altitude != b.altitude ||
+                   a.azimuth != b.azimuth || a.time != b.time {
+                    return nil
+                }
+            }
+            return CGPoint(x: dx, y: dy)
+        }
+
         func fill(in context: CGContext) {
             context.setFillColor(color)
             context.beginPath()
             context.addPath(path)
             context.fillPath()
             StrokeRenderer.drawGraphite(source, outline: path, deposits: deposits, context: context)
+        }
+
+        func fill(in context: CGContext, offset: CGPoint) {
+            if offset == .zero {
+                fill(in: context)
+                return
+            }
+            context.saveGState()
+            context.translateBy(x: offset.x, y: offset.y)
+            fill(in: context)
+            context.restoreGState()
         }
     }
 
@@ -714,6 +774,10 @@ enum StrokeRenderer {
 
     // World-aligned cells, exact backing density. Never rasterize vector export.
     private static func paintGraphite(_ stroke:InkStroke, _ context:CGContext, _ opacity:CGFloat, preferSprites: Bool = false) {
+        if preferSprites {
+            drawDust(stroke,context:context,opacity:opacity,preferSprites:true)
+            return
+        }
         let scale = hypot(context.ctm.a,context.ctm.b)
         guard context.width > 0, scale.isFinite, scale > 0, stroke.points.count >= 12 else {
             drawDust(stroke,context:context,opacity:opacity,preferSprites:preferSprites)
@@ -908,8 +972,8 @@ enum StrokeRenderer {
         }
         if (stroke.inkVersion == 2 || stroke.inkVersion == 3 || stroke.inkVersion == 4 || stroke.inkVersion == 5 || stroke.tool == .aeroPen || stroke.tool == .inkFeather), stroke.points.count > 1 {
             if cacheGeometry, let cached = ribbons.object(forKey: stroke.id as NSUUID),
-               cached.source == stroke {
-                cached.fill(in: context)
+               let offset = cached.translationOffset(for: stroke) {
+                cached.fill(in: context, offset: offset)
                 return
             }
             let stream = InkStream()
@@ -937,8 +1001,8 @@ enum StrokeRenderer {
         }
 
         if cacheGeometry, let cached = ribbons.object(forKey: stroke.id as NSUUID),
-           cached.source == stroke {
-            cached.fill(in: context)
+           let offset = cached.translationOffset(for: stroke) {
+            cached.fill(in: context, offset: offset)
             return
         }
         // 3) Variable-width ribbon strokes (fountain pen, ballpoint, pencil).
