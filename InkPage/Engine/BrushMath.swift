@@ -34,8 +34,12 @@ enum BrushMath {
         return pow(clamp(pressure, 0, 1), gamma)
     }
 
+    static func pencilHasPressure(_ stroke: InkStroke) -> Bool {
+        stroke.lineStyle == nil || stroke.lineStyle == .variable
+    }
+
     static func pencilPressureFactor(for stroke: InkStroke, pressure: Double) -> Double {
-        if stroke.pencilPressureMode == .off { return 0.72 }
+        guard pencilHasPressure(stroke) else { return 0.72 }
         return shapedPressure(normalizedPressure(pressure), sensitivity: stroke.pressureSensitivity)
     }
 
@@ -176,10 +180,9 @@ enum BrushMath {
         case .pencil:
             let tilt = (stroke.tiltShading ?? true)
                 ? clamp(1 - point.altitude / (Double.pi / 2), 0, 1) : 0
-            if stroke.pencilOpacity != nil || stroke.pencilPressureMode != nil {
-                let mode = stroke.pencilPressureMode ?? .widthAndOpacity
+            if stroke.pencilOpacity != nil || !pencilHasPressure(stroke) {
                 let widthFactor: Double
-                if mode == .widthAndOpacity {
+                if pencilHasPressure(stroke) {
                     let f = pencilPressureFactor(for: stroke, pressure: point.pressure)
                     widthFactor = 0.68 + 0.72 * f
                 } else {
@@ -215,9 +218,9 @@ enum BrushMath {
     static func alpha(for stroke: InkStroke, point: InkPoint) -> Double {
         switch stroke.tool {
         case .pencil:
-            if stroke.pencilOpacity != nil || stroke.pencilPressureMode != nil {
+            if stroke.pencilOpacity != nil || !pencilHasPressure(stroke) {
                 let density = clamp(stroke.pencilOpacity ?? 1.0, 0.2, 1.0)
-                if stroke.pencilPressureMode == .off {
+                if !pencilHasPressure(stroke) {
                     return clamp(0.84 * density, 0.05, 1.0)
                 }
                 let f = pencilPressureFactor(for: stroke, pressure: point.pressure)

@@ -537,7 +537,7 @@ enum StrokeRenderer {
     }
 
     static func graphiteLivePreview(width: CGFloat, color: Color, density: Double,
-                                    pressureSensitivity: Double, pressureMode: PencilPressureMode) -> some View {
+                                    pressureSensitivity: Double, variablePressure: Bool) -> some View {
         let clampedDensity = BrushMath.clamp(density, 0.2, 1.0)
         let clampedSens = BrushMath.clamp(pressureSensitivity, 0, 1)
         let baseW = min(13.0, max(3.6, width * 2.4))
@@ -554,12 +554,12 @@ enum StrokeRenderer {
                 let x = padX + span * CGFloat(t)
                 let y = cy - CGFloat(sin(t * .pi * 2)) * amp
                 let rawP = 0.12 + 0.88 * t
-                let f = pressureMode == .off ? 0.72 : BrushMath.shapedPressure(rawP, sensitivity: clampedSens)
-                let wFactor = pressureMode == .widthAndOpacity ? (0.68 + 0.72 * f) : 1.0
+                let f = variablePressure ? BrushMath.shapedPressure(rawP, sensitivity: clampedSens) : 0.72
+                let wFactor = variablePressure ? (0.68 + 0.72 * f) : 1.0
                 let d = baseW * CGFloat(wFactor)
                 let band = min(4, Int(f * 5))
                 let key = band * 8 + ((i * 5) & 7)
-                let alpha = (pressureMode == .off ? 0.56 : (0.10 + 0.52 * f)) * clampedDensity
+                let alpha = (variablePressure ? (0.10 + 0.52 * f) : 0.56) * clampedDensity
                 let transform = CGAffineTransform(a: d, b: 0, c: 0, d: d, tx: x, ty: y)
                 let stamp = Path(dust[key]).applying(transform)
                 context.fill(stamp, with: .color(color.opacity(BrushMath.clamp(alpha, 0.04, 0.95))))
@@ -698,9 +698,9 @@ enum StrokeRenderer {
             hash = (hash ^ (hash >> 15)) &* 0x846ca68b
             let key = band * 8 + Int(hash >> 29)
             let baseAlpha: Double
-            if stroke.pencilOpacity != nil || stroke.pencilPressureMode != nil {
+            if stroke.pencilOpacity != nil || !BrushMath.pencilHasPressure(stroke) {
                 let density = BrushMath.clamp(stroke.pencilOpacity ?? 1.0, 0.2, 1.0)
-                if stroke.pencilPressureMode == .off {
+                if !BrushMath.pencilHasPressure(stroke) {
                     baseAlpha = (soft ? 0.56 : 0.68) * density
                 } else {
                     baseAlpha = (soft ? (0.10 + 0.52 * f) : (0.13 + 0.77 * f)) * density

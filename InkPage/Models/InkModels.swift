@@ -380,22 +380,6 @@ struct InkPoint: Codable, Equatable {
     var cgPoint: CGPoint { CGPoint(x: x, y: y) }
 }
 
-enum PencilPressureMode: String, Codable, CaseIterable, Identifiable {
-    case widthAndOpacity
-    case opacityOnly
-    case off
-
-    var id: String { rawValue }
-
-    var title: String {
-        switch self {
-        case .widthAndOpacity: return "粗细+浓度"
-        case .opacityOnly: return "仅浓度"
-        case .off: return "关闭"
-        }
-    }
-}
-
 enum PencilGradePreset: String, CaseIterable, Identifiable {
     case h2 = "2H"
     case hb = "HB"
@@ -458,7 +442,6 @@ struct InkStroke: Codable, Identifiable, Equatable {
     var writtenAt: Date? = nil
     var graphiteSeed: UInt32? = nil
     var pencilOpacity: Double? = nil
-    var pencilPressureMode: PencilPressureMode? = nil
     var inkVersion: Int? = nil
     var calibratedPressure: Bool? = nil // Missing on existing v10 strokes.
     var restedAtLift: Bool? = nil
@@ -906,7 +889,6 @@ struct ToolSettings: Codable, Equatable {
     var tiltShading: Bool = true           // pencil tilt shading
     var pencilOpacity: Double = PencilGradePreset.b2.density
     var pencilPressureSensitivity: Double = PencilGradePreset.b2.pressureSensitivity
-    var pencilPressureMode: PencilPressureMode = .widthAndOpacity
 
     var activePencilPreset: PencilGradePreset? {
         PencilGradePreset.allCases.first {
@@ -986,7 +968,7 @@ struct ToolSettings: Codable, Equatable {
         case excludedKinds, eraserHighlighterOnly, laserMode, fingerDrawing, palmRejection, twoFingerUndoEnabled
         case shapeKind, shapeRoundedCorners, shapeSnapEnabled
         case textBold, favorites, tiltShading, minWidthFactor, recentColors, swatches
-        case pencilOpacity, pencilPressureSensitivity, pencilPressureMode
+        case pencilOpacity, pencilPressureSensitivity
         case glassOpacity, toolbarOrder, hiddenTools
         case penProfileVersion, aeroStability, aeroFlex, aeroTaper, aeroChisel, aeroAutoSmooth
         case featherFlex, featherInkDensity, featherTiltShade, featherGrain
@@ -1023,7 +1005,6 @@ struct ToolSettings: Codable, Equatable {
         tiltShading = try c.decodeIfPresent(Bool.self, forKey: .tiltShading) ?? true
         pencilOpacity = try c.decodeIfPresent(Double.self, forKey: .pencilOpacity) ?? PencilGradePreset.b2.density
         pencilPressureSensitivity = try c.decodeIfPresent(Double.self, forKey: .pencilPressureSensitivity) ?? PencilGradePreset.b2.pressureSensitivity
-        pencilPressureMode = try c.decodeIfPresent(PencilPressureMode.self, forKey: .pencilPressureMode) ?? .widthAndOpacity
         minWidthFactor = try c.decodeIfPresent(Double.self, forKey: .minWidthFactor) ?? 0.25
         if let saved = try c.decodeIfPresent([String].self, forKey:.swatches), !saved.isEmpty {
             swatches = Array(saved.prefix(6))

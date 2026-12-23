@@ -4149,17 +4149,29 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 beam.isTrail = !isDot
                 laserView.prepareForStroke(isTrail: !isDot, color: color)
             }
+            let pencil = touches.first?.type == .pencil
             let ok: Bool
             if isDot {
-                ok = laserView.updateDot(at: head, diameter: diameter, color: color,
+                let dotW = pencil ? FlowBezier.baseWidth(w0: Double(diameter), pressure: head.pressure, velocity: 0, flex: settings.aeroFlex) : Double(diameter)
+                ok = laserView.updateDot(at: head, diameter: CGFloat(dotW), color: color,
                                          area: area, density: density, origin: origin, sx: scaleX, sy: scaleY)
             } else if beam.samples.count == 1 {
-                ok = laserView.updateTrail(points: [head], widths: [Double(diameter)], color: color,
+                let w = pencil ? FlowBezier.baseWidth(w0: Double(diameter), pressure: head.pressure, velocity: 0, flex: settings.aeroFlex) : Double(diameter)
+                ok = laserView.updateTrail(points: [head], widths: [w], color: color,
                                            area: area, density: density, origin: origin, sx: scaleX, sy: scaleY)
             } else {
                 let slice = BrushMath.fairLocalSlice(real: beam.samples, start: 0, end: beam.samples.count - 1, baseWidth: Double(diameter))
                 let pts = slice.points
-                let widths = [Double](repeating: Double(diameter), count: pts.count)
+                var widths = [Double]()
+                widths.reserveCapacity(pts.count)
+                for pt in pts {
+                    let w = pencil ? FlowBezier.baseWidth(w0: Double(diameter), pressure: pt.pressure, velocity: 0, flex: settings.aeroFlex) : Double(diameter)
+                    if let prev = widths.last {
+                        widths.append(prev * 0.42 + w * 0.58)
+                    } else {
+                        widths.append(w)
+                    }
+                }
                 ok = laserView.updateTrail(points: pts, widths: widths, color: color,
                                            area: area, density: density, origin: origin, sx: scaleX, sy: scaleY)
             }
@@ -5927,7 +5939,6 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         if tool == .pencil {
             stroke.graphiteSeed = graphiteSeed
             stroke.pencilOpacity = settings.pencilOpacity
-            stroke.pencilPressureMode = settings.pencilPressureMode
         }
         if (tool == .aeroPen || tool == .highlighter) && stroke.lineStyle == .variable {
             stroke.calibratedPressure = true

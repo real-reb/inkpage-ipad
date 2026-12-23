@@ -397,8 +397,14 @@ final class MetalLaserView: UIView {
         var style = SIMD4<Float>()
     }
 
-    private var committedVertices = [InkGPUVertex]()
+    private struct ColoredLaserStroke {
+        var color: SIMD4<Float>
+        var vertices: [InkGPUVertex]
+    }
+
+    private var committedStrokes = [ColoredLaserStroke]()
     private var activeVertices = [InkGPUVertex]()
+    private var activeColor = SIMD4<Float>(1, 0.12, 0.1, 1)
     private var uniforms = Uniforms()
     private var link: CADisplayLink?
     private var hasPresented = false
@@ -412,7 +418,7 @@ final class MetalLaserView: UIView {
     }
 
     var hasActiveContent: Bool {
-        !committedVertices.isEmpty || !activeVertices.isEmpty
+        !committedStrokes.isEmpty || !activeVertices.isEmpty
     }
 
     override func willMove(toWindow newWindow: UIWindow?) {
@@ -434,7 +440,7 @@ final class MetalLaserView: UIView {
         expires = 0
         isHidden = true
         hasPresented = false
-        committedVertices.removeAll(keepingCapacity: true)
+        committedStrokes.removeAll(keepingCapacity: true)
         activeVertices.removeAll(keepingCapacity: true)
     }
 
@@ -473,7 +479,8 @@ final class MetalLaserView: UIView {
             var w: CGFloat = 1
             if color.getWhite(&w, alpha: &a) { r = w; g = w; b = w }
         }
-        uniforms.color = SIMD4<Float>(Float(r), Float(g), Float(b), 1.0)
+        activeColor = SIMD4<Float>(Float(r), Float(g), Float(b), 1.0)
+        uniforms.color = activeColor
     }
 
     func prepareForStroke(isTrail: Bool, color: UIColor) {
@@ -481,7 +488,7 @@ final class MetalLaserView: UIView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         if !isTrail || CACurrentMediaTime() >= expires {
-            committedVertices.removeAll(keepingCapacity: true)
+            committedStrokes.removeAll(keepingCapacity: true)
         }
         activeVertices.removeAll(keepingCapacity: true)
         layer.removeAnimation(forKey: "laserFade")
@@ -532,15 +539,16 @@ final class MetalLaserView: UIView {
             return
         }
         if !activeVertices.isEmpty {
-            committedVertices.append(contentsOf: activeVertices)
+            committedStrokes.append(ColoredLaserStroke(color: activeColor, vertices: activeVertices))
             activeVertices.removeAll(keepingCapacity: true)
             // Cap retained trail vertices to keep GPU cost bounded under marathon sessions.
             let maxVerts = 24_000
-            if committedVertices.count > maxVerts {
-                committedVertices.removeFirst(committedVertices.count - maxVerts)
+            var totalVerts = committedStrokes.reduce(0) { $0 + $1.vertices.count }
+            while totalVerts > maxVerts && committedStrokes.count > 1 {
+                totalVerts -= committedStrokes.removeFirst().vertices.count
             }
         }
-        guard !committedVertices.isEmpty else { clear(); return }
+        guard !committedStrokes.isEmpty else { clear(); return }
         scheduleDisplayLink()
 
         CATransaction.begin()
@@ -632,8 +640,16 @@ final class MetalLaserView: UIView {
                 encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: verts.count)
             }
         }
-        drawVerts(committedVertices)
-        drawVerts(activeVertices)
+        for stroke in committedStrokes {
+            uniforms.color = stroke.color
+            encoder.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
+            drawVerts(stroke.vertices)
+        }
+        if !activeVertices.isEmpty {
+            uniforms.color = activeColor
+            encoder.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
+            drawVerts(activeVertices)
+        }
 
         encoder.endEncoding()
         let sem = frameSemaphore
