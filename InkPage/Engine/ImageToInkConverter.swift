@@ -437,7 +437,7 @@ enum ImageToInkConverter {
                 let a = rgba[off + 3]
                 if a < 40 { continue }
                 valid[idx] = 1
-                let scale = a == 255 ? 1.0 : (255.0 / Float(a))
+                let scale: Float = a == 255 ? 1.0 : (255.0 / Float(a))
                 let r = min(255.0, Float(rgba[off]) * scale)
                 let g = min(255.0, Float(rgba[off + 1]) * scale)
                 let b = min(255.0, Float(rgba[off + 2]) * scale)
@@ -730,7 +730,7 @@ enum ImageToInkConverter {
             var pixPts = raw.map { CGPoint(x: Double($0 % bw) + 0.5, y: Double($0 / bw) + 0.5) }
             var pixLen = 0.0
             for i in 1..<pixPts.count {
-                pixLen += hypot(pixPts[i].x - pixPts[i - 1].x, pixPts[i].y - pixPts[i - 1].y)
+                pixLen += hypot(Double(pixPts[i].x - pixPts[i - 1].x), Double(pixPts[i].y - pixPts[i - 1].y))
             }
             var radii = [Float]()
             radii.reserveCapacity(raw.count)

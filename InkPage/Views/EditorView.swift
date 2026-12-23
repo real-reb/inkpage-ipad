@@ -1538,7 +1538,7 @@ private struct EditorWorkspaceView: View {
                         ForEach(Array(settings.swatches.prefix(5)), id: \.self) { hex in
                             let selected = settings.colorHex(for: tool).caseInsensitiveCompare(hex) == .orderedSame
                             Button {
-                                activeViewModel.settings.setColor(hex, for: tool)
+                                activeViewModel.settings.setColorHex(hex, for: tool)
                             } label: {
                                 Circle()
                                     .fill(Color(hex: hex))
@@ -3623,7 +3623,7 @@ struct ActivityView: UIViewControllerRepresentable {
                 return
             }
             if !completed && activityType == nil && elapsed < 0.8 {
-                Self.logger.error("[\(self.sourceTag, privacy: .public)] Abnormal early dismiss detected (didPresent=\(self.didPresent), elapsed=\(String(format: "%.2f", elapsed))s); preserving temp file \(url.lastPathComponent, privacy: .public)")
+                Self.logger.error("[\(self.sourceTag, privacy: .public)] Abnormal early dismiss detected (didPresent=\(self.didPresent), elapsed=\(elapsed, format: .fixed(precision: 2))s); preserving temp file \(url.lastPathComponent, privacy: .public)")
                 return
             }
             cleanupScheduled = true
@@ -3668,7 +3668,7 @@ struct ActivityView: UIViewControllerRepresentable {
             let elapsed = Date().timeIntervalSince(coordinator.createdAt)
             let activityName = activityType?.rawValue ?? "none"
             let errorDesc = error?.localizedDescription ?? "none"
-            Coordinator.logger.info("[\(coordinator.sourceTag, privacy: .public)] completionWithItemsHandler: completed=\(completed), activityType=\(activityName, privacy: .public), error=\(errorDesc, privacy: .public), elapsed=\(String(format: "%.2f", elapsed))s")
+            Coordinator.logger.info("[\(coordinator.sourceTag, privacy: .public)] completionWithItemsHandler: completed=\(completed), activityType=\(activityName, privacy: .public), error=\(errorDesc, privacy: .public), elapsed=\(elapsed, format: .fixed(precision: 2))s")
             if let cleanup {
                 coordinator.scheduleCleanupIfAppropriate(
                     url: cleanup,
@@ -3691,7 +3691,7 @@ struct ActivityView: UIViewControllerRepresentable {
 
     static func dismantleUIViewController(_ controller: UIActivityViewController, coordinator: Coordinator) {
         let elapsed = Date().timeIntervalSince(coordinator.createdAt)
-        Coordinator.logger.info("[\(coordinator.sourceTag, privacy: .public)] Dismantling UIActivityViewController (completionFired=\(coordinator.completionFired), didPresent=\(coordinator.didPresent), elapsed=\(String(format: "%.2f", elapsed))s)")
+        Coordinator.logger.info("[\(coordinator.sourceTag, privacy: .public)] Dismantling UIActivityViewController (completionFired=\(coordinator.completionFired), didPresent=\(coordinator.didPresent), elapsed=\(elapsed, format: .fixed(precision: 2))s)")
     }
 
     private func configurePopoverIfNeeded(_ controller: UIActivityViewController) {
