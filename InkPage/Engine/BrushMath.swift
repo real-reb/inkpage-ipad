@@ -34,6 +34,11 @@ enum BrushMath {
         return pow(clamp(pressure, 0, 1), gamma)
     }
 
+    static func pencilPressureFactor(for stroke: InkStroke, pressure: Double) -> Double {
+        if stroke.pencilPressureMode == .off { return 0.72 }
+        return shapedPressure(normalizedPressure(pressure), sensitivity: stroke.pressureSensitivity)
+    }
+
     private static func legacyPenWidth(_ stroke: InkStroke, pressure: Double, speed: Double,
                          direction: Double, nib: Double) -> Double {
         let sensitivity = clamp(stroke.flowFlex ?? 0.85, 0, 1) / 0.85
@@ -171,6 +176,17 @@ enum BrushMath {
         case .pencil:
             let tilt = (stroke.tiltShading ?? true)
                 ? clamp(1 - point.altitude / (Double.pi / 2), 0, 1) : 0
+            if stroke.pencilOpacity != nil || stroke.pencilPressureMode != nil {
+                let mode = stroke.pencilPressureMode ?? .widthAndOpacity
+                let widthFactor: Double
+                if mode == .widthAndOpacity {
+                    let f = pencilPressureFactor(for: stroke, pressure: point.pressure)
+                    widthFactor = 0.68 + 0.72 * f
+                } else {
+                    widthFactor = 1.0
+                }
+                return stroke.baseWidth * widthFactor * (1 + 0.6 * tilt)
+            }
             return stroke.baseWidth * (0.72 + 0.68 * normalizedPressure(point.pressure)) * (1 + 0.6 * tilt)
         case .highlighter:
             if stroke.inkVersion == 10 && stroke.lineStyle == .variable {
@@ -199,6 +215,14 @@ enum BrushMath {
     static func alpha(for stroke: InkStroke, point: InkPoint) -> Double {
         switch stroke.tool {
         case .pencil:
+            if stroke.pencilOpacity != nil || stroke.pencilPressureMode != nil {
+                let density = clamp(stroke.pencilOpacity ?? 1.0, 0.2, 1.0)
+                if stroke.pencilPressureMode == .off {
+                    return clamp(0.84 * density, 0.05, 1.0)
+                }
+                let f = pencilPressureFactor(for: stroke, pressure: point.pressure)
+                return clamp((0.28 + 0.72 * f) * density, 0.05, 1.0)
+            }
             return 0.62 + 0.38 * normalizedPressure(point.pressure)
         case .inkFeather:
             return FlowBezier.featherAlpha(
