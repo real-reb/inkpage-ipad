@@ -3,6 +3,47 @@ import PDFKit
 import Vision
 import SwiftUI
 
+/// Thread-safe cache of `CGPDFDocument` handles keyed by file URL + modification date
+/// so thumbnail workers avoid re-opening and re-parsing the entire PDF for every page.
+private final class PDFThumbnailDocumentCache {
+    static let shared = PDFThumbnailDocumentCache()
+    private struct Entry {
+        let doc: CGPDFDocument
+        let modDate: Date?
+    }
+    private let lock = NSLock()
+    private var entries: [URL: Entry] = [:]
+    private var order: [URL] = []
+
+    func document(for url: URL) -> CGPDFDocument? {
+        let modDate = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+        lock.lock()
+        if let existing = entries[url], existing.modDate == modDate {
+            lock.unlock()
+            return existing.doc
+        }
+        lock.unlock()
+        guard let opened = CGPDFDocument(url as CFURL) else { return nil }
+        lock.lock()
+        entries[url] = Entry(doc: opened, modDate: modDate)
+        order.removeAll { $0 == url }
+        order.append(url)
+        while order.count > 4 {
+            let evicted = order.removeFirst()
+            entries.removeValue(forKey: evicted)
+        }
+        lock.unlock()
+        return opened
+    }
+
+    func invalidate(url: URL) {
+        lock.lock()
+        entries.removeValue(forKey: url)
+        order.removeAll { $0 == url }
+        lock.unlock()
+    }
+}
+
 /// High-frequency transient HUD state decoupled from EditorViewModel so pinch-zoom percentage
 /// updates & gesture toasts never invalidate EditorWorkspaceView or canvas updateUIView passes.
 final class ViewportHUDState: ObservableObject {
@@ -38,9 +79,14 @@ final class EditorViewModel: ObservableObject {
     @Published var selectedPDFMarkup: SelectedPDFMarkupState?
     @Published var item: LibraryItem
     private var preservePreviewsOnNextDocumentSet = false
+    private var preserveSessionOnNextDocumentSet = false
     @Published var document: PDFDocument? {
         didSet {
-            pageSession = UUID()
+            if preserveSessionOnNextDocumentSet {
+                preserveSessionOnNextDocumentSet = false
+            } else {
+                pageSession = UUID()
+            }
             if preservePreviewsOnNextDocumentSet {
                 preservePreviewsOnNextDocumentSet = false
             } else {
@@ -53,24 +99,22 @@ final class EditorViewModel: ObservableObject {
     private(set) var pageSession = UUID()
     private final class PreviewEntry {
         let image: UIImage
-        let content: PageContent
-        let layers: [InkLayer]
-        let template: PageTemplate
-        var generation: Int
-        init(_ image: UIImage, model: EditorViewModel, page: Int) {
+        let revision: UInt64
+        init(_ image: UIImage, revision: UInt64) {
             self.image = image
-            content = model.ink.content(for:page)
-            layers = model.ink.layers
-            template = model.ink.template
-            generation = model.searchGeneration
+            self.revision = revision
         }
     }
-    private let pagePreviews: NSCache<NSNumber,PreviewEntry> = {
-        let cache = NSCache<NSNumber,PreviewEntry>()
-        cache.totalCostLimit = 32 * 1024 * 1024
-        cache.countLimit = 72
+    private let pagePreviews: NSCache<NSString, PreviewEntry> = {
+        let cache = NSCache<NSString, PreviewEntry>()
+        cache.totalCostLimit = 36 * 1024 * 1024
+        cache.countLimit = 120
         return cache
     }()
+    /// Tracks content revisions per stable `pageID` so pure page reorders keep cached thumbnails hot.
+    private var globalPreviewRevision: UInt64 = 1
+    private var pageIDPreviewRevisions: [UUID: UInt64] = [:]
+    private let pdfIOQueue = DispatchQueue(label: "com.lou.inkpage.pdf.io", qos: .userInitiated)
     @Published var ink: DocumentInkData {
         didSet {
             counts = nil
@@ -85,7 +129,13 @@ final class EditorViewModel: ObservableObject {
         cache.totalCostLimit = 12 * 1024 * 1024
         return cache
     }()
-    private let thumbnailQueue = DispatchQueue(label: "com.lou.inkpage.search.preview", qos: .utility)
+    private let thumbnailQueue: OperationQueue = {
+        let q = OperationQueue()
+        q.name = "com.lou.inkpage.search.preview"
+        q.qualityOfService = .utility
+        q.maxConcurrentOperationCount = 3
+        return q
+    }()
     private var counts: [UUID: Int]?
     private(set) var searchGeneration = 0
     private var recognizedPages: [Int: [SearchHit]] = [:]
@@ -195,15 +245,27 @@ final class EditorViewModel: ObservableObject {
         (globalContentRevision << 32) | (pageRevisions[page] ?? 0)
     }
 
+    func previewRevision(for page: Int) -> UInt64 {
+        let id = pageID(for: page)
+        return (globalPreviewRevision << 32) | (pageIDPreviewRevisions[id] ?? 0)
+    }
+
     @discardableResult
     private func bumpPageRevision(_ page: Int) -> UInt64 {
         let next = (pageRevisions[page] ?? 0) &+ 1
         pageRevisions[page] = next
+        if page >= 0 && page < pageIDs.count {
+            let id = pageIDs[page]
+            pageIDPreviewRevisions[id] = (pageIDPreviewRevisions[id] ?? 0) &+ 1
+        }
         return (globalContentRevision << 32) | next
     }
 
-    private func bumpAllPageRevisions() {
+    private func bumpAllPageRevisions(preservePreviewRevisions: Bool = false) {
         globalContentRevision &+= 1
+        if !preservePreviewRevisions {
+            globalPreviewRevision &+= 1
+        }
     }
 
     /// Current visible world rect of an infinite whiteboard, used when placing inserted images.
@@ -226,8 +288,9 @@ final class EditorViewModel: ObservableObject {
     var diagnosticPDF: URL? { item.isWhiteboard ? nil : store.pdfURL(for: item) }
     let store: DocumentStore
     private struct UndoEntry {
+        let id: UUID = UUID()
         let ink: DocumentInkData
-        let pdfData: Data?
+        var pdfData: Data?
         let pageIDs: [UUID]?
         let targetPage: Int?
     }
@@ -320,6 +383,7 @@ final class EditorViewModel: ObservableObject {
     }
 
     private func snapshotPageOperationForUndo(targetPage: Int, originalData: Data? = nil) {
+        flushPendingPDFWrites()
         let pdfData = originalData ?? (item.isWhiteboard ? nil : (try? Data(contentsOf: store.pdfURL(for: item))))
         undoStack.append(UndoEntry(ink: ink, pdfData: pdfData, pageIDs: pageIDs, targetPage: targetPage))
         // Keep at most 6 heavy PDF-bearing page snapshots in memory.
@@ -742,7 +806,12 @@ final class EditorViewModel: ObservableObject {
         }
     }
 
+    private func flushPendingPDFWrites() {
+        pdfIOQueue.sync {}
+    }
+
     func undo() {
+        flushPendingPDFWrites()
         let finishTrace = traceMutation()
         defer { finishTrace() }
         guard let previous = undoStack.popLast() else { return }
@@ -759,6 +828,7 @@ final class EditorViewModel: ObservableObject {
     }
 
     func redo() {
+        flushPendingPDFWrites()
         let finishTrace = traceMutation()
         defer { finishTrace() }
         guard let next = redoStack.popLast() else { return }
@@ -924,22 +994,27 @@ final class EditorViewModel: ObservableObject {
         var order = (0..<pageCount).filter { !sources.contains($0) }
         order.insert(contentsOf:sources,at:destination)
         guard !order.elementsEqual(0..<pageCount) else { return false }
+        guard let liveDoc = document, liveDoc.pageCount == pageCount else { return false }
+        let lifted = sources.compactMap { liveDoc.page(at: $0) }
+        guard lifted.count == sources.count else { return false }
+
         let finishTrace = traceMutation()
         defer { finishTrace() }
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),to:nil,from:nil,for:nil)
-        snapshotPageOperationForUndo(targetPage: currentPage)
-        guard let newDocument = store.movePages(in:item,sources:sources,to:destination,expectedCount:pageCount) else {
-            _ = undoStack.popLast()
-            updateUndoFlags()
-            errorMessage = store.errorMessage ?? "移动页面失败。"
-            return false
-        }
-        var oldPreviews = [Int: PreviewEntry]()
-        for idx in 0..<pageCount {
-            if let entry = pagePreviews.object(forKey: NSNumber(value: idx)) {
-                oldPreviews[idx] = entry
-            }
-        }
+
+        // Optimistic undo entry (PDF bytes backfilled asynchronously on pdfIOQueue before disk write).
+        let undoEntry = UndoEntry(ink: ink, pdfData: nil, pageIDs: pageIDs, targetPage: currentPage)
+        let undoID = undoEntry.id
+        undoStack.append(undoEntry)
+        if undoStack.count > 60 { undoStack.removeFirst() }
+        redoStack.removeAll()
+        updateUndoFlags()
+
+        // 1. Instant in-memory PDFDocument reorder (<1ms, zero main-thread disk I/O)
+        for index in sources.reversed() { liveDoc.removePage(at: index) }
+        for (offset, page) in lifted.enumerated() { liveDoc.insert(page, at: destination + offset) }
+
+        // 2. Remap ink content, bookmarks, outline, and stable pageIDs
         var updated = ink
         var positions = [Int:Int]()
         for (new,old) in order.enumerated() where old != new {
@@ -956,31 +1031,44 @@ final class EditorViewModel: ObservableObject {
             result.page = positions[value.page] ?? value.page
             return result
         }.sorted { $0.page < $1.page }
+
         clearSelection()
         clearSearchHighlights()
         requestedFocusPage = nil
         requestedFocusRect = nil
         ink = updated
-        preservePreviewsOnNextDocumentSet = true
-        document = newDocument
-        pagePreviews.removeAllObjects()
-        for (newIdx, oldIdx) in order.enumerated() {
-            if let existing = oldPreviews[oldIdx] {
-                let remapped = PreviewEntry(existing.image, model: self, page: newIdx)
-                pagePreviews.setObject(remapped, forKey: NSNumber(value: newIdx),
-                                       cost: Int(existing.image.size.width * existing.image.size.height * 4))
-            }
-        }
+
         syncPageIDs(to: pageCount)
         let oldIDs = pageIDs
         let reorderedIDs = order.map { oldIDs[$0] }
-        withAnimation(.spring(response: 0.36, dampingFraction: 0.84)) {
+        withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
             pageIDs = reorderedIDs
         }
-        bumpAllPageRevisions()
+        // Keep cached thumbnails warm (previewRevision per pageID unchanged) while refreshing PDFCanvas overlays.
+        bumpAllPageRevisions(preservePreviewRevisions: true)
         inkVersion += 1
         persistInk()
         goToPage(destination)
+
+        // 3. Serialize Undo PDF snapshot capture & PDF disk write on background serial IO queue
+        let capturedItem = item
+        let capturedStore = store
+        let expectedCount = pageCount
+        let pdfURL = store.pdfURL(for: item)
+        pdfIOQueue.async { [weak self] in
+            let beforeData = try? Data(contentsOf: pdfURL)
+            let written = capturedStore.movePages(in: capturedItem, sources: sources, to: destination, expectedCount: expectedCount)
+            PDFThumbnailDocumentCache.shared.invalidate(url: pdfURL)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if let beforeData, let idx = self.undoStack.lastIndex(where: { $0.id == undoID }) {
+                    self.undoStack[idx].pdfData = beforeData
+                }
+                if written == nil {
+                    self.errorMessage = capturedStore.errorMessage ?? "后台保存页面顺序失败。"
+                }
+            }
+        }
         return true
     }
 
@@ -2111,7 +2199,7 @@ final class EditorViewModel: ObservableObject {
     private static func renderRegion(url: URL, source: DocumentInkData, page: Int,
                                          region: CGRect, scale: CGFloat, board: Bool, sheet: CGRect? = nil) -> UIImage? {
         guard region.width > 0, region.height > 0, scale > 0 else { return nil }
-        let document = board ? nil : CGPDFDocument(url as CFURL)
+        let document = board ? nil : PDFThumbnailDocumentCache.shared.document(for: url)
         let pdfPage = document?.page(at: page + 1)
         guard board || pdfPage != nil else { return nil }
         let format = UIGraphicsImageRendererFormat()
@@ -2165,23 +2253,66 @@ final class EditorViewModel: ObservableObject {
         return CGRect(origin:.zero,size:size)
     }
 
-    func cachedPreview(_ page:Int) -> UIImage? {
-        guard let entry = pagePreviews.object(forKey:NSNumber(value:page)) else { return nil }
-        if entry.generation != searchGeneration {
-            guard entry.template == ink.template, entry.layers == ink.layers,
-                  entry.content == ink.content(for:page) else { return nil }
-            entry.generation = searchGeneration
-        }
-        return entry.image
+    private func previewCacheKey(pageID: UUID, maxDimension: CGFloat) -> NSString {
+        "\(pageID.uuidString)-\(Int(maxDimension.rounded()))" as NSString
     }
 
-    @MainActor func searchPreview(page: Int) async -> UIImage? {
-        if let image = cachedPreview(page) { return image }
-        let version = searchGeneration
-        guard let image = await searchPreview(page:page,region:previewArea(page)),
-              version == searchGeneration else { return nil }
-        pagePreviews.setObject(PreviewEntry(image,model:self,page:page),forKey:NSNumber(value:page),
-                               cost:Int(image.size.width*image.size.height*4))
+    func cachedPreview(_ page: Int, maxDimension: CGFloat = 280) -> UIImage? {
+        let id = pageID(for: page)
+        let key = previewCacheKey(pageID: id, maxDimension: maxDimension)
+        if let entry = pagePreviews.object(forKey: key), entry.revision == previewRevision(for: page) {
+            return entry.image
+        }
+        // Fallback to any alternate resolution bucket cached for this pageID to avoid blank flashes.
+        let altBucket: CGFloat = maxDimension <= 300 ? 360 : 260
+        if let alt = pagePreviews.object(forKey: previewCacheKey(pageID: id, maxDimension: altBucket)),
+           alt.revision == previewRevision(for: page) {
+            return alt.image
+        }
+        return nil
+    }
+
+    @MainActor func searchPreview(page: Int, maxDimension: CGFloat = 280) async -> UIImage? {
+        if let image = cachedPreview(page, maxDimension: maxDimension) { return image }
+        let targetID = pageID(for: page)
+        let rev = previewRevision(for: page)
+        let region = previewArea(page)
+        let source = ink, board = item.isWhiteboard, url = store.pdfURL(for: item)
+        let scale = maxDimension / max(1, region.width, region.height)
+        let op = BlockOperation()
+        let image: UIImage? = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                var resumed = false
+                let resumeLock = NSLock()
+                func finish(_ img: UIImage?) {
+                    resumeLock.lock()
+                    defer { resumeLock.unlock() }
+                    guard !resumed else { return }
+                    resumed = true
+                    continuation.resume(returning: img)
+                }
+                op.addExecutionBlock { [weak op] in
+                    if op?.isCancelled == true {
+                        finish(nil)
+                        return
+                    }
+                    let rendered = autoreleasepool {
+                        Self.renderRegion(url: url, source: source, page: page, region: region, scale: scale, board: board)
+                    }
+                    finish(rendered)
+                }
+                op.completionBlock = {
+                    finish(nil)
+                }
+                thumbnailQueue.addOperation(op)
+            }
+        } onCancel: {
+            op.cancel()
+        }
+        guard !Task.isCancelled, let image else { return nil }
+        let key = previewCacheKey(pageID: targetID, maxDimension: maxDimension)
+        pagePreviews.setObject(PreviewEntry(image, revision: rev), forKey: key,
+                               cost: Int(image.size.width * image.size.height * 4))
         return image
     }
 
@@ -2190,16 +2321,38 @@ final class EditorViewModel: ObservableObject {
         if let cached = searchThumbnails.object(forKey: key) { return cached }
         let version = searchGeneration
         let source = ink, board = item.isWhiteboard, url = store.pdfURL(for: item)
-        let image: UIImage? = await withCheckedContinuation { continuation in
-            thumbnailQueue.async {
-                let image = autoreleasepool {
-                    Self.renderRegion(url: url, source: source, page: page, region: region,
-                                          scale: 480 / max(1, region.width, region.height), board: board)
+        let op = BlockOperation()
+        let image: UIImage? = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                var resumed = false
+                let resumeLock = NSLock()
+                func finish(_ img: UIImage?) {
+                    resumeLock.lock()
+                    defer { resumeLock.unlock() }
+                    guard !resumed else { return }
+                    resumed = true
+                    continuation.resume(returning: img)
                 }
-                continuation.resume(returning: image)
+                op.addExecutionBlock { [weak op] in
+                    if op?.isCancelled == true {
+                        finish(nil)
+                        return
+                    }
+                    let rendered = autoreleasepool {
+                        Self.renderRegion(url: url, source: source, page: page, region: region,
+                                          scale: 420 / max(1, region.width, region.height), board: board)
+                    }
+                    finish(rendered)
+                }
+                op.completionBlock = {
+                    finish(nil)
+                }
+                thumbnailQueue.addOperation(op)
             }
+        } onCancel: {
+            op.cancel()
         }
-        guard version == searchGeneration else { return nil }
+        guard !Task.isCancelled, version == searchGeneration else { return nil }
         if let image {
             searchThumbnails.setObject(image, forKey: key, cost: Int(image.size.width * image.size.height * image.scale * image.scale * 4))
         }

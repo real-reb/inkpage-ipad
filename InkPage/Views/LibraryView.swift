@@ -1150,7 +1150,7 @@ struct LibraryView: View {
                         } label: {
                             VStack(alignment: .leading, spacing: 8) {
                                 TaggedPagePreviewImage(item: ref.item, pageIndex: ref.pageIndex, store: store)
-                                    .aspectRatio(0.75, contentMode: .fit)
+                                    .frame(maxWidth: .infinity)
                                     .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                                     .overlay(
                                         RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -1714,16 +1714,18 @@ private struct TaggedPagePreviewImage: View {
     @State private var image: UIImage?
 
     var body: some View {
-        ZStack {
-            Color(uiColor: .systemBackground)
-            if let image {
-                Image(uiImage: image)
-                    .resizable()
-                    .scaledToFill()
-            } else {
-                ProgressView()
+        Color(uiColor: .systemBackground)
+            .aspectRatio(0.75, contentMode: .fit)
+            .overlay {
+                if let image {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFill()
+                } else {
+                    ProgressView()
+                }
             }
-        }
+            .clipped()
         .task(id: "\(item.id.uuidString)#\(pageIndex)#\(item.modifiedAt.timeIntervalSince1970)") {
             let capturedItem = item
             let capturedPage = pageIndex

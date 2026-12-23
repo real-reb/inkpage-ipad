@@ -324,6 +324,7 @@ private struct EditorWorkspaceView: View {
     @State private var confirmingDeletePage = false
     @State private var overview = false
     @State private var showingThumbnails = false
+    @State private var sidebarTileFrames: [Int: CGRect] = [:]
     @State private var showingAudio = false
     @State private var showingPlaybackSettingsPopover = false
     @State private var showingTranscriptSidebar = false
@@ -2298,7 +2299,7 @@ private struct EditorWorkspaceView: View {
                         VStack(spacing: 4) {
                             ZStack(alignment: .topTrailing) {
                                 Button { activeViewModel.goToPage(page) } label: {
-                                    PagePreview(model: activeViewModel, page: page)
+                                    PagePreview(model: activeViewModel, page: page, maxDimension: 260)
                                         .frame(width: 168)
                                         .clipShape(RoundedRectangle(cornerRadius: 6))
                                         .overlay(
@@ -2347,7 +2348,8 @@ private struct EditorWorkspaceView: View {
                                              ? Color.markAccent
                                              : Color.secondary)
                         }
-                        .modifier(PageReorder(model: activeViewModel, page: page, isLast: page == activeViewModel.pageCount - 1))
+                        .modifier(PageDragItemModifier(model: activeViewModel, page: page, chosen: [],
+                                                       coordinateSpaceName: "sidebarPageReorder"))
                     }
                     Button { activeViewModel.addBlankPageAfterCurrent() } label: {
                         Label("添加页", systemImage: "plus")
@@ -2356,7 +2358,14 @@ private struct EditorWorkspaceView: View {
                     .padding(.bottom, 16)
                 }
             }
-            .animation(.spring(response: 0.36, dampingFraction: 0.84), value: activeViewModel.pageIDs)
+            .coordinateSpace(name: "sidebarPageReorder")
+            .onPreferenceChange(PageTileFrameKey.self) { sidebarTileFrames = $0 }
+            .overlay {
+                PageInsertionIndicator(frames: sidebarTileFrames, isGrid: false)
+            }
+            .onDrop(of: [PageDragContext.typeIdentifier],
+                    delegate: PageContainerDropReceiver(model: activeViewModel, frames: sidebarTileFrames, isGrid: false))
+            .animation(.spring(response: 0.32, dampingFraction: 0.86), value: activeViewModel.pageIDs)
             .padding(.vertical, 14)
             .frame(maxWidth: .infinity)
         }
@@ -3791,6 +3800,7 @@ private struct PageOverview: View {
     @State private var searchedTerm = ""
     @State private var matches = Set<Int>()
     @State private var busy = false
+    @State private var gridTileFrames: [Int: CGRect] = [:]
 
     private var pages: [Int] {
         let bookmarks = Set(model.ink.bookmarks.map(\.page))
@@ -3835,17 +3845,24 @@ private struct PageOverview: View {
                             let page = entry.page
                             tile(page, pageID: entry.id)
                                 .sweepItem(page,enabled:selecting)
-                                .modifier(PageReorder(model:model,page:page,isLast:page == model.pageCount - 1,chosen:chosen,isGrid:true) { moved in
-                                    chosen = selecting ? moved : []
-                                })
-                                .id(page)
+                                .modifier(PageDragItemModifier(model: model, page: page, chosen: chosen,
+                                                               coordinateSpaceName: "gridPageReorder"))
                         }
                     }
-                    .animation(.spring(response: 0.36, dampingFraction: 0.84), value: model.pageIDs)
+                    .coordinateSpace(name: "gridPageReorder")
+                    .onPreferenceChange(PageTileFrameKey.self) { gridTileFrames = $0 }
+                    .overlay {
+                        PageInsertionIndicator(frames: gridTileFrames, isGrid: true)
+                    }
+                    .onDrop(of: [PageDragContext.typeIdentifier],
+                            delegate: PageContainerDropReceiver(model: model, frames: gridTileFrames, isGrid: true) { moved in
+                                chosen = selecting ? moved : []
+                            })
+                    .animation(.spring(response: 0.32, dampingFraction: 0.86), value: model.pageIDs)
                     .padding(.horizontal,20).padding(.vertical,4)
                     .sweepSelection(pages,selection:$chosen,enabled:selecting)
                     if pages.isEmpty && !busy { Text("没有匹配页面").foregroundStyle(.secondary) }
-                }.onAppear { proxy.scrollTo(model.currentPage,anchor:.center) }
+                }.onAppear { proxy.scrollTo(model.pageID(for: model.currentPage), anchor: .center) }
             }
             if selecting {
                 HStack(spacing:28) {
@@ -3894,7 +3911,7 @@ private struct PageOverview: View {
                     jump(.init(page:page,keyword:searchedTerm,hits:contentHits,complete:!busy,session:model.pageSession))
                 }
             } label: {
-                PagePreview(model:model,page:page)
+                PagePreview(model: model, page: page, maxDimension: 360)
                     .frame(maxWidth:.infinity).background(Color(uiColor:.secondarySystemBackground))
                     .clipShape(RoundedRectangle(cornerRadius:6))
                     .overlay(RoundedRectangle(cornerRadius:6).strokeBorder(selected ? Color.teal : Color.secondary.opacity(0.45),lineWidth:selected ? 3 : 1))
@@ -3929,27 +3946,25 @@ private final class PageDragContext: ObservableObject {
     static let typeIdentifier = "com.lou.inkpage.page-order"
     var activeDrag: PageDrag?
     /// Canonical single insertion slot in `0...pageCount`.
-    /// Bottom half of page k-1 AND top half of page k both map to the EXACT same slot `k`,
-    /// rendered once at the centered midpoint between page k-1 and page k.
+    /// Observed ONLY by `PageInsertionIndicator` so individual page tiles never re-evaluate during drag!
     @Published var insertionSlot: Int?
-    var hoverOwnerPage: Int?
+    var lastValidSlot: Int?
 }
 
-private struct PageDropReceiver: DropDelegate {
-    let model: EditorViewModel
-    let page: Int
-    let isGrid: Bool
-    let itemSize: CGSize
-    let onMove: (Set<Int>) -> Void
-
-    private func computeSlot(_ info: DropInfo) -> Int {
-        if isGrid {
-            let midX = max(itemSize.width * 0.5, 40)
-            return info.location.x < midX ? page : page + 1
-        }
-        let midY = max(itemSize.height * 0.5, 40)
-        return info.location.y < midY ? page : page + 1
+private struct PageTileFrameKey: PreferenceKey {
+    static var defaultValue: [Int: CGRect] = [:]
+    static func reduce(value: inout [Int: CGRect], nextValue: () -> [Int: CGRect]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, new in new })
     }
+}
+
+/// Container-level unified DropDelegate: computes nearest slot directly from container coordinates,
+/// eliminating grid gutter dead zones, negative-padding overlap jitter, and spurious `.cancel` snap-backs.
+private struct PageContainerDropReceiver: DropDelegate {
+    let model: EditorViewModel
+    let frames: [Int: CGRect]
+    let isGrid: Bool
+    var onMove: (Set<Int>) -> Void = { _ in }
 
     private func resolvedMove(for slot: Int) -> (sources: IndexSet, destination: Int)? {
         guard let drag = PageDragContext.shared.activeDrag,
@@ -3959,19 +3974,45 @@ private struct PageDropReceiver: DropDelegate {
         let sources = IndexSet(drag.pages)
         guard !sources.isEmpty else { return nil }
         let destination = slot - sources.count(in: 0..<slot)
-        // Skip no-op drop when dragged page(s) would remain in their exact current order.
         var order = (0..<model.pageCount).filter { !sources.contains($0) }
         order.insert(contentsOf: sources, at: destination)
         if order.elementsEqual(0..<model.pageCount) { return nil }
         return (sources, destination)
     }
 
-    private func targetSlot(_ info: DropInfo) -> Int {
-        let slot = computeSlot(info)
-        // The near half of an adjacent tile would otherwise reject the drop.
-        guard resolvedMove(for: slot) == nil, let drag = PageDragContext.shared.activeDrag,
-              !drag.pages.contains(page) else { return slot }
-        return slot == page ? page + 1 : page
+    private func nearestTile(to point: CGPoint) -> (page: Int, rect: CGRect)? {
+        var best: (page: Int, rect: CGRect, dist2: CGFloat)?
+        for (page, rect) in frames {
+            let cx = min(max(point.x, rect.minX), rect.maxX)
+            let cy = min(max(point.y, rect.minY), rect.maxY)
+            let dx = point.x - cx
+            let dy = point.y - cy
+            let d2 = dx * dx + dy * dy
+            if let current = best {
+                if d2 < current.dist2 {
+                    best = (page, rect, d2)
+                }
+            } else {
+                best = (page, rect, d2)
+            }
+        }
+        return best.map { ($0.page, $0.rect) }
+    }
+
+    private func targetSlot(for info: DropInfo) -> Int? {
+        guard let hit = nearestTile(to: info.location) else { return nil }
+        let rawSlot: Int
+        if isGrid {
+            rawSlot = info.location.x < hit.rect.midX ? hit.page : hit.page + 1
+        } else {
+            rawSlot = info.location.y < hit.rect.midY ? hit.page : hit.page + 1
+        }
+        if resolvedMove(for: rawSlot) != nil { return rawSlot }
+        if let drag = PageDragContext.shared.activeDrag, !drag.pages.contains(hit.page) {
+            let flipped = rawSlot == hit.page ? hit.page + 1 : hit.page
+            if resolvedMove(for: flipped) != nil { return flipped }
+        }
+        return nil
     }
 
     func validateDrop(info: DropInfo) -> Bool {
@@ -3984,33 +4025,32 @@ private struct PageDropReceiver: DropDelegate {
     }
 
     func dropUpdated(info: DropInfo) -> DropProposal? {
-        let slot = targetSlot(info)
-        if resolvedMove(for: slot) != nil {
-            PageDragContext.shared.hoverOwnerPage = page
+        guard validateDrop(info: info) else { return DropProposal(operation: .cancel) }
+        if let slot = targetSlot(for: info) {
+            PageDragContext.shared.lastValidSlot = slot
             if PageDragContext.shared.insertionSlot != slot {
                 PageDragContext.shared.insertionSlot = slot
             }
             return DropProposal(operation: .move)
         }
-        if PageDragContext.shared.hoverOwnerPage == page {
+        // Keep returning `.move` while inside the container so UIKit doesn't prematurely cancel
+        // a fast drop near a gutter or dragged-tile edge.
+        if PageDragContext.shared.insertionSlot != nil {
             PageDragContext.shared.insertionSlot = nil
         }
-        return DropProposal(operation: .cancel)
+        return DropProposal(operation: .move)
     }
 
     func dropExited(info: DropInfo) {
-        if PageDragContext.shared.hoverOwnerPage == page {
-            PageDragContext.shared.hoverOwnerPage = nil
-            PageDragContext.shared.insertionSlot = nil
-        }
+        PageDragContext.shared.insertionSlot = nil
     }
 
     func performDrop(info: DropInfo) -> Bool {
-        let slot = targetSlot(info)
-        PageDragContext.shared.hoverOwnerPage = nil
+        let slot = targetSlot(for: info) ?? PageDragContext.shared.lastValidSlot
         PageDragContext.shared.insertionSlot = nil
+        PageDragContext.shared.lastValidSlot = nil
         defer { PageDragContext.shared.activeDrag = nil }
-        guard let move = resolvedMove(for: slot) else { return false }
+        guard let slot, let move = resolvedMove(for: slot) else { return false }
         guard model.movePages(move.sources, to: move.destination) else { return false }
         onMove(Set(move.destination..<(move.destination + move.sources.count)))
         return true
@@ -4026,45 +4066,48 @@ private struct DragPageItem: Identifiable {
     let id: Int
 }
 
-private struct PageReorder: ViewModifier {
+/// Lightweight per-tile drag initiator + frame reporter.
+/// Does NOT observe `PageDragContext` and attaches NO per-tile `.onDrop`, keeping drag hover 120fps smooth.
+private struct PageDragItemModifier: ViewModifier {
     let model: EditorViewModel
     let page: Int
-    var isLast: Bool = false
-    var chosen: Set<Int> = []
-    var isGrid: Bool = false
-    var onMove: (Set<Int>) -> Void = { _ in }
-    @ObservedObject private var dragContext = PageDragContext.shared
-    @State private var itemSize: CGSize = .zero
+    let chosen: Set<Int>
+    let coordinateSpaceName: String
 
     func body(content: Content) -> some View {
         let group = chosen.contains(page) ? chosen.sorted() : [page]
-        let slot = dragContext.insertionSlot
-        let showBefore = (slot == page)
-        let showAfter = (isLast && slot == page + 1)
         return content
             .background {
                 GeometryReader { proxy in
-                    Color.clear
-                        .onAppear { itemSize = proxy.size }
-                        .onChange(of: proxy.size) { itemSize = $0 }
+                    Color.clear.preference(
+                        key: PageTileFrameKey.self,
+                        value: [page: proxy.frame(in: .named(coordinateSpaceName))]
+                    )
                 }
             }
             .contentShape(Rectangle())
             .onDrag {
                 PageDragContext.shared.activeDrag = PageDrag(session: model.pageSession, pages: group)
                 PageDragContext.shared.insertionSlot = nil
-                PageDragContext.shared.hoverOwnerPage = nil
+                PageDragContext.shared.lastValidSlot = nil
                 let data = (try? JSONEncoder().encode(PageDrag(session: model.pageSession, pages: group))) ?? Data()
-                let provider = NSItemProvider(item: data as NSData, typeIdentifier: PageDragContext.typeIdentifier)
-                return provider
+                return NSItemProvider(item: data as NSData, typeIdentifier: PageDragContext.typeIdentifier)
             } preview: {
                 let ordered = [page] + group.filter { $0 != page }
                 let deck = ordered.prefix(3).map { DragPageItem(id: $0) }
                 StackedDragDeck(items: deck, totalCount: group.count, cardSize: CGSize(width: 124, height: 162)) { entry, isFront in
                     ZStack(alignment: .topLeading) {
-                        PagePreview(model: model, page: entry.id)
-                            .frame(width: 124, height: 162)
-                            .background(Color(uiColor: .secondarySystemBackground))
+                        Group {
+                            if let cached = model.cachedPreview(entry.id, maxDimension: 260) {
+                                Image(uiImage: cached)
+                                    .resizable()
+                                    .scaledToFit()
+                            } else {
+                                Color(uiColor: .secondarySystemBackground)
+                            }
+                        }
+                        .frame(width: 124, height: 162)
+                        .background(Color(uiColor: .secondarySystemBackground))
                         if group.count > 1 && isFront {
                             Image(systemName: "checkmark.circle.fill")
                                 .font(.system(size: 16))
@@ -4075,62 +4118,86 @@ private struct PageReorder: ViewModifier {
                     }
                 }
             }
-            .overlay {
-                if showBefore || showAfter {
-                    let before = showBefore
-                    if isGrid {
-                        VStack(spacing: 0) {
-                            Circle().frame(width: 10, height: 10)
-                            Capsule().frame(width: 2.5)
-                        }
-                        .foregroundStyle(Color.teal)
-                        .frame(maxWidth: .infinity, alignment: before ? .leading : .trailing)
-                        .offset(x: before ? -11 : 11)
-                        .allowsHitTesting(false)
-                    } else {
-                        HStack(spacing: 0) {
-                            Circle().frame(width: 10, height: 10)
-                            Capsule().frame(height: 2.5)
-                        }
-                        .foregroundStyle(Color.teal)
-                        .frame(maxHeight: .infinity, alignment: before ? .top : .bottom)
-                        .offset(y: before ? -7 : 7)
-                        .allowsHitTesting(false)
+    }
+}
+
+/// Single container-level overlay rendering the teal insertion indicator bar.
+private struct PageInsertionIndicator: View {
+    let frames: [Int: CGRect]
+    let isGrid: Bool
+    @ObservedObject private var dragContext = PageDragContext.shared
+
+    var body: some View {
+        if let slot = dragContext.insertionSlot, let bar = indicatorGeometry(for: slot) {
+            Group {
+                if isGrid {
+                    VStack(spacing: 0) {
+                        Circle().frame(width: 10, height: 10)
+                        Capsule().frame(width: 2.5)
                     }
+                    .frame(width: 10, height: bar.length)
+                } else {
+                    HStack(spacing: 0) {
+                        Circle().frame(width: 10, height: 10)
+                        Capsule().frame(height: 2.5)
+                    }
+                    .frame(width: bar.length, height: 10)
                 }
             }
-            .padding(isGrid ? 11 : 6)
-            .contentShape(Rectangle())
-            .onDrop(of: [PageDragContext.typeIdentifier],
-                    delegate: PageDropReceiver(model: model, page: page, isGrid: isGrid,
-                                               itemSize: CGSize(width: itemSize.width + (isGrid ? 22 : 12),
-                                                                height: itemSize.height + (isGrid ? 22 : 12)), onMove: onMove))
-            .padding(isGrid ? -11 : -6)
+            .foregroundStyle(Color.teal)
+            .position(bar.center)
+            .allowsHitTesting(false)
+        }
+    }
+
+    private func indicatorGeometry(for slot: Int) -> (center: CGPoint, length: CGFloat)? {
+        if let after = frames[slot] {
+            if isGrid {
+                let x: CGFloat
+                if let before = frames[slot - 1], abs(before.midY - after.midY) < after.height * 0.5 {
+                    x = (before.maxX + after.minX) * 0.5
+                } else {
+                    x = after.minX - 11
+                }
+                return (CGPoint(x: x, y: after.midY), max(40, after.height))
+            } else {
+                let y = frames[slot - 1].map { ($0.maxY + after.minY) * 0.5 } ?? (after.minY - 7)
+                return (CGPoint(x: after.midX, y: y), max(60, after.width))
+            }
+        } else if let before = frames[slot - 1] {
+            if isGrid {
+                return (CGPoint(x: before.maxX + 11, y: before.midY), max(40, before.height))
+            } else {
+                return (CGPoint(x: before.midX, y: before.maxY + 7), max(60, before.width))
+            }
+        }
+        return nil
     }
 }
 
 private struct PagePreview: View {
     let model: EditorViewModel
     let page: Int
-    @State private var rendered: (key:String,image:UIImage)?
+    var maxDimension: CGFloat = 280
+    @State private var rendered: (key: String, image: UIImage)?
     var body: some View {
         let size = model.previewArea(page).size
-        let key = "\(model.pageSession)-\(page)-\(model.searchGeneration)"
-        let image = rendered?.key == key ? rendered?.image : model.cachedPreview(page)
+        let key = "\(model.pageID(for: page).uuidString)-\(model.previewRevision(for: page))-\(Int(maxDimension.rounded()))"
+        let image = rendered?.key == key ? rendered?.image : model.cachedPreview(page, maxDimension: maxDimension)
         return Color.secondary.opacity(0.08)
-            .aspectRatio(max(1,size.width)/max(1,size.height),contentMode:.fit)
+            .aspectRatio(max(1, size.width) / max(1, size.height), contentMode: .fit)
             .overlay {
-                if let image { PaperPreview(source:image).scaledToFit() }
+                if let image { PaperPreview(source: image).scaledToFit() }
             }
-            .task(id:key) {
+            .task(id: key) {
                 if let image {
-                    if rendered?.key != key { rendered = (key,image) }
+                    if rendered?.key != key { rendered = (key, image) }
                     return
                 }
                 await Task.yield()
-                guard !Task.isCancelled, let next = await model.searchPreview(page:page),
+                guard !Task.isCancelled, let next = await model.searchPreview(page: page, maxDimension: maxDimension),
                       !Task.isCancelled else { return }
-                rendered = (key,next)
+                rendered = (key, next)
             }
     }
 }

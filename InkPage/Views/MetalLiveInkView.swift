@@ -342,5 +342,311 @@ fragment float4 inkFragment(Raster in [[stage_in]], constant Uniforms &u [[buffe
     }
     return float4(u.color.rgb * a, a);
 }
+fragment float4 laserFragment(Raster in [[stage_in]], constant Uniforms &u [[buffer(1)]]) {
+    float r = max(mix(in.shape.y, in.shape.z, clamp(in.uv.x / max(in.shape.x, 0.0001f), 0.0f, 1.0f)), 0.0001f);
+    float signedD = sdUnevenCapsuleLive(in.uv, in.shape.x, in.shape.y, in.shape.z);
+    float dist = signedD + r;
+    float dNorm = dist / r;
+
+    float wide = exp(-0.34f * pow(max(0.0f, dNorm - 0.65f), 1.85f)) * 0.46f;
+    float near = exp(-1.55f * pow(max(0.0f, dNorm - 0.85f), 2.0f)) * 0.50f;
+    float cutoff = 1.0f - smoothstep(2.8f, 4.1f, dNorm);
+    float bloomA = clamp((wide + near) * cutoff, 0.0f, 0.92f);
+
+    float rimMask = 1.0f - smoothstep(0.88f, 1.12f, dNorm);
+    float rimA = max(bloomA, rimMask * 0.97f);
+
+    float coreMask = 1.0f - smoothstep(0.25f, 0.42f, dNorm);
+    float outA = max(rimA, coreMask * 0.99f);
+    float3 rimRGB = u.color.rgb * rimA;
+    float3 outRGB = mix(rimRGB, float3(1.0f, 1.0f, 1.0f) * outA, coreMask);
+    return float4(outRGB, outA);
+}
 """
+
+    static let laserPipeline: MTLRenderPipelineState? = {
+        guard let (device, _, _) = sharedResources else { return nil }
+        var library = device.makeDefaultLibrary()
+        if library?.makeFunction(name: "laserFragment") == nil {
+            library = try? device.makeLibrary(source: source, options: nil)
+        }
+        let d = MTLRenderPipelineDescriptor()
+        d.vertexFunction = library?.makeFunction(name: "inkVertex")
+        d.fragmentFunction = library?.makeFunction(name: "laserFragment")
+        guard d.vertexFunction != nil, d.fragmentFunction != nil else { return nil }
+        let target = d.colorAttachments[0]!
+        target.pixelFormat = .bgra8Unorm
+        target.isBlendingEnabled = true
+        target.rgbBlendOperation = .max
+        target.alphaBlendOperation = .max
+        target.destinationRGBBlendFactor = .one
+        target.destinationAlphaBlendFactor = .one
+        return try? device.makeRenderPipelineState(descriptor: d)
+    }()
+}
+
+/// Dedicated 120fps Metal SDF laser pointer overlay (Scheme A: single-pass analytic bloom + neon rim + 0.35x pure white core).
+/// Zero CoreAnimation offscreen shadow rasterization; `.max` blending yields exact min(d) union across intersections.
+final class MetalLaserView: UIView {
+    override class var layerClass: AnyClass { CAMetalLayer.self }
+    private var metal: CAMetalLayer { layer as! CAMetalLayer }
+
+    private struct Uniforms {
+        var transform = SIMD4<Float>()
+        var color = SIMD4<Float>()
+        var style = SIMD4<Float>()
+    }
+
+    private var committedVertices = [InkGPUVertex]()
+    private var activeVertices = [InkGPUVertex]()
+    private var uniforms = Uniforms()
+    private var link: CADisplayLink?
+    private var hasPresented = false
+    private let frameSemaphore = DispatchSemaphore(value: 3)
+    private var fadeGeneration = 0
+    private var expires: CFTimeInterval = 0
+    private var isFading = false
+
+    static var isSupported: Bool {
+        MetalLiveInkView.sharedResources != nil && MetalLiveInkView.laserPipeline != nil
+    }
+
+    var hasActiveContent: Bool {
+        !committedVertices.isEmpty || !activeVertices.isEmpty
+    }
+
+    override func willMove(toWindow newWindow: UIWindow?) {
+        if newWindow == nil { stopScheduling() }
+        super.willMove(toWindow: newWindow)
+    }
+
+    func stopScheduling() {
+        link?.invalidate()
+        link = nil
+    }
+
+    func clear() {
+        fadeGeneration &+= 1
+        stopScheduling()
+        layer.removeAnimation(forKey: "laserFade")
+        layer.opacity = 1
+        isFading = false
+        expires = 0
+        isHidden = true
+        hasPresented = false
+        committedVertices.removeAll(keepingCapacity: true)
+        activeVertices.removeAll(keepingCapacity: true)
+    }
+
+    private func configureSurface(area: CGRect, density: CGFloat, origin: CGPoint, sx: CGFloat, sy: CGFloat) -> CGFloat? {
+        guard let (device, _, _) = MetalLiveInkView.sharedResources,
+              MetalLiveInkView.laserPipeline != nil,
+              !area.isEmpty, area.width > 0.5, area.height > 0.5 else { return nil }
+        let clampedDensity = min(density, 4096.0 / max(area.width, area.height, 1.0))
+        guard clampedDensity > 0.1 else { return nil }
+
+        if metal.device == nil {
+            metal.device = device
+            metal.isOpaque = false
+            metal.maximumDrawableCount = 3
+            metal.presentsWithTransaction = !hasPresented
+            metal.framebufferOnly = true
+            metal.pixelFormat = .bgra8Unorm
+            metal.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
+        }
+        if frame != area { frame = area }
+        let size = CGSize(width: max(1, ceil(area.width * clampedDensity)),
+                          height: max(1, ceil(area.height * clampedDensity)))
+        if metal.drawableSize != size { metal.drawableSize = size }
+        uniforms.transform = SIMD4<Float>(
+            Float(2 * sx / area.width),
+            Float(-2 * sy / area.height),
+            Float(2 * (origin.x - area.minX) / area.width - 1),
+            Float(1 - 2 * (origin.y - area.minY) / area.height)
+        )
+        return clampedDensity
+    }
+
+    private func setColor(_ color: UIColor) {
+        var r: CGFloat = 1, g: CGFloat = 0.12, b: CGFloat = 0.1, a: CGFloat = 1
+        if !color.getRed(&r, green: &g, blue: &b, alpha: &a) {
+            var w: CGFloat = 1
+            if color.getWhite(&w, alpha: &a) { r = w; g = w; b = w }
+        }
+        uniforms.color = SIMD4<Float>(Float(r), Float(g), Float(b), 1.0)
+    }
+
+    func prepareForStroke(isTrail: Bool, color: UIColor) {
+        fadeGeneration &+= 1
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if !isTrail || CACurrentMediaTime() >= expires {
+            committedVertices.removeAll(keepingCapacity: true)
+        }
+        activeVertices.removeAll(keepingCapacity: true)
+        layer.removeAnimation(forKey: "laserFade")
+        layer.opacity = 1
+        isFading = false
+        CATransaction.commit()
+        setColor(color)
+    }
+
+    func updateDot(at point: InkPoint, diameter: CGFloat, color: UIColor,
+                   area: CGRect, density: CGFloat, origin: CGPoint, sx: CGFloat, sy: CGFloat) -> Bool {
+        guard let clampedDensity = configureSurface(area: area, density: density, origin: origin, sx: sx, sy: sy) else {
+            return false
+        }
+        setColor(color)
+        activeVertices.removeAll(keepingCapacity: true)
+        let d = Double(diameter)
+        let pad = d * 0.5 * 3.3 + Double(1.5 / max(clampedDensity * min(sx, sy), 0.01))
+        MetalLiveInkView.appendCapsules([point], [d], padding: pad, into: &activeVertices)
+        requestRender()
+        return true
+    }
+
+    func updateTrail(points: [InkPoint], widths: [Double], color: UIColor,
+                     area: CGRect, density: CGFloat, origin: CGPoint, sx: CGFloat, sy: CGFloat) -> Bool {
+        guard !points.isEmpty,
+              let clampedDensity = configureSurface(area: area, density: density, origin: origin, sx: sx, sy: sy) else {
+            return false
+        }
+        setColor(color)
+        activeVertices.removeAll(keepingCapacity: true)
+        let maxW = widths.max() ?? 4.0
+        let pad = maxW * 0.5 * 3.3 + Double(1.5 / max(clampedDensity * min(sx, sy), 0.01))
+        MetalLiveInkView.appendCapsules(points, widths, padding: pad, into: &activeVertices)
+        requestRender()
+        return true
+    }
+
+    func syncTransform(area: CGRect, density: CGFloat, origin: CGPoint, sx: CGFloat, sy: CGFloat) {
+        guard !isHidden, hasActiveContent else { return }
+        guard configureSurface(area: area, density: density, origin: origin, sx: sx, sy: sy) != nil else { return }
+        scheduleDisplayLink()
+    }
+
+    func endStroke(isTrail: Bool) {
+        if !isTrail {
+            clear()
+            return
+        }
+        if !activeVertices.isEmpty {
+            committedVertices.append(contentsOf: activeVertices)
+            activeVertices.removeAll(keepingCapacity: true)
+            // Cap retained trail vertices to keep GPU cost bounded under marathon sessions.
+            let maxVerts = 24_000
+            if committedVertices.count > maxVerts {
+                committedVertices.removeFirst(committedVertices.count - maxVerts)
+            }
+        }
+        guard !committedVertices.isEmpty else { clear(); return }
+        scheduleDisplayLink()
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let gen = fadeGeneration
+        isFading = true
+        CATransaction.setCompletionBlock { [weak self] in
+            guard let self, self.fadeGeneration == gen else { return }
+            self.clear()
+        }
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 1.0
+        fade.toValue = 0.0
+        fade.beginTime = CACurrentMediaTime() + 0.35
+        fade.fillMode = .backwards
+        fade.duration = 1.05
+        expires = fade.beginTime + fade.duration
+        layer.opacity = 0
+        layer.add(fade, forKey: "laserFade")
+        CATransaction.commit()
+    }
+
+    private func requestRender() {
+        if !hasPresented {
+            presentFrame()
+        } else {
+            scheduleDisplayLink()
+        }
+    }
+
+    private func scheduleDisplayLink() {
+        guard link == nil else { return }
+        let tick = CADisplayLink(target: self, selector: #selector(presentFrame))
+        let hz = Float(window?.screen.maximumFramesPerSecond ?? 60)
+        tick.preferredFrameRateRange = CAFrameRateRange(minimum: min(60, hz), maximum: hz, preferred: hz)
+        tick.add(to: .main, forMode: .common)
+        link = tick
+    }
+
+    @objc private func presentFrame() {
+        link?.invalidate()
+        link = nil
+        guard hasActiveContent else { return }
+        guard let (device, queue, _) = MetalLiveInkView.sharedResources,
+              let pipeline = MetalLiveInkView.laserPipeline else {
+            clear()
+            return
+        }
+        guard frameSemaphore.wait(timeout: .now()) == .success else {
+            scheduleDisplayLink()
+            return
+        }
+        if metal.presentsWithTransaction == hasPresented {
+            metal.presentsWithTransaction = !hasPresented
+        }
+        guard let drawable = metal.nextDrawable() else {
+            frameSemaphore.signal()
+            scheduleDisplayLink()
+            return
+        }
+        guard let command = queue.makeCommandBuffer() else {
+            frameSemaphore.signal()
+            clear()
+            return
+        }
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = drawable.texture
+        pass.colorAttachments[0].loadAction = .clear
+        pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0)
+        pass.colorAttachments[0].storeAction = .store
+        guard let encoder = command.makeRenderCommandEncoder(descriptor: pass) else {
+            frameSemaphore.signal()
+            clear()
+            return
+        }
+        encoder.setRenderPipelineState(pipeline)
+        encoder.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
+        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
+
+        func drawVerts(_ verts: [InkGPUVertex]) {
+            guard !verts.isEmpty else { return }
+            let bytes = verts.count * MemoryLayout<InkGPUVertex>.stride
+            if bytes < 4096 {
+                verts.withUnsafeBytes { encoder.setVertexBytes($0.baseAddress!, length: bytes, index: 0) }
+                encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: verts.count)
+            } else if let buf = device.makeBuffer(length: bytes, options: .storageModeShared) {
+                verts.withUnsafeBytes { buf.contents().copyMemory(from: $0.baseAddress!, byteCount: bytes) }
+                encoder.setVertexBuffer(buf, offset: 0, index: 0)
+                encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: verts.count)
+            }
+        }
+        drawVerts(committedVertices)
+        drawVerts(activeVertices)
+
+        encoder.endEncoding()
+        let sem = frameSemaphore
+        command.addCompletedHandler { _ in sem.signal() }
+        if !hasPresented {
+            command.commit()
+            command.waitUntilScheduled()
+            drawable.present()
+        } else {
+            command.present(drawable)
+            command.commit()
+        }
+        hasPresented = true
+        if isHidden { isHidden = false }
+    }
 }

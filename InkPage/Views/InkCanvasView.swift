@@ -2967,6 +2967,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
     override func willMove(toWindow newWindow: UIWindow?) {
         if newWindow == nil {
+            gpuLaser?.clear()
             if let touch = activeTouch { touchesCancelled([touch], with: nil) }
             recordPencilEndIfNeeded()
             removeTextBarDismissWatcher()
@@ -4027,10 +4028,13 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         var stableWidth: Double?
         var isTrail = false
         var dotBuilt = false
+        var usingMetal = false
+        var metalPrepared = false
 
         var parts: [CAShapeLayer] { [rim, core] }
     }
     private var beam: Beam?
+    private var gpuLaser: MetalLaserView?
     private let trails = CALayer()
     private let trailsRimLayer = CALayer()
     private let trailsCoreLayer = CALayer()
@@ -4042,11 +4046,31 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
 
     private func syncTrails() {
+        if let laser = gpuLaser, laser.hasActiveContent {
+            let area = usesMetalWhiteboard ? bounds : (surface.bounds.isEmpty ? bounds : surface.bounds)
+            let density = usesMetalWhiteboard ? (window?.screen.scale ?? UIScreen.main.scale) : surface.contentScaleFactor
+            laser.syncTransform(area: area, density: density, origin: CGPoint(x: offsetX, y: offsetY), sx: scaleX, sy: scaleY)
+        }
         guard trails.superlayer != nil else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         trails.setAffineTransform(CGAffineTransform(a:scaleX,b:0,c:0,d:scaleY,tx:offsetX,ty:offsetY))
         CATransaction.commit()
+    }
+
+    private func ensureMetalLaserView() -> MetalLaserView? {
+        guard !cpuOnly, window != nil, MetalLaserView.isSupported else { return nil }
+        if gpuLaser == nil {
+            let view = MetalLaserView()
+            view.isHidden = true
+            view.isOpaque = false
+            view.isUserInteractionEnabled = false
+            addSubview(view)
+            gpuLaser = view
+        } else if gpuLaser?.superview === self {
+            bringSubviewToFront(gpuLaser!)
+        }
+        return gpuLaser
     }
 
     private func beginTrail() {
@@ -4110,8 +4134,38 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             beam.samples.append(p)
             appended = true
         }
-        guard let head = beam.samples.last, appended || beam.rim.superlayer == nil else { return }
+        guard let head = beam.samples.last, appended || (!beam.metalPrepared && beam.rim.superlayer == nil) else { return }
         let diameter = laserDiameter(settings) / scaleX
+
+        // Scheme A: Single-pass Metal SDF analytic bloom (zero offscreen shadow blur, 120fps locked)
+        if let laserView = ensureMetalLaserView() {
+            let color = laserColor(settings)
+            let area = usesMetalWhiteboard ? bounds : (surface.bounds.isEmpty ? bounds : surface.bounds)
+            let density = usesMetalWhiteboard ? (window?.screen.scale ?? UIScreen.main.scale) : surface.contentScaleFactor
+            let origin = CGPoint(x: offsetX, y: offsetY)
+            if !beam.metalPrepared {
+                beam.metalPrepared = true
+                beam.usingMetal = true
+                beam.isTrail = !isDot
+                laserView.prepareForStroke(isTrail: !isDot, color: color)
+            }
+            let ok: Bool
+            if isDot {
+                ok = laserView.updateDot(at: head, diameter: diameter, color: color,
+                                         area: area, density: density, origin: origin, sx: scaleX, sy: scaleY)
+            } else if beam.samples.count == 1 {
+                ok = laserView.updateTrail(points: [head], widths: [Double(diameter)], color: color,
+                                           area: area, density: density, origin: origin, sx: scaleX, sy: scaleY)
+            } else {
+                let slice = BrushMath.fairLocalSlice(real: beam.samples, start: 0, end: beam.samples.count - 1, baseWidth: Double(diameter))
+                let pts = slice.points
+                let widths = [Double](repeating: Double(diameter), count: pts.count)
+                ok = laserView.updateTrail(points: pts, widths: widths, color: color,
+                                           area: area, density: density, origin: origin, sx: scaleX, sy: scaleY)
+            }
+            if ok { return }
+            beam.usingMetal = false
+        }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
@@ -4285,6 +4339,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private func endLaserTouch() {
         guard let current = beam else { return }
         beam = nil
+        if current.usingMetal {
+            gpuLaser?.endStroke(isTrail: current.isTrail)
+            return
+        }
         if !current.isTrail {
             current.root.removeFromSuperlayer()
             return
