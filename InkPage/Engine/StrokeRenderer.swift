@@ -520,8 +520,9 @@ enum StrokeRenderer {
         }
     }
 
-    static func graphiteSwatch(width:CGFloat, color:Color) -> some View {
-        Canvas { context,size in
+    static func graphiteSwatch(width:CGFloat, color:Color, density:Double = 0.82) -> some View {
+        let clampedDensity = BrushMath.clamp(density, 0.2, 1.0)
+        return Canvas { context,size in
             let d = min(11,max(1.6,width))
             let level = 0
             let dust = particles(level)
@@ -530,9 +531,40 @@ enum StrokeRenderer {
                 let x = d/2 + CGFloat(i)*((size.width-d)/CGFloat(max(1,steps)))
                 let transform = CGAffineTransform(a:d,b:0,c:0,d:d,tx:x,ty:size.height/2)
                 let stamp = Path(dust[24 + ((i*5) & 7)]).applying(transform)
-                context.fill(stamp,with:.color(color.opacity(0.52)))
+                context.fill(stamp,with:.color(color.opacity(0.58 * clampedDensity)))
             }
         }.frame(width:26,height:16)
+    }
+
+    static func graphiteLivePreview(width: CGFloat, color: Color, density: Double,
+                                    pressureSensitivity: Double, pressureMode: PencilPressureMode) -> some View {
+        let clampedDensity = BrushMath.clamp(density, 0.2, 1.0)
+        let clampedSens = BrushMath.clamp(pressureSensitivity, 0, 1)
+        let baseW = min(13.0, max(3.6, width * 2.4))
+        return Canvas { context, size in
+            guard size.width > 24, size.height > 12 else { return }
+            let dust = particles(3)
+            let padX: CGFloat = 20
+            let span = size.width - padX * 2
+            let cy = size.height * 0.48
+            let amp = size.height * 0.22
+            let steps = 76
+            for i in 0...steps {
+                let t = Double(i) / Double(steps)
+                let x = padX + span * CGFloat(t)
+                let y = cy - CGFloat(sin(t * .pi * 2)) * amp
+                let rawP = 0.12 + 0.88 * t
+                let f = pressureMode == .off ? 0.72 : BrushMath.shapedPressure(rawP, sensitivity: clampedSens)
+                let wFactor = pressureMode == .widthAndOpacity ? (0.68 + 0.72 * f) : 1.0
+                let d = baseW * CGFloat(wFactor)
+                let band = min(4, Int(f * 5))
+                let key = band * 8 + ((i * 5) & 7)
+                let alpha = (pressureMode == .off ? 0.56 : (0.10 + 0.52 * f)) * clampedDensity
+                let transform = CGAffineTransform(a: d, b: 0, c: 0, d: d, tx: x, ty: y)
+                let stamp = Path(dust[key]).applying(transform)
+                context.fill(stamp, with: .color(color.opacity(BrushMath.clamp(alpha, 0.04, 0.95))))
+            }
+        }
     }
 
     // Build only the pressure/seed variants used on screen. High pressure
@@ -658,14 +690,25 @@ enum StrokeRenderer {
         let soft = stroke.inkVersion == 9 || stroke.inkVersion == 11
         func stamp(_ p:InkPoint, _ index:Int) {
             guard clip.contains(p.cgPoint) else { return }
-            let f = BrushMath.shapedPressure(BrushMath.normalizedPressure(p.pressure), sensitivity:stroke.pressureSensitivity)
+            let f = BrushMath.pencilPressureFactor(for: stroke, pressure: p.pressure)
             let band = soft ? min(4,Int(f * 5)) : min(7,Int(f * 8))
             let width = BrushMath.width(for:stroke,point:p,direction:0,velocity:0)
             var hash = UInt32(truncatingIfNeeded:index) &+ (stroke.graphiteSeed ?? 0)
             hash = (hash ^ (hash >> 16)) &* 0x7feb352d
             hash = (hash ^ (hash >> 15)) &* 0x846ca68b
             let key = band * 8 + Int(hash >> 29)
-            context.setAlpha(CGFloat(soft ? 0.12 + 0.48 * f : 0.13 + 0.77 * f) * opacity * (p.time > cursor ? 0.22 : 1))
+            let baseAlpha: Double
+            if stroke.pencilOpacity != nil || stroke.pencilPressureMode != nil {
+                let density = BrushMath.clamp(stroke.pencilOpacity ?? 1.0, 0.2, 1.0)
+                if stroke.pencilPressureMode == .off {
+                    baseAlpha = (soft ? 0.56 : 0.68) * density
+                } else {
+                    baseAlpha = (soft ? (0.10 + 0.52 * f) : (0.13 + 0.77 * f)) * density
+                }
+            } else {
+                baseAlpha = soft ? (0.12 + 0.48 * f) : (0.13 + 0.77 * f)
+            }
+            context.setAlpha(CGFloat(baseAlpha) * opacity * (p.time > cursor ? 0.22 : 1))
             if let image = sprites?.image(key) {
                 let r = width * 0.64
                 context.draw(image,in:CGRect(x:p.x-r,y:p.y-r,width:r*2,height:r*2))

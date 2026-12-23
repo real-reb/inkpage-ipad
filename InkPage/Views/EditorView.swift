@@ -1712,7 +1712,7 @@ private struct EditorWorkspaceView: View {
                     }
                 } label: {
                     if tool == .pencil {
-                        StrokeRenderer.graphiteSwatch(width:diameter*0.68,color:dotColor)
+                        StrokeRenderer.graphiteSwatch(width:diameter*0.68,color:dotColor,density:settings.pencilOpacity)
                             .frame(width:32,height:32)
                             .background(Color.primary.opacity(isSelected ? 0.1 : 0),in:RoundedRectangle(cornerRadius:10))
                             .contentShape(Rectangle())
@@ -2732,6 +2732,8 @@ struct NotabilityBrushPopover: View {
                         set: { viewModel.settings.aeroAutoSmooth = $0 }
                     ))
                 }
+            } else if tool == .pencil {
+                pencilSettingsCard
             } else {
                 // 2) 笔画稳定 (Stabilization slider + level text + wave circle badge)
                 VStack(alignment: .leading, spacing: 8) {
@@ -2766,8 +2768,8 @@ struct NotabilityBrushPopover: View {
                 }
             }
 
-            // 3) Expandable advanced fountain-pen / pencil parameters
-            if tool == .fountainPen || tool == .pencil {
+            // 3) Expandable advanced fountain-pen parameters
+            if tool == .fountainPen {
                 Divider()
                     VStack(alignment: .leading, spacing: 10) {
                         compactSlider(title: "压力灵敏度", value: Binding(
@@ -2778,30 +2780,135 @@ struct NotabilityBrushPopover: View {
                             get: { viewModel.settings.tipSharpness },
                             set: { viewModel.settings.tipSharpness = $0 }
                         ))
-                        if tool == .fountainPen {
-                            Toggle("跟随 Apple Pencil 角度", isOn: Binding(
-                                get: { viewModel.settings.followsPencil },
-                                set: { viewModel.settings.followsPencil = $0 }
-                            ))
-                            Toggle("书写速度变细", isOn: Binding(
-                                get: { viewModel.settings.velocityThinning },
-                                set: { viewModel.settings.velocityThinning = $0 }
-                            ))
-                            .font(.caption)
-                        }
-                        if tool == .pencil {
-                            Toggle("铅笔倾斜阴影", isOn: Binding(
-                                get: { viewModel.settings.tiltShading },
-                                set: { viewModel.settings.tiltShading = $0 }
-                            ))
-                            .font(.caption)
-                        }
+                        Toggle("跟随 Apple Pencil 角度", isOn: Binding(
+                            get: { viewModel.settings.followsPencil },
+                            set: { viewModel.settings.followsPencil = $0 }
+                        ))
+                        Toggle("书写速度变细", isOn: Binding(
+                            get: { viewModel.settings.velocityThinning },
+                            set: { viewModel.settings.velocityThinning = $0 }
+                        ))
+                        .font(.caption)
                     }
                     .padding(.top, 8)
             }
         }
         .padding(16)
         .frame(width: 320)
+    }
+
+    private var pencilSettingsCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("铅笔手感", systemImage: "pencil")
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                Text("\(viewModel.settings.activePencilPreset?.rawValue ?? "自定义") · \(String(format: "%.2f pt", viewModel.settings.width(for: .pencil)))")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+
+            ZStack {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(Color.secondary.opacity(0.10))
+                StrokeRenderer.graphiteLivePreview(
+                    width: CGFloat(viewModel.settings.width(for: .pencil)),
+                    color: Color.markSample(viewModel.settings.colorHex(for: .pencil)),
+                    density: viewModel.settings.pencilOpacity,
+                    pressureSensitivity: viewModel.settings.pencilPressureSensitivity,
+                    pressureMode: viewModel.settings.pencilPressureMode
+                )
+                VStack {
+                    Spacer()
+                    HStack {
+                        Text("轻压")
+                        Spacer()
+                        Text("重压")
+                    }
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 4)
+                }
+            }
+            .frame(height: 64)
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("石墨浓度")
+                        .font(.caption.weight(.semibold))
+                    Spacer()
+                    Text(viewModel.settings.activePencilPreset?.subtitle ?? "自定义石墨配方")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                HStack(spacing: 6) {
+                    ForEach(PencilGradePreset.allCases) { preset in
+                        let isSelected = viewModel.settings.activePencilPreset == preset
+                        Button {
+                            viewModel.settings.applyPencilPreset(preset)
+                        } label: {
+                            Text(preset.rawValue)
+                                .font(.caption.weight(isSelected ? .semibold : .regular))
+                                .foregroundStyle(isSelected ? tealAccent : .primary)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 6)
+                                .background(
+                                    Capsule()
+                                        .fill(isSelected ? tealAccent.opacity(0.14) : Color.secondary.opacity(0.11))
+                                )
+                                .overlay(
+                                    Capsule()
+                                        .strokeBorder(isSelected ? tealAccent.opacity(0.75) : Color.clear, lineWidth: 1.5)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                compactSlider(title: "浓度", value: Binding(
+                    get: { viewModel.settings.pencilOpacity },
+                    set: { viewModel.settings.pencilOpacity = $0 }
+                ), range: 0.20...1.0)
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("压力响应")
+                    .font(.caption.weight(.semibold))
+                compactSlider(title: "压力灵敏度", value: Binding(
+                    get: { viewModel.settings.pencilPressureSensitivity },
+                    set: { viewModel.settings.pencilPressureSensitivity = $0 }
+                ))
+                .disabled(viewModel.settings.pencilPressureMode == .off)
+                .opacity(viewModel.settings.pencilPressureMode == .off ? 0.45 : 1.0)
+
+                Picker("压力模式", selection: Binding(
+                    get: { viewModel.settings.pencilPressureMode },
+                    set: { viewModel.settings.pencilPressureMode = $0 }
+                )) {
+                    ForEach(PencilPressureMode.allCases) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+            }
+
+            Divider()
+
+            compactSlider(title: "笔画稳定", value: Binding(
+                get: { viewModel.settings.stabilization },
+                set: { viewModel.settings.stabilization = $0 }
+            ))
+            Toggle("铅笔倾斜阴影", isOn: Binding(
+                get: { viewModel.settings.tiltShading },
+                set: { viewModel.settings.tiltShading = $0 }
+            ))
+            .font(.caption)
+            .tint(tealAccent)
+        }
     }
 
     private func compactSlider(title: String, value: Binding<Double>,
