@@ -378,6 +378,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     var onSelectionTappedInside: (() -> Void)?
     var onSelectionDragActiveChanged: ((Bool) -> Void)?
     var onSelectionMoved: ((Int, LassoSelection, Double, Double) -> Void)?
+    var onCrossPageSelectionMoved: ((Int, Int, LassoSelection, Double, Double) -> Void)?
 
     var onTapeFinished: ((Int, TapeAnnotation) -> Void)?
     var onTapeToggle: ((Int, UUID) -> Void)?
@@ -554,6 +555,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
     private func cancelActiveDragPreview() {
         selectionCommitState = .none
+        layer.zPosition = 0
         guard dragLayer.contents != nil || !dragLayer.isHidden else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -2954,7 +2956,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         editor.spellCheckingType = UserDefaults.standard.bool(forKey: "box.noSpell") ? .no : .yes
         editor.refresh = { [weak self, weak editor] in
             if let self, let editor {
-                self.positionText(editor)
+                self.preserveEnclosingScrollOffset(duration: 0.16) {
+                    self.positionText(editor)
+                }
                 self.syncTextFormattingBar()
             }
         }
@@ -2986,16 +2990,108 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         positionText(editor)
         installTextBarDismissWatcher()
         if existing != nil { invalidateCache() }
-        editor.becomeFirstResponder()
-        if existing != nil, !textLocked,
-           let caret = editor.closestPosition(to: editor.convert(viewPoint(fromPage: point), from: self)) {
-            editor.selectedTextRange = editor.textRange(from: caret, to: caret)
+        installTextKeyboardScrollGuard()
+        preserveEnclosingScrollOffset(duration: 0.65) {
+            editor.becomeFirstResponder()
+            if existing != nil, !textLocked,
+               let caret = editor.closestPosition(to: editor.convert(viewPoint(fromPage: point), from: self)) {
+                editor.selectedTextRange = editor.textRange(from: caret, to: caret)
+            }
         }
         syncTextFormattingBar()
     }
 
     private var editorLayoutScale: CGFloat = 1
     private var editorLayoutDensity: CGFloat = 1
+    private var textScrollLockToken: UInt64 = 0
+    private var textScrollLockedOffset: CGPoint?
+    private var textKeyboardObservers: [NSObjectProtocol] = []
+
+    /// Finds the enclosing PDFView's internal UIScrollView (skipping the UITextView itself).
+    private func enclosingPDFScrollView() -> UIScrollView? {
+        guard !isInfiniteWhiteboard else { return nil }
+        var view = superview
+        while let current = view {
+            if let scroll = current as? UIScrollView, !(scroll is UITextView) {
+                return scroll
+            }
+            view = current.superview
+        }
+        return nil
+    }
+
+    /// Prevents UIKit's UIScrollView caret/keyboard auto-scroll from teleporting the PDF page
+    /// when a transformed BoxEditor becomes first responder or updates its layout/selection.
+    private func preserveEnclosingScrollOffset(duration: TimeInterval, around work: () -> Void) {
+        guard let scroll = enclosingPDFScrollView(),
+              !scroll.isDragging, !scroll.isTracking, !scroll.isDecelerating, !scroll.isZooming else {
+            work()
+            return
+        }
+        let savedOffset = scroll.contentOffset
+        textScrollLockedOffset = savedOffset
+        textScrollLockToken &+= 1
+        let token = textScrollLockToken
+        work()
+        let restoreIfUninterrupted: () -> Void = { [weak self, weak scroll] in
+            guard let self, let scroll,
+                  self.textScrollLockToken == token,
+                  self.inlineText != nil else { return }
+            if scroll.isDragging || scroll.isTracking || scroll.isZooming {
+                self.textScrollLockedOffset = nil
+                self.textScrollLockToken &+= 1
+                return
+            }
+            if abs(scroll.contentOffset.x - savedOffset.x) > 0.5 ||
+               abs(scroll.contentOffset.y - savedOffset.y) > 0.5 {
+                UIView.performWithoutAnimation {
+                    scroll.setContentOffset(savedOffset, animated: false)
+                }
+            }
+        }
+        restoreIfUninterrupted()
+        let checkpoints: [TimeInterval] = duration > 0.25 ? [0.0, 0.05, 0.16, 0.32, 0.55] : [0.0, 0.05]
+        for delay in checkpoints where delay <= duration {
+            if delay == 0 {
+                DispatchQueue.main.async(execute: restoreIfUninterrupted)
+            } else {
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: restoreIfUninterrupted)
+            }
+        }
+    }
+
+    private func installTextKeyboardScrollGuard() {
+        removeTextKeyboardScrollGuard()
+        guard !isInfiniteWhiteboard else { return }
+        let names: [Notification.Name] = [
+            UIResponder.keyboardWillShowNotification,
+            UIResponder.keyboardDidShowNotification,
+            UIResponder.keyboardWillChangeFrameNotification
+        ]
+        textKeyboardObservers = names.map { name in
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                guard let self, self.inlineText != nil,
+                      let scroll = self.enclosingPDFScrollView(),
+                      let locked = self.textScrollLockedOffset,
+                      !scroll.isDragging, !scroll.isTracking, !scroll.isZooming else { return }
+                if abs(scroll.contentOffset.x - locked.x) > 0.5 ||
+                   abs(scroll.contentOffset.y - locked.y) > 0.5 {
+                    UIView.performWithoutAnimation {
+                        scroll.setContentOffset(locked, animated: false)
+                    }
+                }
+            }
+        }
+    }
+
+    private func removeTextKeyboardScrollGuard() {
+        for observer in textKeyboardObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        textKeyboardObservers.removeAll()
+        textScrollLockedOffset = nil
+        textScrollLockToken &+= 1
+    }
 
     /// Hides the floating action bar during scroll/pan/zoom while keeping the text box alive (never deletes on scroll/zoom).
     private func repositionTextChromeDuringNavigation(_ editor: UITextView) {
@@ -3098,7 +3194,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
 
     func textViewDidChange(_ textView: UITextView) {
-        positionText(textView)
+        preserveEnclosingScrollOffset(duration: 0.16) {
+            positionText(textView)
+        }
         syncTextFormattingBar()
     }
 
@@ -3137,6 +3235,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         textActionBarHidden = false
         textOpenTool = nil
         removeTextBarDismissWatcher()
+        removeTextKeyboardScrollGuard()
         invalidateCache()
         surface.layer.displayIfNeeded()
         textView.removeFromSuperview()
@@ -3167,6 +3266,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             if let touch = activeTouch { touchesCancelled([touch], with: nil) }
             recordPencilEndIfNeeded()
             removeTextBarDismissWatcher()
+            removeTextKeyboardScrollGuard()
             inlineText?.resignFirstResponder()
         }
         super.willMove(toWindow: newWindow)
@@ -3483,6 +3583,17 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
     func refresh() {
         invalidateCache()
+    }
+
+    func adoptExternalSelection(_ moved: LassoSelection) {
+        selection = moved
+        lassoPolygon = controls(moved.bounds)
+        isDrawingLasso = false
+        isMovingSelection = false
+        isPendingOutsideLasso = false
+        moveOffset = .zero
+        updateOutline()
+        prewarmSelectionDragCachesIfNeeded(for: moved)
     }
 
     func clearSelection(notify:Bool = true) {
@@ -4926,6 +5037,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             staticInkReady = true
             cachedImage = nil
         }
+        layer.zPosition = 20
         dragLayer.isHidden = false
         dragLayer.setAffineTransform(.identity)
         dragLayer.frame = viewRect(fromPage: area)
@@ -5820,15 +5932,31 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     let dx = Double(moveOffset.x)
                     let dy = Double(moveOffset.y)
                     if abs(dx) > 0.5 || abs(dy) > 0.5 {
-                        lassoPolygon = lassoPolygon.map { CGPoint(x: $0.x + dx, y: $0.y + dy) }
-                        currentSelection.bounds = currentSelection.bounds.offsetBy(dx: dx, dy: dy)
-                        selection = currentSelection
-                        if canDeferDragClear {
-                            selectionCommitState = .awaitingCurrentRender
+                        let movedBounds = currentSelection.bounds.offsetBy(dx: dx, dy: dy)
+                        let movedCenterView = viewPoint(fromPage: CGPoint(x: movedBounds.midX, y: movedBounds.midY))
+                        let dropCross = !isInfiniteWhiteboard
+                            ? (onCrossPageLookup?(movedCenterView, self) ?? onCrossPageLookup?(viewLoc, self))
+                            : nil
+                        if let cross = dropCross, cross.pageIndex != pageIndex, let onCrossPageSelectionMoved {
+                            let targetOriginInOther = convert(viewPoint(fromPage: CGPoint(x: movedBounds.minX, y: movedBounds.minY)), to: cross.canvas)
+                            let targetOriginPage = cross.canvas.pagePoint(from: targetOriginInOther)
+                            let crossDX = Double(targetOriginPage.x - currentSelection.bounds.minX)
+                            let crossDY = Double(targetOriginPage.y - currentSelection.bounds.minY)
+                            layer.zPosition = 0
+                            clearDeferredDragPreview()
+                            clearSelection(notify: false)
+                            onCrossPageSelectionMoved(pageIndex, cross.pageIndex, currentSelection, crossDX, crossDY)
+                        } else {
+                            lassoPolygon = lassoPolygon.map { CGPoint(x: $0.x + dx, y: $0.y + dy) }
+                            currentSelection.bounds = movedBounds
+                            selection = currentSelection
+                            if canDeferDragClear {
+                                selectionCommitState = .awaitingCurrentRender
+                            }
+                            applyLocalSelectionTranslation(currentSelection, dx: dx, dy: dy)
+                            onSelectionMoved?(pageIndex, currentSelection, dx, dy)
+                            onSelectionTappedInside?()
                         }
-                        applyLocalSelectionTranslation(currentSelection, dx: dx, dy: dy)
-                        onSelectionMoved?(pageIndex, currentSelection, dx, dy)
-                        onSelectionTappedInside?()
                     } else {
                         if canDeferDragClear {
                             selectionCommitState = .awaitingCurrentRender

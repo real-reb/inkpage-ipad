@@ -84,7 +84,10 @@ struct PDFCanvasView: UIViewRepresentable {
         )
         tapActivate.cancelsTouchesInView = false
         tapActivate.delaysTouchesBegan = false
-        tapActivate.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        tapActivate.allowedTouchTypes = [
+            NSNumber(value: UITouch.TouchType.direct.rawValue),
+            NSNumber(value: UITouch.TouchType.pencil.rawValue)
+        ]
         tapActivate.delegate = context.coordinator
         pdfView.addGestureRecognizer(tapActivate)
         context.coordinator.activationTapRecognizer = tapActivate
@@ -122,6 +125,7 @@ struct PDFCanvasView: UIViewRepresentable {
         var positionFirstPage = UserDefaults.standard.array(forKey: "reader."+viewModel.item.id.uuidString) == nil && (viewModel.requestedPage ?? 0) == 0
         pdfView.updateWritingInset = { [weak pdfView, weak coordinator = context.coordinator] in
             guard let view = pdfView, let scroll = coordinator?.configuredScroll,
+                  coordinator?.viewModel?.showTextEditor != true,
                   !scroll.isZooming, !scroll.isDragging, !scroll.isDecelerating,
                   view.bounds.height > 0, let first = view.document?.page(at: 0) else { return }
             let height = view.convert(first.bounds(for: view.displayBox), from: first).height
@@ -257,7 +261,15 @@ struct PDFCanvasView: UIViewRepresentable {
             if viewModel?.showTextEditor == true {
                 UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
             }
-            if viewModel?.selection != nil { viewModel?.clearSelection() }
+            if viewModel?.activePDFTextSelection != nil || viewModel?.selectedPDFMarkup != nil {
+                viewModel?.clearPDFTextOverlays()
+            }
+            if viewModel?.selection != nil || viewModel?.isSelectionToolbarVisible == true {
+                for canvas in canvases.values {
+                    canvas.clearSelection(notify: false)
+                }
+                viewModel?.clearSelection()
+            }
         }
 
         @objc func handleTwoFingerUndo() {
@@ -484,24 +496,72 @@ struct PDFCanvasView: UIViewRepresentable {
             canvas.onSelectionMoved = { [weak viewModel] page, selection, dx, dy in
                 viewModel?.moveSelection(page: page, selection: selection, dx: dx, dy: dy)
             }
+            canvas.onCrossPageSelectionMoved = { [weak self, weak viewModel] sourcePage, targetPage, selection, dx, dy in
+                guard let self, let viewModel else { return }
+                let updated = viewModel.moveSelectionAcrossPages(
+                    from: sourcePage,
+                    to: targetPage,
+                    selection: selection,
+                    dx: dx,
+                    dy: dy
+                )
+                if let srcCanvas = self.canvases[sourcePage] {
+                    srcCanvas.appliedContentRevision = viewModel.pageRevision(for: sourcePage)
+                    srcCanvas.content = viewModel.ink.content(for: sourcePage)
+                    srcCanvas.clearSelection(notify: false)
+                }
+                if let dstCanvas = self.canvases[targetPage] {
+                    dstCanvas.appliedContentRevision = viewModel.pageRevision(for: targetPage)
+                    dstCanvas.content = viewModel.ink.content(for: targetPage)
+                    dstCanvas.adoptExternalSelection(updated)
+                }
+                viewModel.revealSelectionToolbar()
+            }
             canvas.onTapeFinished = { [weak viewModel] page, tape in
                 viewModel?.addTape(page: page, tape: tape)
             }
             canvas.onTapeToggle = { [weak viewModel] page, tapeID in
                 viewModel?.toggleTape(page: page, tapeID: tapeID)
             }
-            // Cross-page writing & erasing across adjacent PDF pages
+            // Cross-page writing, erasing, and image/selection dragging across adjacent PDF pages.
+            // In seamless reading mode, the narrow seam between adjacent pages is never treated as outside-page.
             canvas.onCrossPageLookup = { [weak self] pointInSource, sourceCanvas in
                 guard let self else { return nil }
+                let isSeamlessVertical = self.pdfView?.displayDirection != .horizontal
+                var bestSeamMatch: (distance: CGFloat, index: Int, point: CGPoint, canvas: InkCanvasView)?
+                let srcBounds = sourceCanvas.bounds
+                let srcDistY: CGFloat = pointInSource.y < srcBounds.minY
+                    ? (srcBounds.minY - pointInSource.y)
+                    : (pointInSource.y > srcBounds.maxY ? (pointInSource.y - srcBounds.maxY) : 0)
+
                 for (otherIndex, otherCanvas) in self.canvases where otherIndex != sourceCanvas.pageIndex && otherCanvas.window != nil {
                     let ptInOther = sourceCanvas.convert(pointInSource, to: otherCanvas)
-                    if otherCanvas.bounds.insetBy(dx: -4, dy: -4).contains(ptInOther) {
+                    if otherCanvas.bounds.insetBy(dx: -8, dy: -8).contains(ptInOther) {
                         let clamped = CGPoint(
                             x: min(max(ptInOther.x, 0), otherCanvas.bounds.width),
                             y: min(max(ptInOther.y, 0), otherCanvas.bounds.height)
                         )
                         return (otherIndex, otherCanvas.pagePoint(from: clamped), otherCanvas)
                     }
+                    if isSeamlessVertical,
+                       ptInOther.x >= otherCanvas.bounds.minX - 28,
+                       ptInOther.x <= otherCanvas.bounds.maxX + 28 {
+                        let otherDistY: CGFloat = ptInOther.y < otherCanvas.bounds.minY
+                            ? (otherCanvas.bounds.minY - ptInOther.y)
+                            : (ptInOther.y > otherCanvas.bounds.maxY ? (ptInOther.y - otherCanvas.bounds.maxY) : 0)
+                        if otherDistY <= 48 && otherDistY < srcDistY {
+                            if bestSeamMatch == nil || otherDistY < bestSeamMatch!.distance {
+                                let clamped = CGPoint(
+                                    x: min(max(ptInOther.x, 0), otherCanvas.bounds.width),
+                                    y: min(max(ptInOther.y, 0), otherCanvas.bounds.height)
+                                )
+                                bestSeamMatch = (otherDistY, otherIndex, otherCanvas.pagePoint(from: clamped), otherCanvas)
+                            }
+                        }
+                    }
+                }
+                if let match = bestSeamMatch {
+                    return (match.index, match.point, match.canvas)
                 }
                 return nil
             }

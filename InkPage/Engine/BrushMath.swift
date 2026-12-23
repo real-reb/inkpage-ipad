@@ -485,17 +485,29 @@ enum BrushMath {
         for i in 1..<points.count {
             arc[i] = arc[i - 1] + hypot(points[i].x - points[i - 1].x, points[i].y - points[i - 1].y)
         }
+        // Degenerate near-zero run: emit a crisp full circle instead of a sheared sliver.
+        if (arc.last ?? 0) < 1e-4 {
+            let p = points[0]
+            let r = max(widths[0], widths.last ?? widths[0]) * 0.5
+            return (0..<24).map { step in
+                let angle = Double(step) * (2.0 * .pi / 24.0)
+                return CGPoint(x: p.x + r * cos(angle), y: p.y + r * sin(angle))
+            }
+        }
         var left: [CGPoint] = []
         var right: [CGPoint] = []
         left.reserveCapacity(points.count)
         right.reserveCapacity(points.count)
+        var startRightEdge = CGPoint.zero
+        var endLeftEdge = CGPoint.zero
+        let lastIndex = points.count - 1
         for i in points.indices {
             // Scale tangent window with local width so thick strokes stay free of normal jitter.
             let span = max(1.25, widths[i] * 0.65)
             var lo = i
             while lo > 0 && arc[i] - arc[lo] < span { lo -= 1 }
             var hi = i
-            while hi < points.count - 1 && arc[hi] - arc[i] < span { hi += 1 }
+            while hi < lastIndex && arc[hi] - arc[i] < span { hi += 1 }
             let prev = points[lo]
             let next = points[hi]
             var dx = next.x - prev.x
@@ -504,10 +516,15 @@ enum BrushMath {
             dx /= length
             dy /= length
             let half = widths[i] / 2
-            var lPt = CGPoint(x: points[i].x - dy * half, y: points[i].y + dx * half)
-            var rPt = CGPoint(x: points[i].x + dy * half, y: points[i].y - dx * half)
-            // Prevent inner-edge bowtie folding on tight curves (which causes jagged sawtooth notches).
-            if i > 0 {
+            let rawL = CGPoint(x: points[i].x - dy * half, y: points[i].y + dx * half)
+            let rawR = CGPoint(x: points[i].x + dy * half, y: points[i].y - dx * half)
+            if i == 0 { startRightEdge = rawR }
+            if i == lastIndex { endLeftEdge = rawL }
+            var lPt = rawL
+            var rPt = rawR
+            // Prevent inner-edge bowtie folding on interior tight curves without ever shearing
+            // the start/end cap vertices (which would flatten the semicircle into a knife-cut).
+            if i > 0 && i < lastIndex {
                 let tx = points[i].x - points[i - 1].x
                 let ty = points[i].y - points[i - 1].y
                 let tLen = hypot(tx, ty)
@@ -527,7 +544,7 @@ enum BrushMath {
             left.append(lPt)
             right.append(rPt)
         }
-        // Trace both semicircles as part of the same fill, including translucent ink.
+        // Trace both semicircles from the true unclamped endpoint normals so caps are always round.
         func endArc(_ i: Int, from edge: CGPoint) -> [CGPoint] {
             let p = points[i]
             let start = atan2(edge.y - p.y, edge.x - p.x)
@@ -537,10 +554,9 @@ enum BrushMath {
                 return CGPoint(x: p.x + radius * cos(angle), y: p.y + radius * sin(angle))
             }
         }
-        let end = left.last!
-        left += endArc(points.count - 1, from: end)
+        left += endArc(lastIndex, from: endLeftEdge)
         left.append(contentsOf: right.reversed())
-        left += endArc(0, from: right[0])
+        left += endArc(0, from: startRightEdge)
         return left
     }
 

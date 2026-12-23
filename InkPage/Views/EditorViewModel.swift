@@ -1190,6 +1190,87 @@ final class EditorViewModel: ObservableObject {
         selection = moved
     }
 
+    /// Atomically moves selected objects (images, strokes, texts, tapes) from `sourcePage` to `targetPage`
+    /// in a single undoable transaction, translating their coordinates into `targetPage` page space.
+    @discardableResult
+    func moveSelectionAcrossPages(
+        from sourcePage: Int,
+        to targetPage: Int,
+        selection moved: LassoSelection,
+        dx: Double,
+        dy: Double
+    ) -> LassoSelection {
+        guard sourcePage != targetPage, !moved.isEmpty else {
+            moveSelection(page: sourcePage, selection: moved, dx: dx, dy: dy)
+            return moved
+        }
+        let finishTrace = traceMutation()
+        defer { finishTrace() }
+        snapshotForUndo()
+
+        var src = ink.content(for: sourcePage)
+        var dst = ink.content(for: targetPage)
+
+        var movedStrokes: [InkStroke] = []
+        src.strokes.removeAll { stroke in
+            guard moved.strokeIDs.contains(stroke.id) else { return false }
+            var copy = stroke
+            copy.points = stroke.points.map {
+                var p = $0; p.x += dx; p.y += dy; return p
+            }
+            movedStrokes.append(copy)
+            return true
+        }
+        dst.strokes.append(contentsOf: movedStrokes)
+
+        var movedTexts: [TextAnnotation] = []
+        src.texts.removeAll { text in
+            guard moved.textIDs.contains(text.id) else { return false }
+            var copy = text
+            copy.x += dx
+            copy.y += dy
+            movedTexts.append(copy)
+            return true
+        }
+        dst.texts.append(contentsOf: movedTexts)
+
+        var movedImages: [ImageAnnotation] = []
+        src.images.removeAll { image in
+            guard moved.imageIDs.contains(image.id) else { return false }
+            var copy = image
+            copy.x += dx
+            copy.y += dy
+            movedImages.append(copy)
+            return true
+        }
+        dst.images.append(contentsOf: movedImages)
+
+        var movedTapes: [TapeAnnotation] = []
+        src.tapes.removeAll { tape in
+            guard moved.tapeIDs.contains(tape.id) else { return false }
+            var copy = tape
+            copy.points = tape.points.map {
+                var p = $0; p.x += dx; p.y += dy; return p
+            }
+            movedTapes.append(copy)
+            return true
+        }
+        dst.tapes.append(contentsOf: movedTapes)
+
+        ink.setContent(src, for: sourcePage)
+        ink.setContent(dst, for: targetPage)
+        _ = bumpPageRevision(sourcePage)
+        _ = bumpPageRevision(targetPage)
+
+        var updated = moved
+        updated.pageIndex = targetPage
+        updated.bounds = moved.bounds.offsetBy(dx: dx, dy: dy)
+        selection = updated
+        inkVersion += 1
+        scheduleSave()
+        return updated
+    }
+
     enum MultiObjectAlignment: String, CaseIterable, Identifiable {
         case left, centerX, right, top, centerY, bottom, distributeH, distributeV
         var id: String { rawValue }

@@ -94,7 +94,7 @@ struct ImageCropSheet: View {
             VStack(spacing: 0) {
                 cropCanvas
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(Color.black.opacity(0.92))
+                    .background(Color(uiColor: .secondarySystemBackground))
 
                 bottomControls
                     .padding(.horizontal, 16)
@@ -130,16 +130,30 @@ struct ImageCropSheet: View {
             }
         }
         .tint(Color.markAccent)
+        .modifier(LargePageSheetSizingModifier())
     }
 
     // MARK: - Main Interactive Crop Canvas
 
     private var cropCanvas: some View {
         GeometryReader { geo in
-            let insetBounds = CGRect(origin: .zero, size: geo.size).insetBy(dx: 28, dy: 28)
+            let insetBounds = CGRect(origin: .zero, size: geo.size).insetBy(dx: 12, dy: 12)
             let imageFrame = fittedFrame(aspect: imageAspect, in: insetBounds)
 
             ZStack {
+                // Crisp light checkerboard backing scoped strictly to the image frame so transparent
+                // or dark-ink images stay 100% legible without turning the modal pitch-black.
+                CropCheckerboardBackground()
+                    .frame(width: imageFrame.width, height: imageFrame.height)
+                    .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
+                    )
+                    .shadow(color: .black.opacity(0.14), radius: 10, y: 2)
+                    .position(x: imageFrame.midX, y: imageFrame.midY)
+                    .allowsHitTesting(false)
+
                 Image(uiImage: sourceImage)
                     .resizable()
                     .interpolation(.high)
@@ -169,15 +183,15 @@ struct ImageCropSheet: View {
             height: CGFloat(visualRect.height) * imageFrame.height
         )
 
-        // Dim outside the active crop rectangle.
+        // Dim only the cropped-out area inside the image frame (never blacken the surrounding canvas).
         Path { path in
-            path.addRect(CGRect(origin: .zero, size: containerSize))
+            path.addRect(imageFrame)
             path.addRect(cropBox)
         }
-        .fill(Color.black.opacity(0.56), style: FillStyle(eoFill: true))
+        .fill(Color.black.opacity(0.46), style: FillStyle(eoFill: true))
         .allowsHitTesting(false)
 
-        // Rule-of-thirds grid + crisp border.
+        // Rule-of-thirds grid + crisp border with subtle contrast shadow so handles stay legible on white paper.
         Path { path in
             path.addRect(cropBox)
             let thirdW = cropBox.width / 3
@@ -191,17 +205,20 @@ struct ImageCropSheet: View {
                 path.addLine(to: CGPoint(x: cropBox.maxX, y: y))
             }
         }
-        .stroke(Color.white.opacity(0.55), lineWidth: 1)
+        .stroke(Color.white.opacity(0.65), lineWidth: 1)
+        .shadow(color: .black.opacity(0.35), radius: 1)
         .allowsHitTesting(false)
 
         Rectangle()
             .stroke(Color.white, lineWidth: 1.5)
+            .shadow(color: .black.opacity(0.45), radius: 1.5)
             .frame(width: cropBox.width, height: cropBox.height)
             .position(x: cropBox.midX, y: cropBox.midY)
             .allowsHitTesting(false)
 
         // Corner L-brackets and edge midpoint handles.
         cropHandlesView(for: cropBox)
+            .shadow(color: .black.opacity(0.5), radius: 1.5)
             .allowsHitTesting(false)
     }
 
@@ -403,12 +420,12 @@ struct ImageCropSheet: View {
 
         if screenPoints.count >= 3 {
             Path { path in
-                path.addRect(CGRect(origin: .zero, size: containerSize))
+                path.addRect(imageFrame)
                 path.move(to: screenPoints[0])
                 for pt in screenPoints.dropFirst() { path.addLine(to: pt) }
                 path.closeSubpath()
             }
-            .fill(Color.black.opacity(0.58), style: FillStyle(eoFill: true))
+            .fill(Color.black.opacity(0.46), style: FillStyle(eoFill: true))
             .allowsHitTesting(false)
 
             Path { path in
@@ -422,8 +439,11 @@ struct ImageCropSheet: View {
             )
             .allowsHitTesting(false)
         } else {
-            // Subtle dim guide when no freehand contour is drawn yet.
-            Color.black.opacity(0.18)
+            // Subtle highlight border on the image frame when no freehand contour is drawn yet.
+            Rectangle()
+                .strokeBorder(Color.markAccent.opacity(0.55), style: StrokeStyle(lineWidth: 1.5, dash: [6, 4]))
+                .frame(width: imageFrame.width, height: imageFrame.height)
+                .position(x: imageFrame.midX, y: imageFrame.midY)
                 .allowsHitTesting(false)
         }
     }
@@ -548,5 +568,41 @@ struct ImageCropSheet: View {
 
     private static func fromVisual(point: NormalizedCropPoint, mirroredX: Bool, mirroredY: Bool) -> NormalizedCropPoint {
         toVisual(point: point, mirroredX: mirroredX, mirroredY: mirroredY)
+    }
+}
+
+
+/// Shared sheet sizing modifier so iPad sheets (image crop, paper template picker) open spaciously
+/// instead of cramped default formSheets.
+struct LargePageSheetSizingModifier: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, *) {
+            content
+                .presentationSizing(.page)
+                .presentationDetents([.large])
+        } else {
+            content
+                .presentationDetents([.large])
+        }
+    }
+}
+
+/// Subtle neutral checkerboard rendered strictly behind the image in ImageCropSheet so transparent
+/// or dark-ink images remain clearly visible.
+private struct CropCheckerboardBackground: View {
+    var body: some View {
+        Canvas { context, size in
+            context.fill(Path(CGRect(origin: .zero, size: size)), with: .color(Color(white: 0.96)))
+            let tile: CGFloat = 12
+            let cols = Int(ceil(size.width / tile))
+            let rows = Int(ceil(size.height / tile))
+            var path = Path()
+            for r in 0..<rows {
+                for c in 0..<cols where (r + c).isMultiple(of: 2) {
+                    path.addRect(CGRect(x: CGFloat(c) * tile, y: CGFloat(r) * tile, width: tile, height: tile))
+                }
+            }
+            context.fill(path, with: .color(Color(white: 0.89)))
+        }
     }
 }

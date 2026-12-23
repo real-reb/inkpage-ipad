@@ -631,9 +631,25 @@ private struct EditorWorkspaceView: View {
 
         .sheet(item: $croppingImage) { target in
             if let uiImage = StrokeRenderer.uiImage(for: target) {
-                let rawImage = uiImage.cgImage.map { UIImage(cgImage: $0) } ?? uiImage
-                ImageCropSheet(annotation: target, sourceImage: rawImage) { cropRect, maskPoints in
+                ImageCropSheet(annotation: target, sourceImage: uiImage) { cropRect, maskPoints in
                     activeViewModel.cropSelectedImage(cropRect: cropRect, cropMaskPoints: maskPoints)
+                }
+            } else {
+                NavigationStack {
+                    VStack(spacing: 12) {
+                        Image(systemName: "photo.badge.exclamationmark")
+                            .font(.largeTitle)
+                            .foregroundStyle(.secondary)
+                        Text("无法读取图片数据")
+                            .font(.headline)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color(uiColor: .systemGroupedBackground))
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("关闭") { croppingImage = nil }
+                        }
+                    }
                 }
             }
         }
@@ -965,6 +981,7 @@ private struct EditorWorkspaceView: View {
                     }
                 }
             }
+            .ignoresSafeArea(.keyboard)
             .overlay(alignment: .top) {
                 if isSplit {
                     Rectangle()

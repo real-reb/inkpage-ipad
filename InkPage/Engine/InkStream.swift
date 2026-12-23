@@ -313,7 +313,11 @@ final class InkStream {
             let a = points[lo]
             let b = (hi == points.count - 1 && hi == i) ? sample(end + 1) : points[hi]
             let dt = max(0.002, b.time - a.time)
-            let v = hypot(b.x - a.x, b.y - a.y) / dt
+            let rawV = hypot(b.x - a.x, b.y - a.y) / dt
+            // Ramp velocity thinning in smoothly from touchdown (lengths == 0 has v = 0 at live dot)
+            // so a fast launch stroke never retroactively thins points[0] after lift.
+            let startSpeedRamp = BrushMath.smoothstep(0, max(0.8, stroke.baseWidth * 1.2), lengths[i])
+            let v = rawV * startSpeedRamp
             let direction = atan2(b.y - a.y, b.x - a.x)
             var w: Double
             if isFlowBezier {
@@ -398,10 +402,14 @@ final class InkStream {
             state.width = w
             if profiled {
                 // Only shape the very tip (never pinch variable highlighter ends). Never feed the taper back into the width filter.
+                var entryFactor = 0.0
                 if stroke.tool != .highlighter {
                     let taperStrength = BrushMath.clamp(flowTaperParam, 0, 1)
-                    let entry = 1 - BrushMath.smoothstep(0, max(0.8, stroke.baseWidth * (1.0 + edge * 1.2)), lengths[i])
-                    w *= 1 - entry * (0.06 * taperStrength + 0.45 * edge) * short
+                    // Keep touchdown entry strictly causal (never scaled by `short`) and gentle so the
+                    // initial nib contact never retroactively shrinks into a thin dot after lifting.
+                    let entry = 1 - BrushMath.smoothstep(0, max(0.8, stroke.baseWidth * (1.0 + edge * 0.6)), lengths[i])
+                    entryFactor = entry
+                    w *= 1 - entry * (0.04 * taperStrength + 0.08 * edge)
                     let distFromEnd = state.length - lengths[i]
                     if endChunk && taper > 0.08 && distFromEnd < taper && taperStrength > 0.01 {
                         let u = BrushMath.clamp(distFromEnd / taper, 0, 1) // 1 at taper start -> 0 at tip
@@ -416,7 +424,9 @@ final class InkStream {
                         w *= 1 - short * cut * profile
                     }
                 }
-                let floorRatio = BrushMath.lerp(max(0.42, 0.62 - 0.20 * sensitivity), 0.10, edge)
+                let tailFloorRatio = BrushMath.lerp(max(0.42, 0.62 - 0.20 * sensitivity), 0.10, edge)
+                let startFloorRatio = BrushMath.lerp(max(0.46, 0.62 - 0.16 * sensitivity), 0.38, edge)
+                let floorRatio = entryFactor > 0.01 ? max(tailFloorRatio, BrushMath.lerp(tailFloorRatio, startFloorRatio, entryFactor)) : tailFloorRatio
                 widths.append(max(stroke.baseWidth * floorRatio, w))
                 continue
             }
@@ -424,7 +434,7 @@ final class InkStream {
                 let light = 1 - BrushMath.smoothstep(0.03, 0.35, p.pressure)
                 let entry = 1 - BrushMath.smoothstep(0, max(1, stroke.baseWidth * 1.4), lengths[i])
                 if stroke.tool != .highlighter {
-                    w *= 1 - 0.18 * flowTaperParam * light * entry
+                    w *= 1 - 0.06 * flowTaperParam * light * entry
                 }
                 if lift && taper > 0.1 {
                     let distFromEnd = state.length - lengths[i]
@@ -444,7 +454,7 @@ final class InkStream {
             } else if stroke.tool == .fountainPen {
                 let light = 1 - BrushMath.smoothstep(0.03, 0.35, p.pressure)
                 let entry = 1 - BrushMath.smoothstep(0, max(1,stroke.baseWidth*1.5), lengths[i])
-                w *= 1 - 0.35 * sharp * light * entry
+                w *= 1 - 0.10 * sharp * light * entry
                 if taper > 0.1 {
                     let profile = 1 - BrushMath.smoothstep(0, taper, state.length-lengths[i])
                     w *= 1 - strength * profile
@@ -472,7 +482,7 @@ final class InkStream {
             let u = points[i].x-points[i-1].x, v = points[i].y-points[i-1].y
             let x = points[i+1].x-points[i].x, y = points[i+1].y-points[i].y
             let m1 = hypot(u, v), m2 = hypot(x, y)
-            if u*x + v*y < 0.25 * m1 * m2 {
+            if m1 > 0.08 && m2 > 0.08 && u*x + v*y < 0.25 * m1 * m2 {
                 appendRun(run,i)
                 run = i
             }

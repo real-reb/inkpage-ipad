@@ -140,28 +140,44 @@ struct NoteTemplatePickerSheet: View {
 
     private var showCustomSection: Bool { !isWhiteboard }
 
+    private var supportsLineSpacing: Bool {
+        draftStyle.template != .none && draftStyle.template != .custom
+    }
+
     private var paperSample: some View {
-        VStack(spacing: 8) {
-            Text("纸张").font(.caption).foregroundStyle(.secondary)
-            PaperTemplateThumbnailView(style: draftStyle)
-                .aspectRatio(draftStyle.pageDimensions.width / draftStyle.pageDimensions.height, contentMode: .fit)
-                .frame(maxWidth: 118, maxHeight: 148)
-                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
-                )
-                .shadow(color: .black.opacity(0.12), radius: 6)
-            Text(draftStyle.template.title)
-                .font(.subheadline.bold())
-                .lineLimit(1)
-                .minimumScaleFactor(0.85)
-            Capsule().fill(Color.markAccent).frame(width: 60, height: 3)
+        VStack(spacing: 10) {
+            Text("纸张预览")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+            ZStack {
+                PaperTemplateThumbnailView(style: draftStyle)
+                    .aspectRatio(draftStyle.pageDimensions.width / draftStyle.pageDimensions.height, contentMode: .fit)
+                    .frame(maxWidth: 192, maxHeight: 232)
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
+                    )
+                    .shadow(color: .black.opacity(0.14), radius: 8, y: 2)
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 236)
+            VStack(spacing: 4) {
+                Text(draftStyle.template.title)
+                    .font(.headline)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                if !isWhiteboard {
+                    Text("\(draftStyle.sheetSize ?? "A4") · \(draftStyle.landscape == true ? "横向" : "纵向")")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Capsule().fill(Color.markAccent).frame(width: 64, height: 3)
         }
-        .padding(10)
-        .frame(maxWidth: .infinity)
-        .fixedSize(horizontal: false, vertical: true)
-        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
+        .padding(14)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 
     private var paperControls: some View {
@@ -188,9 +204,12 @@ struct NoteTemplatePickerSheet: View {
                     Text("纵向").tag(false)
                     Text("横向").tag(true)
                 }.pickerStyle(.segmented)
-                if sizeChanged && onResize != nil {
-                    Text("页面内容会等比缩放并居中，可撤销。")
-                        .font(.caption).foregroundStyle(.secondary)
+                if onResize != nil {
+                    Text(sizeChanged ? "页面内容会等比缩放并居中，可撤销。" : "可随时切换尺寸与方向，应用后支持撤销。")
+                        .font(.caption)
+                        .foregroundStyle(sizeChanged ? Color.markAccent : .secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                 }
             }
             HStack {
@@ -233,38 +252,38 @@ struct NoteTemplatePickerSheet: View {
                 }
             }
 
-            if draftStyle.template != .none && draftStyle.template != .custom {
-                Divider()
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text("行距 / 格距")
-                            .font(.subheadline.weight(.semibold))
-                        Spacer()
-                        Text("\(Int(round(draftStyle.lineSpacing))) pt")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-                    HStack(spacing: 12) {
-                        ForEach([("紧凑", 20.0), ("标准", 28.0), ("宽松", 36.0)], id: \.0) { label, val in
-                            Button(label) {
-                                draftStyle.lineSpacing = val
-                            }
-                            .font(.caption2.weight(.medium))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(
-                                abs(draftStyle.lineSpacing - val) < 1
-                                    ? Color.markAccent.opacity(0.18)
-                                    : Color.secondary.opacity(0.12),
-                                in: Capsule()
-                            )
-                            .buttonStyle(.plain)
-                        }
-                    }
-                    Slider(value: $draftStyle.lineSpacing, in: 12...64, step: 1)
-                        .tint(Color.markAccent)
+            Divider()
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("行距 / 格距")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Text(supportsLineSpacing ? "\(Int(round(draftStyle.lineSpacing))) pt" : "当前模板无间距")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
                 }
+                HStack(spacing: 12) {
+                    ForEach([("紧凑", 20.0), ("标准", 28.0), ("宽松", 36.0)], id: \.0) { label, val in
+                        Button(label) {
+                            draftStyle.lineSpacing = val
+                        }
+                        .font(.caption2.weight(.medium))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(
+                            supportsLineSpacing && abs(draftStyle.lineSpacing - val) < 1
+                                ? Color.markAccent.opacity(0.18)
+                                : Color.secondary.opacity(0.12),
+                            in: Capsule()
+                        )
+                        .buttonStyle(.plain)
+                    }
+                }
+                Slider(value: $draftStyle.lineSpacing, in: 12...64, step: 1)
+                    .tint(Color.markAccent)
             }
+            .disabled(!supportsLineSpacing)
+            .opacity(supportsLineSpacing ? 1.0 : 0.42)
         }
         .padding(14)
         .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -343,15 +362,26 @@ struct NoteTemplatePickerSheet: View {
                     }
 
                     ViewThatFits(in: .horizontal) {
-                        HStack(alignment: .top, spacing: 16) {
-                            paperSample.frame(width: 138)
-                            paperControls.frame(minWidth: 284, idealWidth: 320, maxWidth: .infinity).layoutPriority(1)
-                        }
-                        VStack(spacing: 12) {
-                            paperSample.frame(width: 132)
+                        HStack(alignment: .center, spacing: 20) {
+                            paperSample
+                                .frame(width: 236)
                             paperControls
+                                .frame(minWidth: 310, idealWidth: 390, maxWidth: 440)
+                                .layoutPriority(1)
                         }
-                    }.padding(.horizontal)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: 700)
+                        .frame(maxWidth: .infinity, alignment: .center)
+
+                        VStack(spacing: 14) {
+                            paperSample
+                                .frame(maxWidth: 260)
+                            paperControls
+                                .frame(maxWidth: 460)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .center)
+                    }
+                    .padding(.horizontal)
                     Divider()
                     Text(isWhiteboard ? "白板模板" : "纸张模板").font(.title2.bold()).padding(.horizontal)
                     gallery
@@ -513,6 +543,7 @@ struct NoteTemplatePickerSheet: View {
             }
         }
         .tint(Color.markAccent)
+        .modifier(LargePageSheetSizingModifier())
     }
 }
 

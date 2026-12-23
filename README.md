@@ -1,5 +1,7 @@
 # Markable — iPad PDF 手写批注
 
+> ⚠️ 专有软件，保留所有权利：未经版权人书面许可，禁止商用、复制、分发与修改。详见 [LICENSE](LICENSE)。
+
 一个本地优先、无广告、无订阅的 iPad 手写应用：导入 PDF 或新建笔记，用
 **钢笔 / 圆珠笔 / 铅笔 / 荧光笔 / 橡皮擦**批注，导出带批注的 PDF。
 笔刷与功能设计参考 Notability、GoodNotes、Freenotes 的公开行为重构，
