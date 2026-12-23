@@ -5912,7 +5912,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             tool: tool,
             colorHex: settings.colorHex(for: tool),
             baseWidth: settings.width(for: tool),
-            pressureSensitivity: settings.pressureSensitivity,
+            pressureSensitivity: tool == .pencil ? settings.pencilPressureSensitivity : settings.pressureSensitivity,
             nibAngleDegrees: nil, followsPencil: settings.followsPencil,
             tipSharpness: settings.tipSharpness,
             velocityThinning: settings.velocityThinning,
@@ -5924,7 +5924,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             highlighterOpacity: tool == .highlighter ? settings.highlighterOpacity : nil,
             inkVersion: tool == .pencil ? 11 : 2, landingWidthRatio: landingRatio
         )
-        if tool == .pencil { stroke.graphiteSeed = graphiteSeed }
+        if tool == .pencil {
+            stroke.graphiteSeed = graphiteSeed
+            stroke.pencilOpacity = settings.pencilOpacity
+            stroke.pencilPressureMode = settings.pencilPressureMode
+        }
         if (tool == .aeroPen || tool == .highlighter) && stroke.lineStyle == .variable {
             stroke.calibratedPressure = true
         }
