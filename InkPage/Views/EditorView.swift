@@ -2882,8 +2882,6 @@ struct NotabilityBrushPopover: View {
                     get: { viewModel.settings.pencilPressureSensitivity },
                     set: { viewModel.settings.pencilPressureSensitivity = $0 }
                 ))
-                .disabled(!hasPressure)
-                .opacity(hasPressure ? 1.0 : 0.45)
 
                 compactSlider(title: "笔画稳定", value: Binding(
                     get: { viewModel.settings.stabilization },

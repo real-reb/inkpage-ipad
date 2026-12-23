@@ -141,13 +141,27 @@ struct NoteTemplatePickerSheet: View {
     private var showCustomSection: Bool { !isWhiteboard }
 
     private var paperSample: some View {
-        VStack {
+        VStack(spacing: 8) {
             Text("纸张").font(.caption).foregroundStyle(.secondary)
             PaperTemplateThumbnailView(style: draftStyle)
+                .aspectRatio(draftStyle.pageDimensions.width / draftStyle.pageDimensions.height, contentMode: .fit)
+                .frame(maxWidth: 118, maxHeight: 148)
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
+                )
                 .shadow(color: .black.opacity(0.12), radius: 6)
-            Text(draftStyle.template.title).font(.subheadline.bold())
+            Text(draftStyle.template.title)
+                .font(.subheadline.bold())
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
             Capsule().fill(Color.markAccent).frame(width: 60, height: 3)
-        }.padding(10).background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity)
+        .fixedSize(horizontal: false, vertical: true)
+        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
     }
 
     private var paperControls: some View {
@@ -329,11 +343,14 @@ struct NoteTemplatePickerSheet: View {
                     }
 
                     ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 16) {
+                        HStack(alignment: .top, spacing: 16) {
                             paperSample.frame(width: 138)
                             paperControls.frame(minWidth: 284, idealWidth: 320, maxWidth: .infinity).layoutPriority(1)
                         }
-                        VStack { paperSample.frame(width: 92); paperControls }
+                        VStack(spacing: 12) {
+                            paperSample.frame(width: 132)
+                            paperControls
+                        }
                     }.padding(.horizontal)
                     Divider()
                     Text(isWhiteboard ? "白板模板" : "纸张模板").font(.title2.bold()).padding(.horizontal)

@@ -614,7 +614,8 @@ final class EditorViewModel: ObservableObject {
         snapshotForUndo()
     }
 
-    func eraseEnded(page: Int, content: PageContent) {
+    @discardableResult
+    func eraseEnded(page: Int, content: PageContent) -> UInt64 {
         if UserDefaults.standard.bool(forKey:"autoReturnPen"), settings.selectedTool == .eraser, toolBeforeSqueeze == nil {
             settings.selectedTool = toolBeforeEraser ?? .aeroPen
         }
@@ -623,9 +624,10 @@ final class EditorViewModel: ObservableObject {
         let before = item.isWhiteboard && page == 0 ? ink.content(for: 0) : nil
         ink.setContent(content, for: page)
         if let before { recordWhiteboardDiff(before: before, after: content) }
-        _ = bumpPageRevision(page)
+        let rev = bumpPageRevision(page)
         inkVersion += 1
         scheduleSave()
+        return rev
     }
 
     func clearCurrentPage() {

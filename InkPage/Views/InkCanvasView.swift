@@ -263,11 +263,18 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         didSet { if layers != oldValue { invalidateCache() } }
     }
     var activeLayerID: UUID?
+    private var contentRevision: UInt64 = 0
     var content: PageContent = PageContent() {
         didSet {
             replayIntervals = nil
             if !appendingInk { viewportIndex = nil }
-            if !isErasing && !appendingInk && content != oldValue { invalidateCache() }
+            if content != oldValue {
+                contentRevision &+= 1
+                if !isErasing && !appendingInk { invalidateCache() }
+            } else if case .awaitingContentChange = selectionCommitState, !isErasing && !appendingInk {
+                selectionCommitState = .awaitingCurrentRender
+                invalidateCache()
+            }
         }
     }
     var strokes: [InkStroke] {
@@ -427,9 +434,39 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private let staticInkLayer = CALayer()
     private let eraserCursorLayer = CAShapeLayer()
     private static let pdfRenderQueue = DispatchQueue(label: "com.lou.inkpage.pdfInk", qos: .userInitiated, attributes: .concurrent)
+    private enum SelectionCommitState {
+        case none
+        case awaitingContentChange(baselineRevision: UInt64)
+        case awaitingCurrentRender
+        case awaitingRender(Int)
+    }
+
     private var pdfRenderGeneration = 0
     private var pdfAsyncRenderInFlight = false
     private var awaitingAsyncPDFCommit = false
+    private var selectionCommitState: SelectionCommitState = .none
+
+    private var hasDeferredSelectionCommit: Bool {
+        if case .none = selectionCommitState { return false }
+        return true
+    }
+
+    private func clearDeferredDragPreview() {
+        guard hasDeferredSelectionCommit else { return }
+        cancelActiveDragPreview()
+    }
+
+    private func cancelActiveDragPreview() {
+        selectionCommitState = .none
+        guard dragLayer.contents != nil || !dragLayer.isHidden else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        dragLayer.removeAllAnimations()
+        dragLayer.isHidden = true
+        dragLayer.contents = nil
+        dragLayer.setAffineTransform(.identity)
+        CATransaction.commit()
+    }
     private var awaitingMetalHandoff = false
     private var awaitingSurfaceHandoff = false
     private var handoffCPUStroke: InkStroke?
@@ -638,17 +675,40 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
 
     private func scheduleAsyncPDFInkRender(areaOverride: CGRect? = nil, scaleOverride: CGFloat? = nil) {
-        guard !isInfiniteWhiteboard, window != nil, !bounds.isEmpty else { return }
+        guard !isInfiniteWhiteboard, window != nil, !bounds.isEmpty else {
+            pdfRenderGeneration &+= 1
+            pdfAsyncRenderInFlight = false
+            awaitingAsyncPDFCommit = false
+            clearDeferredDragPreview()
+            return
+        }
+        let area = areaOverride ?? surface.bounds
+        let targetScale = scaleOverride ?? surface.contentScaleFactor
+        guard !area.isEmpty, targetScale > 0.1 else {
+            pdfRenderGeneration &+= 1
+            pdfAsyncRenderInFlight = false
+            awaitingAsyncPDFCommit = false
+            clearDeferredDragPreview()
+            return
+        }
         pdfRenderGeneration &+= 1
         let includedPending = Set(pendingInk.map { $0.0.id })
         let gen = pdfRenderGeneration
-        let area = areaOverride ?? surface.bounds
-        let targetScale = scaleOverride ?? surface.contentScaleFactor
-        guard !area.isEmpty, targetScale > 0.1 else { return }
+        if !cacheExcludingSelection {
+            switch selectionCommitState {
+            case .awaitingContentChange(let baseline) where contentRevision > baseline:
+                selectionCommitState = .awaitingRender(gen)
+            case .awaitingCurrentRender:
+                selectionCommitState = .awaitingRender(gen)
+            case .none, .awaitingContentChange, .awaitingRender:
+                break
+            }
+        }
 
         if content.isEmpty && template == .none && paperStyle.isDefaultWhiteBackground {
             pdfAsyncRenderInFlight = false
             awaitingAsyncPDFCommit = false
+            clearDeferredDragPreview()
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             staticInkLayer.contents = nil
@@ -701,6 +761,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     if let self, self.pdfRenderGeneration == gen {
                         self.pdfAsyncRenderInFlight = false
                         self.awaitingAsyncPDFCommit = false
+                        if case .awaitingRender(let targetGen) = self.selectionCommitState, gen >= targetGen {
+                            self.clearDeferredDragPreview()
+                        }
                     }
                 }
                 return
@@ -735,7 +798,14 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 self.awaitingAsyncPDFCommit = false
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
-                guard let cgImage else { CATransaction.commit(); self.requestInkDisplay(); return }
+                guard let cgImage else {
+                    CATransaction.commit()
+                    if case .awaitingRender(let targetGen) = self.selectionCommitState, gen >= targetGen {
+                        self.clearDeferredDragPreview()
+                    }
+                    self.requestInkDisplay()
+                    return
+                }
                 self.staticInkLayer.contents = cgImage
                 self.staticInkLayer.frame = area
                 self.staticInkLayer.contentsScale = targetScale
@@ -743,6 +813,13 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 self.staticInkReady = true
                 self.cachedImage = nil
                 self.pendingInk.removeAll { includedPending.contains($0.0.id) }
+                if case .awaitingRender(let targetGen) = self.selectionCommitState, gen >= targetGen {
+                    self.selectionCommitState = .none
+                    self.dragLayer.removeAllAnimations()
+                    self.dragLayer.isHidden = true
+                    self.dragLayer.contents = nil
+                    self.dragLayer.setAffineTransform(.identity)
+                }
                 if self.usingGPU && self.livePoints.isEmpty {
                     self.gpuInk?.clear()
                     self.usingGPU = false
@@ -3292,6 +3369,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     func clearSelection(notify:Bool = true) {
         clearPDFSelectionOverlay()
         guard selection != nil || !lassoPolygon.isEmpty || dragLayer.contents != nil else { return }
+        selectionCommitState = .none
         UIView.performWithoutAnimation {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
@@ -3321,6 +3399,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
 
     func adoptSelection(_ newSelection: LassoSelection?) {
+        selectionCommitState = .none
         UIView.performWithoutAnimation {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
@@ -3751,6 +3830,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             scheduleAsyncPDFInkRender()
             return
         }
+        clearDeferredDragPreview()
         pendingInk = []
         if !isInfiniteWhiteboard {
             staticInkLayer.isHidden = true
@@ -3835,7 +3915,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 for entry in pendingInk where rect.intersects(entry.1) {
                     context.saveGState()
                     context.setAlpha(CGFloat(layers.first(where: { $0.id == entry.0.layerID })?.opacity ?? 1))
-                    StrokeRenderer.draw(NightPaper.stroke(entry.0, night), context: context)
+                    StrokeRenderer.draw(NightPaper.stroke(entry.0, night), context: context, preferSprites: true)
                     context.restoreGState()
                 }
                 context.restoreGState()
@@ -3910,7 +3990,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     context: context,
                     includeGrain: true, infiniteBoard:isInfiniteWhiteboard, replay: replayFrame,
                     paperStyle: paperStyle,
-                    nightPaper: night
+                    nightPaper: night,
+                    preferSprites: true
                 )
             }
             context.restoreGState()
@@ -3939,7 +4020,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 context.translateBy(x: offsetX, y: offsetY)
                 context.scaleBy(x: scaleX, y: scaleY)
                 for entry in pendingInk where rect.intersects(entry.1) {
-                    StrokeRenderer.draw(NightPaper.stroke(entry.0,night), context: context)
+                    StrokeRenderer.draw(NightPaper.stroke(entry.0,night), context: context, preferSprites: true)
                 }
                 context.restoreGState()
             }
@@ -3966,7 +4047,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }
 
         if let spillover = spilloverStroke, !spillover.points.isEmpty {
-            StrokeRenderer.draw(NightPaper.stroke(spillover, night), context: context, cacheGeometry: false)
+            StrokeRenderer.draw(NightPaper.stroke(spillover, night), context: context, cacheGeometry: false, preferSprites: true)
         }
 
         if let snapped = snapPreview, !usesMetalWhiteboard {
@@ -3974,7 +4055,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         } else if snapPreview == nil, !usingGPU, livePoints.isEmpty, let handoff = handoffCPUStroke {
             let stroke = NightPaper.stroke(handoff, night)
             if stroke.tool == .pencil {
-                StrokeRenderer.drawDust(stroke, context: context, opacity: CGFloat(layers.first(where: { $0.id == stroke.layerID })?.opacity ?? 1))
+                StrokeRenderer.drawDust(stroke, context: context, opacity: CGFloat(layers.first(where: { $0.id == stroke.layerID })?.opacity ?? 1), preferSprites: true)
             } else {
                 StrokeRenderer.draw(stroke, context: context, cacheGeometry: false)
             }
@@ -4471,6 +4552,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
 
     private func beginDrag(_ selected: LassoSelection) {
+        selectionCommitState = .none
         textModel?.isSelectionToolbarVisible = false
         alignmentCandidates = collectAlignmentCandidates(excludingSelection: selected)
         lastSnapKeyX = nil
@@ -4497,11 +4579,14 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         let transform = CGAffineTransform(translationX: delta.x * scaleX, y: delta.y * scaleY)
-        dragLayer.setAffineTransform(transform)
+        let keepPreview = !isMovingSelection && hasDeferredSelectionCommit
+        if !keepPreview {
+            dragLayer.setAffineTransform(transform)
+        }
         for part in [outline, selectionFrame, knobs, rotationIcon] as [CALayer] {
             part.setAffineTransform(transform)
         }
-        if !isMovingSelection { dragLayer.contents = nil }
+        if !isMovingSelection && !keepPreview { dragLayer.contents = nil }
         CATransaction.commit()
     }
 
@@ -5336,17 +5421,36 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             if isMovingSelection, var currentSelection = selection {
                 onSelectionDragActiveChanged?(false)
                 cacheExcludingSelection = false
+                let canDeferDragClear = !isInfiniteWhiteboard && window != nil && replayFrame == nil && dragLayer.contents != nil && !currentSelection.isEmpty
                 if handle != nil && lassoMaxViewTravel > 2 {
                     previewTransform(at: point)
                     let t = geometryTransform
+                    let isNoOpTransform = abs(t.a - 1) < 1e-6 && abs(t.b) < 1e-6
+                        && abs(t.c) < 1e-6 && abs(t.d - 1) < 1e-6
+                        && abs(t.tx) < 1e-4 && abs(t.ty) < 1e-4
                     lassoPolygon = lassoPolygon.map { $0.applying(t) }
                     currentSelection.bounds = imageSelected ? InkGeometry.bounds(of: lassoPolygon) : currentSelection.bounds.applying(t)
                     selection = currentSelection
-                    textModel?.transformSelection(currentSelection, by: t, scale: dragScale, angle: dragAngle)
-                    invalidateCache()
+                    if canDeferDragClear && textModel != nil && !isNoOpTransform {
+                        selectionCommitState = .awaitingContentChange(baselineRevision: contentRevision)
+                    } else if canDeferDragClear {
+                        selectionCommitState = .awaitingCurrentRender
+                    }
+                    if !isNoOpTransform {
+                        textModel?.transformSelection(currentSelection, by: t, scale: dragScale, angle: dragAngle)
+                    }
+                    if case .awaitingContentChange = selectionCommitState {
+                        // Wait for content sync to trigger the post-transform render.
+                    } else {
+                        invalidateCache()
+                    }
                 } else if lassoMaxViewTravel < 7 {
                     // Single tap INSIDE selection -> evoke the modification toolbar!
                     moveOffset = .zero
+                    if canDeferDragClear {
+                        selectionCommitState = .awaitingCurrentRender
+                        invalidateCache()
+                    }
                     onSelectionTappedInside?()
                 } else {
                     let dx = Double(moveOffset.x)
@@ -5355,9 +5459,15 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                         lassoPolygon = lassoPolygon.map { CGPoint(x: $0.x + dx, y: $0.y + dy) }
                         currentSelection.bounds = currentSelection.bounds.offsetBy(dx: dx, dy: dy)
                         selection = currentSelection
+                        if canDeferDragClear && onSelectionMoved != nil {
+                            selectionCommitState = .awaitingContentChange(baselineRevision: contentRevision)
+                        }
                         onSelectionMoved?(pageIndex, currentSelection, dx, dy)
                         onSelectionTappedInside?()
                     } else {
+                        if canDeferDragClear {
+                            selectionCommitState = .awaitingCurrentRender
+                        }
                         invalidateCache()
                     }
                 }
@@ -5512,6 +5622,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             onEraseEnded?(pageIndex, content)
         }
         cacheExcludingSelection = false
+        cancelActiveDragPreview()
         invalidateCache()
         finishTouchSession()
     }
@@ -5568,6 +5679,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         eraserCenter = nil
         previousEraserPoint = nil
         updateEraserCursorLayer(center: nil, settings: nil)
+        let wasErasing = isErasing
         if isErasing {
             eraseGrid = nil
             viewportIndex = nil
@@ -5613,8 +5725,13 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             inkDamage = .null
             return
         }
-        if wasLasso { updateOutline() }
-        else if !wasInk { requestInkDisplay() }
+        if wasLasso {
+            updateOutline()
+        } else if !wasInk {
+            if !(wasErasing && !isInfiniteWhiteboard && pdfAsyncRenderInFlight) {
+                requestInkDisplay()
+            }
+        }
         else if !inkDamage.isNull {
             requestInkDisplay(inkDamage)
             if usingGPU && !awaitingAsyncPDFCommit && (!isInfiniteWhiteboard ? !pendingInk.isEmpty : true) {
@@ -6085,14 +6202,15 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             return
         }
         if !isInfiniteWhiteboard && !staticInkLayer.isHidden {
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            staticInkLayer.isHidden = true
-            CATransaction.commit()
             if tapeRemoved || markupRemoved {
                 content = next
             }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            staticInkLayer.isHidden = true
             requestInkDisplay()
+            surface.layer.displayIfNeeded()
+            CATransaction.commit()
             updateEraserCursorLayer(center: center, settings: settings)
             return
         }

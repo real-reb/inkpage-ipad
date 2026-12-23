@@ -94,7 +94,8 @@ enum StrokeRenderer {
                          dimmedTapeIDs: Set<UUID> = [],
                          dimmedMarkupIDs: Set<UUID> = [],
                          paperStyle: PaperStyle? = nil,
-                         nightPaper: Bool = false) {
+                         nightPaper: Bool = false,
+                         preferSprites: Bool = false) {
         let effectiveStyle = paperStyle ?? PaperStyle(template: template)
         drawTemplate(effectiveStyle, in: rect, context: context, infiniteBoard: infiniteBoard, nightPaper: nightPaper)
         let effectiveLayers = layers.isEmpty ? [InkLayer(name: "图层 1")] : layers
@@ -129,18 +130,18 @@ enum StrokeRenderer {
                       replay.elapsed - onset < (stroke.points.last?.time ?? 0) else {
                     if stroke.tool == .pencil, [7,8,9].contains(stroke.inkVersion ?? 0), stroke.shapeKind == nil {
                         if infiniteBoard {
-                            drawDust(stroke,context:context,opacity: dimmed ? 1.0 : effOpacity)
+                            drawDust(stroke,context:context,opacity: dimmed ? 1.0 : effOpacity, preferSprites: preferSprites)
                         } else {
-                            paintGraphite(stroke,context, dimmed ? 1.0 : effOpacity)
+                            paintGraphite(stroke,context, dimmed ? 1.0 : effOpacity, preferSprites: preferSprites)
                         }
                         return
                     }
-                    draw(stroke, context: context, includeGrain: includeGrain)
+                    draw(stroke, context: context, includeGrain: includeGrain, preferSprites: preferSprites)
                     return
                 }
                 let cursor = replay.elapsed - onset
                 if stroke.tool == .pencil && (stroke.inkVersion == 7 || stroke.inkVersion == 8 || stroke.inkVersion == 9 || stroke.inkVersion == 11) && stroke.shapeKind == nil {
-                    drawDust(stroke, context: context, cursor: cursor, opacity: effOpacity)
+                    drawDust(stroke, context: context, cursor: cursor, opacity: effOpacity, preferSprites: preferSprites)
                     return
                 }
                 var future = stroke
@@ -634,10 +635,10 @@ enum StrokeRenderer {
     }()
 
     // World-aligned cells, exact backing density. Never rasterize vector export.
-    private static func paintGraphite(_ stroke:InkStroke, _ context:CGContext, _ opacity:CGFloat) {
+    private static func paintGraphite(_ stroke:InkStroke, _ context:CGContext, _ opacity:CGFloat, preferSprites: Bool = false) {
         let scale = hypot(context.ctm.a,context.ctm.b)
         guard context.width > 0, scale.isFinite, scale > 0, stroke.points.count >= 12 else {
-            drawDust(stroke,context:context,opacity:opacity)
+            drawDust(stroke,context:context,opacity:opacity,preferSprites:preferSprites)
             return
         }
         let pad = stroke.baseWidth * 2
@@ -672,7 +673,7 @@ enum StrokeRenderer {
         }
     }
 
-    static func drawDust(_ stroke:InkStroke, context:CGContext, cursor: Double = .infinity, opacity: CGFloat = 1, stream: DustStream? = nil) {
+    static func drawDust(_ stroke:InkStroke, context:CGContext, cursor: Double = .infinity, opacity: CGFloat = 1, stream: DustStream? = nil, preferSprites: Bool = false) {
         guard let first = stroke.points.first else { return }
         let clip = context.boundingBoxOfClipPath.insetBy(dx:-2*stroke.baseWidth,dy:-2*stroke.baseWidth)
         let ink = UIColor(hex:stroke.colorHex)
@@ -684,7 +685,7 @@ enum StrokeRenderer {
         let dust = particles(level)
         let footprint = stroke.baseWidth * pixelScale * 2.88
         let side = footprint <= 16 ? 16 : (footprint <= 32 ? 32 : (footprint <= 64 ? 64 : (footprint <= 128 ? 128 : 256)))
-        let sprites = context.width > 0 || stream != nil
+        let sprites = (context.width > 0 || stream != nil || preferSprites)
             ? atlas(stroke.colorHex,ink:ink.cgColor,level:level,side:side) : nil
         if sprites != nil { context.interpolationQuality = .low }
         let soft = stroke.inkVersion == 9 || stroke.inkVersion == 11
@@ -779,9 +780,9 @@ enum StrokeRenderer {
         ribbons.setObject(ribbon, forKey: stroke.id as NSUUID, cost: 1024 + stroke.points.count * (stroke.inkVersion == 4 ? 1280 : 320))
     }
 
-    static func draw(_ stroke: InkStroke, context: CGContext, includeGrain: Bool = true, cacheGeometry: Bool = true) {
+    static func draw(_ stroke: InkStroke, context: CGContext, includeGrain: Bool = true, cacheGeometry: Bool = true, preferSprites: Bool = false) {
         guard !stroke.points.isEmpty else { return }
-        if stroke.tool == .pencil && (stroke.inkVersion == 7 || stroke.inkVersion == 8 || stroke.inkVersion == 9 || stroke.inkVersion == 11) && stroke.shapeKind == nil { drawDust(stroke,context:context); return }
+        if stroke.tool == .pencil && (stroke.inkVersion == 7 || stroke.inkVersion == 8 || stroke.inkVersion == 9 || stroke.inkVersion == 11) && stroke.shapeKind == nil { drawDust(stroke,context:context,preferSprites:preferSprites); return }
 
         // 1) Crisp geometric rendering for shapes (no Catmull-Rom spline distortion!).
         if stroke.tool == .shape || stroke.shapeKind != nil {

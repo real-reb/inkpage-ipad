@@ -464,8 +464,10 @@ struct PDFCanvasView: UIViewRepresentable {
             canvas.onEraseBegan = { [weak viewModel] page in
                 viewModel?.eraseBegan(page: page)
             }
-            canvas.onEraseEnded = { [weak viewModel] page, strokes in
-                viewModel?.eraseEnded(page: page, content: strokes)
+            canvas.onEraseEnded = { [weak viewModel, weak canvas] page, strokes in
+                guard let viewModel else { return }
+                let rev = viewModel.eraseEnded(page: page, content: strokes)
+                canvas?.appliedContentRevision = rev
             }
             canvas.onSelectionChanged = { [weak viewModel] selection in
                 viewModel?.selectionChanged(selection)
