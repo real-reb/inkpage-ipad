@@ -3593,7 +3593,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         isPendingOutsideLasso = false
         moveOffset = .zero
         updateOutline()
-        prewarmSelectionDragCachesIfNeeded(for: moved)
+        prewarmSelectionDragCaches(for: moved)
     }
 
     func clearSelection(notify:Bool = true) {
