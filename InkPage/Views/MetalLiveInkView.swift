@@ -174,7 +174,7 @@ final class MetalLiveInkView: UIView {
             Float(2 * (origin.x - area.minX) / area.width - 1),
             Float(1 - 2 * (origin.y - area.minY) / area.height)
         )
-        let padding = Double(1.5 / max(clampedDensity * min(sx, sy), 0.01))
+        let padding = Double(2.25 / max(clampedDensity * min(sx, sy), 0.01))
         var added = [InkGPUVertex]()
         tail.removeAll(keepingCapacity: true)
         stream.mesh(stroke, predictions: predictions, append: { points, widths in
@@ -333,8 +333,8 @@ static inline float sdUnevenCapsuleLive(float2 p, float h, float r1, float r2) {
 }
 fragment float4 inkFragment(Raster in [[stage_in]], constant Uniforms &u [[buffer(1)]]) {
     float d = sdUnevenCapsuleLive(in.uv, in.shape.x, in.shape.y, in.shape.z);
-    float fw = max(fwidth(d), 0.00001f);
-    float a = smoothstep(0.55f * fw, -0.55f * fw, d);
+    float fw = max(length(float2(dfdx(d), dfdy(d))), 0.00001f);
+    float a = smoothstep(0.75f * fw, -0.75f * fw, d);
     if (u.style.x > 0.02f) {
         float2 cell = floor(in.page * float2(3.0f, 7.0f));
         float grain = fract(sin(dot(cell, float2(12.9898f, 78.233f))) * 43758.54f);

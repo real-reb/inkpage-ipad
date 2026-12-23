@@ -1456,16 +1456,32 @@ final class EditorViewModel: ObservableObject {
         guard let data = UIPasteboard.general.data(forPasteboardType: Self.clipType),
               let clip = try? JSONDecoder().decode(ClipboardInk.self, from: data) else {
             // Fall back to pasting a clipboard image as an image annotation.
-            if let image = UIPasteboard.general.image,
-               let jpeg = image.jpegData(compressionQuality: 0.85) {
+            if let image = UIPasteboard.general.image {
+                let thumbMax: CGFloat = 1600
+                let thumbScale = min(1, thumbMax / max(image.size.width, image.size.height, 1))
+                let thumbImg: UIImage
+                if thumbScale < 1 {
+                    let sz = CGSize(width: image.size.width * thumbScale, height: image.size.height * thumbScale)
+                    let fmt = UIGraphicsImageRendererFormat()
+                    fmt.scale = 1
+                    thumbImg = UIGraphicsImageRenderer(size: sz, format: fmt).image { _ in
+                        image.draw(in: CGRect(origin: .zero, size: sz))
+                    }
+                } else {
+                    thumbImg = image
+                }
+                guard let jpeg = thumbImg.jpegData(compressionQuality: 0.84) else { return }
                 let origin = target
                 let width = min(360.0, image.size.width / 2)
                 let height = width * image.size.height / max(image.size.width, 1)
-                var annotation = ImageAnnotation(roundedMedia: !UserDefaults.standard.bool(forKey:"sharpMedia"),
+                let annotationID = UUID()
+                let hdFilename = store.saveHighResImage(image, for: item, id: annotationID)
+                let annotation = ImageAnnotation(roundedMedia: !UserDefaults.standard.bool(forKey:"sharpMedia"),
+                        id: annotationID,
                         imageBase64: jpeg.base64EncodedString(),
+                        sourceImageFilename: hdFilename,
                         x: origin.x, y: origin.y, width: width, height: height,
                         layerID: ink.activeLayer.id)
-                annotation.id = UUID()
                 mutateContent(page: destination) { $0.images.append(annotation) }
                 selectObjects(in: PageContent(images: [annotation]), page: destination, showTools: false)
             } else if let text = UIPasteboard.general.string, !text.isEmpty {
@@ -1892,6 +1908,211 @@ final class EditorViewModel: ObservableObject {
     // MARK: Image insert
 
     enum ImageAction { case front, back, flipX, flipY, fit }
+    var selectedImageAnnotation: ImageAnnotation? {
+        guard let selection, selection.count == 1, let id = selection.imageIDs.first else { return nil }
+        let images = ink.images(for: selection.pageIndex)
+        guard let image = images.first(where: { $0.id == id }),
+              ink.isEditable(layerID: image.layerID) else { return nil }
+        return image
+    }
+
+    func cropSelectedImage(cropRect: NormalizedCropRect?, cropMaskPoints: [NormalizedCropPoint]?) {
+        guard let selection, selection.count == 1, let id = selection.imageIDs.first else { return }
+        let page = selection.pageIndex
+        let images = ink.images(for: page)
+        guard let index = images.firstIndex(where: { $0.id == id }),
+              ink.isEditable(layerID: images[index].layerID) else { return }
+        var image = images[index]
+        let oldCrop = image.cropRect?.clamped() ?? .full
+        let newCrop = cropRect?.clamped() ?? .full
+        let cleanMask: [NormalizedCropPoint]? = (cropMaskPoints?.count ?? 0) >= 3 ? cropMaskPoints : nil
+
+        let fullW = image.width / max(oldCrop.width, 0.0001)
+        let fullH = image.height / max(oldCrop.height, 0.0001)
+        let newW = fullW * newCrop.width
+        let newH = fullH * newCrop.height
+
+        let mx = image.mirroredX == true
+        let my = image.mirroredY == true
+        let oldVisMinX = mx ? (1.0 - (oldCrop.x + oldCrop.width)) : oldCrop.x
+        let newVisMinX = mx ? (1.0 - (newCrop.x + newCrop.width)) : newCrop.x
+        let oldVisMinY = my ? (1.0 - (oldCrop.y + oldCrop.height)) : oldCrop.y
+        let newVisMinY = my ? (1.0 - (newCrop.y + newCrop.height)) : newCrop.y
+
+        let localDX = (newVisMinX - oldVisMinX) * fullW
+        let localDY = (newVisMinY - oldVisMinY) * fullH
+        let angle = image.rotation ?? 0
+        let worldDX = localDX * cos(angle) - localDY * sin(angle)
+        let worldDY = localDX * sin(angle) + localDY * cos(angle)
+
+        image.x += worldDX
+        image.y += worldDY
+        image.width = newW
+        image.height = newH
+        image.cropRect = (newCrop.isFull && cleanMask == nil) ? nil : newCrop
+        image.cropMaskPoints = cleanMask
+
+        mutateContent(page: page) { content in
+            if let idx = content.images.firstIndex(where: { $0.id == id }) {
+                content.images[idx] = image
+            }
+        }
+        var updated = selection
+        updated.bounds = StrokeRenderer.rotatedBounds(
+            CGRect(x: image.x, y: image.y, width: image.width, height: image.height),
+            image.rotation
+        )
+        self.selection = updated
+        selectionCanvas?.adoptSelection(updated)
+    }
+
+    func resetSelectedImageCrop() {
+        cropSelectedImage(cropRect: nil, cropMaskPoints: nil)
+    }
+
+    @Published var isConvertingImageToInk = false
+
+    private final class ImageToInkCancelFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cancelled = false
+        func cancel() {
+            lock.lock()
+            cancelled = true
+            lock.unlock()
+        }
+        var isCancelled: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return cancelled
+        }
+    }
+
+    private var activeImageToInkTaskID: UUID?
+    private var activeImageToInkCancelFlag: ImageToInkCancelFlag?
+
+    private static func imageMatchesConversionSnapshot(_ lhs: ImageAnnotation, _ rhs: ImageAnnotation) -> Bool {
+        lhs.id == rhs.id
+            && lhs.imageBase64 == rhs.imageBase64
+            && lhs.sourceImageFilename == rhs.sourceImageFilename
+            && lhs.layerID == rhs.layerID
+            && abs(lhs.x - rhs.x) < 1e-4
+            && abs(lhs.y - rhs.y) < 1e-4
+            && abs(lhs.width - rhs.width) < 1e-4
+            && abs(lhs.height - rhs.height) < 1e-4
+            && abs((lhs.rotation ?? 0) - (rhs.rotation ?? 0)) < 1e-4
+            && (lhs.mirroredX ?? false) == (rhs.mirroredX ?? false)
+            && (lhs.mirroredY ?? false) == (rhs.mirroredY ?? false)
+            && lhs.cropRect == rhs.cropRect
+            && lhs.cropMaskPoints == rhs.cropMaskPoints
+    }
+
+    /// Atomically replaces the selected image with editable vector ink strokes in a single `mutateContent` transaction.
+    /// Single undo restores the original image and removes all generated strokes; redo restores the strokes.
+    /// Aborts safely (keeping the original image untouched) if conversion fails, overflows stroke cap, or state changes mid-flight.
+    func convertSelectedImageToInk() {
+        guard !isConvertingImageToInk,
+              let selection, selection.count == 1, let id = selection.imageIDs.first,
+              let snapshot = selectedImageAnnotation else { return }
+        guard ink.isEditable(layerID: snapshot.layerID) else {
+            showGestureToast("该图片所在图层已锁定")
+            return
+        }
+
+        // Internal lifecycle guard for any stale in-flight conversion.
+        activeImageToInkCancelFlag?.cancel()
+        let taskID = UUID()
+        let cancelFlag = ImageToInkCancelFlag()
+        activeImageToInkTaskID = taskID
+        activeImageToInkCancelFlag = cancelFlag
+
+        let isWhiteboard = item.isWhiteboard
+        let targetDocumentID = item.id
+        let targetPageIndex = selection.pageIndex
+        let targetPageID = isWhiteboard ? nil : pageID(for: targetPageIndex)
+
+        let sourceImageURL = store.highResImageURL(for: snapshot, in: item)
+        isConvertingImageToInk = true
+        showGestureToast("正在转为墨水…")
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            var lastReportedPct = -1
+            let result = ImageToInkConverter.convertDetailed(
+                snapshot,
+                sourceImageURL: sourceImageURL,
+                isCancelled: { cancelFlag.isCancelled },
+                onProgress: { progress in
+                    let pct = max(1, min(99, Int((progress * 100.0).rounded())))
+                    guard pct >= lastReportedPct + 8 || pct == 99 else { return }
+                    lastReportedPct = pct
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.activeImageToInkTaskID == taskID, !cancelFlag.isCancelled else { return }
+                        self.showGestureToast("正在转为墨水 \(pct)%")
+                    }
+                }
+            )
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                guard self.activeImageToInkTaskID == taskID, !cancelFlag.isCancelled else { return }
+                self.activeImageToInkTaskID = nil
+                self.activeImageToInkCancelFlag = nil
+                self.isConvertingImageToInk = false
+
+                guard !result.wasCancelled, self.item.id == targetDocumentID else { return }
+                guard !result.strokes.isEmpty else {
+                    self.showGestureToast("未识别到可转换的笔迹")
+                    return
+                }
+
+                // Re-resolve page by stable UUID (handles page insert/delete/reorder during conversion).
+                let resolvedPage: Int?
+                if isWhiteboard {
+                    resolvedPage = 0
+                } else if let targetPageID {
+                    resolvedPage = self.pageIndex(for: targetPageID)
+                } else {
+                    resolvedPage = targetPageIndex
+                }
+                guard let page = resolvedPage else {
+                    self.showGestureToast("目标页面已不存在，已取消转换")
+                    return
+                }
+
+                // Re-validate image presence, unmodified geometry/crop, and editable layer status.
+                guard let currentImage = self.ink.images(for: page).first(where: { $0.id == id }),
+                      self.ink.isEditable(layerID: currentImage.layerID),
+                      Self.imageMatchesConversionSnapshot(currentImage, snapshot) else {
+                    self.showGestureToast("图片已修改或图层已锁定，已取消本次转换")
+                    return
+                }
+
+                // Atomic transaction: remove original image & insert vector strokes together for 1-step undo/redo.
+                self.mutateContent(page: page) { content in
+                    content.images.removeAll { $0.id == id }
+                    content.strokes.append(contentsOf: result.strokes)
+                }
+
+                // Only update active selection when the user is still viewing the target page.
+                let isViewingTargetPage = isWhiteboard
+                    || (self.currentPage == page && (self.selectionCanvas == nil || self.selectionCanvas?.pageIndex == page))
+                if isViewingTargetPage {
+                    let unionBounds = result.strokes.reduce(CGRect.null) { acc, s in
+                        acc.union(InkGeometry.strokeBounds(s))
+                    }
+                    var newSelection = LassoSelection(pageIndex: page)
+                    newSelection.strokeIDs = Set(result.strokes.map(\.id))
+                    newSelection.bounds = unionBounds.isNull
+                        ? StrokeRenderer.rotatedBounds(CGRect(x: snapshot.x, y: snapshot.y, width: snapshot.width, height: snapshot.height), snapshot.rotation)
+                        : unionBounds
+                    self.selection = newSelection
+                    if self.selectionCanvas?.pageIndex == page {
+                        self.selectionCanvas?.adoptSelection(newSelection)
+                    }
+                }
+                self.showGestureToast("已转为 \(result.strokes.count) 条墨水笔迹")
+            }
+        }
+    }
+
     func editSelectedImage(_ action: ImageAction) {
         guard let selection, selection.count == 1, let id = selection.imageIDs.first else { return }
         let page = selection.pageIndex
@@ -1964,8 +2185,12 @@ final class EditorViewModel: ObservableObject {
             targetY = pSize.height * 0.22
         }
 
+        let annotationID = UUID()
+        let hdFilename = store.saveHighResImage(image, for: item, id: annotationID)
         let annotation = ImageAnnotation(roundedMedia: !UserDefaults.standard.bool(forKey:"sharpMedia"),
+            id: annotationID,
             imageBase64: data.base64EncodedString(),
+            sourceImageFilename: hdFilename,
             x: targetX,
             y: targetY,
             width: width,

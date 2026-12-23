@@ -489,8 +489,9 @@ enum BrushMath {
         var right: [CGPoint] = []
         left.reserveCapacity(points.count)
         right.reserveCapacity(points.count)
-        let span = 1.25
         for i in points.indices {
+            // Scale tangent window with local width so thick strokes stay free of normal jitter.
+            let span = max(1.25, widths[i] * 0.65)
             var lo = i
             while lo > 0 && arc[i] - arc[lo] < span { lo -= 1 }
             var hi = i
@@ -503,8 +504,28 @@ enum BrushMath {
             dx /= length
             dy /= length
             let half = widths[i] / 2
-            left.append(CGPoint(x: points[i].x - dy * half, y: points[i].y + dx * half))
-            right.append(CGPoint(x: points[i].x + dy * half, y: points[i].y - dx * half))
+            var lPt = CGPoint(x: points[i].x - dy * half, y: points[i].y + dx * half)
+            var rPt = CGPoint(x: points[i].x + dy * half, y: points[i].y - dx * half)
+            // Prevent inner-edge bowtie folding on tight curves (which causes jagged sawtooth notches).
+            if i > 0 {
+                let tx = points[i].x - points[i - 1].x
+                let ty = points[i].y - points[i - 1].y
+                let tLen = hypot(tx, ty)
+                if tLen > 1e-4 {
+                    let ux = tx / tLen
+                    let uy = ty / tLen
+                    let prevL = left[i - 1]
+                    if (lPt.x - prevL.x) * ux + (lPt.y - prevL.y) * uy < 0 {
+                        lPt = prevL
+                    }
+                    let prevR = right[i - 1]
+                    if (rPt.x - prevR.x) * ux + (rPt.y - prevR.y) * uy < 0 {
+                        rPt = prevR
+                    }
+                }
+            }
+            left.append(lPt)
+            right.append(rPt)
         }
         // Trace both semicircles as part of the same fill, including translucent ink.
         func endArc(_ i: Int, from edge: CGPoint) -> [CGPoint] {

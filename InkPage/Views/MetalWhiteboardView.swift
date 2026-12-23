@@ -394,6 +394,7 @@ final class MetalWhiteboardView: UIView {
             case .image(let i):
                 h.combine(3); h.combine(i.x); h.combine(i.y); h.combine(i.width); h.combine(i.height)
                 h.combine(i.rotation); h.combine(i.mirroredX); h.combine(i.mirroredY); h.combine(i.roundedMedia)
+                h.combine(i.cropRect); h.combine(i.cropMaskPoints)
                 h.combine(i.imageBase64.count)
             case .tape(let t):
                 h.combine(4); h.combine(t.colorHex); h.combine(t.width); h.combine(t.revealed); h.combine(t.points.count)
@@ -1083,8 +1084,8 @@ static inline float sdUnevenCapsuleWB(float2 p, float h, float r1, float r2) {
 
 fragment float4 wbInkAlphaFragment(InkRaster in [[stage_in]], constant StrokeUniforms &u [[buffer(1)]]) {
     float d = sdUnevenCapsuleWB(in.uv, in.shape.x, in.shape.y, in.shape.z);
-    float fw = max(fwidth(d), 0.00001f);
-    float a = smoothstep(0.55f * fw, -0.55f * fw, d);
+    float fw = max(length(float2(dfdx(d), dfdy(d))), 0.00001f);
+    float a = smoothstep(0.75f * fw, -0.75f * fw, d);
     if (a <= 0.001f) { discard_fragment(); }
     if (u.style.x > 0.02f) {
         float2 cell = floor(in.page * float2(3.0f, 7.0f));
@@ -1097,8 +1098,8 @@ fragment float4 wbInkAlphaFragment(InkRaster in [[stage_in]], constant StrokeUni
 
 fragment float4 wbInkUnionFragment(InkRaster in [[stage_in]], constant StrokeUniforms &u [[buffer(1)]]) {
     float d = sdUnevenCapsuleWB(in.uv, in.shape.x, in.shape.y, in.shape.z);
-    float fw = max(fwidth(d), 0.00001f);
-    float a = smoothstep(0.55f * fw, -0.55f * fw, d);
+    float fw = max(length(float2(dfdx(d), dfdy(d))), 0.00001f);
+    float a = smoothstep(0.75f * fw, -0.75f * fw, d);
     if (a <= 0.001f) { discard_fragment(); }
     if (u.style.x > 0.02f) {
         float2 cell = floor(in.page * float2(3.0f, 7.0f));

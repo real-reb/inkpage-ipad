@@ -476,6 +476,33 @@ struct TextAnnotation: Codable, Identifiable, Equatable {
     var layerID: UUID?
 }
 
+struct NormalizedCropRect: Codable, Equatable, Hashable {
+    var x: Double
+    var y: Double
+    var width: Double
+    var height: Double
+
+    static let full = NormalizedCropRect(x: 0, y: 0, width: 1, height: 1)
+
+    var isFull: Bool {
+        x <= 0.0005 && y <= 0.0005 && width >= 0.9995 && height >= 0.9995
+    }
+
+    func clamped() -> NormalizedCropRect {
+        let minSide = 0.04
+        let nx = max(0, min(1 - minSide, x))
+        let ny = max(0, min(1 - minSide, y))
+        let nw = max(minSide, min(1 - nx, width))
+        let nh = max(minSide, min(1 - ny, height))
+        return NormalizedCropRect(x: nx, y: ny, width: nw, height: nh)
+    }
+}
+
+struct NormalizedCropPoint: Codable, Equatable, Hashable {
+    var x: Double
+    var y: Double
+}
+
 struct ImageAnnotation: Codable, Identifiable, Equatable {
     var roundedMedia: Bool? = nil
     var aboveContent: Bool? = nil
@@ -484,15 +511,26 @@ struct ImageAnnotation: Codable, Identifiable, Equatable {
     var stackRank: Int? = nil
     var groupID: UUID? = nil
     var rotation: Double? = nil
+    var cropRect: NormalizedCropRect? = nil
+    var cropMaskPoints: [NormalizedCropPoint]? = nil
     var id: UUID = UUID()
-    /// JPEG data, base64. Kept in the ink sidecar so export/backup is one file.
+    /// JPEG data, base64 display thumbnail. Kept in the ink sidecar so export/backup is one file.
     var latex: String? = nil
     var imageBase64: String
+    /// Optional high-resolution original image filename stored under the document's `Media/` directory
+    /// for lossless/high-DPI Image-to-Ink conversion without bloating `ink.json`.
+    var sourceImageFilename: String? = nil
     var x: Double
     var y: Double
     var width: Double
     var height: Double
     var layerID: UUID?
+
+    var hasActiveCrop: Bool {
+        if let mask = cropMaskPoints, mask.count >= 3 { return true }
+        if let rect = cropRect, !rect.isFull { return true }
+        return false
+    }
 }
 
 struct TapeAnnotation: Codable, Identifiable, Equatable {

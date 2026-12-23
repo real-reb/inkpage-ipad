@@ -735,8 +735,16 @@ final class CloudSyncService: ObservableObject {
     func exportManualBackupArchive(from store: DocumentStore) async throws -> URL {
         let format = self.backupFormat
         let includeAudio = self.syncAudio
+        let itemsSnapshot = store.items
+        let foldersSnapshot = store.folders
         return try await Task.detached(priority: .userInitiated) {
-            try MarkArchiveService.exportAllNotesAsBackup(store: store, format: format, includeAudio: includeAudio)
+            try MarkArchiveService.exportAllNotesAsBackup(
+                store: store,
+                format: format,
+                includeAudio: includeAudio,
+                itemsSnapshot: itemsSnapshot,
+                foldersSnapshot: foldersSnapshot
+            )
         }.value
     }
 }

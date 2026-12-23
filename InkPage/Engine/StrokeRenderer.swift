@@ -95,7 +95,8 @@ enum StrokeRenderer {
                          dimmedMarkupIDs: Set<UUID> = [],
                          paperStyle: PaperStyle? = nil,
                          nightPaper: Bool = false,
-                         preferSprites: Bool = false) {
+                         preferSprites: Bool = false,
+                         spatialIndex: EraseGrid? = nil) {
         let effectiveStyle = paperStyle ?? PaperStyle(template: template)
         drawTemplate(effectiveStyle, in: rect, context: context, infiniteBoard: infiniteBoard, nightPaper: nightPaper)
         let effectiveLayers = layers.isEmpty ? [InkLayer(name: "图层 1")] : layers
@@ -107,7 +108,13 @@ enum StrokeRenderer {
             guard let id, ids.contains(id) else { return first }
             return id
         }
-        let grouped = Dictionary(grouping: content.strokes) { owner($0.layerID) }
+        let sourceStrokes: [InkStroke]
+        if let visibleRect, let spatialIndex, !content.ranked {
+            sourceStrokes = spatialIndex.visible(in: visibleRect)
+        } else {
+            sourceStrokes = content.strokes
+        }
+        let grouped = Dictionary(grouping: sourceStrokes) { owner($0.layerID) }
         for layer in effectiveLayers where layer.visible {
             let strokes = grouped[layer.id] ?? []
             context.saveGState()
@@ -222,11 +229,55 @@ enum StrokeRenderer {
                 if let visibleRect, !InkGeometry.strokeBounds(stroke).intersects(visibleRect) { continue }
                 paint(stroke)
             }
+            // Batched uniform-ballpoint fast path for dense vectorized ink (20k–50k strokes/page):
+            // merges consecutive same-color, same-width strokes into one CGContext path draw.
+            var batchActive = false
+            var batchColorHex = ""
+            var batchWidth: CGFloat = 0
+            func flushVectorBatch() {
+                guard batchActive else { return }
+                context.strokePath()
+                context.restoreGState()
+                batchActive = false
+            }
             for stroke in strokes
             where stroke.tool != .highlighter {
                 if let visibleRect, !InkGeometry.strokeBounds(stroke).intersects(visibleRect) { continue }
+                if stroke.inkVersion == 12,
+                   stroke.tool == .ballpoint,
+                   stroke.lineStyle == .uniform,
+                   stroke.shapeKind == nil,
+                   replay == nil,
+                   !dimmedStrokeIDs.contains(stroke.id),
+                   !stroke.points.isEmpty {
+                    let qWidth = max(0.35, (CGFloat(stroke.baseWidth) * 4.0).rounded() / 4.0)
+                    if !batchActive || stroke.colorHex != batchColorHex || abs(qWidth - batchWidth) > 0.01 {
+                        flushVectorBatch()
+                        context.saveGState()
+                        context.setStrokeColor(UIColor(hex: stroke.colorHex).withAlphaComponent(0.98).cgColor)
+                        context.setLineCap(.round)
+                        context.setLineJoin(.round)
+                        context.setLineWidth(qWidth)
+                        context.beginPath()
+                        batchColorHex = stroke.colorHex
+                        batchWidth = qWidth
+                        batchActive = true
+                    }
+                    let firstPt = stroke.points[0].cgPoint
+                    context.move(to: firstPt)
+                    if stroke.points.count == 1 {
+                        context.addLine(to: CGPoint(x: firstPt.x + 0.01, y: firstPt.y))
+                    } else {
+                        for p in stroke.points.dropFirst() {
+                            context.addLine(to: p.cgPoint)
+                        }
+                    }
+                    continue
+                }
+                flushVectorBatch()
                 paint(stroke)
             }
+            flushVectorBatch()
             for text in content.texts where inLayer(text.layerID) {
                 if let visibleRect, !actualTextRect(text).intersects(visibleRect) { continue }
                 drawText(text, context: context)
@@ -272,16 +323,43 @@ enum StrokeRenderer {
         guard let image = uiImage(for: annotation), let cgImage = image.cgImage else { return }
         let rect = CGRect(x: annotation.x, y: annotation.y,
                           width: annotation.width, height: annotation.height)
+        let activeCrop = annotation.cropRect?.clamped() ?? .full
+        let sourceImage: CGImage
+        if !activeCrop.isFull {
+            let fullBounds = CGRect(x: 0, y: 0, width: cgImage.width, height: cgImage.height)
+            let pixelRect = CGRect(
+                x: floor(activeCrop.x * Double(cgImage.width)),
+                y: floor(activeCrop.y * Double(cgImage.height)),
+                width: max(1, round(activeCrop.width * Double(cgImage.width))),
+                height: max(1, round(activeCrop.height * Double(cgImage.height)))
+            ).intersection(fullBounds)
+            sourceImage = (!pixelRect.isEmpty ? cgImage.cropping(to: pixelRect) : nil) ?? cgImage
+        } else {
+            sourceImage = cgImage
+        }
         context.saveGState()
         rotate(annotation.rotation, origin: rect.origin, context: context)
         context.translateBy(x: rect.midX, y: rect.midY)
         context.scaleBy(x: annotation.mirroredX == true ? -1 : 1, y: annotation.mirroredY == true ? 1 : -1)
-        if annotation.roundedMedia == true {
+        if let mask = annotation.cropMaskPoints, mask.count >= 3 {
+            let maskPath = CGMutablePath()
+            let cw = max(activeCrop.width, 0.0001)
+            let ch = max(activeCrop.height, 0.0001)
+            for (idx, pt) in mask.enumerated() {
+                let u = (pt.x - activeCrop.x) / cw
+                let v = (pt.y - activeCrop.y) / ch
+                let local = CGPoint(x: (u - 0.5) * rect.width, y: (0.5 - v) * rect.height)
+                if idx == 0 { maskPath.move(to: local) } else { maskPath.addLine(to: local) }
+            }
+            maskPath.closeSubpath()
+            context.addPath(maskPath)
+            context.clip()
+        } else if annotation.roundedMedia == true {
             let box = CGRect(x:-rect.width/2,y:-rect.height/2,width:rect.width,height:rect.height)
             context.addPath(UIBezierPath(roundedRect:box,cornerRadius:min(12,min(rect.width,rect.height)*0.08)).cgPath)
             context.clip()
         }
-        context.draw(cgImage, in: CGRect(x: -rect.width/2, y: -rect.height/2, width: rect.width, height: rect.height))
+        context.draw(sourceImage, in: CGRect(x: -rect.width/2, y: -rect.height/2, width: rect.width, height: rect.height))
         context.restoreGState()
     }
 
@@ -790,6 +868,24 @@ enum StrokeRenderer {
             return
         }
 
+        if stroke.inkVersion == 12 && stroke.tool == .ballpoint && stroke.lineStyle == .uniform && !stroke.points.isEmpty {
+            context.saveGState()
+            context.setStrokeColor(UIColor(hex: stroke.colorHex).withAlphaComponent(0.98).cgColor)
+            context.setLineCap(.round)
+            context.setLineJoin(.round)
+            context.setLineWidth(max(0.35, CGFloat(stroke.baseWidth)))
+            context.beginPath()
+            let firstPt = stroke.points[0].cgPoint
+            context.move(to: firstPt)
+            if stroke.points.count == 1 {
+                context.addLine(to: CGPoint(x: firstPt.x + 0.01, y: firstPt.y))
+            } else {
+                for p in stroke.points.dropFirst() { context.addLine(to: p.cgPoint) }
+            }
+            context.strokePath()
+            context.restoreGState()
+            return
+        }
         if !includeGrain && stroke.points.count > 1 && stroke.tool != .highlighter {
             context.saveGState()
             context.setStrokeColor(UIColor(hex: stroke.colorHex).cgColor)

@@ -299,7 +299,7 @@ final class InkStream {
         // Use a near-identical live taper so lifting does not pinch the last frame.
         let rounded = stroke.inkVersion == 3
         let taperAmount = rounded ? min(0.32, amount * 0.38) : amount
-        let live = rounded ? 0.90 : 0.55 * motion
+        let live = rounded ? 0.90 : 0.85 * motion
         let strength = lift ? short * taperAmount * (finished ? 1 : live) : 0
         let flowTaperParam = stroke.flowTaper ?? (stroke.tool == .aeroPen ? 0.34 : (stroke.tool == .inkFeather ? 0.55 : sharp))
         let tangentSpan = profiled ? max(0.8, stroke.baseWidth * 1.15) : max(1.2, stroke.baseWidth * 1.15)
@@ -430,7 +430,7 @@ final class InkStream {
                     let distFromEnd = state.length - lengths[i]
                     if distFromEnd < taper {
                         let fracRemaining = distFromEnd / taper
-                        let liveFactor = finished ? 1.0 : 0.88
+                        let liveFactor = finished ? 1.0 : 0.96
                         let mult = FlowBezier.smartTaperMultiplier(
                             fractionRemaining: fracRemaining,
                             liftSpeed: speed,
@@ -471,7 +471,8 @@ final class InkStream {
         for i in 1..<(points.count-1) {
             let u = points[i].x-points[i-1].x, v = points[i].y-points[i-1].y
             let x = points[i+1].x-points[i].x, y = points[i+1].y-points[i].y
-            if u*x + v*y < 0 {
+            let m1 = hypot(u, v), m2 = hypot(x, y)
+            if u*x + v*y < 0.25 * m1 * m2 {
                 appendRun(run,i)
                 run = i
             }

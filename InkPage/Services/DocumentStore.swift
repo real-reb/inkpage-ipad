@@ -201,6 +201,56 @@ final class DocumentStore: ObservableObject {
     func inkURL(for item: LibraryItem) -> URL {
         folderURL(for: item).appendingPathComponent("ink.json")
     }
+    func mediaFolderURL(for item: LibraryItem) -> URL {
+        folderURL(for: item).appendingPathComponent("Media", isDirectory: true)
+    }
+    func highResImageURL(for annotation: ImageAnnotation, in item: LibraryItem) -> URL? {
+        guard let filename = annotation.sourceImageFilename, !filename.isEmpty else { return nil }
+        let url = mediaFolderURL(for: item).appendingPathComponent(filename)
+        return fileManager.fileExists(atPath: url.path) ? url : nil
+    }
+
+    /// Persists an uncropped high-resolution source image in the document's `Media/` folder
+    /// so Image-to-Ink can vectorize dense A4 pages at up to 5000px without thumbnail compression loss.
+    /// Uses lossless PNG when `<= 12 MiB`, otherwise near-lossless JPEG (0.96).
+    func saveHighResImage(_ image: UIImage, for item: LibraryItem, id: UUID) -> String? {
+        let dir = mediaFolderURL(for: item)
+        try? fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        let pixelW = image.size.width * image.scale
+        let pixelH = image.size.height * image.scale
+        let maxSide: CGFloat = 5000
+        let scale = min(1.0, maxSide / max(pixelW, pixelH, 1))
+        let targetImage: UIImage
+        if scale < 1.0 || image.imageOrientation != .up {
+            let size = CGSize(width: max(1, floor(pixelW * scale)), height: max(1, floor(pixelH * scale)))
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 1
+            format.opaque = false
+            targetImage = UIGraphicsImageRenderer(size: size, format: format).image { _ in
+                image.draw(in: CGRect(origin: .zero, size: size))
+            }
+        } else {
+            targetImage = image
+        }
+
+        let maxPNGBytes = 12 * 1024 * 1024
+        if let pngData = targetImage.pngData(), pngData.count <= maxPNGBytes {
+            let name = "\(id.uuidString).png"
+            let dst = dir.appendingPathComponent(name)
+            if (try? pngData.write(to: dst, options: .atomic)) != nil {
+                return name
+            }
+        }
+        if let jpgData = targetImage.jpegData(compressionQuality: 0.96) {
+            let name = "\(id.uuidString).jpg"
+            let dst = dir.appendingPathComponent(name)
+            if (try? jpgData.write(to: dst, options: .atomic)) != nil {
+                return name
+            }
+        }
+        return nil
+    }
 
     struct Revision: Identifiable {
         let id:URL

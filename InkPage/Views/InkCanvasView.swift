@@ -547,6 +547,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             guard let space = CGColorSpace(name: CGColorSpace.sRGB),
                   let ctx = CGContext(data: nil, width: pxW, height: pxH, bitsPerComponent: 8,
                                       bytesPerRow: pxW * 4, space: space, bitmapInfo: bitmapInfo) else { return }
+            ctx.setAllowsAntialiasing(true)
+            ctx.setShouldAntialias(true)
             ctx.clear(CGRect(x: 0, y: 0, width: pxW, height: pxH))
             ctx.translateBy(x: 0, y: CGFloat(pxH))
             ctx.scaleBy(x: effScaleX, y: -effScaleY)
@@ -768,6 +770,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 }
                 return
             }
+            ctx.setAllowsAntialiasing(true)
+            ctx.setShouldAntialias(true)
             ctx.clear(CGRect(x: 0, y: 0, width: pxW, height: pxH))
             ctx.translateBy(x: 0, y: CGFloat(pxH))
             ctx.scaleBy(x: effectiveScaleX, y: -effectiveScaleY)
@@ -4655,7 +4659,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let worldRect = visibleWorldRect.insetBy(dx: -margin / scaleX, dy: -margin / scaleY)
         let clip = isInfiniteWhiteboard ? worldRect : CGRect(origin:pagePoint(from:area.origin),
             size:CGSize(width:area.width/scaleX,height:area.height/scaleY))
-        if isInfiniteWhiteboard, visible.strokes.count >= 24, !cacheExcludingSelection, !isErasing {
+        if (isInfiniteWhiteboard || visible.strokes.count >= 200), visible.strokes.count >= 24, !cacheExcludingSelection, !isErasing {
             if viewportIndex == nil { viewportIndex = EraseGrid(visible.strokes) }
             if let viewportIndex { visible.strokes = viewportIndex.visible(in:clip.insetBy(dx:-80,dy:-80)) }
         }
@@ -5784,7 +5788,14 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         var hits: [DiagnosticHit] = []
         var result = LassoSelection(pageIndex: pageIndex)
         var boxes: [CGRect] = []
-        for stroke in content.strokes where includes(stroke) && isEditable(stroke.layerID) {
+        let candidateStrokes: [InkStroke]
+        if content.strokes.count >= 64 {
+            if viewportIndex == nil { viewportIndex = EraseGrid(content.strokes) }
+            candidateStrokes = viewportIndex?.visible(in: loopBounds.insetBy(dx: -8, dy: -8)) ?? content.strokes
+        } else {
+            candidateStrokes = content.strokes
+        }
+        for stroke in candidateStrokes where includes(stroke) && isEditable(stroke.layerID) {
             guard InkGeometry.strokeBounds(stroke).intersects(loopBounds) else { continue }
             if let hit = InkGeometry.polygonSelectsPolyline(lassoPolygon, points: stroke.points.map(\.cgPoint)) {
                 hits.append(DiagnosticHit(kind: "stroke", id: stroke.id, point: hit))
@@ -5892,11 +5903,62 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         for sample in coalesced {
             if let last = livePoints.last, sample.timestamp - strokeStartTime <= last.time { continue }
             // A Pencil lift can report an airborne position well after the final contact.
-            // Keep earlier coalesced contact samples, never feed the airborne tip into the filter.
+            // Reject airborne/off-axis spikes, but preserve collinear fast-flick endpoints so fast pen lifts don't snap back.
             if touch.type == .pencil, !livePoints.isEmpty,
                sample.phase == .ended || sample.phase == .cancelled ||
                (touch.phase == .ended && (sample.timestamp >= touch.timestamp || sample.force <= 0)) {
-                if let last = livePoints.last {
+                if sample.phase != .cancelled,
+                   let last = livePoints.last,
+                   let prevRaw = lastRawPoint,
+                   livePoints.count >= 2 {
+                    let p = pagePoint(from: sample.preciseLocation(in: self))
+                    let viewScale = Double(max(0.01, scaleX * zoomRenderScale))
+                    let dt = sample.timestamp - strokeStartTime - prevRaw.time
+                    let dx = Double(p.x) - prevRaw.x
+                    let dy = Double(p.y) - prevRaw.y
+                    let stepPt = hypot(dx, dy) * viewScale
+                    let anchor = livePoints[max(0, livePoints.count - 3)]
+                    let inDX = prevRaw.x - anchor.x
+                    let inDY = prevRaw.y - anchor.y
+                    let inLen = hypot(inDX, inDY)
+                    let inDT = max(0.001, prevRaw.time - anchor.time)
+                    let inSpeedPt = (inLen * viewScale) / inDT
+                    let cosA = (inLen > 1e-4 && hypot(dx, dy) > 1e-4)
+                        ? (dx * inDX + dy * inDY) / (hypot(dx, dy) * inLen)
+                        : 0.0
+                    if dt > 0.0005 && dt <= 0.024 && stepPt >= 0.3 && stepPt <= 18.0 &&
+                       inSpeedPt >= 120.0 && cosA >= 0.78 && (stepPt / dt) <= max(inSpeedPt * 1.5, 500.0) {
+                        var tip = InkPoint(
+                            x: Double(p.x),
+                            y: Double(p.y),
+                            pressure: max(0.03, min(last.pressure, last.pressure * 0.60)),
+                            altitude: Double(sample.altitudeAngle),
+                            azimuth: Double(sample.azimuthAngle(in: self)),
+                            time: sample.timestamp - strokeStartTime
+                        )
+                        lastRawPoint = tip
+                        // Bridge any remaining filter lag smoothly to the accepted fast-flick tip.
+                        let lagX = tip.x - last.x
+                        let lagY = tip.y - last.y
+                        let lagPt = hypot(lagX, lagY) * viewScale
+                        if lagPt > 2.5 {
+                            let mid = InkPoint(
+                                x: last.x + lagX * 0.5,
+                                y: last.y + lagY * 0.5,
+                                pressure: (last.pressure + tip.pressure) * 0.5,
+                                altitude: (last.altitude + tip.altitude) * 0.5,
+                                azimuth: tip.azimuth,
+                                time: (last.time + tip.time) * 0.5
+                            )
+                            livePoints.append(mid)
+                        }
+                        tip.time = max(tip.time, (livePoints.last?.time ?? 0) + 0.0005)
+                        livePoints.append(tip)
+                        continue
+                    }
+                    let gap = hypot(p.x-last.x,p.y-last.y) * scaleX * zoomRenderScale
+                    InkDiagnostics.shared.record("lift ignored_pt=\(gap) force=\(sample.force) dt_ms=\((sample.timestamp-strokeStartTime-last.time)*1000)")
+                } else if let last = livePoints.last {
                     let p = pagePoint(from: sample.preciseLocation(in: self))
                     let gap = hypot(p.x-last.x,p.y-last.y) * scaleX * zoomRenderScale
                     InkDiagnostics.shared.record("lift ignored_pt=\(gap) force=\(sample.force) dt_ms=\((sample.timestamp-strokeStartTime-last.time)*1000)")
@@ -5924,6 +5986,44 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 livePoints.append(real)
             }
         }
+        // On lift, smoothly close any residual smoothing-filter lag up to lastRawPoint so fast strokes don't snap back.
+        if touch.phase == .ended, lockedTool != .pencil,
+           let raw = lastRawPoint, let filtered = livePoints.last, livePoints.count >= 2 {
+            let viewScale = Double(max(0.01, scaleX * zoomRenderScale))
+            let dx = raw.x - filtered.x
+            let dy = raw.y - filtered.y
+            let lagPt = hypot(dx, dy) * viewScale
+            let restGap = touch.timestamp - strokeStartTime - raw.time
+            if lagPt >= 0.4 && lagPt <= 14.0 && restGap <= 0.045 {
+                let prev = livePoints[livePoints.count - 2]
+                let vx = filtered.x - prev.x
+                let vy = filtered.y - prev.y
+                let vLen = hypot(vx, vy)
+                let dLen = hypot(dx, dy)
+                let align = (vLen > 1e-4 && dLen > 1e-4) ? (dx * vx + dy * vy) / (dLen * vLen) : 1.0
+                if align >= 0.65 {
+                    let endTime = max(filtered.time + 0.001, raw.time)
+                    if lagPt > 3.0 {
+                        livePoints.append(InkPoint(
+                            x: filtered.x + dx * 0.5,
+                            y: filtered.y + dy * 0.5,
+                            pressure: filtered.pressure * 0.85,
+                            altitude: raw.altitude,
+                            azimuth: raw.azimuth,
+                            time: (filtered.time + endTime) * 0.5
+                        ))
+                    }
+                    livePoints.append(InkPoint(
+                        x: raw.x,
+                        y: raw.y,
+                        pressure: max(0.03, filtered.pressure * 0.72),
+                        altitude: raw.altitude,
+                        azimuth: raw.azimuth,
+                        time: endTime
+                    ))
+                }
+            }
+        }
         guard lockedTool != .pencil, touch.type == .pencil, touch.phase == .moved,
               let predicted = event?.predictedTouches(for: touch), livePoints.count >= 3,
               let tip = lastRawPoint, let filteredTip = livePoints.last else { return }
@@ -5941,7 +6041,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let alignment = dot / max(0.000001,distance * hypot(b.x-a.x,b.y-a.y))
         let straight = BrushMath.clamp((alignment - 0.68) / 0.30,0,1)
         let release = BrushMath.clamp((b.pressure-tip.pressure)/max(0.05,b.pressure),0,1)
-        let confidence = lockedTool == .aeroPen ? straight * (1-release) : 1.0
+        let confidence = (lockedTool == .aeroPen || lockedTool == .fountainPen || lockedTool == .inkFeather) ? straight * (1-release) : 1.0
         let reach = (tip.pressure < 0.12 ? min(limit,2/pixelScale) : limit) * confidence
         guard reach * pixelScale > 0.2 else { return }
         guard tip.pressure >= 0.04 else { return }

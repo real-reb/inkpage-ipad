@@ -1,4 +1,5 @@
 import Foundation
+import os
 import PDFKit
 import UniformTypeIdentifiers
 
@@ -60,16 +61,62 @@ struct MarkBackupCollectionManifest: Codable {
 // MARK: - `.mark` Exporter & Importer
 
 enum MarkArchiveService {
+    private static let logger = Logger(
+        subsystem: Bundle.main.bundleIdentifier ?? "com.lou.inkpage",
+        category: "MarkBackup"
+    )
+
     enum ArchiveError: LocalizedError {
         case invalidMarkFile
         case emptyBackup
+        case incompleteBackup(
+            expectedNotes: Int,
+            packedNotes: Int,
+            expectedAudios: Int,
+            packedAudios: Int,
+            failures: [String]
+        )
+        case invalidOutputArchive(reason: String)
 
         var errorDescription: String? {
             switch self {
-            case .invalidMarkFile: return "无法识别该 .mark 文件，可能已损坏或版本不兼容。"
-            case .emptyBackup: return "当前没有可备份的笔记或白板。"
+            case .invalidMarkFile:
+                return "无法识别该 .mark 文件，可能已损坏或版本不兼容。"
+            case .emptyBackup:
+                return "当前没有可备份的笔记或白板。"
+            case .incompleteBackup(let expectedNotes, let packedNotes, let expectedAudios, let packedAudios, let failures):
+                let audioDetail = expectedAudios > 0 ? "，录音 \(packedAudios)/\(expectedAudios) 份" : ""
+                let sample = failures.prefix(3).joined(separator: "；")
+                let suffix = sample.isEmpty ? "" : "（\(sample)\(failures.count > 3 ? " 等共 \(failures.count) 项错误" : "")）"
+                return "备份不完整，已中止导出：成功打包笔记 \(packedNotes)/\(expectedNotes) 份\(audioDetail)\(suffix)。"
+            case .invalidOutputArchive(let reason):
+                return "备份文件校验失败：\(reason)"
             }
         }
+    }
+
+    /// Verifies that a generated ZIP archive exists, is readable, has non-zero size, and starts with a PKZIP header.
+    @discardableResult
+    static func verifyReadableNonEmptyZip(at url: URL) throws -> Int64 {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: url.path) else {
+            throw ArchiveError.invalidOutputArchive(reason: "目标压缩包不存在")
+        }
+        guard fm.isReadableFile(atPath: url.path) else {
+            throw ArchiveError.invalidOutputArchive(reason: "目标压缩包不可读取")
+        }
+        let attrs = try fm.attributesOfItem(atPath: url.path)
+        let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        guard size > 0 else {
+            throw ArchiveError.invalidOutputArchive(reason: "目标压缩包大小为 0 字节")
+        }
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        let magic = try handle.read(upToCount: 4) ?? Data()
+        guard magic.count >= 4, magic[0] == 0x50, magic[1] == 0x4B else {
+            throw ArchiveError.invalidOutputArchive(reason: "文件头不是有效的 ZIP 格式")
+        }
+        return size
     }
 
     static func safeFilename(_ name: String, fallback: String = "未命名笔记") -> String {
@@ -122,12 +169,20 @@ enum MarkArchiveService {
     static func exportAllNotesAsBackup(
         store: DocumentStore,
         format: MarkBackupFormat = .mark,
-        includeAudio: Bool = true
+        includeAudio: Bool = true,
+        itemsSnapshot: [LibraryItem]? = nil,
+        foldersSnapshot: [String]? = nil
     ) throws -> URL {
-        let items = store.items
+        let items = itemsSnapshot ?? store.items
         guard !items.isEmpty else { throw ArchiveError.emptyBackup }
-        let folders = store.folders
+        let folders = foldersSnapshot ?? store.folders
         let fm = FileManager.default
+
+        let expectedNotes = items.count
+        var expectedAudios = 0
+        var packedNotes = 0
+        var packedAudios = 0
+        var failures: [String] = []
 
         var zipEntries: [AudioArchiveExporter.ZipEntry] = []
         var manifestEntries: [MarkBackupCollectionManifest.Entry] = []
@@ -152,21 +207,63 @@ enum MarkArchiveService {
             let ink = store.loadInk(for: item)
             let audioURLs = store.audioRecordingFiles(for: item)
             let bundleAudioFolder = includeAudio && !audioURLs.isEmpty
+            if bundleAudioFolder {
+                expectedAudios += audioURLs.count
+            }
 
             let docExt = format == .mark ? "mark" : "pdf"
-            let docData: Data?
+            let payload: Data
             if format == .mark {
-                let pdfData = item.isWhiteboard ? nil : (try? Data(contentsOf: store.pdfURL(for: item)))
-                docData = try? buildMarkData(item: item, ink: ink, pdfData: pdfData, hasAudio: !audioURLs.isEmpty)
-            } else {
-                if let pdfURL = store.exportFlattenedPDF(item: item, ink: ink) {
-                    docData = try? Data(contentsOf: pdfURL)
-                    try? fm.removeItem(at: pdfURL)
+                let pdfData: Data?
+                if item.isWhiteboard {
+                    pdfData = nil
                 } else {
-                    docData = nil
+                    let pdfURL = store.pdfURL(for: item)
+                    if fm.fileExists(atPath: pdfURL.path) {
+                        do {
+                            pdfData = try Data(contentsOf: pdfURL)
+                        } catch {
+                            let msg = "笔记《\(item.title)》PDF 读取失败: \(error.localizedDescription)"
+                            logger.error("\(msg, privacy: .public)")
+                            failures.append(msg)
+                            continue
+                        }
+                    } else {
+                        pdfData = nil
+                    }
+                }
+                do {
+                    payload = try buildMarkData(item: item, ink: ink, pdfData: pdfData, hasAudio: !audioURLs.isEmpty)
+                } catch {
+                    let msg = "笔记《\(item.title)》构建 .mark 失败: \(error.localizedDescription)"
+                    logger.error("\(msg, privacy: .public)")
+                    failures.append(msg)
+                    continue
+                }
+            } else {
+                guard let pdfURL = store.exportFlattenedPDF(item: item, ink: ink) else {
+                    let msg = "笔记《\(item.title)》导出 PDF 失败"
+                    logger.error("\(msg, privacy: .public)")
+                    failures.append(msg)
+                    continue
+                }
+                defer { try? fm.removeItem(at: pdfURL) }
+                do {
+                    payload = try Data(contentsOf: pdfURL)
+                } catch {
+                    let msg = "笔记《\(item.title)》读取导出 PDF 失败: \(error.localizedDescription)"
+                    logger.error("\(msg, privacy: .public)")
+                    failures.append(msg)
+                    continue
                 }
             }
-            guard let payload = docData else { continue }
+
+            guard !payload.isEmpty else {
+                let msg = "笔记《\(item.title)》生成内容为空"
+                logger.error("\(msg, privacy: .public)")
+                failures.append(msg)
+                continue
+            }
 
             let docPath: String
             var audioPrefix: String? = nil
@@ -177,12 +274,24 @@ enum MarkArchiveService {
                 audioPrefix = "\(noteDir)/录音/"
                 zipEntries.append(AudioArchiveExporter.ZipEntry(fileName: docPath, data: payload, modifiedDate: item.modifiedAt))
                 for m4aURL in audioURLs {
-                    if let rawAudio = try? Data(contentsOf: m4aURL) {
+                    do {
+                        let rawAudio = try Data(contentsOf: m4aURL)
+                        guard !rawAudio.isEmpty else {
+                            let msg = "录音《\(item.title)/\(m4aURL.lastPathComponent)》内容为空"
+                            logger.error("\(msg, privacy: .public)")
+                            failures.append(msg)
+                            continue
+                        }
                         zipEntries.append(AudioArchiveExporter.ZipEntry(
                             fileName: "\(noteDir)/录音/\(m4aURL.lastPathComponent)",
                             data: rawAudio,
                             modifiedDate: item.modifiedAt
                         ))
+                        packedAudios += 1
+                    } catch {
+                        let msg = "录音《\(item.title)/\(m4aURL.lastPathComponent)》读取失败: \(error.localizedDescription)"
+                        logger.error("\(msg, privacy: .public)")
+                        failures.append(msg)
                     }
                 }
             } else {
@@ -190,6 +299,7 @@ enum MarkArchiveService {
                 zipEntries.append(AudioArchiveExporter.ZipEntry(fileName: docPath, data: payload, modifiedDate: item.modifiedAt))
             }
 
+            packedNotes += 1
             manifestEntries.append(MarkBackupCollectionManifest.Entry(
                 noteID: item.id,
                 title: item.title,
@@ -198,6 +308,20 @@ enum MarkArchiveService {
                 filePath: docPath,
                 audioFolderPrefix: audioPrefix
             ))
+        }
+
+        guard failures.isEmpty,
+              packedNotes == expectedNotes,
+              packedAudios == expectedAudios,
+              manifestEntries.count == expectedNotes else {
+            logger.error("Backup aborted due to mismatch: notes=\(packedNotes)/\(expectedNotes), audios=\(packedAudios)/\(expectedAudios), failures=\(failures.count)")
+            throw ArchiveError.incompleteBackup(
+                expectedNotes: expectedNotes,
+                packedNotes: packedNotes,
+                expectedAudios: expectedAudios,
+                packedAudios: packedAudios,
+                failures: failures
+            )
         }
 
         let encoder = JSONEncoder()
@@ -213,10 +337,12 @@ enum MarkArchiveService {
         let stamp = DateFormatter()
         stamp.dateFormat = "yyyyMMdd-HHmmss"
         let tag = format == .mark ? "MARK" : "PDF"
+        let uniqueID = UUID().uuidString.prefix(8)
         let outURL = fm.temporaryDirectory
-            .appendingPathComponent("Markable-Backup-\(tag)-\(stamp.string(from: Date())).zip")
-        try? fm.removeItem(at: outURL)
+            .appendingPathComponent("Markable-Backup-\(tag)-\(stamp.string(from: Date()))-\(uniqueID).zip")
         try AudioArchiveExporter.writeZip(entries: zipEntries, to: outURL)
+        let byteSize = try verifyReadableNonEmptyZip(at: outURL)
+        logger.info("Backup archive verified: path=\(outURL.lastPathComponent, privacy: .public), size=\(byteSize)B, notes=\(packedNotes)/\(expectedNotes), audios=\(packedAudios)/\(expectedAudios)")
         return outURL
     }
 }

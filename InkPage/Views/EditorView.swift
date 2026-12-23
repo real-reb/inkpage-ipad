@@ -1,6 +1,7 @@
 import Translation
 import UniformTypeIdentifiers
 import CoreTransferable
+import os
 import SwiftUI
 import UIKit
 import Vision
@@ -345,6 +346,7 @@ private struct EditorWorkspaceView: View {
     @State private var templatePickerPage: Int? = nil
     @State private var templatePickerSingleDefault = false
     @State private var tagEditorPage: Int? = nil
+    @State private var croppingImage: ImageAnnotation? = nil
     @State private var containerWidth: CGFloat = 1200
     @State private var splitVertical: Bool = false
 
@@ -400,6 +402,7 @@ private struct EditorWorkspaceView: View {
                     }
                     if !focused { movablePalette(in: chrome) }
                 }
+                .coordinateSpace(name: "editorChrome")
                 if activeViewModel.selection != nil && activeViewModel.isSelectionToolbarVisible {
                     GeometryReader { geo in
                         SelectionAnchor(model: activeViewModel) { frame in
@@ -626,6 +629,14 @@ private struct EditorWorkspaceView: View {
             .presentationDetents([.large])
         }
 
+        .sheet(item: $croppingImage) { target in
+            if let uiImage = StrokeRenderer.uiImage(for: target) {
+                let rawImage = uiImage.cgImage.map { UIImage(cgImage: $0) } ?? uiImage
+                ImageCropSheet(annotation: target, sourceImage: rawImage) { cropRect, maskPoints in
+                    activeViewModel.cropSelectedImage(cropRect: cropRect, cropMaskPoints: maskPoints)
+                }
+            }
+        }
         .sheet(isPresented: $showingPhotoPicker) {
             PhotoLibraryPicker(
                 selectionLimit: 1,
@@ -1011,7 +1022,7 @@ private struct EditorWorkspaceView: View {
                         Spacer(minLength: 8)
                         rightNavCapsule(compactExport: true)
                     }
-                    Color.clear.frame(height: paletteY < 0.15 ? max(40, paletteSize.height) : 0).allowsHitTesting(false)
+                    Color.clear.frame(height: paletteDockEdge == .top ? max(40, paletteSize.height) : 0).allowsHitTesting(false)
                 }
             } else {
                 ZStack(alignment: .top) {
@@ -1020,7 +1031,7 @@ private struct EditorWorkspaceView: View {
                         Spacer(minLength: 0)
                         rightNavCapsule(compactExport: compactExport)
                     }
-                    Color.clear.frame(height: paletteY < 0.15 ? max(40, paletteSize.height) : 0).allowsHitTesting(false)
+                    Color.clear.frame(height: paletteDockEdge == .top ? max(40, paletteSize.height) : 0).allowsHitTesting(false)
                 }
             }
         }
@@ -1312,43 +1323,249 @@ private struct EditorWorkspaceView: View {
         .accessibilityLabel("缩放比例 \(activeViewModel.zoomPercentage)%，点按重置为 100%")
     }
 
-    // MARK: - Floating Notability-Style Toolbox
+    // MARK: - Floating Notability-Style 4-Edge Dockable Toolbox
 
-    @AppStorage("palette.relativeX") private var paletteX = 0.5
-    @AppStorage("palette.relativeY") private var paletteY = 0.0
+    private enum ToolbarDockEdge: String, CaseIterable {
+        case top, bottom, left, right
+        var isVertical: Bool { self == .left || self == .right }
+    }
+
+    @AppStorage("palette.dockEdge") private var paletteDockEdgeRaw = ToolbarDockEdge.top.rawValue
     @State private var paletteSize = CGSize.zero
-    @GestureState private var paletteDrag = CGSize.zero
+    @State private var paletteDragTranslation = CGSize.zero
+    @State private var isDraggingPalette = false
+    @State private var hoveredDockEdge: ToolbarDockEdge? = nil
+
+    private var paletteDockEdge: ToolbarDockEdge {
+        ToolbarDockEdge(rawValue: paletteDockEdgeRaw) ?? .top
+    }
+
+    private func dockedCenter(for edge: ToolbarDockEdge, size: CGSize, in chrome: GeometryProxy, topInset: CGFloat) -> CGPoint {
+        let w = max(size.width, edge.isVertical ? 52 : 320)
+        let h = max(size.height, edge.isVertical ? 320 : 46)
+        let margin: CGFloat = 12
+        let bottomMargin: CGFloat = 16
+        switch edge {
+        case .top:
+            return CGPoint(x: chrome.size.width * 0.5, y: topInset + h * 0.5)
+        case .bottom:
+            return CGPoint(x: chrome.size.width * 0.5, y: chrome.size.height - bottomMargin - h * 0.5)
+        case .left:
+            let midY = max(topInset + h * 0.5 + 8, min(chrome.size.height - bottomMargin - h * 0.5, (topInset + chrome.size.height) * 0.5))
+            return CGPoint(x: margin + w * 0.5, y: midY)
+        case .right:
+            let midY = max(topInset + h * 0.5 + 8, min(chrome.size.height - bottomMargin - h * 0.5, (topInset + chrome.size.height) * 0.5))
+            return CGPoint(x: chrome.size.width - margin - w * 0.5, y: midY)
+        }
+    }
+
+    private func detectHoveredDockEdge(for point: CGPoint, in chrome: GeometryProxy, topInset: CGFloat) -> ToolbarDockEdge? {
+        let snapThreshold = min(160.0, min(chrome.size.width, chrome.size.height) * 0.25)
+        let candidates: [(ToolbarDockEdge, CGFloat)] = [
+            (.top, abs(point.y - (topInset + 24))),
+            (.bottom, abs((chrome.size.height - 32) - point.y)),
+            (.left, abs(point.x - 32)),
+            (.right, abs((chrome.size.width - 32) - point.x))
+        ]
+        guard let nearest = candidates.min(by: { $0.1 < $1.1 }), nearest.1 <= snapThreshold else {
+            return nil
+        }
+        return nearest.0
+    }
+
+    @ViewBuilder
+    private func dockPreviewOverlay(in chrome: GeometryProxy, topInset: CGFloat) -> some View {
+        let horizW = min(max(320, chrome.size.width - 140), 560)
+        let horizH: CGFloat = 48
+        let vertW: CGFloat = 52
+        let vertH = min(max(260, chrome.size.height - topInset - 120), 440)
+        let midY = (topInset + chrome.size.height) * 0.5
+
+        ZStack {
+            // Frosted page blur during toolbox repositioning (matches Notability)
+            Rectangle()
+                .fill(.ultraThinMaterial)
+                .opacity(0.76)
+                .overlay(Color.black.opacity(0.05))
+                .ignoresSafeArea()
+                .allowsHitTesting(false)
+
+            // 4-edge horizontal & vertical dock slot previews
+            ForEach(ToolbarDockEdge.allCases, id: \.self) { edge in
+                let isTarget = hoveredDockEdge == edge
+                let slotSize = edge.isVertical ? CGSize(width: vertW, height: vertH) : CGSize(width: horizW, height: horizH)
+                let center: CGPoint = {
+                    switch edge {
+                    case .top: return CGPoint(x: chrome.size.width * 0.5, y: topInset + horizH * 0.5)
+                    case .bottom: return CGPoint(x: chrome.size.width * 0.5, y: chrome.size.height - 16 - horizH * 0.5)
+                    case .left: return CGPoint(x: 12 + vertW * 0.5, y: midY)
+                    case .right: return CGPoint(x: chrome.size.width - 12 - vertW * 0.5, y: midY)
+                    }
+                }()
+                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                    .fill(isTarget ? Color.markAccent.opacity(0.22) : Color.primary.opacity(0.08))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 24, style: .continuous)
+                            .strokeBorder(
+                                isTarget ? Color.markAccent : Color.primary.opacity(0.26),
+                                style: StrokeStyle(lineWidth: isTarget ? 2.4 : 1.5, dash: isTarget ? [] : [6, 5])
+                            )
+                    )
+                    .frame(width: slotSize.width, height: slotSize.height)
+                    .scaleEffect(isTarget ? 1.03 : 1.0)
+                    .shadow(color: isTarget ? Color.markAccent.opacity(0.25) : .clear, radius: 12, y: 2)
+                    .position(center)
+                    .animation(.spring(response: 0.24, dampingFraction: 0.8), value: isTarget)
+                    .allowsHitTesting(false)
+            }
+        }
+        .transition(.opacity)
+    }
 
     private func movablePalette(in chrome: GeometryProxy) -> some View {
         let top = 6 + (hideStatusBar ? max(0, CGFloat(toolbarTopInset) - chrome.safeAreaInsets.top) : 0)
-        let inset = top + (containerWidth < 960 ? 50 : 0)
-        let travelX = max(0, chrome.size.width - paletteSize.width - 24)
-        let travelY = max(0, chrome.size.height - inset - paletteSize.height - 14)
-        let x = min(travelX, max(0, CGFloat(paletteX) * travelX + paletteDrag.width))
-        let y = min(travelY, max(0, CGFloat(paletteY) * travelY + paletteDrag.height))
-        return toolPalette
+        let topInset = top + (containerWidth < 960 ? 50 : 0)
+        let edge = paletteDockEdge
+        let baseCenter = dockedCenter(for: edge, size: paletteSize, in: chrome, topInset: topInset)
+        let currentCenter = CGPoint(
+            x: min(chrome.size.width - 28, max(28, baseCenter.x + paletteDragTranslation.width)),
+            y: min(chrome.size.height - 28, max(top + 20, baseCenter.y + paletteDragTranslation.height))
+        )
+
+        let dragGesture = DragGesture(minimumDistance: 12, coordinateSpace: .named("editorChrome"))
+            .onChanged { value in
+                if !isDraggingPalette {
+                    withAnimation(.easeOut(duration: 0.18)) {
+                        isDraggingPalette = true
+                    }
+                }
+                paletteDragTranslation = value.translation
+                let nextHover = detectHoveredDockEdge(for: value.location, in: chrome, topInset: topInset)
+                if nextHover != hoveredDockEdge {
+                    hoveredDockEdge = nextHover
+                    if nextHover != nil {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    }
+                }
+            }
+            .onEnded { value in
+                let finalTarget = hoveredDockEdge
+                    ?? detectHoveredDockEdge(for: value.predictedEndLocation, in: chrome, topInset: topInset)
+                    ?? detectHoveredDockEdge(for: value.location, in: chrome, topInset: topInset)
+                withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
+                    if let target = finalTarget {
+                        paletteDockEdgeRaw = target.rawValue
+                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    }
+                    paletteDragTranslation = .zero
+                    isDraggingPalette = false
+                    hoveredDockEdge = nil
+                }
+            }
+
+        return ZStack {
+            if isDraggingPalette {
+                dockPreviewOverlay(in: chrome, topInset: topInset)
+            }
+            Group {
+                if edge.isVertical {
+                    verticalToolPalette(maxHeight: max(220, chrome.size.height - topInset - 36))
+                } else {
+                    toolPalette
+                }
+            }
             .background(GeometryReader { proxy in
-                Color.clear.onAppear { paletteSize = proxy.size }
+                Color.clear
+                    .onAppear { paletteSize = proxy.size }
                     .onChange(of: proxy.size) { paletteSize = $0 }
             })
-            .overlay(alignment: .leading) {
-                Image(systemName: "line.3.horizontal")
-                    .font(.system(size: 13, weight: .bold)).foregroundStyle(.secondary)
-                    .frame(width: 32, height: 40).contentShape(Rectangle())
-                    .accessibilityLabel("拖动工具栏，双击复位")
-                    .gesture(DragGesture(minimumDistance: 3, coordinateSpace: .global)
-                        .updating($paletteDrag) { value, state, _ in state = value.translation }
-                        .onEnded { value in
-                            if travelX > 0 {
-                                paletteX = min(1, max(0, paletteX + Double(value.translation.width / travelX)))
+            .scaleEffect(isDraggingPalette ? 0.94 : 1.0)
+            .shadow(color: isDraggingPalette ? Color.black.opacity(0.22) : .clear, radius: 18, y: 6)
+            .simultaneousGesture(dragGesture)
+            .position(currentCenter)
+            .animation(.spring(response: 0.34, dampingFraction: 0.84), value: paletteDockEdgeRaw)
+            .animation(.easeOut(duration: 0.16), value: isDraggingPalette)
+        }
+    }
+
+    private func verticalToolPalette(maxHeight: CGFloat) -> some View {
+        let content = VStack(spacing: 5) {
+                ForEach(settings.visibleOrderedTools) { kind in
+                    toolButton(kind)
+                }
+                Divider().frame(width: 24)
+                Button { showingPhotoPicker = true } label: {
+                    Image(systemName: "plus.circle")
+                        .font(.system(size: 18))
+                        .frame(width: 34, height: 32)
+                }
+                .accessibilityLabel("插入相册图片")
+
+                Button { showingAudio = true } label: {
+                    Image(systemName: activeAudio.isRecording ? "record.circle.fill" : "mic")
+                        .font(.system(size: 18))
+                        .foregroundStyle(activeAudio.isRecording ? Color.red : Color.primary)
+                        .frame(width: 34, height: 32)
+                }
+                .accessibilityLabel("录音")
+                .popover(isPresented: $showingAudio) {
+                    AudioNotesView(audio: activeAudio) {
+                        withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                            showingThumbnails = false
+                            showingSearch = false
+                            showingTranscriptSidebar = true
+                        }
+                    }
+                    .frame(width: 360, height: 480)
+                }
+
+                Button {
+                    withAnimation(.easeOut(duration: 0.22)) {
+                        if !showingSearch { showingThumbnails = false; showingTranscriptSidebar = false }
+                        showingSearch.toggle()
+                    }
+                } label: {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 17))
+                        .foregroundStyle(showingSearch ? Color.markAccent : Color.primary)
+                        .frame(width: 34, height: 32)
+                }
+                .accessibilityLabel("搜索手写与文本")
+
+                if tool.usesColor {
+                    Divider().frame(width: 24)
+                    VStack(spacing: 7) {
+                        ForEach(Array(settings.swatches.prefix(5)), id: \.self) { hex in
+                            let selected = settings.colorHex(for: tool).caseInsensitiveCompare(hex) == .orderedSame
+                            Button {
+                                activeViewModel.settings.setColor(hex, for: tool)
+                            } label: {
+                                Circle()
+                                    .fill(Color(hex: hex))
+                                    .frame(width: 22, height: 22)
+                                    .overlay(
+                                        Circle()
+                                            .strokeBorder(selected ? Color.markAccent : Color.primary.opacity(0.18),
+                                                          lineWidth: selected ? 2.4 : 1)
+                                    )
                             }
-                            if travelY > 0 {
-                                paletteY = min(1, max(0, paletteY + Double(value.translation.height / travelY)))
-                            }
-                        })
-                    .onTapGesture(count: 2) { paletteX = 0.5; paletteY = 0 }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
             }
-            .position(x: 12 + paletteSize.width / 2 + x, y: inset + paletteSize.height / 2 + y)
+            .padding(.vertical, 8)
+            .padding(.horizontal, 6)
+        return ViewThatFits(in: .vertical) {
+            content
+            ScrollView(.vertical, showsIndicators: false) {
+                content
+            }
+            .frame(maxHeight: maxHeight)
+        }
+        .fixedSize(horizontal: true, vertical: false)
+        .liquidGlass(cornerRadius: 24, interactive: false)
     }
 
     private var toolPalette: some View {
@@ -1567,8 +1784,7 @@ private struct EditorWorkspaceView: View {
                 }
             }
         }
-        .padding(.leading, 32)
-        .padding(.trailing, 12)
+        .padding(.horizontal, 12)
         .padding(.vertical, 3)
         .liquidGlass(cornerRadius: 22, interactive: false)
         .animation(.easeOut(duration: 0.20), value: tool)
@@ -2000,21 +2216,46 @@ private struct EditorWorkspaceView: View {
                 }.accessibilityLabel("更多")
             }.buttonStyle(SelectionIconStyle()).padding(.horizontal, 6).liquidGlass(cornerRadius: 999)
         } else if imageSelected {
+            let selectedImage = activeViewModel.selectedImageAnnotation
+            let isCropped = selectedImage?.hasActiveCrop == true
             HStack(spacing: 0) {
-                HStack(spacing: 0) { editButtons }.buttonStyle(SelectionActionStyle())
-                stepButtons
+                Button {
+                    if let target = selectedImage {
+                        croppingImage = target
+                    }
+                } label: {
+                    Image(systemName: "crop")
+                        .foregroundStyle(isCropped ? Color.markAccent : .primary)
+                        .frame(width: 42, height: 44)
+                }.accessibilityLabel("裁剪")
+                Button { activeViewModel.duplicateSelection() } label: { Image(systemName: "plus.square.on.square").frame(width: 42, height: 44) }.accessibilityLabel("复制")
+                Button { activeViewModel.copyInk(cut: true) } label: { Image(systemName: "scissors").frame(width: 42, height: 44) }.accessibilityLabel("剪切")
+                Button { activeViewModel.copyInk() } label: { Image(systemName: "doc.on.doc").frame(width: 42, height: 44) }.accessibilityLabel("拷贝")
+                Button { activeViewModel.reorderSelection(.up) } label: { Image(systemName: "square.3.layers.3d.top.filled").frame(width: 42, height: 44) }.accessibilityLabel("上移一层")
+                Button { activeViewModel.reorderSelection(.down) } label: { Image(systemName: "square.3.layers.3d.bottom.filled").frame(width: 42, height: 44) }.accessibilityLabel("下移一层")
+                Button { activeViewModel.deleteSelection() } label: {
+                    Image(systemName: "trash").foregroundStyle(.red).frame(width: 42, height: 44)
+                }.accessibilityLabel("删除")
                 Menu {
+                    Button {
+                        activeViewModel.convertSelectedImageToInk()
+                    } label: {
+                        Label("转为墨水", systemImage: "scribble.variable")
+                    }
+                    .disabled(activeViewModel.isConvertingImageToInk)
+                    if isCropped {
+                        Button("还原原图") { activeViewModel.resetSelectedImageCrop() }
+                    }
+                    Divider()
                     Button("适合页面") { activeViewModel.editSelectedImage(.fit) }
                     Button("水平翻转") { activeViewModel.editSelectedImage(.flipX) }
                     Button("垂直翻转") { activeViewModel.editSelectedImage(.flipY) }
                     Divider()
                     layerTargets
-
                 } label: {
-                    Image(systemName: "ellipsis.circle").frame(width: 44,height: 44)
-                }.accessibilityLabel("图片格式")
-            }.buttonStyle(SelectionIconStyle()).foregroundStyle(.primary).padding(.horizontal, 6)
-                .liquidGlass(cornerRadius: 999, interactive: false)
+                    Image(systemName: "ellipsis.circle").frame(width: 42, height: 44)
+                }.accessibilityLabel("更多")
+            }.buttonStyle(SelectionIconStyle()).padding(.horizontal, 6).liquidGlass(cornerRadius: 999)
         } else { lassoBar }
     }
 
@@ -3062,12 +3303,66 @@ struct EditorSettingsSheet: View {
     @AppStorage("snapToGrid") private var snapToGrid = false
     @AppStorage("audioTapToListen") private var audioTapToListen = true
     @State private var pane = Pane.editor
+    @State private var detailNavigationPath = NavigationPath()
+    @State private var backupExportPayload: ExportActivityPayload?
+    @State private var showingBackupRestoreImporter = false
+    @State private var backupAlertTitle: String?
+    @State private var backupAlertMessage: String?
 
     var body: some View {
-        if #available(iOS 18.0, *) {
-            panel.presentationSizing(.page)
-        } else {
-            panel
+        Group {
+            if #available(iOS 18.0, *) {
+                panel.presentationSizing(.page)
+            } else {
+                panel
+            }
+        }
+        .sheet(item: $backupExportPayload) { payload in
+            ActivityView(
+                items: payload.urls,
+                cleanup: payload.temporary ? payload.urls.first : nil,
+                sourceTag: "BackupSettings"
+            )
+        }
+        .fileImporter(
+            isPresented: $showingBackupRestoreImporter,
+            allowedContentTypes: [.markableDocument, .zip],
+            allowsMultipleSelection: true
+        ) { result in
+            switch result {
+            case .success(let urls):
+                var totalNotes = 0
+                var totalAudios = 0
+                for url in urls {
+                    let r = library.importMarkOrBackupArchive(from: url)
+                    totalNotes += r.notes
+                    totalAudios += r.audios
+                }
+                backupAlertTitle = "恢复导入完成"
+                if totalNotes > 0 {
+                    let audioPart = totalAudios > 0 ? "（含 \(totalAudios) 份笔记录音）" : ""
+                    backupAlertMessage = "已成功恢复导入 \(totalNotes) 份笔记/白板\(audioPart)。"
+                } else {
+                    backupAlertMessage = "未在所选文件中发现可导入的 .mark 或备份数据。"
+                }
+            case .failure(let error):
+                backupAlertTitle = "导入失败"
+                backupAlertMessage = error.localizedDescription
+            }
+        }
+        .alert(backupAlertTitle ?? "提示", isPresented: Binding(
+            get: { backupAlertMessage != nil },
+            set: { if !$0 { backupAlertMessage = nil; backupAlertTitle = nil } }
+        )) {
+            Button("好", role: .cancel) {
+                backupAlertMessage = nil
+                backupAlertTitle = nil
+            }
+        } message: {
+            Text(backupAlertMessage ?? "")
+        }
+        .onChange(of: pane) { _ in
+            detailNavigationPath = NavigationPath()
         }
     }
 
@@ -3127,7 +3422,7 @@ struct EditorSettingsSheet: View {
                     }.padding(wide ? 16 : 6).background(Color(uiColor:.systemGroupedBackground))
                 }
                 .frame(width:min(320, geometry.size.width * 0.34))
-                NavigationStack {
+                NavigationStack(path: $detailNavigationPath) {
                 Form {
                     switch pane {
                     case .editor:
@@ -3199,7 +3494,12 @@ struct EditorSettingsSheet: View {
                             Slider(value: $settings.glassOpacity, in: 0.14...0.85).accessibilityLabel("不透明度")
                         }
                     case .backup:
-                        BackupSettingsPane()
+                        BackupSettingsPane(
+                            backupExportPayload: $backupExportPayload,
+                            showingRestoreImporter: $showingBackupRestoreImporter,
+                            backupAlertTitle: $backupAlertTitle,
+                            backupAlertMessage: $backupAlertMessage
+                        )
                     case .subscription:
                         SubscriptionManagementPane()
                     case .deleted:
@@ -3227,7 +3527,7 @@ struct EditorSettingsSheet: View {
                     Button { dismiss() } label: { Image(systemName: "xmark") }.accessibilityLabel("关闭设置")
                 }
             }
-                }.id(pane.rawValue)
+                }
             }
             .background(Color(uiColor:.systemGroupedBackground))
         }
@@ -3293,16 +3593,118 @@ struct EditorSettingsSheet: View {
 struct ActivityView: UIViewControllerRepresentable {
     let items: [Any]
     var cleanup: URL? = nil
+    var sourceTag: String = "Share"
+
+    final class Coordinator {
+        static let logger = Logger(
+            subsystem: Bundle.main.bundleIdentifier ?? "com.lou.inkpage",
+            category: "ActivityShare"
+        )
+        let sourceTag: String
+        let createdAt = Date()
+        var didPresent = false
+        var completionFired = false
+        var cleanupScheduled = false
+
+        init(sourceTag: String) {
+            self.sourceTag = sourceTag
+        }
+
+        func scheduleCleanupIfAppropriate(
+            url: URL,
+            completed: Bool,
+            activityType: UIActivity.ActivityType?,
+            error: Error?
+        ) {
+            guard !cleanupScheduled else { return }
+            let elapsed = Date().timeIntervalSince(createdAt)
+            if let error {
+                Self.logger.error("[\(self.sourceTag, privacy: .public)] Share failed (error=\(error.localizedDescription, privacy: .public)); preserving temp file \(url.lastPathComponent, privacy: .public)")
+                return
+            }
+            if !completed && activityType == nil && elapsed < 0.8 {
+                Self.logger.error("[\(self.sourceTag, privacy: .public)] Abnormal early dismiss detected (didPresent=\(self.didPresent), elapsed=\(String(format: "%.2f", elapsed))s); preserving temp file \(url.lastPathComponent, privacy: .public)")
+                return
+            }
+            cleanupScheduled = true
+            // Defer deletion slightly after completion so iOS share extensions (Files / AirDrop / iCloud)
+            // finish asynchronous file reads cleanly.
+            let delaySeconds: TimeInterval = completed ? 15.0 : 2.0
+            Self.logger.info("[\(self.sourceTag, privacy: .public)] Scheduling temp cleanup for \(url.lastPathComponent, privacy: .public) in \(Int(delaySeconds))s (completed=\(completed))")
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + delaySeconds) { [sourceTag] in
+                do {
+                    if FileManager.default.fileExists(atPath: url.path) {
+                        try FileManager.default.removeItem(at: url)
+                        Self.logger.info("[\(sourceTag, privacy: .public)] Cleaned temp file \(url.lastPathComponent, privacy: .public) at \(ISO8601DateFormatter().string(from: Date()), privacy: .public)")
+                    }
+                } catch {
+                    Self.logger.error("[\(sourceTag, privacy: .public)] Failed to clean temp file \(url.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                }
+            }
+        }
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(sourceTag: sourceTag)
+    }
+
     func makeUIViewController(context: Context) -> UIActivityViewController {
+        let coordinator = context.coordinator
+        let fileDescriptions = items.compactMap { ($0 as? URL)?.lastPathComponent }.joined(separator: ", ")
+        Coordinator.logger.info("[\(sourceTag, privacy: .public)] Creating UIActivityViewController (items=\(items.count), files=\(fileDescriptions, privacy: .public)) at \(ISO8601DateFormatter().string(from: coordinator.createdAt), privacy: .public)")
+
         let controller = UIActivityViewController(activityItems: items, applicationActivities: nil)
-        if let cleanup {
-            controller.completionWithItemsHandler = { _, _, _, _ in
-                try? FileManager.default.removeItem(at: cleanup)
+        configurePopoverIfNeeded(controller)
+        DispatchQueue.main.async { [weak controller] in
+            guard let controller, !coordinator.didPresent else { return }
+            if controller.viewIfLoaded?.window != nil || controller.presentingViewController != nil {
+                coordinator.didPresent = true
+                Coordinator.logger.info("[\(coordinator.sourceTag, privacy: .public)] UIActivityViewController presented at \(ISO8601DateFormatter().string(from: Date()), privacy: .public)")
+            }
+        }
+
+        controller.completionWithItemsHandler = { activityType, completed, _, error in
+            coordinator.completionFired = true
+            let elapsed = Date().timeIntervalSince(coordinator.createdAt)
+            let activityName = activityType?.rawValue ?? "none"
+            let errorDesc = error?.localizedDescription ?? "none"
+            Coordinator.logger.info("[\(coordinator.sourceTag, privacy: .public)] completionWithItemsHandler: completed=\(completed), activityType=\(activityName, privacy: .public), error=\(errorDesc, privacy: .public), elapsed=\(String(format: "%.2f", elapsed))s")
+            if let cleanup {
+                coordinator.scheduleCleanupIfAppropriate(
+                    url: cleanup,
+                    completed: completed,
+                    activityType: activityType,
+                    error: error
+                )
             }
         }
         return controller
     }
-    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
+
+    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {
+        configurePopoverIfNeeded(controller)
+        if controller.viewIfLoaded?.window != nil && !context.coordinator.didPresent {
+            context.coordinator.didPresent = true
+            Coordinator.logger.info("[\(sourceTag, privacy: .public)] UIActivityViewController visible in window at \(ISO8601DateFormatter().string(from: Date()), privacy: .public)")
+        }
+    }
+
+    static func dismantleUIViewController(_ controller: UIActivityViewController, coordinator: Coordinator) {
+        let elapsed = Date().timeIntervalSince(coordinator.createdAt)
+        Coordinator.logger.info("[\(coordinator.sourceTag, privacy: .public)] Dismantling UIActivityViewController (completionFired=\(coordinator.completionFired), didPresent=\(coordinator.didPresent), elapsed=\(String(format: "%.2f", elapsed))s)")
+    }
+
+    private func configurePopoverIfNeeded(_ controller: UIActivityViewController) {
+        guard let popover = controller.popoverPresentationController else { return }
+        if popover.sourceView == nil && popover.barButtonItem == nil {
+            let anchorView = controller.presentingViewController?.view ?? controller.view
+            popover.sourceView = anchorView
+            if let bounds = anchorView?.bounds {
+                popover.sourceRect = CGRect(x: bounds.midX, y: bounds.midY, width: 1, height: 1)
+            }
+            popover.permittedArrowDirections = []
+        }
+    }
 }
 
 struct ExportActivityPayload: Identifiable {

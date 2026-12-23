@@ -1,3 +1,4 @@
+import os
 import StoreKit
 import SwiftUI
 import UniformTypeIdentifiers
@@ -5,14 +6,18 @@ import UniformTypeIdentifiers
 // MARK: - Standalone "备份设置" Pane (iCloud Sync + .mark / PDF Backup & Restore)
 
 struct BackupSettingsPane: View {
+    private static let logger = Logger(
+        subsystem: Bundle.main.bundleIdentifier ?? "com.lou.inkpage",
+        category: "BackupSettings"
+    )
     @EnvironmentObject private var library: DocumentStore
     @EnvironmentObject private var cloudSync: CloudSyncService
     @EnvironmentObject private var subscription: SubscriptionManager
+    @Binding var backupExportPayload: ExportActivityPayload?
+    @Binding var showingRestoreImporter: Bool
+    @Binding var backupAlertTitle: String?
+    @Binding var backupAlertMessage: String?
     @State private var isExportingBackup = false
-    @State private var showingRestoreImporter = false
-    @State private var backupExportPayload: ExportActivityPayload?
-    @State private var backupAlertTitle: String?
-    @State private var backupAlertMessage: String?
 
     var body: some View {
         Group {
@@ -91,46 +96,6 @@ struct BackupSettingsPane: View {
             .onAppear {
                 cloudSync.refreshAvailability()
             }
-            .sheet(item: $backupExportPayload) { payload in
-                ActivityView(items: payload.urls, cleanup: payload.urls.first)
-            }
-            .fileImporter(
-                isPresented: $showingRestoreImporter,
-                allowedContentTypes: [.markableDocument, .zip],
-                allowsMultipleSelection: true
-            ) { result in
-                switch result {
-                case .success(let urls):
-                    var totalNotes = 0
-                    var totalAudios = 0
-                    for url in urls {
-                        let r = library.importMarkOrBackupArchive(from: url)
-                        totalNotes += r.notes
-                        totalAudios += r.audios
-                    }
-                    backupAlertTitle = "恢复导入完成"
-                    if totalNotes > 0 {
-                        let audioPart = totalAudios > 0 ? "（含 \(totalAudios) 份笔记录音）" : ""
-                        backupAlertMessage = "已成功恢复导入 \(totalNotes) 份笔记/白板\(audioPart)。"
-                    } else {
-                        backupAlertMessage = "未在所选文件中发现可导入的 .mark 或备份数据。"
-                    }
-                case .failure(let error):
-                    backupAlertTitle = "导入失败"
-                    backupAlertMessage = error.localizedDescription
-                }
-            }
-            .alert(backupAlertTitle ?? "提示", isPresented: Binding(
-                get: { backupAlertMessage != nil },
-                set: { if !$0 { backupAlertMessage = nil; backupAlertTitle = nil } }
-            )) {
-                Button("好", role: .cancel) {
-                    backupAlertMessage = nil
-                    backupAlertTitle = nil
-                }
-            } message: {
-                Text(backupAlertMessage ?? "")
-            }
 
             // Status Overview Section
             Section("同步状态") {
@@ -188,17 +153,25 @@ struct BackupSettingsPane: View {
     }
 
     private func exportBackup() {
+        guard !isExportingBackup, backupExportPayload == nil else {
+            Self.logger.info("Skipping duplicate backup export request (isExporting=\(isExportingBackup), sheetActive=\(backupExportPayload != nil))")
+            return
+        }
         isExportingBackup = true
+        Self.logger.info("Starting manual backup export (format=\(cloudSync.backupFormat.rawValue, privacy: .public), includeAudio=\(cloudSync.syncAudio))")
         Task {
             do {
                 let url = try await cloudSync.exportManualBackupArchive(from: library)
+                let size = try MarkArchiveService.verifyReadableNonEmptyZip(at: url)
                 await MainActor.run {
                     isExportingBackup = false
+                    Self.logger.info("Presenting backup share sheet for \(url.lastPathComponent, privacy: .public) (\(size)B)")
                     backupExportPayload = ExportActivityPayload(urls: [url], temporary: true)
                 }
             } catch {
                 await MainActor.run {
                     isExportingBackup = false
+                    Self.logger.error("Manual backup export failed: \(error.localizedDescription, privacy: .public)")
                     backupAlertTitle = "备份失败"
                     backupAlertMessage = error.localizedDescription
                 }
