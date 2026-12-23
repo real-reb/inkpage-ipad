@@ -48,6 +48,9 @@ extension PageContent {
         for i in strokes.indices where selection?.strokeIDs.contains(strokes[i].id) != false {
             strokes[i].points = strokes[i].points.map(convert)
             strokes[i].baseWidth *= scale
+            if strokes[i].tool == .shape || strokes[i].shapeKind != nil {
+                strokes[i].shapeRotation = (strokes[i].shapeRotation ?? 0) + angle
+            }
         }
         for i in tapes.indices where selection?.tapeIDs.contains(tapes[i].id) != false {
             tapes[i].points = tapes[i].points.map(convert)

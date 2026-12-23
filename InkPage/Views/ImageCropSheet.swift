@@ -481,13 +481,6 @@ struct ImageCropSheet: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Spacer()
-                if !visualMaskPoints.isEmpty {
-                    Button("重画轮廓") {
-                        visualMaskPoints = []
-                    }
-                    .font(.caption.weight(.semibold))
-                    .buttonStyle(.bordered)
-                }
             }
         }
     }

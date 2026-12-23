@@ -578,29 +578,422 @@ enum StrokeRenderer {
         }
     }
 
+    /// Builds a smooth ribbon path for a tape stroke:
+    /// - Follows Apple Pencil azimuth angle when drawn with Pencil (falls back to stroke normal for finger/legacy tapes).
+    /// - Caps both ends with a subtle 5% curved arc & softly rounded corners (not a rigid 90° rectangle).
+    /// - Returns the ribbon outline plus left/right edge paths and dominant direction normal for directional edge shading.
+    private static func buildTapeRibbonGeometry(_ tape: TapeAnnotation) -> (
+        stripPath: CGPath,
+        shadowEdgePath: CGPath,
+        highlightEdgePath: CGPath,
+        shadowNormal: CGPoint
+    )? {
+        let samples = tape.points
+        guard samples.count > 1 else { return nil }
+        let width = max(4, CGFloat(tape.width))
+        let halfW = width * 0.5
+        let pts = samples.map(\.cgPoint)
+        let n = pts.count
+
+        // Snapped straight-line tape: clean 35% rounded arc caps on both ends.
+        if tape.shapeKind == .line, tape.isFilledShape != true, let a = pts.first, let b = pts.last {
+            let dx = b.x - a.x
+            let dy = b.y - a.y
+            let segLen = hypot(dx, dy)
+            if segLen > 1e-3 {
+                let angle = atan2(dy, dx)
+                let mid = CGPoint(x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5)
+                let rect = CGRect(x: -segLen * 0.5, y: -halfW, width: segLen, height: width)
+                let cornerR = min(width * 0.35, min(halfW, segLen * 0.45))
+                var xform = CGAffineTransform(translationX: mid.x, y: mid.y).rotated(by: angle)
+                let strip = CGPath(roundedRect: rect, cornerWidth: cornerR, cornerHeight: cornerR, transform: &xform)
+
+                var nx = -dy / segLen
+                var ny = dx / segLen
+                if nx * 0.45 + ny * 0.89 < 0 {
+                    nx = -nx
+                    ny = -ny
+                }
+                let shadowNormal = CGPoint(x: nx, y: ny)
+                let localN = CGPoint(x: -dy / segLen, y: dx / segLen)
+                let topIsShadow = (localN.x * shadowNormal.x + localN.y * shadowNormal.y) >= 0
+                let sSign: CGFloat = topIsShadow ? 1 : -1
+                let hSign: CGFloat = -sSign
+
+                let sRail = CGMutablePath()
+                sRail.move(to: CGPoint(x: a.x + localN.x * halfW * sSign, y: a.y + localN.y * halfW * sSign))
+                sRail.addLine(to: CGPoint(x: b.x + localN.x * halfW * sSign, y: b.y + localN.y * halfW * sSign))
+
+                let hRail = CGMutablePath()
+                hRail.move(to: CGPoint(x: a.x + localN.x * halfW * hSign, y: a.y + localN.y * halfW * hSign))
+                hRail.addLine(to: CGPoint(x: b.x + localN.x * halfW * hSign, y: b.y + localN.y * halfW * hSign))
+
+                return (strip, sRail, hRail, shadowNormal)
+            }
+        }
+
+        // 1. Compute smoothed unit stroke tangents at every sample.
+        var tangents: [CGPoint] = []
+        tangents.reserveCapacity(n)
+        for i in 0..<n {
+            let a = pts[max(0, i - 1)]
+            let b = pts[min(n - 1, i + 1)]
+            let dx = b.x - a.x
+            let dy = b.y - a.y
+            let len = hypot(dx, dy)
+            if len > 1e-4 {
+                tangents.append(CGPoint(x: dx / len, y: dy / len))
+            } else if let prev = tangents.last {
+                tangents.append(prev)
+            } else {
+                tangents.append(CGPoint(x: 1, y: 0))
+            }
+        }
+
+        // 2. Determine whether Apple Pencil azimuth orientation was captured.
+        let usesPencilAngle = samples.contains { $0.pressure > 0.75 || abs($0.azimuth) > 1e-4 }
+        var nibs: [CGPoint] = []
+        nibs.reserveCapacity(n)
+        for i in 0..<n {
+            var v: CGPoint
+            if usesPencilAngle {
+                let az = CGFloat(samples[i].azimuth)
+                // Vertical nib bar rotated by Apple Pencil azimuth (perpendicular to pencil barrel).
+                v = CGPoint(x: -sin(az), y: cos(az))
+            } else {
+                let t = tangents[i]
+                v = CGPoint(x: -t.y, y: t.x)
+            }
+            if let prev = nibs.last {
+                if v.x * prev.x + v.y * prev.y < 0 {
+                    v = CGPoint(x: -v.x, y: -v.y)
+                }
+                // Gentle angular smoothing so hand micro-jitter doesn't serrate edges.
+                let sx = prev.x * 0.62 + v.x * 0.38
+                let sy = prev.y * 0.62 + v.y * 0.38
+                let sl = hypot(sx, sy)
+                if sl > 1e-4 {
+                    v = CGPoint(x: sx / sl, y: sy / sl)
+                }
+            }
+            nibs.append(v)
+        }
+
+        // 3. Build left & right offset rails, ensuring a minimum thickness even if dragging nearly parallel to the nib.
+        let minRailHalf = max(2.0, width * 0.11)
+        var leftPts: [CGPoint] = []
+        var rightPts: [CGPoint] = []
+        leftPts.reserveCapacity(n)
+        rightPts.reserveCapacity(n)
+        for i in 0..<n {
+            let t = tangents[i]
+            let nb = nibs[i]
+            let perpSin = abs(t.x * nb.y - t.y * nb.x)
+            let p = pts[i]
+            if usesPencilAngle && perpSin < 0.22 {
+                // Blend slightly toward stroke perpendicular only near degenerate parallel drag so ribbon stays solid.
+                var pn = CGPoint(x: -t.y, y: t.x)
+                if pn.x * nb.x + pn.y * nb.y < 0 { pn = CGPoint(x: -pn.x, y: -pn.y) }
+                let minScale = minRailHalf / halfW
+                let effX = nb.x * halfW + pn.x * (halfW * minScale * (1 - perpSin / 0.22))
+                let effY = nb.y * halfW + pn.y * (halfW * minScale * (1 - perpSin / 0.22))
+                leftPts.append(CGPoint(x: p.x + effX, y: p.y + effY))
+                rightPts.append(CGPoint(x: p.x - effX, y: p.y - effY))
+            } else {
+                leftPts.append(CGPoint(x: p.x + nb.x * halfW, y: p.y + nb.y * halfW))
+                rightPts.append(CGPoint(x: p.x - nb.x * halfW, y: p.y - nb.y * halfW))
+            }
+        }
+
+        // 4. Construct closed ribbon path with subtle 5% curved end caps (not flat 90° corners).
+        let capBow = max(1.4, width * 0.05)
+        let cornerInset = min(capBow, width * 0.05)
+
+        func shift(_ p: CGPoint, along dir: CGPoint, by d: CGFloat) -> CGPoint {
+            CGPoint(x: p.x + dir.x * d, y: p.y + dir.y * d)
+        }
+
+        let startTan = tangents[0]
+        let endTan = tangents[n - 1]
+        let startOut = CGPoint(x: -startTan.x, y: -startTan.y)
+        let endOut = endTan
+
+        let strip = CGMutablePath()
+        let startLeftIn = shift(leftPts[0], along: startTan, by: cornerInset)
+        let startRightIn = shift(rightPts[0], along: startTan, by: cornerInset)
+        let startCapCtrl = shift(pts[0], along: startOut, by: capBow * 1.45)
+
+        let endLeftIn = shift(leftPts[n - 1], along: CGPoint(x: -endTan.x, y: -endTan.y), by: cornerInset)
+        let endRightIn = shift(rightPts[n - 1], along: CGPoint(x: -endTan.x, y: -endTan.y), by: cornerInset)
+        let endCapCtrl = shift(pts[n - 1], along: endOut, by: capBow * 1.45)
+
+        // Start curved cap (right -> left with 5% outward arc)
+        strip.move(to: startRightIn)
+        strip.addQuadCurve(to: shift(rightPts[0], along: nibs[0], by: cornerInset), control: rightPts[0])
+        strip.addQuadCurve(to: shift(leftPts[0], along: CGPoint(x: -nibs[0].x, y: -nibs[0].y), by: cornerInset), control: startCapCtrl)
+        strip.addQuadCurve(to: startLeftIn, control: leftPts[0])
+
+        // Left rail (smooth midpoint quadratic curves)
+        if n > 2 {
+            for i in 1..<(n - 1) {
+                let mid = CGPoint(x: (leftPts[i].x + leftPts[i + 1].x) * 0.5,
+                                  y: (leftPts[i].y + leftPts[i + 1].y) * 0.5)
+                strip.addQuadCurve(to: mid, control: leftPts[i])
+            }
+        }
+        strip.addLine(to: endLeftIn)
+
+        // End curved cap (left -> right with 5% outward arc)
+        strip.addQuadCurve(to: shift(leftPts[n - 1], along: CGPoint(x: -nibs[n - 1].x, y: -nibs[n - 1].y), by: cornerInset), control: leftPts[n - 1])
+        strip.addQuadCurve(to: shift(rightPts[n - 1], along: nibs[n - 1], by: cornerInset), control: endCapCtrl)
+        strip.addQuadCurve(to: endRightIn, control: rightPts[n - 1])
+
+        // Right rail back to start
+        if n > 2 {
+            for i in stride(from: n - 2, through: 1, by: -1) {
+                let mid = CGPoint(x: (rightPts[i].x + rightPts[i - 1].x) * 0.5,
+                                  y: (rightPts[i].y + rightPts[i - 1].y) * 0.5)
+                strip.addQuadCurve(to: mid, control: rightPts[i])
+            }
+        }
+        strip.addLine(to: startRightIn)
+        strip.closeSubpath()
+
+        // 5. Compute dominant stroke direction normal biased toward bottom-right light falloff.
+        let overallDx = pts[n - 1].x - pts[0].x
+        let overallDy = pts[n - 1].y - pts[0].y
+        let overallLen = hypot(overallDx, overallDy)
+        var shadowNormal: CGPoint
+        if overallLen > 1e-3 {
+            var nx = -overallDy / overallLen
+            var ny = overallDx / overallLen
+            // Consistent top-left light source -> shadow falls toward +X/+Y side.
+            if nx * 0.45 + ny * 0.89 < 0 {
+                nx = -nx
+                ny = -ny
+            }
+            shadowNormal = CGPoint(x: nx, y: ny)
+        } else {
+            shadowNormal = CGPoint(x: 0.35, y: 0.94)
+        }
+
+        // Choose which rail faces the shadow side vs light side.
+        let avgNib = nibs[n / 2]
+        let leftIsShadowSide = (avgNib.x * shadowNormal.x + avgNib.y * shadowNormal.y) >= 0
+        let shadowRail = leftIsShadowSide ? leftPts : rightPts
+        let highlightRail = leftIsShadowSide ? rightPts : leftPts
+
+        func makeRailPath(_ rail: [CGPoint]) -> CGPath {
+            let p = CGMutablePath()
+            p.move(to: rail[0])
+            if rail.count > 2 {
+                for i in 1..<(rail.count - 1) {
+                    let mid = CGPoint(x: (rail[i].x + rail[i + 1].x) * 0.5,
+                                      y: (rail[i].y + rail[i + 1].y) * 0.5)
+                    p.addQuadCurve(to: mid, control: rail[i])
+                }
+            }
+            p.addLine(to: rail[rail.count - 1])
+            return p
+        }
+
+        return (strip, makeRailPath(shadowRail), makeRailPath(highlightRail), shadowNormal)
+    }
+
+    private static func buildFilledRoundedTapePath(_ points: [CGPoint]) -> CGPath? {
+        var verts = points
+        if verts.count >= 2, let first = verts.first, let last = verts.last,
+           hypot(first.x - last.x, first.y - last.y) < 0.5 {
+            verts.removeLast()
+        }
+        guard verts.count >= 3 else { return nil }
+        let path = CGMutablePath()
+        // Low-vertex polygons (triangle/rect/pentagon/hexagon): apply smooth rounded corners automatically.
+        if verts.count <= 8 {
+            let n = verts.count
+            var minEdge = CGFloat.greatestFiniteMagnitude
+            for i in 0..<n {
+                let a = verts[i], b = verts[(i + 1) % n]
+                minEdge = min(minEdge, hypot(b.x - a.x, b.y - a.y))
+            }
+            let radius = min(14.0, max(2.0, minEdge * 0.22))
+            let startMid = CGPoint(x: (verts[n - 1].x + verts[0].x) * 0.5,
+                                   y: (verts[n - 1].y + verts[0].y) * 0.5)
+            path.move(to: startMid)
+            for i in 0..<n {
+                let curr = verts[i]
+                let next = verts[(i + 1) % n]
+                let nextMid = CGPoint(x: (curr.x + next.x) * 0.5, y: (curr.y + next.y) * 0.5)
+                path.addArc(tangent1End: curr, tangent2End: nextMid, radius: radius)
+            }
+            path.closeSubpath()
+            return path
+        }
+        // Pre-rounded shapes or ellipses (> 8 sampled vertices)
+        path.move(to: verts[0])
+        for p in verts.dropFirst() { path.addLine(to: p) }
+        path.closeSubpath()
+        return path
+    }
+
     static func drawTape(_ tape: TapeAnnotation, context: CGContext) {
-        let points = tape.points.map(\.cgPoint)
-        guard points.count > 1 else { return }
+        if tape.isFilledShape == true, let fillPath = buildFilledRoundedTapePath(tape.points.map(\.cgPoint)) {
+            let fillBounds = fillPath.boundingBoxOfPath
+            guard !fillBounds.isNull, !fillBounds.isEmpty else { return }
+            let width = max(4, CGFloat(tape.width))
+            let base = UIColor(hex: tape.colorHex)
+            var h: CGFloat = 0, s: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 1
+            let hasHSB = base.getHue(&h, saturation: &s, brightness: &b, alpha: &a)
+            let darkerEdge = hasHSB
+                ? UIColor(hue: h, saturation: min(1, s * 1.15), brightness: max(0.16, b * 0.68), alpha: 1)
+                : base
+
+            if tape.revealed {
+                context.saveGState()
+                context.addPath(fillPath)
+                context.setStrokeColor(darkerEdge.withAlphaComponent(0.55).cgColor)
+                context.setLineWidth(1.15)
+                context.setLineJoin(.round)
+                context.setLineDash(phase: 0, lengths: [5, 4])
+                context.strokePath()
+                context.restoreGState()
+                return
+            }
+
+            // Covered rounded filled tape patch: 100% opaque body + soft edge shadow + sparse diagonal sheen.
+            let shadowDist = min(3.8, max(1.4, width * 0.07))
+            let shadowBlur = min(5.5, max(2.2, width * 0.12))
+            context.saveGState()
+            context.setShadow(
+                offset: CGSize(width: shadowDist * 0.55, height: shadowDist),
+                blur: shadowBlur,
+                color: UIColor.black.withAlphaComponent(0.16).cgColor
+            )
+            context.addPath(fillPath)
+            context.setFillColor(base.withAlphaComponent(1.0).cgColor)
+            context.fillPath()
+            context.restoreGState()
+
+            context.saveGState()
+            context.addPath(fillPath)
+            context.clip()
+            let stripeStep = max(18.0, width * 0.85)
+            let bandWidth = max(3.6, stripeStep * 0.24)
+            let diagSpan = fillBounds.height
+            context.setStrokeColor(UIColor.white.withAlphaComponent(0.16).cgColor)
+            context.setLineWidth(bandWidth)
+            context.beginPath()
+            var x = fillBounds.minX - diagSpan
+            while x <= fillBounds.maxX + diagSpan {
+                context.move(to: CGPoint(x: x, y: fillBounds.maxY))
+                context.addLine(to: CGPoint(x: x + diagSpan, y: fillBounds.minY))
+                x += stripeStep
+            }
+            context.strokePath()
+
+            // Soft inner edge highlight.
+            context.addPath(fillPath)
+            context.setStrokeColor(UIColor.white.withAlphaComponent(0.24).cgColor)
+            context.setLineWidth(2.2)
+            context.setLineJoin(.round)
+            context.strokePath()
+            context.restoreGState()
+
+            // Crisp outer hairline contour.
+            context.saveGState()
+            context.addPath(fillPath)
+            context.setStrokeColor(darkerEdge.withAlphaComponent(0.25).cgColor)
+            context.setLineWidth(0.85)
+            context.setLineJoin(.round)
+            context.strokePath()
+            context.restoreGState()
+            return
+        }
+
+        guard let geom = buildTapeRibbonGeometry(tape) else { return }
+        let stripPath = geom.stripPath
+        let stripBounds = stripPath.boundingBoxOfPath
+        guard !stripBounds.isNull, !stripBounds.isEmpty else { return }
+        let width = max(4, CGFloat(tape.width))
+        let base = UIColor(hex: tape.colorHex)
+
+        var h: CGFloat = 0, s: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 1
+        let hasHSB = base.getHue(&h, saturation: &s, brightness: &b, alpha: &a)
+        let darkerEdge = hasHSB
+            ? UIColor(hue: h, saturation: min(1, s * 1.15), brightness: max(0.16, b * 0.68), alpha: 1)
+            : base
+
+        if tape.revealed {
+            context.saveGState()
+            context.addPath(stripPath)
+            context.setStrokeColor(darkerEdge.withAlphaComponent(0.55).cgColor)
+            context.setLineWidth(1.1)
+            context.setLineJoin(.round)
+            context.setLineDash(phase: 0, lengths: [5, 4])
+            context.strokePath()
+            context.restoreGState()
+            return
+        }
+
+        // 1. Direction- & thickness-scaled soft paper edge shadow + 100% opaque matte body (zero text bleed-through!).
+        let shadowDist = min(3.8, max(0.9, width * 0.068))
+        let shadowBlur = min(5.2, max(1.6, width * 0.115))
+        let shadowOffset = CGSize(
+            width: geom.shadowNormal.x * shadowDist + 0.35,
+            height: geom.shadowNormal.y * shadowDist + 0.45
+        )
+        let shadowAlpha = min(0.22, max(0.10, 0.09 + width * 0.0028))
+
         context.saveGState()
+        context.setShadow(offset: shadowOffset, blur: shadowBlur, color: UIColor.black.withAlphaComponent(shadowAlpha).cgColor)
+        context.addPath(stripPath)
+        context.setFillColor(base.withAlphaComponent(1.0).cgColor)
+        context.fillPath()
+        context.restoreGState()
+
+        // 2. Clipped interior: airy sparse diagonal sheen + directional edge shading (no center dashed line).
+        context.saveGState()
+        context.addPath(stripPath)
+        context.clip()
+
+        let stripeStep = max(18.0, width * 0.85)
+        let bandWidth = max(3.6, stripeStep * 0.24)
+        let diagSpan = stripBounds.height
+        context.setStrokeColor(UIColor.white.withAlphaComponent(0.16).cgColor)
+        context.setLineWidth(bandWidth)
+        context.beginPath()
+        var x = stripBounds.minX - diagSpan
+        while x <= stripBounds.maxX + diagSpan {
+            context.move(to: CGPoint(x: x, y: stripBounds.maxY))
+            context.addLine(to: CGPoint(x: x + diagSpan, y: stripBounds.minY))
+            x += stripeStep
+        }
+        context.strokePath()
+
+        // Directional inner highlight on the light-facing edge & subtle shade on the shadow-facing edge.
+        let bevelWidth = min(3.6, max(1.4, width * 0.085))
+        context.addPath(geom.highlightEdgePath)
+        context.setStrokeColor(UIColor.white.withAlphaComponent(0.28).cgColor)
+        context.setLineWidth(bevelWidth)
         context.setLineCap(.round)
         context.setLineJoin(.round)
-        context.setLineWidth(tape.width)
-        let color = UIColor(hex: tape.colorHex)
-        context.setStrokeColor(color.withAlphaComponent(tape.revealed ? 0.18 : 1.0).cgColor)
-        context.beginPath()
-        context.move(to: points[0])
-        for point in points.dropFirst() { context.addLine(to: point) }
         context.strokePath()
-        if !tape.revealed {
-            context.setStrokeColor(UIColor.white.withAlphaComponent(0.35).cgColor)
-            context.setLineWidth(2)
-            context.setLineDash(phase: 0, lengths: [7, 9])
-            context.beginPath()
-            context.move(to: points[0])
-            for point in points.dropFirst() { context.addLine(to: point) }
-            context.strokePath()
-            context.setLineDash(phase: 0, lengths: [])
-        }
+
+        context.addPath(geom.shadowEdgePath)
+        context.setStrokeColor(darkerEdge.withAlphaComponent(0.18).cgColor)
+        context.setLineWidth(bevelWidth * 1.1)
+        context.setLineCap(.round)
+        context.setLineJoin(.round)
+        context.strokePath()
+        context.restoreGState()
+
+        // 3. Crisp subtle outer rim contour.
+        context.saveGState()
+        context.addPath(stripPath)
+        context.setStrokeColor(darkerEdge.withAlphaComponent(0.24).cgColor)
+        context.setLineWidth(0.8)
+        context.setLineJoin(.round)
+        context.strokePath()
         context.restoreGState()
     }
 

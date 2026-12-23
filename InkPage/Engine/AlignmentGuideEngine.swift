@@ -474,4 +474,79 @@ enum AlignmentGuideEngine {
         }
         return (snapped, nil)
     }
+
+    /// Smooth horizontal/vertical magnetic snapping for straight lines detected by
+    /// shape-recognition brushes (pen, fountain pen, aero pen, pencil, highlighter, tape, etc.).
+    /// Uses a smoothstep magnetic pull-in zone so approaching horizontal/vertical feels
+    /// silky-smooth, plus hysteresis once locked so adjusting length never jitters.
+    static func snapDetectedLineEndpoint(
+        from start: CGPoint,
+        to end: CGPoint,
+        lockedAxis: GuideLine.Orientation?,
+        initialHold: Bool = false
+    ) -> (point: CGPoint, lockedAxis: GuideLine.Orientation?, guide: GuideLine?) {
+        let dx = end.x - start.x
+        let dy = end.y - start.y
+        let dist = hypot(dx, dy)
+        guard dist >= 10 else { return (end, nil, nil) }
+
+        let angle = atan2(dy, dx)
+        let halfPi = CGFloat.pi / 2.0
+        let degPerRad: CGFloat = 180.0 / .pi
+
+        func signedAngleDelta(_ a: CGFloat, _ target: CGFloat) -> CGFloat {
+            var d = a - target
+            while d > .pi { d -= 2.0 * .pi }
+            while d < -.pi { d += 2.0 * .pi }
+            return d
+        }
+
+        // 1. Hysteresis hold while already locked to horizontal or vertical (<= 8.0 deg)
+        if let axis = lockedAxis {
+            let candidates: [CGFloat] = axis == .horizontal ? [0, .pi, -.pi] : [halfPi, -halfPi]
+            let bestTarget = candidates.min(by: { abs(signedAngleDelta(angle, $0)) < abs(signedAngleDelta(angle, $1)) }) ?? 0
+            let diffDeg = abs(signedAngleDelta(angle, bestTarget)) * degPerRad
+            if diffDeg <= 8.0 {
+                let snapped = axis == .horizontal
+                    ? CGPoint(x: start.x + (dx >= 0 ? dist : -dist), y: start.y)
+                    : CGPoint(x: start.x, y: start.y + (dy >= 0 ? dist : -dist))
+                let guide = GuideLine(orientation: axis, style: .centerDashed, start: start, end: snapped)
+                return (snapped, axis, guide)
+            }
+        }
+
+        // 2. Nearest orthogonal axis (0, 90, 180, -90 deg)
+        let nearestAxisIndex = Int(round(angle / halfPi))
+        let nearestAxisAngle = CGFloat(nearestAxisIndex) * halfPi
+        let signedDiff = signedAngleDelta(angle, nearestAxisAngle)
+        let diffDeg = abs(signedDiff) * degPerRad
+        let isHorizontal = (nearestAxisIndex % 2 == 0)
+        let axis: GuideLine.Orientation = isHorizontal ? .horizontal : .vertical
+
+        let lockThreshold: CGFloat = initialHold ? 6.5 : 5.5
+        let magnetOuter: CGFloat = initialHold ? 6.5 : 11.0
+
+        // 3. Exact horizontal / vertical lock inside threshold
+        if diffDeg <= lockThreshold {
+            let snapped = isHorizontal
+                ? CGPoint(x: start.x + (dx >= 0 ? dist : -dist), y: start.y)
+                : CGPoint(x: start.x, y: start.y + (dy >= 0 ? dist : -dist))
+            let guide = GuideLine(orientation: axis, style: .centerDashed, start: start, end: snapped)
+            return (snapped, axis, guide)
+        }
+
+        // 4. Smoothstep magnetic pull-in zone (5.5..11.0 deg) for silky transition without jump
+        if !initialHold && diffDeg < magnetOuter {
+            let u = (diffDeg - lockThreshold) / (magnetOuter - lockThreshold)
+            let smooth = u * u * (3.0 - 2.0 * u)
+            let blendedAngle = nearestAxisAngle + signedDiff * smooth
+            let pulled = CGPoint(
+                x: start.x + dist * cos(blendedAngle),
+                y: start.y + dist * sin(blendedAngle)
+            )
+            return (pulled, nil, nil)
+        }
+
+        return (end, nil, nil)
+    }
 }

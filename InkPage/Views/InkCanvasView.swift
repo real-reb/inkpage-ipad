@@ -568,6 +568,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private var awaitingMetalHandoff = false
     private var awaitingSurfaceHandoff = false
     private var handoffCPUStroke: InkStroke?
+    private var handoffTape: TapeAnnotation?
     private var gpuHandoffToken: UInt64 = 0
     private var staticInkReady = false
 
@@ -725,7 +726,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             onPresented?()
             return
         }
-        let needsSurfaceOverlay = (!usingGPU && (!livePoints.isEmpty || tapePoints.count > 1 || awaitingSurfaceHandoff))
+        let needsSurfaceOverlay = (!usingGPU && (!livePoints.isEmpty || tapePoints.count > 1 || tapeSnapPreview != nil || handoffTape != nil || awaitingSurfaceHandoff))
         if surface.isHidden == needsSurfaceOverlay {
             surface.isHidden = !needsSurfaceOverlay
             if needsSurfaceOverlay {
@@ -792,6 +793,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             return
         }
         let includedPending = Set(pendingInk.map { $0.0.id })
+        let includedHandoffTapeID = handoffTape?.id
         let gen = bumpPDFRenderGeneration()
         let excludingSelectionSnapshot = cacheExcludingSelection ? selection : nil
         if !cacheExcludingSelection {
@@ -934,6 +936,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 self.staticInkReady = true
                 self.cachedImage = nil
                 self.pendingInk.removeAll { includedPending.contains($0.0.id) }
+                if let committedTapeID = includedHandoffTapeID, self.handoffTape?.id == committedTapeID {
+                    self.handoffTape = nil
+                }
                 if case .awaitingRender(let targetGen) = self.selectionCommitState, gen >= targetGen {
                     self.selectionCommitState = .none
                     self.dragLayer.removeAllAnimations()
@@ -1075,7 +1080,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private var moveOffset: CGPoint = .zero
     private var shapeStart: CGPoint?
     private var shapeCurrent: CGPoint?
-    private var tapePoints: [CGPoint] = []
+    private var tapePoints: [InkPoint] = []
+    private var tapeSnapPreview: TapeAnnotation?
+    private var snapLineLockedAxis: AlignmentGuideEngine.GuideLine.Orientation?
 
     var hasActiveTouch: Bool { activeTouch != nil }
 
@@ -1521,27 +1528,22 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             return [pts.first!, pts.last!]
         case .triangle:
             if pts.count >= 3 {
-                // If rounded triangle (> 4 pts), use bounding corners or 3 sampled extrema
                 if pts.count <= 4 { return Array(pts.prefix(3)) }
-                let box = InkGeometry.bounds(of: pts)
-                return [CGPoint(x: box.midX, y: box.minY),
-                        CGPoint(x: box.maxX, y: box.maxY),
-                        CGPoint(x: box.minX, y: box.maxY)]
+                let c = shapeCorners(shape)
+                return [CGPoint(x: (c[0].x + c[1].x) * 0.5, y: (c[0].y + c[1].y) * 0.5), c[2], c[3]]
             }
             return pts
         case .ellipse:
-            let box = InkGeometry.bounds(of: pts)
-            return [CGPoint(x: box.midX, y: box.minY),
-                    CGPoint(x: box.maxX, y: box.midY),
-                    CGPoint(x: box.midX, y: box.maxY),
-                    CGPoint(x: box.minX, y: box.midY)]
+            let c = shapeCorners(shape)
+            return [
+                CGPoint(x: (c[0].x + c[1].x) * 0.5, y: (c[0].y + c[1].y) * 0.5),
+                CGPoint(x: (c[1].x + c[2].x) * 0.5, y: (c[1].y + c[2].y) * 0.5),
+                CGPoint(x: (c[2].x + c[3].x) * 0.5, y: (c[2].y + c[3].y) * 0.5),
+                CGPoint(x: (c[3].x + c[0].x) * 0.5, y: (c[3].y + c[0].y) * 0.5)
+            ]
         case .rectangle:
             if pts.count == 5 { return Array(pts.prefix(4)) }
-            let box = InkGeometry.bounds(of: pts)
-            return [CGPoint(x: box.minX, y: box.minY),
-                    CGPoint(x: box.maxX, y: box.minY),
-                    CGPoint(x: box.maxX, y: box.maxY),
-                    CGPoint(x: box.minX, y: box.maxY)]
+            return shapeCorners(shape)
         case .pentagon, .hexagon:
             let isClosed = pts.count >= 4 && hypot(pts.first!.x - pts.last!.x, pts.first!.y - pts.last!.y) < 0.5
             return isClosed ? Array(pts.dropLast()) : pts
@@ -1811,23 +1813,57 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
 
     private func imageCorners(_ sel: LassoSelection) -> [CGPoint]? {
-        guard sel.count == 1, let id = sel.imageIDs.first,
-              let image = content.images.first(where: { $0.id == id }) else { return nil }
+        guard sel.count == 1, let id = sel.imageIDs.first else { return nil }
+        let image = content.images.first(where: { $0.id == id })
+            ?? textModel?.ink.content(for: pageIndex).images.first(where: { $0.id == id })
+        guard let image else { return nil }
         let transform = CGAffineTransform(translationX: image.x, y: image.y).rotated(by: image.rotation ?? 0)
         return controls(CGRect(x: 0, y: 0, width: image.width, height: image.height)).map { $0.applying(transform) }
     }
 
+    private func shapeCorners(_ shape: InkStroke) -> [CGPoint] {
+        let pts = shape.points.map(\.cgPoint)
+        guard !pts.isEmpty else { return controls(.zero) }
+        let angle = CGFloat(shape.shapeRotation ?? 0)
+        if abs(angle) < 1e-5 {
+            return controls(InkGeometry.bounds(of: pts))
+        }
+        let rawBox = InkGeometry.bounds(of: pts)
+        let center = CGPoint(x: rawBox.midX, y: rawBox.midY)
+        let toLocal = CGAffineTransform(translationX: center.x, y: center.y)
+            .rotated(by: -angle)
+            .translatedBy(x: -center.x, y: -center.y)
+        let localBox = InkGeometry.bounds(of: pts.map { $0.applying(toLocal) })
+        let toWorld = CGAffineTransform(translationX: center.x, y: center.y)
+            .rotated(by: angle)
+            .translatedBy(x: -center.x, y: -center.y)
+        return controls(localBox).map { $0.applying(toWorld) }
+    }
+
+    private func rotatableSelectionCorners(_ sel: LassoSelection) -> [CGPoint]? {
+        if let img = imageCorners(sel) { return img }
+        guard sel.count == 1, sel.strokeIDs.count == 1,
+              let id = sel.strokeIDs.first else { return nil }
+        let stroke = content.strokes.first(where: { $0.id == id })
+            ?? textModel?.ink.content(for: pageIndex).strokes.first(where: { $0.id == id })
+        guard let stroke,
+              (stroke.tool == .shape || stroke.shapeKind != nil),
+              stroke.points.count >= 2 else { return nil }
+        return shapeCorners(stroke)
+    }
+
     private var imageSelected: Bool { selection?.count == 1 && selection?.imageIDs.count == 1 }
+    private var rotatableSingleSelected: Bool { imageSelected || selectedSingleShape != nil }
     private var imageAngle: CGFloat {
-        guard imageSelected, lassoPolygon.count >= 4 else { return 0 }
+        guard rotatableSingleSelected, lassoPolygon.count >= 4 else { return 0 }
         return atan2(lassoPolygon[1].y - lassoPolygon[0].y, lassoPolygon[1].x - lassoPolygon[0].x)
     }
     private func frameCorners(_ box: CGRect) -> [CGPoint] {
-        guard imageSelected, lassoPolygon.count >= 4 else { return controls(box) }
+        guard rotatableSingleSelected, lassoPolygon.count >= 4 else { return controls(box) }
         return lassoPolygon.prefix(4).map { viewPoint(fromPage: $0) }
     }
     private func oppositeCorner(_ point: CGPoint, box: CGRect) -> CGPoint {
-        let corners = imageSelected ? Array(lassoPolygon.prefix(4)) : controls(box)
+        let corners = rotatableSingleSelected ? Array(lassoPolygon.prefix(4)) : controls(box)
         return corners.max { hypot($0.x-point.x, $0.y-point.y) < hypot($1.x-point.x, $1.y-point.y) } ?? box.origin
     }
     private var selectionBox: CGRect { viewRect(fromPage: InkGeometry.bounds(of: lassoPolygon)) }
@@ -1837,11 +1873,19 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
     private func rotationPoint(_ box: CGRect) -> CGPoint {
         let gap = 74 / zoomRenderScale
-        if imageSelected {
+        if rotatableSingleSelected {
             let c = frameCorners(box)
             let dx = c[2].x - c[1].x, dy = c[2].y - c[1].y
-            let scale = gap / max(0.001, hypot(dx,dy))
-            return CGPoint(x: (c[2].x+c[3].x)/2 + dx*scale, y: (c[2].y+c[3].y)/2 + dy*scale)
+            let len = hypot(dx, dy)
+            if len > 0.001 {
+                let scale = gap / len
+                return CGPoint(x: (c[2].x+c[3].x)/2 + dx*scale, y: (c[2].y+c[3].y)/2 + dy*scale)
+            }
+            // Degenerate zero-height line: use perpendicular to top edge c[0]->c[1].
+            let ex = c[1].x - c[0].x, ey = c[1].y - c[0].y
+            let elen = max(0.001, hypot(ex, ey))
+            let nx = -ey / elen, ny = ex / elen
+            return CGPoint(x: (c[0].x+c[1].x)/2 + nx*gap, y: (c[0].y+c[1].y)/2 + ny*gap)
         }
         return CGPoint(x: box.midX, y: box.maxY + gap < bounds.maxY - 16 / zoomRenderScale
                        ? box.maxY + gap : max(16 / zoomRenderScale, box.minY - gap))
@@ -2990,12 +3034,20 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         positionText(editor)
         installTextBarDismissWatcher()
         if existing != nil { invalidateCache() }
+        textBoxIsNewlyCreated = (existing == nil)
+        textBoxLastKeyboardHeight = 0
         installTextKeyboardScrollGuard()
         preserveEnclosingScrollOffset(duration: 0.65) {
             editor.becomeFirstResponder()
             if existing != nil, !textLocked,
                let caret = editor.closestPosition(to: editor.convert(viewPoint(fromPage: point), from: self)) {
                 editor.selectedTextRange = editor.textRange(from: caret, to: caret)
+            }
+        }
+        if textBoxIsNewlyCreated {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in
+                guard let self, self.inlineText != nil, self.textBoxLastKeyboardHeight < 1 else { return }
+                self.smoothScrollTextBoxIntoView(keyboardEndFrameInScreen: nil, duration: 0.28)
             }
         }
         syncTextFormattingBar()
@@ -3006,6 +3058,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private var textScrollLockToken: UInt64 = 0
     private var textScrollLockedOffset: CGPoint?
     private var textKeyboardObservers: [NSObjectProtocol] = []
+    private var textBoxIsNewlyCreated = false
+    private var textBoxLastKeyboardHeight: CGFloat = 0
+    private var whiteboardTextScrollTimer: Timer?
 
     /// Finds the enclosing PDFView's internal UIScrollView (skipping the UITextView itself).
     private func enclosingPDFScrollView() -> UIScrollView? {
@@ -3062,25 +3117,168 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
     private func installTextKeyboardScrollGuard() {
         removeTextKeyboardScrollGuard()
-        guard !isInfiniteWhiteboard else { return }
         let names: [Notification.Name] = [
             UIResponder.keyboardWillShowNotification,
             UIResponder.keyboardDidShowNotification,
             UIResponder.keyboardWillChangeFrameNotification
         ]
         textKeyboardObservers = names.map { name in
-            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                guard let self, self.inlineText != nil,
-                      let scroll = self.enclosingPDFScrollView(),
-                      let locked = self.textScrollLockedOffset,
-                      !scroll.isDragging, !scroll.isTracking, !scroll.isZooming else { return }
-                if abs(scroll.contentOffset.x - locked.x) > 0.5 ||
-                   abs(scroll.contentOffset.y - locked.y) > 0.5 {
-                    UIView.performWithoutAnimation {
-                        scroll.setContentOffset(locked, animated: false)
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                guard let self, self.inlineText != nil else { return }
+                let kbFrame = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect
+                let duration = (note.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? TimeInterval) ?? 0.28
+
+                if !self.isInfiniteWhiteboard,
+                   let scroll = self.enclosingPDFScrollView(),
+                   let locked = self.textScrollLockedOffset,
+                   !scroll.isDragging, !scroll.isTracking, !scroll.isZooming {
+                    // First cancel any wild UIKit transformed-UITextView teleportation.
+                    if abs(scroll.contentOffset.x - locked.x) > 0.5 ||
+                       abs(scroll.contentOffset.y - locked.y) > 0.5 {
+                        UIView.performWithoutAnimation {
+                            scroll.setContentOffset(locked, animated: false)
+                        }
+                    }
+                }
+
+                // Smoothly scroll by the minimal distance needed so the full text box stays visible above the keyboard.
+                if name == UIResponder.keyboardWillShowNotification || name == UIResponder.keyboardWillChangeFrameNotification {
+                    let kbHeight = kbFrame?.height ?? 0
+                    if kbHeight > 20 && (self.textBoxIsNewlyCreated || abs(kbHeight - self.textBoxLastKeyboardHeight) > 8) {
+                        self.textBoxLastKeyboardHeight = kbHeight
+                        self.smoothScrollTextBoxIntoView(keyboardEndFrameInScreen: kbFrame, duration: duration)
                     }
                 }
             }
+        }
+    }
+
+    /// Computes the minimal horizontal & vertical shift so the entire active text box is comfortably visible
+    /// without being occluded by the software keyboard or top chrome, then smoothly animates there.
+    private func smoothScrollTextBoxIntoView(keyboardEndFrameInScreen: CGRect?, duration: TimeInterval) {
+        guard let editor = inlineText, let win = window else { return }
+        let editorRectInWin = editor.convert(editor.bounds, to: win)
+        guard !editorRectInWin.isNull, !editorRectInWin.isEmpty else { return }
+
+        let kbRectInWin: CGRect = {
+            guard let raw = keyboardEndFrameInScreen, raw.height > 20 else { return .zero }
+            return win.convert(raw, from: nil)
+        }()
+
+        if isInfiniteWhiteboard {
+            let viewportInWin = convert(bounds, to: win)
+            let topSafeY = viewportInWin.minY + 96
+            let kbTopY = kbRectInWin.height > 20 ? kbRectInWin.minY : viewportInWin.maxY
+            let bottomSafeY = min(viewportInWin.maxY, kbTopY) - 28
+            let leftSafeX = viewportInWin.minX + 20
+            let rightSafeX = viewportInWin.maxX - 20
+
+            var deltaY: CGFloat = 0
+            if editorRectInWin.maxY > bottomSafeY {
+                let needed = editorRectInWin.maxY - bottomSafeY
+                let headroom = max(0, editorRectInWin.minY - topSafeY)
+                deltaY = editorRectInWin.height > (bottomSafeY - topSafeY)
+                    ? (editorRectInWin.minY - topSafeY)
+                    : min(needed, headroom)
+            } else if editorRectInWin.minY < topSafeY {
+                deltaY = editorRectInWin.minY - topSafeY
+            }
+
+            var deltaX: CGFloat = 0
+            if editorRectInWin.maxX > rightSafeX {
+                let needed = editorRectInWin.maxX - rightSafeX
+                let headroom = max(0, editorRectInWin.minX - leftSafeX)
+                deltaX = min(needed, headroom)
+            } else if editorRectInWin.minX < leftSafeX {
+                deltaX = editorRectInWin.minX - leftSafeX
+            }
+
+            guard hypot(deltaX, deltaY) > 1.5 else { return }
+            let startOffset = cameraOffset
+            let targetOffset = CGPoint(x: startOffset.x - deltaX, y: startOffset.y - deltaY)
+            whiteboardTextScrollTimer?.invalidate()
+            let totalDuration = max(0.22, min(0.36, duration))
+            let startTime = CACurrentMediaTime()
+            whiteboardTextScrollTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] timer in
+                guard let self, let activeEditor = self.inlineText else {
+                    timer.invalidate()
+                    return
+                }
+                let elapsed = CACurrentMediaTime() - startTime
+                let rawT = min(1.0, max(0.0, elapsed / totalDuration))
+                let eased = 1.0 - pow(1.0 - rawT, 3.0)
+                let nextOffset = CGPoint(
+                    x: startOffset.x + (targetOffset.x - startOffset.x) * CGFloat(eased),
+                    y: startOffset.y + (targetOffset.y - startOffset.y) * CGFloat(eased)
+                )
+                self.cameraOffset = nextOffset
+                self.positionText(activeEditor)
+                if rawT >= 1.0 {
+                    timer.invalidate()
+                    self.whiteboardTextScrollTimer = nil
+                }
+            }
+            return
+        }
+
+        guard let scroll = enclosingPDFScrollView(),
+              !scroll.isDragging, !scroll.isTracking, !scroll.isZooming else { return }
+        let scrollRectInWin = scroll.convert(scroll.bounds, to: win)
+        guard scrollRectInWin.width > 1, scrollRectInWin.height > 1 else { return }
+
+        let topSafeY = scrollRectInWin.minY + max(scroll.adjustedContentInset.top, 84)
+        let kbTopY = kbRectInWin.height > 20 ? kbRectInWin.minY : scrollRectInWin.maxY
+        let bottomSafeY = min(scrollRectInWin.maxY, kbTopY) - 28
+        let leftSafeX = scrollRectInWin.minX + 16
+        let rightSafeX = scrollRectInWin.maxX - 16
+
+        var deltaY: CGFloat = 0
+        if editorRectInWin.maxY > bottomSafeY {
+            let needed = editorRectInWin.maxY - bottomSafeY
+            let headroom = max(0, editorRectInWin.minY - topSafeY)
+            deltaY = editorRectInWin.height > (bottomSafeY - topSafeY)
+                ? (editorRectInWin.minY - topSafeY)
+                : min(needed, headroom)
+        } else if editorRectInWin.minY < topSafeY {
+            deltaY = editorRectInWin.minY - topSafeY
+        }
+
+        var deltaX: CGFloat = 0
+        if editorRectInWin.maxX > rightSafeX {
+            let needed = editorRectInWin.maxX - rightSafeX
+            let headroom = max(0, editorRectInWin.minX - leftSafeX)
+            deltaX = min(needed, headroom)
+        } else if editorRectInWin.minX < leftSafeX {
+            deltaX = editorRectInWin.minX - leftSafeX
+        }
+
+        guard hypot(deltaX, deltaY) > 1.5 else { return }
+
+        let baseOffset = textScrollLockedOffset ?? scroll.contentOffset
+        let ratioX = scroll.bounds.width / scrollRectInWin.width
+        let ratioY = scroll.bounds.height / scrollRectInWin.height
+        let minX = -scroll.adjustedContentInset.left
+        let maxX = max(minX, scroll.contentSize.width - scroll.bounds.width + scroll.adjustedContentInset.right)
+        let minY = -scroll.adjustedContentInset.top
+        let maxY = max(minY, scroll.contentSize.height - scroll.bounds.height + scroll.adjustedContentInset.bottom)
+        let targetOffset = CGPoint(
+            x: min(maxX, max(minX, baseOffset.x + deltaX * ratioX)),
+            y: min(maxY, max(minY, baseOffset.y + deltaY * ratioY))
+        )
+        guard hypot(targetOffset.x - baseOffset.x, targetOffset.y - baseOffset.y) > 1.0 else { return }
+
+        // Advance lock token & target so earlier preserveEnclosingScrollOffset checkpoints don't pull back.
+        textScrollLockedOffset = targetOffset
+        textScrollLockToken &+= 1
+        let animDuration = max(0.24, min(0.38, duration))
+        UIView.animate(
+            withDuration: animDuration,
+            delay: 0,
+            usingSpringWithDamping: 0.92,
+            initialSpringVelocity: 0,
+            options: [.curveEaseOut, .beginFromCurrentState, .allowUserInteraction]
+        ) {
+            scroll.contentOffset = targetOffset
         }
     }
 
@@ -3089,8 +3287,12 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             NotificationCenter.default.removeObserver(observer)
         }
         textKeyboardObservers.removeAll()
+        whiteboardTextScrollTimer?.invalidate()
+        whiteboardTextScrollTimer = nil
         textScrollLockedOffset = nil
         textScrollLockToken &+= 1
+        textBoxIsNewlyCreated = false
+        textBoxLastKeyboardHeight = 0
     }
 
     /// Hides the floating action bar during scroll/pan/zoom while keeping the text box alive (never deletes on scroll/zoom).
@@ -3310,8 +3512,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         if !settings.eraserHighlighterOnly && !content.tapes.isEmpty {
             for tape in content.tapes where isEditable(tape.layerID) {
                 let reach = radius + tape.width / 2
-                let pts = tape.points.lazy.map(\.cgPoint)
-                if pts.contains(where: { hypot($0.x - center.x, $0.y - center.y) <= reach })
+                let pts = tape.points.map(\.cgPoint)
+                if (tape.isFilledShape == true && InkGeometry.pointInPolygon(center, polygon: pts))
+                    || pts.contains(where: { hypot($0.x - center.x, $0.y - center.y) <= reach })
                     || zip(pts, pts.dropFirst()).contains(where: { BrushMath.distance(from: center, toSegment: $0, $1) <= reach }) {
                     nextTapes.insert(tape.id)
                 }
@@ -3350,8 +3553,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let settings = settingsProvider()
         let tool = settings.selectedTool
         guard activeTouch == nil, gesture.state == .began || gesture.state == .changed,
-              !UserDefaults.standard.bool(forKey:"noHover"), tool != .hand, tool != .tape, inlineText == nil else {
+              !UserDefaults.standard.bool(forKey:"noHover"), tool != .hand, inlineText == nil else {
             cursor.path = nil
+            cursor.setAffineTransform(.identity)
             clearHoveredWholeErasePreview()
             return
         }
@@ -3392,6 +3596,15 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             recentHover = (tool, CACurrentMediaTime(), p, width/stroke.baseWidth)
         }
         let r = tool == .laserPointer ? laserDiameter(settings)/2 : width / 2 * scaleX
+        if tool == .tape {
+            var hoverAzimuth: CGFloat = 0
+            if #available(iOS 16.4, *) {
+                hoverAzimuth = gesture.azimuthAngle(in: self)
+            }
+            cursor.setAffineTransform(CGAffineTransform(rotationAngle: hoverAzimuth))
+        } else {
+            cursor.setAffineTransform(.identity)
+        }
         // Position-only hover events need no path allocation or raster change.
         let style = CursorStyle(tool: tool, hex: night ? NightPaper.hex(hex) : hex, radius: CGFloat(r),
                                 zoom: zoomRenderScale, opacity: Double(settings.highlighterOpacity),
@@ -3426,6 +3639,28 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             let size = 1.0 / zoomRenderScale
             path = UIBezierPath(ovalIn: CGRect(x: -size/2, y: -size/2, width: size, height: size))
             cursor.fillColor = UIColor.systemBlue.cgColor
+        case .tape:
+            // Sleek vertical nib bar with subtle 5% curved ends (not a rigid square), rotated by Apple Pencil azimuth.
+            let barH = max(8 / zoomRenderScale, 2 * r)
+            let barW = max(3.2 / zoomRenderScale, min(6.5 / zoomRenderScale, barH * 0.14))
+            let halfW = barW * 0.5
+            let halfH = barH * 0.5
+            let bow = max(1.0 / zoomRenderScale, barH * 0.05)
+            let inset = min(bow, barH * 0.05)
+            let pBar = UIBezierPath()
+            pBar.move(to: CGPoint(x: -halfW, y: -halfH + inset))
+            pBar.addQuadCurve(to: CGPoint(x: halfW, y: -halfH + inset), controlPoint: CGPoint(x: 0, y: -halfH - bow))
+            pBar.addLine(to: CGPoint(x: halfW, y: halfH - inset))
+            pBar.addQuadCurve(to: CGPoint(x: -halfW, y: halfH - inset), controlPoint: CGPoint(x: 0, y: halfH + bow))
+            pBar.close()
+            path = pBar
+            cursor.fillColor = color.withAlphaComponent(0.88).cgColor
+            var th: CGFloat = 0, ts: CGFloat = 0, tb: CGFloat = 0, ta: CGFloat = 1
+            let rimColor = color.getHue(&th, saturation: &ts, brightness: &tb, alpha: &ta)
+                ? UIColor(hue: th, saturation: min(1, ts * 1.15), brightness: max(0.18, tb * 0.65), alpha: 0.65)
+                : color.withAlphaComponent(0.65)
+            cursor.strokeColor = rimColor.cgColor
+            cursor.lineWidth = 0.9 / zoomRenderScale
         case .text: path = UIBezierPath(rect: CGRect(x: 0, y: 0, width: 1.5, height: 2*r))
         case .shape:
             path = UIBezierPath()
@@ -3644,7 +3879,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             }
             if let newSelection {
                 rectangleOutline = true
-                lassoPolygon = imageCorners(newSelection) ?? controls(newSelection.bounds)
+                lassoPolygon = rotatableSelectionCorners(newSelection) ?? controls(newSelection.bounds)
             } else {
                 lassoPolygon = []
             }
@@ -3704,6 +3939,15 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }
         if hitTestsActiveSelection(point) {
             model.revealSelectionToolbar()
+            return
+        }
+        if settingsProvider().selectedTool == .lasso,
+           let tape = tape(at: point),
+           isEditable(tape.layerID) {
+            if model.selection != nil || selection != nil {
+                model.clearSelection()
+            }
+            onTapeToggle?(pageIndex, tape.id)
             return
         }
         if let text = content.texts.last(where: {
@@ -3874,7 +4118,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     /// True if `pagePt` lies inside the active lasso loop or its padded selection bounds.
     func hitTestsActiveSelection(_ pagePt: CGPoint) -> Bool {
         guard let sel = selection, !sel.isEmpty else { return false }
-        if imageSelected { return controlHit(pagePt) != nil || InkGeometry.pointInPolygon(pagePt, polygon: lassoPolygon) }
+        if rotatableSingleSelected { return controlHit(pagePt) != nil || InkGeometry.pointInPolygon(pagePt, polygon: lassoPolygon) }
         return controlHit(pagePt) != nil || sel.bounds.insetBy(dx: -14, dy: -14).contains(pagePt)
             || InkGeometry.pointInPolygon(pagePt, polygon: lassoPolygon)
     }
@@ -4039,7 +4283,18 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
     private func invalidateCache(keepCells: Bool = false) {
         if usesMetalWhiteboard {
-            renderMetalWhiteboard()
+            if !cacheExcludingSelection && hasDeferredSelectionCommit {
+                let gen = bumpPDFRenderGeneration()
+                selectionCommitState = .awaitingRender(gen)
+                renderMetalWhiteboard { [weak self] in
+                    guard let self else { return }
+                    if case .awaitingRender(let targetGen) = self.selectionCommitState, gen >= targetGen {
+                        self.clearDeferredDragPreview()
+                    }
+                }
+            } else {
+                renderMetalWhiteboard()
+            }
             return
         }
         if !keepCells {
@@ -4312,15 +4567,16 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
         // Live shape preview is now rendered at 120fps on GPU `shapePreviewLayer` (zero CPU redraws!).
 
-        if tapePoints.count > 1 {
+        if let snappedTape = tapeSnapPreview {
+            StrokeRenderer.drawTape(snappedTape, context: context)
+        } else if tapePoints.count > 1 {
             let tape = TapeAnnotation(
-                points: tapePoints.map {
-                    InkPoint(x: $0.x, y: $0.y, pressure: 0.5,
-                             altitude: 1, azimuth: 0, time: 0)
-                },
+                points: tapePoints,
                 width: settings.width(for: .tape),
                 colorHex: settings.colorHex(for: .tape),
                 layerID: activeLayerID)
+            StrokeRenderer.drawTape(tape, context: context)
+        } else if let tape = handoffTape {
             StrokeRenderer.drawTape(tape, context: context)
         }
 
@@ -4717,9 +4973,18 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             let box = selectionBox
             let r = 5.5 / zoomRenderScale
             if let shape = selectedSingleShape {
-                // Notability-style clean vertex handles directly on the shape (no outer rectangular box!)
-                selectionFrame.isHidden = true
-                selectionFrame.path = nil
+                // Keep rotated OBB selection frame & rotation handle aligned with image rotation behavior,
+                // while retaining vertex handles directly on the shape.
+                if lassoPolygon.count < 4 {
+                    lassoPolygon = shapeCorners(shape)
+                }
+                let framePts = frameCorners(box)
+                let framePath = CGMutablePath()
+                framePath.addLines(between: framePts)
+                framePath.closeSubpath()
+                selectionFrame.isHidden = false
+                selectionFrame.path = framePath
+                selectionFrame.lineWidth = 0.8 / zoomRenderScale
                 outline.path = nil
                 outline.removeAllAnimations()
                 let dots = CGMutablePath()
@@ -4730,9 +4995,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 knobs.path = dots
                 knobs.strokeColor = UIColor.white.cgColor
                 knobs.lineWidth = 1.4 / zoomRenderScale
-                let shapeBox = viewRect(fromPage: InkGeometry.strokeBounds(shape))
                 rotationIcon.bounds = CGRect(x: 0, y: 0, width: 6 * r, height: 6 * r)
-                rotationIcon.position = rotationPoint(shapeBox)
+                rotationIcon.position = rotationPoint(box)
                 return
             }
             let framePath = CGMutablePath()
@@ -4943,6 +5207,12 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 }
             }
         }
+    }
+
+    private func applyLocalSelectionTransform(_ sel: LassoSelection, by transform: CGAffineTransform, scale: Double, angle: Double) {
+        var updated = content
+        updated.transformAll(by: transform, scale: scale, angle: angle, selection: sel)
+        content = updated
     }
 
     private func applyLocalSelectionTranslation(_ moved: LassoSelection, dx: Double, dy: Double) {
@@ -5320,8 +5590,12 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.snapTimer = nil
-                guard self.activeTouch != nil, let tool = self.lockedTool, tool.isDrawingTool else { return }
-                self.recognizeHold(tool: tool)
+                guard self.activeTouch != nil, let tool = self.lockedTool, (tool.isDrawingTool || tool == .tape) else { return }
+                if tool == .tape {
+                    self.recognizeTapeHold()
+                } else {
+                    self.recognizeHold(tool: tool)
+                }
             }
         }
         timer.fireDate = Date(timeIntervalSinceNow: 0.45)
@@ -5329,10 +5603,79 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         RunLoop.main.add(timer, forMode: .common)
     }
 
+    private func recognizeTapeHold() {
+        let settings = settingsProvider()
+        guard tapePoints.count >= 3 else { return }
+        guard let (kind, rawVertices) = InkGeometry.recognizedShape(from: tapePoints.map(\.cgPoint), roundedCorners: true),
+              kind == .line ? !UserDefaults.standard.bool(forKey: "noStraight") : settings.shapeSnapEnabled else { return }
+
+        var vertices = rawVertices
+        if (kind == .line || kind == .arrow), let start = vertices.first, let end = vertices.last {
+            alignHaptic.prepare()
+            let aligned = AlignmentGuideEngine.snapDetectedLineEndpoint(from: start, to: end, lockedAxis: nil, initialHold: true)
+            if aligned.lockedAxis != nil {
+                vertices = [start, aligned.point]
+                snapLineLockedAxis = aligned.lockedAxis
+                renderAlignmentGuides(aligned.guide.map { [$0] } ?? [])
+            } else {
+                snapLineLockedAxis = nil
+            }
+        } else {
+            snapLineLockedAxis = nil
+        }
+
+        let usedPencil = tapePoints.contains { $0.pressure > 0.75 || abs($0.azimuth) > 1e-4 }
+        let avgAzimuth: Double = {
+            guard usedPencil else { return 0 }
+            let sx = tapePoints.reduce(0.0) { $0 + cos($1.azimuth) }
+            let sy = tapePoints.reduce(0.0) { $0 + sin($1.azimuth) }
+            return atan2(sy, sx)
+        }()
+        let avgAltitude = tapePoints.reduce(0.0) { $0 + $1.altitude } / Double(tapePoints.count)
+        let isClosedShape = (kind != .line && kind != .arrow)
+        let snappedPts = vertices.map {
+            InkPoint(
+                x: Double($0.x),
+                y: Double($0.y),
+                pressure: usedPencil ? 1.0 : 0.5,
+                altitude: avgAltitude,
+                azimuth: avgAzimuth,
+                time: 0
+            )
+        }
+        tapeSnapPreview = TapeAnnotation(
+            points: snappedPts,
+            width: settings.width(for: .tape),
+            colorHex: settings.colorHex(for: .tape),
+            layerID: activeLayerID,
+            shapeKind: kind,
+            isFilledShape: isClosedShape
+        )
+        pencilPulse(completed: true)
+        if usesMetalWhiteboard && surface.isHidden {
+            surface.isHidden = false
+        }
+        requestInkDisplay()
+    }
+
     private func recognizeHold(tool: ToolKind) {
         let settings = settingsProvider()
-        guard let (kind, vertices) = InkGeometry.recognizedShape(from:livePoints.map(\.cgPoint)),
+        guard let (kind, rawVertices) = InkGeometry.recognizedShape(from:livePoints.map(\.cgPoint)),
               kind == .line ? !UserDefaults.standard.bool(forKey:"noStraight") : settings.shapeSnapEnabled else { return }
+        var vertices = rawVertices
+        if (kind == .line || kind == .arrow), let start = vertices.first, let end = vertices.last {
+            alignHaptic.prepare()
+            let aligned = AlignmentGuideEngine.snapDetectedLineEndpoint(from: start, to: end, lockedAxis: nil, initialHold: true)
+            if aligned.lockedAxis != nil {
+                vertices = InkGeometry.shapePoints(kind: kind, from: start, to: aligned.point)
+                snapLineLockedAxis = aligned.lockedAxis
+                renderAlignmentGuides(aligned.guide.map { [$0] } ?? [])
+            } else {
+                snapLineLockedAxis = nil
+            }
+        } else {
+            snapLineLockedAxis = nil
+        }
         let pressure = livePoints.reduce(0.0) { $0 + $1.pressure } / Double(livePoints.count)
         snapOriginal = vertices.map { InkPoint(x: $0.x,y: $0.y,pressure: pressure,altitude: 1,azimuth: 0,time: 0) }
         var stroke = makeStroke(points: snapOriginal, tool: tool, settings: settings)
@@ -5363,7 +5706,14 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let delta = CGPoint(x: point.x-anchor.x,y: point.y-anchor.y)
         if hypot(delta.x,delta.y) * scaleX * zoomRenderScale < 3 { stroke.points = snapOriginal }
         else if let kind = stroke.shapeKind, kind == .line || kind == .arrow {
-            let vertices = InkGeometry.shapePoints(kind: kind, from: start, to: point)
+            let previousAxis = snapLineLockedAxis
+            let aligned = AlignmentGuideEngine.snapDetectedLineEndpoint(from: start, to: point, lockedAxis: previousAxis)
+            snapLineLockedAxis = aligned.lockedAxis
+            if aligned.lockedAxis != nil && aligned.lockedAxis != previousAxis {
+                alignHaptic.selectionChanged()
+            }
+            renderAlignmentGuides(aligned.guide.map { [$0] } ?? [])
+            let vertices = InkGeometry.shapePoints(kind: kind, from: start, to: aligned.point)
             stroke.points = zip(snapOriginal, vertices).map { sample, vertex in
                 var result = sample
                 result.x = vertex.x
@@ -5505,6 +5855,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         awaitingMetalHandoff = false
         awaitingSurfaceHandoff = false
         handoffCPUStroke = nil
+        handoffTape = nil
         awaitingAsyncPDFCommit = false
         if usesMetalWhiteboard && (currentTool == .pencil || currentTool == .tape) {
             surface.layer.contents = nil
@@ -5591,7 +5942,14 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 onTouchActiveChanged?(false)
                 return
             }
-            tapePoints = [point]
+            tapePoints = [InkPoint(
+                x: Double(point.x),
+                y: Double(point.y),
+                pressure: touch.type == .pencil ? 1.0 : 0.5,
+                altitude: touch.type == .pencil ? Double(touch.altitudeAngle) : 1.0,
+                azimuth: touch.type == .pencil ? Double(touch.azimuthAngle(in: self)) : 0.0,
+                time: 0
+            )]
         case .laserPointer:
             beam = Beam()
             drawBeam([touch],settings:settings)
@@ -5744,12 +6102,46 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             }
             return
         case .tape:
+            if var snapped = tapeSnapPreview {
+                if snapped.isFilledShape != true, let first = snapped.points.first {
+                    let previousAxis = snapLineLockedAxis
+                    let aligned = AlignmentGuideEngine.snapDetectedLineEndpoint(from: first.cgPoint, to: point, lockedAxis: previousAxis)
+                    snapLineLockedAxis = aligned.lockedAxis
+                    if aligned.lockedAxis != nil && aligned.lockedAxis != previousAxis {
+                        alignHaptic.selectionChanged()
+                    }
+                    renderAlignmentGuides(aligned.guide.map { [$0] } ?? [])
+                    var endPt = snapped.points.last ?? first
+                    endPt.x = Double(aligned.point.x)
+                    endPt.y = Double(aligned.point.y)
+                    snapped.points = [first, endPt]
+                    tapeSnapPreview = snapped
+                    requestInkDisplay()
+                }
+                return
+            }
             if let last = tapePoints.last,
-               hypot(point.x - last.x, point.y - last.y) > 3 {
-                tapePoints.append(point)
-                let margin = settings.width(for: .tape) + 4
-                let rect = InkGeometry.bounds(of: [last,point]).insetBy(dx: -margin,dy: -margin)
-                requestInkDisplay(viewRect(fromPage: rect))
+               hypot(point.x - CGFloat(last.x), point.y - CGFloat(last.y)) > 3 {
+                let sample = InkPoint(
+                    x: Double(point.x),
+                    y: Double(point.y),
+                    pressure: active.type == .pencil ? 1.0 : 0.5,
+                    altitude: active.type == .pencil ? Double(active.altitudeAngle) : 1.0,
+                    azimuth: active.type == .pencil ? Double(active.azimuthAngle(in: self)) : 0.0,
+                    time: max(0, active.timestamp - strokeStartTime)
+                )
+                tapePoints.append(sample)
+                if settings.shapeSnapEnabled || !UserDefaults.standard.bool(forKey: "noStraight") {
+                    armSnap(at: point)
+                }
+                if usesMetalWhiteboard && surface.isHidden {
+                    surface.isHidden = false
+                    requestInkDisplay()
+                } else {
+                    let margin = settings.width(for: .tape) * 0.85 + 14
+                    let rect = InkGeometry.bounds(of: [last.cgPoint, point]).insetBy(dx: -margin, dy: -margin)
+                    requestInkDisplay(viewRect(fromPage: rect))
+                }
             }
             return
         case .laserPointer:
@@ -5877,9 +6269,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 textModel?.updateShapePoints(page: pageIndex, strokeID: base.id, newPoints: editingShapePoints)
                 if let idx = content.strokes.firstIndex(where: { $0.id == base.id }) {
                     content.strokes[idx].points = editingShapePoints
-                    let newBox = InkGeometry.strokeBounds(content.strokes[idx])
-                    selection?.bounds = newBox
-                    lassoPolygon = controls(newBox)
+                    let corners = shapeCorners(content.strokes[idx])
+                    lassoPolygon = corners
+                    selection?.bounds = InkGeometry.bounds(of: corners)
                 }
                 activeShapeVertexIndex = nil
                 editingShapeBase = nil
@@ -5897,7 +6289,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             if isMovingSelection, var currentSelection = selection {
                 onSelectionDragActiveChanged?(false)
                 cacheExcludingSelection = false
-                let canDeferDragClear = !isInfiniteWhiteboard && window != nil && replayFrame == nil && dragLayer.contents != nil && !currentSelection.isEmpty
+                let canDeferDragClear = window != nil && replayFrame == nil && dragLayer.contents != nil && !currentSelection.isEmpty
                 if handle != nil && lassoMaxViewTravel > 2 {
                     previewTransform(at: point)
                     let t = geometryTransform
@@ -5905,18 +6297,15 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                         && abs(t.c) < 1e-6 && abs(t.d - 1) < 1e-6
                         && abs(t.tx) < 1e-4 && abs(t.ty) < 1e-4
                     lassoPolygon = lassoPolygon.map { $0.applying(t) }
-                    currentSelection.bounds = imageSelected ? InkGeometry.bounds(of: lassoPolygon) : currentSelection.bounds.applying(t)
+                    currentSelection.bounds = rotatableSingleSelected ? InkGeometry.bounds(of: lassoPolygon) : currentSelection.bounds.applying(t)
                     selection = currentSelection
-                    if canDeferDragClear && textModel != nil && !isNoOpTransform {
-                        selectionCommitState = .awaitingContentChange(baselineRevision: contentRevision)
-                    } else if canDeferDragClear {
+                    if canDeferDragClear {
                         selectionCommitState = .awaitingCurrentRender
                     }
                     if !isNoOpTransform {
+                        applyLocalSelectionTransform(currentSelection, by: t, scale: dragScale, angle: dragAngle)
                         textModel?.transformSelection(currentSelection, by: t, scale: dragScale, angle: dragAngle)
-                    }
-                    if case .awaitingContentChange = selectionCommitState {
-                        // Wait for content sync to trigger the post-transform render.
+                        prewarmSelectionDragCaches(for: currentSelection)
                     } else {
                         invalidateCache()
                     }
@@ -5966,6 +6355,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 }
             } else if isPendingOutsideLasso {
                 clearSelection()
+                if lassoMaxViewTravel < 7,
+                   let tape = tape(at: pagePoint(from: lassoTouchStartView)),
+                   isEditable(tape.layerID) {
+                    onTapeToggle?(pageIndex, tape.id)
+                }
             } else if isDrawingLasso {
                 if settings.rectangularLasso { updateRectangle(to: point) }
                 if lassoMaxViewTravel * zoomRenderScale >= 4 { finishLasso() }
@@ -6020,17 +6414,41 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 }
             }
         case .tape:
-            if tapePoints.count > 1 {
-                let tape = TapeAnnotation(
-                    points: tapePoints.map {
-                        InkPoint(x: $0.x, y: $0.y, pressure: 0.5,
-                                 altitude: 1, azimuth: 0, time: 0)
-                    },
-                    width: settings.width(for: .tape),
-                    colorHex: settings.colorHex(for: .tape),
-                    layerID: activeLayerID)
-                content.tapes.append(tape)
-                onTapeFinished?(pageIndex, tape)
+            let finalTape: TapeAnnotation? = tapeSnapPreview ?? (tapePoints.count > 1 ? TapeAnnotation(
+                points: tapePoints,
+                width: settings.width(for: .tape),
+                colorHex: settings.colorHex(for: .tape),
+                layerID: activeLayerID
+            ) : nil)
+            if let tape = finalTape {
+                handoffTape = tape
+                tapeSnapPreview = nil
+                if usesMetalWhiteboard {
+                    appendingInk = true
+                    content.tapes.append(tape)
+                    appendingInk = false
+                    tapePoints = []
+                    gpuHandoffToken &+= 1
+                    let token = gpuHandoffToken
+                    awaitingSurfaceHandoff = true
+                    if surface.isHidden {
+                        surface.isHidden = false
+                        requestInkDisplay()
+                    }
+                    onTapeFinished?(pageIndex, tape)
+                    renderMetalWhiteboard { [weak self] in
+                        guard let self, self.gpuHandoffToken == token else { return }
+                        self.awaitingSurfaceHandoff = false
+                        self.handoffTape = nil
+                        if self.livePoints.isEmpty && self.tapePoints.isEmpty && !self.surface.isHidden {
+                            self.surface.isHidden = true
+                            self.surface.layer.contents = nil
+                        }
+                    }
+                } else {
+                    content.tapes.append(tape)
+                    onTapeFinished?(pageIndex, tape)
+                }
             }
         case .laserPointer:
             endLaserTouch()
@@ -6204,6 +6622,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         editingShapeBase = nil
         editingShapePoints = []
         tapePoints = []
+        tapeSnapPreview = nil
+        snapLineLockedAxis = nil
         if usesMetalWhiteboard {
             if !awaitingSurfaceHandoff {
                 surface.isHidden = true
@@ -6220,7 +6640,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }
         if wasLasso {
             updateOutline()
-        } else if !wasInk {
+        } else if !wasInk && handoffTape == nil {
             if !(wasErasing && !isInfiniteWhiteboard && pdfAsyncRenderInFlight) {
                 requestInkDisplay()
             }
@@ -6360,7 +6780,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             updateOutline()
         } else {
             result.bounds = boxes.reduce(CGRect.null) { $0.union($1) }
-            if let corners = imageCorners(result) {
+            if let corners = rotatableSelectionCorners(result) {
                 rectangleOutline = true
                 lassoPolygon = corners
             }
@@ -6374,6 +6794,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private func tape(at point: CGPoint) -> TapeAnnotation? {
         content.tapes.last { tape in
             guard tape.points.count > 1 else { return false }
+            if tape.isFilledShape == true {
+                let poly = tape.points.map(\.cgPoint)
+                if InkGeometry.pointInPolygon(point, polygon: poly) { return true }
+            }
             for index in 0..<(tape.points.count - 1) {
                 let distance = BrushMath.distance(
                     from: point,

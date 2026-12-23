@@ -1455,6 +1455,7 @@ final class EditorViewModel: ObservableObject {
     }
 
     private static let clipType = "com.lou.inkpage.selection"
+    private static var cachedInProcessClip: (changeCount: Int, clip: ClipboardInk)?
 
     func copyInk(cut: Bool = false) {
         isSelectionToolbarVisible = false
@@ -1481,8 +1482,10 @@ final class EditorViewModel: ObservableObject {
                 pasteItems.append(["public.png": image])
             }
         }
+        var encodedClip: ClipboardInk?
         if !items.isEmpty {
             let clip = ClipboardInk(origin: sel.bounds.origin, content: items)
+            encodedClip = clip
             if let data = try? JSONEncoder().encode(clip) {
                 if pasteItems.isEmpty { pasteItems.append([:]) }
                 pasteItems[0][Self.clipType] = data
@@ -1490,6 +1493,11 @@ final class EditorViewModel: ObservableObject {
         }
         guard !pasteItems.isEmpty else { return }
         UIPasteboard.general.setItems(pasteItems, options: [.localOnly: true])
+        if let encodedClip {
+            Self.cachedInProcessClip = (UIPasteboard.general.changeCount, encodedClip)
+        } else {
+            Self.cachedInProcessClip = nil
+        }
         if cut && !items.isEmpty { deleteSelection() }
     }
 
@@ -1534,8 +1542,18 @@ final class EditorViewModel: ObservableObject {
         let destination = page ?? selection?.pageIndex ?? currentPage
         let fallback = item.isWhiteboard ? CGPoint(x: whiteboardViewportRect.midX,y: whiteboardViewportRect.midY) : CGPoint(x: 80,y: 80)
         let target = point ?? selection?.bounds.origin ?? fallback
-        guard let data = UIPasteboard.general.data(forPasteboardType: Self.clipType),
-              let clip = try? JSONDecoder().decode(ClipboardInk.self, from: data) else {
+        let decodedClip: ClipboardInk? = {
+            if let cached = Self.cachedInProcessClip,
+               cached.changeCount == UIPasteboard.general.changeCount {
+                return cached.clip
+            }
+            if let data = UIPasteboard.general.data(forPasteboardType: Self.clipType),
+               let clip = try? JSONDecoder().decode(ClipboardInk.self, from: data) {
+                return clip
+            }
+            return nil
+        }()
+        guard let clip = decodedClip else {
             // Fall back to pasting a clipboard image as an image annotation.
             if let image = UIPasteboard.general.image {
                 let thumbMax: CGFloat = 1600
@@ -1759,6 +1777,12 @@ final class EditorViewModel: ObservableObject {
                 var copy = text
                 copy.colorHex = hex
                 copy.runs = text.runs?.map { run in var updated = run; updated.color = hex; return updated }
+                return copy
+            }
+            content.tapes = content.tapes.map { tape in
+                guard selection.tapeIDs.contains(tape.id) else { return tape }
+                var copy = tape
+                copy.colorHex = hex
                 return copy
             }
         }
@@ -1985,6 +2009,8 @@ final class EditorViewModel: ObservableObject {
             }
         }
     }
+
+
 
     // MARK: Image insert
 

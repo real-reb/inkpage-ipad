@@ -437,6 +437,7 @@ struct InkStroke: Codable, Identifiable, Equatable {
     var centeredPressure: Bool? = nil
     var shapeFilled: Bool? = nil
     var shapeRoundedCorners: Bool?
+    var shapeRotation: Double? = nil
     var lineStyle: StrokeLineStyle?
     var highlighterOpacity: Double? = nil
     var writtenAt: Date? = nil
@@ -542,6 +543,8 @@ struct TapeAnnotation: Codable, Identifiable, Equatable {
     var colorHex: String = "#FFCC99"
     var revealed: Bool = false
     var layerID: UUID?
+    var shapeKind: ShapeKind? = nil
+    var isFilledShape: Bool? = nil
 }
 
 /// One drawing layer (Freenotes-style). Content references a layer by ID;
