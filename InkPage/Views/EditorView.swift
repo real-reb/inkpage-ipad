@@ -247,6 +247,8 @@ private struct SelectionAnchor<Content: View>: View {
 }
 
 private struct EditorWorkspaceView: View {
+    @AppStorage(NightPaper.enabledKey) private var nightPaperEnabled = true
+    @AppStorage(NightPaper.grayKey) private var nightPaperGray = NightPaper.defaultGray
     @AppStorage("toolbarTopInset") private var toolbarTopInset = 24.0
     @AppStorage("hideStatusBar") private var hideStatusBar = false
     @AppStorage("alignObjects") private var alignObjects = true
@@ -1897,7 +1899,7 @@ private struct EditorWorkspaceView: View {
                     activeViewModel.settings.setColorHex(hex, for: tool)
                 } label: {
                     Circle()
-                        .fill(Color(hex: hex))
+                        .fill(Color.markSample(hex))
                         .frame(width: 22, height: 22)
                         .overlay(
                             Circle()
@@ -1921,7 +1923,7 @@ private struct EditorWorkspaceView: View {
             Button { showingPalette = true } label: {
                 ZStack {
                     Circle()
-                        .fill(isCustomColor ? Color(hex: activeHex) : Color.secondary.opacity(0.16))
+                        .fill(isCustomColor ? Color.markSample(activeHex) : Color.secondary.opacity(0.16))
                         .frame(width: 23, height: 23)
                         .overlay(
                             Circle()
@@ -2035,7 +2037,7 @@ private struct EditorWorkspaceView: View {
                                         .strokeBorder(isCurrent ? Color.markAccent : Color.clear, lineWidth: 1.2)
                                 )
                             Circle()
-                                .fill(Color(hex: favorite.colorHex))
+                                .fill(Color.markSample(favorite.colorHex))
                                 .frame(width: 7, height: 7)
                                 .offset(x: 1, y: 1)
                         }
@@ -2670,7 +2672,7 @@ private struct EditorWorkspaceView: View {
                     activeViewModel.settings.setColorHex(hex, for: tool)
                 } label: {
                     Circle()
-                        .fill(Color(hex: hex))
+                        .fill(Color.markSample(hex))
                         .frame(width: 22, height: 22)
                         .overlay(
                             Circle()
@@ -2695,7 +2697,7 @@ private struct EditorWorkspaceView: View {
             Button { showingPalette = true } label: {
                 ZStack {
                     Circle()
-                        .fill(isCustomColor ? Color(hex: activeHex) : Color.secondary.opacity(0.16))
+                        .fill(isCustomColor ? Color.markSample(activeHex) : Color.secondary.opacity(0.16))
                         .frame(width: 23, height: 23)
                         .overlay(
                             Circle()
@@ -2849,7 +2851,7 @@ private struct EditorWorkspaceView: View {
                         ZStack(alignment: .bottomTrailing) {
                             MarkTool(tool:favorite.tool,hex:favorite.colorHex).frame(width:20,height:20)
                                 .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(Color(hex: favorite.colorHex))
+                                .foregroundStyle(Color.markSample(favorite.colorHex))
                                 .frame(width: 28, height: 28)
                                 .background(
                                     RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -2864,7 +2866,7 @@ private struct EditorWorkspaceView: View {
                                                       : Color.clear, lineWidth: 1.2)
                                 )
                             Circle()
-                                .fill(Color(hex: favorite.colorHex))
+                                .fill(Color.markSample(favorite.colorHex))
                                 .frame(width: 7, height: 7)
                                 .offset(x: 1, y: 1)
                         }
@@ -3109,7 +3111,7 @@ private struct EditorWorkspaceView: View {
                             Button {
                                 showingLassoColorPopover = false
                                 activeViewModel.recolorSelection(hex: hex)
-                            } label: { Circle().fill(Color(hex: hex)).frame(width: 30, height: 30) }
+                            } label: { Circle().fill(Color.markSample(hex)).frame(width: 30, height: 30) }
                         }
                     }.padding()
                 }.accessibilityLabel("文字颜色")
@@ -3269,7 +3271,7 @@ private struct EditorWorkspaceView: View {
                                 showingLassoColorPopover = false
                             } label: {
                                 Circle()
-                                    .fill(Color(hex: hex))
+                                    .fill(Color.markSample(hex))
                                     .frame(width: 28, height: 28)
                                     .overlay(
                                         Circle()
@@ -5041,6 +5043,7 @@ struct EditorSettingsSheet: View {
     @AppStorage("pullExtendPages") private var pullExtendPages = true
     @AppStorage("appearanceMode") private var appearanceMode = 0
     @AppStorage("nightPaper") private var nightPaper = true
+    @AppStorage(NightPaper.grayKey) private var nightPaperGray = NightPaper.defaultGray
     @AppStorage("colorfulFolders") private var colorfulFolders = false
     @AppStorage("keepAwake") private var keepAwake = false
     @AppStorage("hideStatusBar") private var hideStatusBar = false
@@ -5282,8 +5285,30 @@ struct EditorSettingsSheet: View {
                                 InkPageApp.applyAppearance(mode)
                             }
                             Toggle("深色模式下使用深色纸张",isOn:$nightPaper)
+                            if nightPaper {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    HStack {
+                                        Text("深色纸张灰度")
+                                        Spacer()
+                                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                            .fill(Color(white: nightPaperGray))
+                                            .frame(width: 24, height: 16)
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                                    .strokeBorder(Color.primary.opacity(0.22), lineWidth: 0.8)
+                                            )
+                                        Text(nightPaperGray <= 0.005 ? "纯黑" : "\(Int((nightPaperGray / NightPaper.maxGray * 100).rounded()))%")
+                                            .font(.subheadline.monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                            .frame(minWidth: 40, alignment: .trailing)
+                                    }
+                                    Slider(value: $nightPaperGray, in: 0.0...NightPaper.maxGray, step: 0.01)
+                                        .accessibilityLabel("深色纸张灰度")
+                                }
+                                .padding(.vertical, 2)
+                            }
                         } header: { Text("显示") } footer: {
-                            Text("采用智能反色，平滑反转纸面、PDF、文字与笔迹的明暗并保留原有色相。切回浅色或导出时显示原色。")
+                            Text("采用统一智能反色，平滑反转纸面、PDF、笔迹与色板明暗并保留色相；拖动灰度条可在纯黑与柔和深灰之间自由调节。切回浅色或导出时恢复原色。")
                         }
                         Section {
                             Toggle("彩色文件夹", isOn: $colorfulFolders)
@@ -6019,7 +6044,7 @@ struct PalettePanel: View {
                     .font(.headline)
                 Spacer()
                 Circle()
-                    .fill(Color(hex: viewModel.settings.colorHex(for: tool)))
+                    .fill(Color.markSample(viewModel.settings.colorHex(for: tool)))
                     .frame(width: 26, height: 26)
                     .overlay(Circle().stroke(Color.secondary.opacity(0.3)))
                 Text(viewModel.settings.colorHex(for: tool).uppercased())
@@ -6086,7 +6111,7 @@ struct PalettePanel: View {
         let selected = viewModel.settings.colorHex(for: tool).uppercased() == hex
         return Button { pick(hex) } label: {
             Circle()
-                .fill(Color(hex: hex))
+                .fill(Color.markSample(hex))
                 .frame(width: size, height: size)
                 .overlay(
                     Circle().stroke(

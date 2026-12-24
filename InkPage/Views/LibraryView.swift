@@ -156,7 +156,13 @@ struct LibraryView: View {
         } else if layoutWidth < 700 {
             return [GridItem(.adaptive(minimum: 170, maximum: 230), spacing: 16)]
         }
-        return [GridItem(.adaptive(minimum: 225, maximum: 280), spacing: 20)]
+        // Keep card width strictly invariant across sidebar open/close transitions.
+        let spacing: CGFloat = 20
+        let sidebarW: CGFloat = layoutWidth < 960 ? 286 : 310
+        let openGridW = max(240, layoutWidth - sidebarW - contentHorizontalPadding * 2)
+        let openCols = max(2, Int(floor((openGridW + spacing) / (225 + spacing))))
+        let cardW = min(268, max(210, floor((openGridW - spacing * CGFloat(openCols - 1)) / CGFloat(openCols))))
+        return [GridItem(.adaptive(minimum: cardW, maximum: cardW), spacing: spacing)]
     }
 
     private func dismissOverlaySidebarIfNeeded() {
@@ -451,21 +457,23 @@ struct LibraryView: View {
                             )
                     }
                 } else {
-                    HStack(spacing: 0) {
-                        if showingSidebar {
-                            sidebar
-                                .frame(width: drawerWidth)
-                                .transition(.asymmetric(
-                                    insertion: .move(edge: .leading).combined(with: .opacity),
-                                    removal: .move(edge: .leading).combined(with: .opacity)
-                                ))
-                            Rectangle()
-                                .fill(Color.primary.opacity(0.10))
-                                .frame(width: 0.5)
-                                .ignoresSafeArea()
-                                .transition(.opacity)
-                        }
+                    let mainLeading: CGFloat = showingSidebar ? drawerWidth : 0
+                    ZStack(alignment: .leading) {
                         mainContent
+                            .frame(width: max(320, width - mainLeading), height: geo.size.height)
+                            .offset(x: mainLeading)
+
+                        sidebar
+                            .frame(width: drawerWidth, height: geo.size.height)
+                            .overlay(alignment: .trailing) {
+                                Rectangle()
+                                    .fill(Color.primary.opacity(0.10))
+                                    .frame(width: 0.5)
+                                    .ignoresSafeArea()
+                            }
+                            .offset(x: showingSidebar ? 0 : -drawerWidth)
+                            .allowsHitTesting(showingSidebar)
+                            .accessibilityHidden(!showingSidebar)
                     }
                     .frame(width: width, height: geo.size.height)
                 }
@@ -1847,6 +1855,7 @@ struct LibraryView: View {
                     noteLink(item) { DocumentCard(item:item,selectionState:nil) }
                 }
             }
+            .animation(nil, value: showingSidebar)
             .padding(.horizontal, contentHorizontalPadding)
             .padding(.bottom, 32)
             .sweepSelection(visibleItems.map(\.id),selection:$selectedItemIDs,enabled:isSelecting)

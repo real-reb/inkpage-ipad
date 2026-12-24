@@ -27,17 +27,25 @@ struct LassoSelection: Equatable {
 /// - Dynamic backing scale keeps zoomed-in strokes razor sharp.
 final class InkCanvasView: UIView, UITextViewDelegate {
     private var night = false
+    private var appliedNightGray: Int = -1
     private var paperView: NightPDF?
     func applyPaper(_ enabled: Bool, page: PDFPage? = nil) {
-        guard night != enabled || (enabled && paperView == nil && page?.pageRef != nil) else { return }
+        let grayByte = NightPaper.floorByte
+        guard night != enabled || (enabled && appliedNightGray != grayByte) || (enabled && paperView == nil && page?.pageRef != nil) else { return }
+        let onlyGrayChanged = (night == enabled && enabled && paperView != nil)
         night = enabled
-        paperView?.removeFromSuperview()
-        paperView = nil
-        backgroundColor = enabled ? .black : .clear
-        if enabled, let ref = page?.pageRef {
-            let view = NightPDF(ref,frame:bounds.isEmpty ? CGRect(origin:.zero,size:pageSize) : bounds)
-            insertSubview(view,at:0)
-            paperView = view
+        appliedNightGray = grayByte
+        backgroundColor = enabled ? NightPaper.backgroundUIColor : .clear
+        if onlyGrayChanged {
+            paperView?.refreshGray()
+        } else {
+            paperView?.removeFromSuperview()
+            paperView = nil
+            if enabled, let ref = page?.pageRef {
+                let view = NightPDF(ref,frame:bounds.isEmpty ? CGRect(origin:.zero,size:pageSize) : bounds)
+                insertSubview(view,at:0)
+                paperView = view
+            }
         }
         invalidateSelectionDragCaches()
         clearNavigationLayer()

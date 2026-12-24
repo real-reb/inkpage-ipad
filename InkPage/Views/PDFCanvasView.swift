@@ -43,6 +43,7 @@ final class InkPDFView: PDFView {
 struct PDFCanvasView: UIViewRepresentable {
     @Environment(\.colorScheme) var paperScheme
     @AppStorage("nightPaper") var nightEnabled = true
+    @AppStorage(NightPaper.grayKey) var nightPaperGray = NightPaper.defaultGray
     @AppStorage("singlePage") var singlePage = false
     @AppStorage("narrowMargins") var narrowMargins = false
     private var effectiveSinglePage: Bool { viewModel.noteViewModeOverride ?? singlePage }

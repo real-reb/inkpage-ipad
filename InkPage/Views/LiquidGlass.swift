@@ -175,14 +175,17 @@ struct MarkTool: View {
     let tool: ToolKind
     var hex:String? = nil
     @Environment(\.colorScheme) private var scheme
+    @AppStorage(NightPaper.enabledKey) private var nightPaper = true
+    @AppStorage(NightPaper.grayKey) private var nightPaperGray = NightPaper.defaultGray
     var body: some View {
+        let _ = nightPaperGray
         let name = tool == .fountainPen || tool == .inkFeather ? "aeroPen" : tool.rawValue
         if let hex, ["aeroPen","ballpoint","pencil","highlighter","laserPointer"].contains(name) {
             ZStack {
                 Image("Tool"+name+"Body").renderingMode(.template).resizable().scaledToFit()
                     .foregroundStyle(Color(hex:scheme == .dark ? "#DFEBFE" : "#163558"))
                 Image("Tool"+name+"Detail").renderingMode(.template).resizable().scaledToFit()
-                    .foregroundStyle(Color(hex:scheme == .dark ? NightPaper.hex(hex) : hex))
+                    .foregroundStyle(Color(hex:(scheme == .dark && nightPaper) ? NightPaper.hex(hex) : hex))
             }.accessibilityElement(children:.ignore).accessibilityLabel(tool.title)
         } else {
             Image("Tool" + name + (scheme == .dark ? "Night" : ""))
@@ -195,10 +198,8 @@ extension Color {
     static func markSample(_ hex: String) -> Color {
         let ink = UIColor(hex: hex)
         return Color(uiColor: UIColor { traits in
-            var r:CGFloat = 0,g:CGFloat = 0,b:CGFloat = 0
-            ink.getRed(&r,green:&g,blue:&b,alpha:nil)
-            guard traits.userInterfaceStyle == .dark,max(r,g,b)-min(r,g,b)<0.025 else { return ink }
-            return UIColor(white:1-r,alpha:1)
+            guard traits.userInterfaceStyle == .dark, NightPaper.isEnabled else { return ink }
+            return UIColor(hex: NightPaper.hex(hex))
         })
     }
 }

@@ -1977,9 +1977,10 @@ enum StrokeRenderer {
             return
         }
 
-        // 1) Custom Paper Background Color (when non-white and not overridden by Night Paper)
-        if !nightPaper && !style.isDefaultWhiteBackground {
-            let bgColor = UIColor(hex: style.backgroundHex)
+        // 1) Custom Paper Background Color (smart-inverted under Night Paper)
+        if !style.isDefaultWhiteBackground {
+            let bgHex = nightPaper ? NightPaper.hex(style.backgroundHex) : style.backgroundHex
+            let bgColor = UIColor(hex: bgHex)
             context.setFillColor(bgColor.cgColor)
             context.fill(rect)
         }

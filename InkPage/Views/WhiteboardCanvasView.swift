@@ -8,6 +8,7 @@ import UIKit
 struct WhiteboardCanvasView: UIViewRepresentable {
     @Environment(\.colorScheme) var paperScheme
     @AppStorage("nightPaper") var nightEnabled = true
+    @AppStorage(NightPaper.grayKey) var nightPaperGray = NightPaper.defaultGray
     var night: Bool { nightEnabled && paperScheme == .dark }
     @ObservedObject var viewModel: EditorViewModel
     var isActive = true

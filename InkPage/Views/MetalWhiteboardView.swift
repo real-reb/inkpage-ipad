@@ -82,6 +82,7 @@ final class MetalWhiteboardView: UIView {
     private final class CachedObjectTexture {
         let fingerprint: Int
         let night: Bool
+        let nightGray: Int
         let rasterScale: CGFloat
         let worldRect: CGRect
         let isCropped: Bool
@@ -89,10 +90,11 @@ final class MetalWhiteboardView: UIView {
         let byteSize: Int
         var lastUsedFrame: UInt64
 
-        init(fingerprint: Int, night: Bool, rasterScale: CGFloat, worldRect: CGRect,
+        init(fingerprint: Int, night: Bool, nightGray: Int = NightPaper.floorByte, rasterScale: CGFloat, worldRect: CGRect,
              isCropped: Bool = false, texture: MTLTexture, byteSize: Int, frame: UInt64) {
             self.fingerprint = fingerprint
             self.night = night
+            self.nightGray = nightGray
             self.rasterScale = rasterScale
             self.worldRect = worldRect
             self.isCropped = isCropped
@@ -539,7 +541,8 @@ final class MetalWhiteboardView: UIView {
         }
         let targetScale = desiredObjectScale(for: rasterRect, screenScale: screenScale, zoom: zoom)
 
-        if let hit = objectCache[id], hit.fingerprint == fp, hit.night == night {
+        let curNightGray = night ? NightPaper.floorByte : -1
+        if let hit = objectCache[id], hit.fingerprint == fp, hit.night == night, (!night || hit.nightGray == curNightGray) {
             hit.lastUsedFrame = frameCounter
             let visiblePiece = fullRect.intersection(visibleWorld)
             let coverageMissed = hit.isCropped && !visiblePiece.isEmpty && !hit.worldRect.insetBy(dx: -0.5, dy: -0.5).contains(visiblePiece)
@@ -556,7 +559,7 @@ final class MetalWhiteboardView: UIView {
         // If we already have a prior uncropped GPU texture for this same object (e.g., translated tape or resized
         // image/shape/text), immediately reuse it at the NEW `rect` and refresh asynchronously so
         // drag/resize commits NEVER hitch the main thread or flicker back to an old position!
-        if let stale = objectCache[id], stale.night == night, !stale.isCropped, !isCropped {
+        if let stale = objectCache[id], stale.night == night, (!night || stale.nightGray == curNightGray), !stale.isCropped, !isCropped {
             stale.lastUsedFrame = frameCounter
             enqueueAsyncRaster(item: item, id: id, fp: fp, rect: rasterRect, isCropped: false, scale: targetScale, night: night, device: device)
             return stale
@@ -882,7 +885,8 @@ final class MetalWhiteboardView: UIView {
         let mainPass = MTLRenderPassDescriptor()
         mainPass.colorAttachments[0].loadAction = .clear
         if scene.night {
-            mainPass.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0)
+            let bg = NightPaper.clearColorWhite
+            mainPass.colorAttachments[0].clearColor = MTLClearColorMake(bg, bg, bg, 1.0)
         } else if !scene.paperStyle.isDefaultWhiteBackground {
             var r: CGFloat = 1, g: CGFloat = 1, b: CGFloat = 1, a: CGFloat = 1
             UIColor(hex: scene.paperStyle.backgroundHex).getRed(&r, green: &g, blue: &b, alpha: &a)
