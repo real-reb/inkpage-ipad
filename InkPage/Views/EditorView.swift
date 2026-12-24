@@ -2518,36 +2518,53 @@ private struct EditorWorkspaceView: View {
         let perPage = max(4, Int(floor((maxPrimaryWidth - 54) / slotStride)))
         let pageCount = needsPaging ? max(1, Int(ceil(Double(allEntries.count) / Double(perPage)))) : 1
         let safePage = min(max(0, toolbarPageIndex), pageCount - 1)
-        let visibleEntries: [PrimaryBarEntry] = {
-            guard needsPaging else { return allEntries }
-            let start = safePage * perPage
-            let end = min(allEntries.count, start + perPage)
-            return Array(allEntries[start..<end])
-        }()
+        // Fixed-width paging viewport: every entry stays in one continuous row
+        // and paging only animates its horizontal offset (ease-out), so the
+        // row scrolls smoothly instead of swapping slices, and the arrow —
+        // pinned in its own fixed slot after the viewport — never moves,
+        // even on the last page where fewer entries remain.
+        let pageViewportWidth = CGFloat(perPage) * slotStride - 3
 
-        let mainRow = HStack(spacing: 3) {
-            ForEach(Array(visibleEntries.enumerated()), id: \.element.id) { idx, entry in
-                if !needsPaging && idx == settings.visibleOrderedTools.count {
-                    Divider().frame(height: 22)
-                }
-                primaryUtilityButton(entry, vertical: false)
-            }
-
+        let mainRow = Group {
             if needsPaging {
-                Divider().frame(height: 20)
-                Button {
-                    withAnimation(.easeOut(duration: 0.16)) {
-                        toolbarPageIndex = (safePage + 1) % pageCount
+                HStack(spacing: 3) {
+                    HStack(spacing: 3) {
+                        ForEach(Array(allEntries.enumerated()), id: \.element.id) { idx, entry in
+                            primaryUtilityButton(entry, vertical: false)
+                                .frame(width: 35, height: 34)
+                                .allowsHitTesting(idx >= safePage * perPage
+                                    && idx < min(allEntries.count, (safePage + 1) * perPage))
+                        }
                     }
-                } label: {
-                    Image(systemName: safePage < pageCount - 1 ? "chevron.right" : "chevron.left")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 26, height: 34)
-                        .contentShape(Rectangle())
+                    .offset(x: -CGFloat(safePage * perPage) * slotStride)
+                    .frame(width: pageViewportWidth, height: 34, alignment: .leading)
+                    .clipped()
+                    .animation(.easeOut(duration: 0.32), value: safePage)
+
+                    Divider().frame(height: 20)
+                    Button {
+                        withAnimation(.easeOut(duration: 0.32)) {
+                            toolbarPageIndex = (safePage + 1) % pageCount
+                        }
+                    } label: {
+                        Image(systemName: safePage < pageCount - 1 ? "chevron.right" : "chevron.left")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 26, height: 34)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(safePage < pageCount - 1 ? "下一页工具" : "返回首页工具")
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(safePage < pageCount - 1 ? "下一页工具" : "返回首页工具")
+            } else {
+                HStack(spacing: 3) {
+                    ForEach(Array(allEntries.enumerated()), id: \.element.id) { idx, entry in
+                        if idx == settings.visibleOrderedTools.count {
+                            Divider().frame(height: 22)
+                        }
+                        primaryUtilityButton(entry, vertical: false)
+                    }
+                }
             }
         }
         .padding(.horizontal, 10)
