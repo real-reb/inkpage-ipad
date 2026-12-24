@@ -5033,7 +5033,7 @@ struct EditorSettingsSheet: View {
                         .accessibilityLabel(entry.rawValue)
                         .accessibilityAddTraits(pane == entry ? .isSelected : [])
                     }
-                }.padding(.horizontal,wide ? 16 : 4).padding(.top,24)
+                }.padding(.horizontal,wide ? 16 : 4).padding(.top,wide ? 24 : 56)
                 }
                 .safeAreaInset(edge:.bottom,spacing:0) {
                     VStack(alignment:.leading,spacing:10) {
@@ -5072,6 +5072,20 @@ struct EditorSettingsSheet: View {
                     }.padding(wide ? 16 : 6).background(Color(uiColor:.systemGroupedBackground))
                 }
                 .frame(width: wide ? min(320, geometry.size.width * 0.34) : geometry.size.width)
+                .overlay(alignment: .topTrailing) {
+                    // Narrow level-1 menu hides the NavigationStack (and its
+                    // toolbar close button), so provide the same × here.
+                    if !wide {
+                        Button { dismiss() } label: {
+                            Image(systemName: "xmark")
+                                .frame(width: 32, height: 32)
+                                .contentShape(Rectangle())
+                        }
+                        .accessibilityLabel("关闭设置")
+                        .padding(.top, 10)
+                        .padding(.trailing, 12)
+                    }
+                }
                 .transition(.move(edge: .leading).combined(with: .opacity))
                 }
                 if wide || narrowDetail != nil {
@@ -5176,7 +5190,7 @@ struct EditorSettingsSheet: View {
             .navigationTitle(pane.rawValue)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                if narrowDetail != nil {
+                if !wide && narrowDetail != nil {
                     ToolbarItem(placement: .navigationBarLeading) {
                         Button {
                             withAnimation(.easeOut(duration: 0.28)) { narrowDetail = nil }
