@@ -1259,40 +1259,26 @@ enum StrokeRenderer {
             height: geom.shadowNormal.y * shadowDist + 0.45
         )
         let shadowAlpha = min(0.20, max(0.11, 0.10 + width * 0.0024))
-        if isLivePreview {
-            context.saveGState()
-            context.setAllowsAntialiasing(true)
-            context.setShouldAntialias(true)
-            context.saveGState()
-            context.translateBy(x: shadowOffset.width, y: shadowOffset.height)
-            context.addPath(fillPath)
-            context.setFillColor(UIColor.black.withAlphaComponent(shadowAlpha * 0.62).cgColor)
-            context.fillPath(using: .winding)
-            context.restoreGState()
-            context.addPath(fillPath)
-            context.setFillColor(base.withAlphaComponent(1.0).cgColor)
-            context.fillPath(using: .winding)
-            context.restoreGState()
-        } else {
-            fillWithSoftShadow(
-                path: fillPath,
-                fillColor: base.withAlphaComponent(1.0).cgColor,
-                offset: shadowOffset,
-                blur: shadowBlur,
-                alpha: shadowAlpha,
-                in: context
-            )
-            context.saveGState()
-            context.setAllowsAntialiasing(true)
-            context.setShouldAntialias(true)
-            context.addPath(geom.shadowEdgePath)
-            context.setStrokeColor(darkerEdge.withAlphaComponent(0.22).cgColor)
-            context.setLineWidth(1.0)
-            context.setLineCap(.round)
-            context.setLineJoin(.round)
-            context.strokePath()
-            context.restoreGState()
-        }
+        // Always use the exact same CTM-invariant 3-tier feathered shadow & rim during live preview
+        // and final commit (no Gaussian blur, zero offscreen layers) so pen-up never pops or flickers.
+        fillWithSoftShadow(
+            path: fillPath,
+            fillColor: base.withAlphaComponent(1.0).cgColor,
+            offset: shadowOffset,
+            blur: shadowBlur,
+            alpha: shadowAlpha,
+            in: context
+        )
+        context.saveGState()
+        context.setAllowsAntialiasing(true)
+        context.setShouldAntialias(true)
+        context.addPath(geom.shadowEdgePath)
+        context.setStrokeColor(darkerEdge.withAlphaComponent(0.22).cgColor)
+        context.setLineWidth(1.0)
+        context.setLineCap(.round)
+        context.setLineJoin(.round)
+        context.strokePath()
+        context.restoreGState()
 
         // 2. Clipped unified interior: page-anchored 45° diagonal sheen (zero drift while drawing).
         let stripeBounds = (!clipBox.isNull && !clipBox.isEmpty) ? stripBounds.intersection(clipBox.insetBy(dx: -8, dy: -8)) : stripBounds

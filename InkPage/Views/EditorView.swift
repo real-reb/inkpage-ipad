@@ -6878,38 +6878,51 @@ private struct CompactPopoverAdaptation: ViewModifier {
     }
 }
 
-/// Custom vector icon: handwriting squiggle -> arrow -> "Aa" (avoids iOS Chinese localization of `textformat.abc` as "甲乙丙").
+/// Custom 1:1 (22×22pt) SF-Symbol-proportioned vector icon: cursive handwriting (top-left)
+/// -> 90° curved arrow (top-right) -> "Aa" (bottom-right), avoiding iOS Chinese localization
+/// of `textformat.abc` as "甲乙丙".
 private struct ConvertToTextIconView: View {
     var body: some View {
-        HStack(spacing: 2.5) {
+        ZStack(alignment: .bottomTrailing) {
             Canvas { ctx, size in
-                var p = Path()
-                p.move(to: CGPoint(x: 1.0, y: size.height * 0.72))
-                p.addCurve(
-                    to: CGPoint(x: size.width * 0.56, y: size.height * 0.24),
-                    control1: CGPoint(x: size.width * 0.16, y: size.height * 0.18),
-                    control2: CGPoint(x: size.width * 0.42, y: size.height * 0.84)
-                )
-                p.addCurve(
-                    to: CGPoint(x: size.width - 1.0, y: size.height * 0.68),
-                    control1: CGPoint(x: size.width * 0.72, y: size.height * 0.08),
-                    control2: CGPoint(x: size.width * 0.80, y: size.height * 0.82)
-                )
+                let sx = size.width / 22.0
+                let sy = size.height / 22.0
+                func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+                    CGPoint(x: x * sx, y: y * sy)
+                }
+
+                // Top-left cursive handwriting flourish
+                var stroke = Path()
+                stroke.move(to: pt(1.8, 8.8))
+                stroke.addCurve(to: pt(5.8, 2.0), control1: pt(5.4, 8.2), control2: pt(8.4, 2.2))
+                stroke.addCurve(to: pt(6.0, 8.8), control1: pt(3.3, 1.8), control2: pt(3.0, 9.0))
+                stroke.addCurve(to: pt(9.6, 5.5), control1: pt(7.8, 8.6), control2: pt(8.4, 5.2))
+                stroke.addCurve(to: pt(12.0, 7.6), control1: pt(10.6, 5.8), control2: pt(10.2, 8.4))
                 ctx.stroke(
-                    p,
+                    stroke,
                     with: .foreground,
-                    style: StrokeStyle(lineWidth: 1.65, lineCap: .round, lineJoin: .round)
+                    style: StrokeStyle(lineWidth: 1.35 * sx, lineCap: .round, lineJoin: .round)
+                )
+
+                // Top-right 90° clockwise curved arrow pointing into "Aa"
+                var arrow = Path()
+                arrow.move(to: pt(14.2, 3.8))
+                arrow.addQuadCurve(to: pt(18.8, 8.6), control: pt(18.8, 3.8))
+                arrow.move(to: pt(16.9, 6.8))
+                arrow.addLine(to: pt(18.8, 8.9))
+                arrow.addLine(to: pt(20.7, 6.8))
+                ctx.stroke(
+                    arrow,
+                    with: .foreground,
+                    style: StrokeStyle(lineWidth: 1.25 * sx, lineCap: .round, lineJoin: .round)
                 )
             }
-            .frame(width: 12, height: 14)
-
-            Image(systemName: "arrow.right")
-                .font(.system(size: 8.5, weight: .bold))
 
             Text(verbatim: "Aa")
-                .font(.system(size: 12.5, weight: .semibold, design: .rounded))
-                .tracking(-0.4)
+                .font(.system(size: 11.2, weight: .semibold, design: .rounded))
+                .tracking(-0.35)
+                .offset(x: -0.5, y: 0.5)
         }
-        .fixedSize()
+        .frame(width: 22, height: 22)
     }
 }
