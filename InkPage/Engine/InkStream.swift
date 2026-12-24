@@ -1,3 +1,4 @@
+// © 2026 Lou (real-reb) — Markable · https://github.com/real-reb/inkpage-ipad · All rights reserved, see LICENSE.
 import UIKit
 
 /// One stream per gesture. Only real samples can advance the frozen prefix.

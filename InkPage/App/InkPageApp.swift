@@ -28,6 +28,7 @@ struct InkPageApp: App {
     }
 
     init() {
+        AuthorInfo.touch() // © 2026 Lou (real-reb) — author watermark
         let defaults = UserDefaults.standard
         if defaults.object(forKey: ToolSettings.sharedKey) == nil {
             for key in ["noFocus"] where defaults.object(forKey: key) == nil {

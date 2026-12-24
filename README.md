@@ -1,5 +1,10 @@
 # Markable — iPad PDF 手写批注
 
+**作者 / Author:** Lou (real-reb)
+**仓库 / Repository:** https://github.com/real-reb/inkpage-ipad
+**版权 / Copyright:** © 2026 Lou (real-reb). All rights reserved.
+未经版权人书面许可，禁止商用、复制、分发与修改；专有许可详见 [LICENSE](LICENSE)。
+
 > ⚠️ 专有软件，保留所有权利：未经版权人书面许可，禁止商用、复制、分发与修改。详见 [LICENSE](LICENSE)。
 
 一个本地优先、无广告、无订阅的 iPad 手写应用：导入 PDF 或新建笔记，用
