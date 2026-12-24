@@ -96,6 +96,8 @@ struct LibraryView: View {
     @ObservedObject private var searchIndex = GlobalSearchService.shared
     @State private var showingImporter = false
     @State private var pendingImportRequest: ImportRequest?
+    @State private var pendingMarkdownURLs: [URL] = []
+    @State private var convertingMessage: String?
     @State private var showingSidebar = true
     @State private var layoutWidth: CGFloat = 1024
     @State private var windowControlsLeading: CGFloat = 0
@@ -171,6 +173,65 @@ struct LibraryView: View {
         quickInitialPage = page
         wantsRecording = record
         openQuickItem = true
+    }
+
+    private func convertOfficeFiles(_ urls: [URL]) {
+        let staged = DocumentStore.stageIncomingURLs(urls)
+        let folder = selectedFolder ?? "未分类"
+        Task { @MainActor in
+            var last: LibraryItem?
+            for url in staged {
+                convertingMessage = "正在转换 \(url.lastPathComponent)…"
+                let converter = WebPDFConverter()
+                if let data = await converter.pdf(fromOfficeFile: url, progress: { _ in }),
+                   let item = store.importConvertedPDF(
+                       data: data,
+                       title: url.deletingPathExtension().lastPathComponent,
+                       folder: folder) {
+                    last = item
+                } else {
+                    store.errorMessage = "无法转换 \(url.lastPathComponent)，文件可能损坏或格式不受支持。"
+                }
+            }
+            convertingMessage = nil
+            if let last { openNew(last) }
+        }
+    }
+
+    private func convertMarkdownFiles(_ urls: [URL], asPDF: Bool) {
+        let folder = selectedFolder ?? "未分类"
+        Task { @MainActor in
+            var last: LibraryItem?
+            for url in urls {
+                convertingMessage = "正在导入 \(url.lastPathComponent)…"
+                let scoped = url.startAccessingSecurityScopedResource()
+                let text = (try? String(contentsOf: url, encoding: .utf8))
+                    ?? (try? String(contentsOf: url, encoding: .utf16))
+                if scoped { url.stopAccessingSecurityScopedResource() }
+                guard let text else {
+                    store.errorMessage = "无法读取 \(url.lastPathComponent)。"
+                    continue
+                }
+                let title = url.deletingPathExtension().lastPathComponent
+                if asPDF {
+                    let html = MarkdownHTML.html(
+                        from: text, baseDirectory: url.deletingLastPathComponent())
+                    let converter = WebPDFConverter()
+                    if let data = await converter.pdf(
+                        fromHTML: html, baseDirectory: url.deletingLastPathComponent(),
+                        progress: { _ in }),
+                       let item = store.importConvertedPDF(data: data, title: title, folder: folder) {
+                        last = item
+                    } else {
+                        store.errorMessage = "Markdown 转 PDF 失败：\(url.lastPathComponent)"
+                    }
+                } else if let item = store.importRawMarkdown(text: text, title: title, folder: folder) {
+                    last = item
+                }
+            }
+            convertingMessage = nil
+            if let last { openNew(last) }
+        }
     }
 
     private var globalSearchHits: [GlobalSearchService.SearchHit] {
@@ -461,12 +522,29 @@ struct LibraryView: View {
                 searchIndex.refreshIndex(for: store.items, store: store, runBackgroundOCR: true)
             }
             .fileImporter(isPresented: $showingImporter,
-                          allowedContentTypes: [.pdf, .markableDocument],
+                          allowedContentTypes: [.pdf, .markableDocument]
+                              + ["md", "markdown", "ppt", "pptx", "doc", "docx"]
+                                  .compactMap { UTType(filenameExtension: $0) },
                           allowsMultipleSelection: true) { result in
                 switch result {
                 case .success(let urls):
+                    let exts = urls.map { $0.pathExtension.lowercased() }
                     let markURLs = urls.filter { $0.pathExtension.lowercased() == "mark" }
-                    let pdfURLs = urls.filter { $0.pathExtension.lowercased() != "mark" }
+                    let mdURLs = urls.filter { ["md", "markdown"].contains($0.pathExtension.lowercased()) }
+                    let officeURLs = urls.filter {
+                        ["ppt", "pptx", "doc", "docx"].contains($0.pathExtension.lowercased())
+                    }
+                    let pdfURLs = urls.filter {
+                        !["mark", "md", "markdown", "ppt", "pptx", "doc", "docx"]
+                            .contains($0.pathExtension.lowercased())
+                    }
+                    _ = exts
+                    if !officeURLs.isEmpty {
+                        convertOfficeFiles(officeURLs)
+                    }
+                    if !mdURLs.isEmpty {
+                        pendingMarkdownURLs = DocumentStore.stageIncomingURLs(mdURLs)
+                    }
                     var lastMark: LibraryItem?
                     for url in markURLs {
                         if let imported = store.importMarkArchive(from: url, targetFolder: selectedFolder) {
@@ -670,6 +748,36 @@ struct LibraryView: View {
                 Button("好", role: .cancel) { store.errorMessage = nil }
             } message: {
                 Text(store.errorMessage ?? "")
+            }
+            .confirmationDialog("Markdown 导入方式",
+                                isPresented: Binding(
+                                    get: { !pendingMarkdownURLs.isEmpty },
+                                    set: { if !$0 { pendingMarkdownURLs = [] } }),
+                                titleVisibility: .visible) {
+                Button("转 PDF 后导入（排版+公式渲染）") {
+                    let urls = pendingMarkdownURLs; pendingMarkdownURLs = []
+                    convertMarkdownFiles(urls, asPDF: true)
+                }
+                Button("原样导入（保留 Markdown 文本）") {
+                    let urls = pendingMarkdownURLs; pendingMarkdownURLs = []
+                    convertMarkdownFiles(urls, asPDF: false)
+                }
+                Button("取消", role: .cancel) { pendingMarkdownURLs = [] }
+            } message: {
+                Text("转 PDF 会渲染标题、表格、代码块与 LaTeX 公式；原样导入保留源码文本，可编辑。")
+            }
+            .overlay {
+                if let convertingMessage {
+                    ZStack {
+                        Color.black.opacity(0.25).ignoresSafeArea()
+                        VStack(spacing: 14) {
+                            ProgressView()
+                            Text(convertingMessage).font(.subheadline)
+                        }
+                        .padding(28)
+                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18))
+                    }
+                }
             }
         }
     }

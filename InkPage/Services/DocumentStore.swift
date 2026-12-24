@@ -420,6 +420,60 @@ final class DocumentStore: ObservableObject {
         return item
     }
 
+    /// Import already-converted PDF data (Markdown / Office) as a new note.
+    @discardableResult
+    func importConvertedPDF(data: Data, title: String, folder: String = "未分类") -> LibraryItem? {
+        guard let document = PDFDocument(data: data), document.pageCount > 0 else {
+            errorMessage = "转换后的 PDF 无法打开。"
+            return nil
+        }
+        var item = LibraryItem(title: title, pageCount: document.pageCount,
+                               isNotebook: false, isWhiteboard: false, folder: folder)
+        do {
+            try fileManager.createDirectory(at: folderURL(for: item), withIntermediateDirectories: true)
+            try data.write(to: pdfURL(for: item), options: .atomic)
+            try saveInk(DocumentInkData(), for: item)
+        } catch {
+            errorMessage = "导入失败：\(error.localizedDescription)"
+            return nil
+        }
+        item.modifiedAt = Date()
+        upsert(item)
+        return item
+    }
+
+    /// Import Markdown verbatim: original text (incl. LaTeX source) kept as
+    /// editable text boxes over blank A4 pages, ~46 lines per page.
+    @discardableResult
+    func importRawMarkdown(text: String, title: String, folder: String = "未分类") -> LibraryItem? {
+        let lines = text.replacingOccurrences(of: "\r\n", with: "\n")
+            .components(separatedBy: "\n")
+        let perPage = 46
+        let pageCount = max(1, (lines.count + perPage - 1) / perPage)
+        let pageSize = CGSize(width: 595, height: 842)
+        var ink = DocumentInkData()
+        for page in 0..<pageCount {
+            let chunk = lines[(page * perPage)..<min(lines.count, (page + 1) * perPage)]
+            ink.textPages["\(page)"] = [TextAnnotation(
+                text: chunk.joined(separator: "\n"),
+                x: 42, y: 42, width: 511, fontSize: 13)]
+        }
+        var item = LibraryItem(title: title, pageCount: pageCount,
+                               isNotebook: true, isWhiteboard: false, folder: folder)
+        do {
+            try fileManager.createDirectory(at: folderURL(for: item), withIntermediateDirectories: true)
+            try Self.blankPDFData(pageSize: pageSize, pages: pageCount)
+                .write(to: pdfURL(for: item), options: .atomic)
+            try saveInk(ink, for: item)
+        } catch {
+            errorMessage = "导入失败：\(error.localizedDescription)"
+            return nil
+        }
+        item.modifiedAt = Date()
+        upsert(item)
+        return item
+    }
+
     /// Copies incoming security-scoped or external URLs into a short-lived staging folder
     /// so user interaction inside the Import Sheet never loses file access permissions.
     static func stageIncomingURLs(_ urls: [URL]) -> [URL] {
