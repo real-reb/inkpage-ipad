@@ -68,16 +68,18 @@ private struct FolderReceiver: DropDelegate {
     }
 }
 
-private func libraryTint(_ path:String) -> Color {
+private func libraryTint(_ path:String, customHex: String? = nil) -> Color {
+    if let hex = customHex, !hex.isEmpty { return Color(hex: hex) }
     if path == "未分类" || path.isEmpty { return .secondary }
     let palette:[Color] = [.teal,.blue,.purple,.orange,.pink,.green,.indigo,.brown]
     return palette[path.utf8.reduce(0) { ($0 * 31 + Int($1)) % palette.count }]
 }
 
 private struct FolderChip: View {
+    @EnvironmentObject private var store: DocumentStore
     let path:String
     var body:some View {
-        let tint = libraryTint(path)
+        let tint = libraryTint(path, customHex: store.folderColorHex(for: path))
         let name = path == "未分类" || path.isEmpty ? "未归档" : String(path.split(separator:"/").last ?? "")
         Text(name).font(.caption2.weight(.semibold)).lineLimit(1)
             .padding(.horizontal,8).padding(.vertical,3)
@@ -92,6 +94,8 @@ private struct FolderChip: View {
 /// "新建" menu supporting Infinite Whiteboards, Notebooks, PDFs, Photos & Scans.
 struct LibraryView: View {
     @AppStorage("hideStatusBar") private var hideStatusBar = false
+    @AppStorage("colorfulFolders") private var colorfulFolders = false
+    @Environment(\.colorScheme) private var colorScheme
     @EnvironmentObject private var store: DocumentStore
     @ObservedObject private var searchIndex = GlobalSearchService.shared
     @State private var showingImporter = false
@@ -1005,7 +1009,7 @@ struct LibraryView: View {
                     ForEach(tree, id: \.self) { path in
                         let parts = path.components(separatedBy: "/")
                         folderRow(title: parts.last ?? path, path: path,
-                                  color: libraryTint(path),
+                                  color: folderTint(path),
                                   indent: CGFloat(min(5,parts.count-1))*24, count: store.count(in: path),
                                   expandable: !subfolders(of: path).isEmpty)
                             .transition(.asymmetric(
@@ -1158,23 +1162,57 @@ struct LibraryView: View {
         }
     }
 
+    private func folderTint(_ path: String) -> Color {
+        libraryTint(path, customHex: store.folderColorHex(for: path))
+    }
+
+    @ViewBuilder
+    private func folderColorMenu(for path: String) -> some View {
+        let currentHex = store.folderColorHex(for: path)
+        Menu {
+            ForEach(DocumentStore.folderColorPalette, id: \.hex) { entry in
+                Button {
+                    store.setFolderColor(entry.hex, for: path)
+                } label: {
+                    Label(
+                        entry.name,
+                        systemImage: currentHex == entry.hex ? "checkmark.circle.fill" : "circle.fill"
+                    )
+                }
+            }
+            if currentHex != nil {
+                Divider()
+                Button {
+                    store.setFolderColor(nil, for: path)
+                } label: {
+                    Label("恢复默认颜色", systemImage: "arrow.counterclockwise")
+                }
+            }
+        } label: {
+            Label("主题颜色", systemImage: "paintpalette")
+        }
+    }
+
     private func folderRow(title: String, path: String?, color: Color,
                            indent: CGFloat, count: Int,
                            expandable: Bool) -> some View {
         let selected = !home && selectedTag == nil && selectedFolder == path
+        let isColorful = colorfulFolders && path != nil
+        let isColorfulSelected = isColorful && selected
         return HStack(spacing: 10) {
             Image(systemName: path == nil ? "tray.full.fill" : "folder.fill")
                 .font(.system(size: 14))
-                .foregroundStyle(color)
+                .foregroundStyle(isColorfulSelected ? .white : color)
                 .frame(width: 18)
             Text(title)
-                .font(.body.weight(selected ? .semibold : .regular))
+                .font(.body.weight((selected || isColorful) ? .semibold : .regular))
+                .foregroundStyle(isColorfulSelected ? .white : .primary)
                 .lineLimit(1)
             Spacer()
             if count > 0 {
                 Text("\(count)")
                     .font(.subheadline.monospacedDigit())
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(isColorfulSelected ? Color.white.opacity(0.88) : .secondary)
             }
             if expandable, let path {
                 let isExpanded = expandedFolders.contains(path)
@@ -1189,7 +1227,7 @@ struct LibraryView: View {
                 } label: {
                     Image(systemName: "chevron.right")
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(isColorfulSelected ? Color.white.opacity(0.88) : .secondary)
                         .rotationEffect(.degrees(isExpanded ? 90 : 0))
                         .animation(.spring(response: 0.30, dampingFraction: 0.82), value: isExpanded)
                         .frame(width: 24, height: 24)
@@ -1203,10 +1241,24 @@ struct LibraryView: View {
         .background {
             if let path, hover == FolderHover(target:path,placement:.inside) {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(Color.markAccent.opacity(0.16))
+                    .fill((isColorful ? color : Color.markAccent).opacity(0.22))
                     .overlay {
                         RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(Color.markAccent, lineWidth: 1.6)
+                            .strokeBorder(isColorful ? color : Color.markAccent, lineWidth: 1.6)
+                    }
+            } else if isColorfulSelected {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(color.opacity(colorScheme == .dark ? 0.85 : 0.92))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.18), lineWidth: 1)
+                    }
+            } else if isColorful {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(color.opacity(colorScheme == .dark ? 0.24 : 0.16))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(color.opacity(colorScheme == .dark ? 0.38 : 0.28), lineWidth: 1)
                     }
             } else if selected {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -1217,6 +1269,7 @@ struct LibraryView: View {
                     }
             }
         }
+        .padding(.vertical, isColorful ? 2 : 0)
         .contentShape(Rectangle())
         .overlay { if let path { insertion(path) } }
         .modifier(FolderDragHandle(path:path,title:title,color:color,make:provider,types:[dragType],receiver:receiver))
@@ -1260,6 +1313,7 @@ struct LibraryView: View {
                         Label("置顶文件夹", systemImage: "arrow.up.to.line")
                     }
                 }
+                folderColorMenu(for: path)
                 Button {
                     renameFolderTarget = path
                     renameFolderText = path.components(separatedBy: "/").last ?? path
@@ -1709,21 +1763,32 @@ struct LibraryView: View {
 
     private var folderLinks: some View {
         ForEach(children, id: \.self) { path in
+            let tint = folderTint(path)
             Button {
                 selectedTag = nil
-            selectedFolder = path
+                selectedFolder = path
                 expandedFolders.insert(path)
             } label: {
                 HStack {
-                    Image(systemName: "folder.fill").foregroundStyle(libraryTint(path))
+                    Image(systemName: "folder.fill").foregroundStyle(tint)
                     Text(path.components(separatedBy: "/").last ?? path).font(.headline)
                     Spacer()
                     Text(String(store.count(in: path)))
                     Image(systemName: "chevron.right").font(.caption)
                 }.padding(.horizontal, 16).frame(minHeight: 50).contentShape(Rectangle())
-                .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.secondary.opacity(0.25)))
+                .background(
+                    colorfulFolders ? tint.opacity(colorScheme == .dark ? 0.22 : 0.14) : Color.clear,
+                    in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(colorfulFolders ? tint.opacity(0.35) : Color.secondary.opacity(0.25))
+                )
             }.buttonStyle(.plain).padding(.vertical, 4)
             .background(hover?.target == path ? Color.teal.opacity(0.16) : Color.clear,in:RoundedRectangle(cornerRadius:12))
+            .contextMenu {
+                folderColorMenu(for: path)
+            }
             .onDrop(of:[dragType],delegate:receiver(path))
         }
     }

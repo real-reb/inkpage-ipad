@@ -9,6 +9,21 @@ import WidgetKit
 final class DocumentStore: ObservableObject {
     @Published var items: [LibraryItem] = []
     @Published var folders: [String] = []
+    @Published var folderColors: [String: String] = [:]
+
+    static let folderColorPalette: [(name: String, hex: String)] = [
+        ("青绿", "#14B8A6"),
+        ("蔚蓝", "#3B82F6"),
+        ("靛蓝", "#6366F1"),
+        ("紫罗兰", "#A855F7"),
+        ("玫红", "#EC4899"),
+        ("珊瑚红", "#EF4444"),
+        ("琥珀橙", "#F97316"),
+        ("暖黄", "#EAB308"),
+        ("翠绿", "#22C55E"),
+        ("暖棕", "#A16207"),
+        ("石板灰", "#64748B")
+    ]
     @Published var errorMessage: String?
     @Published var pendingExternalImport: ImportRequest?
     @Published var pendingOpenItemID: UUID?
@@ -38,6 +53,7 @@ final class DocumentStore: ObservableObject {
     // MARK: Subject folders
 
     private var foldersURL: URL { libraryURL.appendingPathComponent("folders.json") }
+    private var folderColorsURL: URL { libraryURL.appendingPathComponent("folderColors.json") }
 
     private func loadFolders() {
         if let data = try? Data(contentsOf: foldersURL),
@@ -50,12 +66,62 @@ final class DocumentStore: ObservableObject {
         for item in items where !folders.contains(item.folder) {
             folders.append(item.folder)
         }
+        loadFolderColors()
     }
 
     private func saveFolders() {
         if let data = try? JSONEncoder().encode(folders) {
             try? data.write(to: foldersURL, options: .atomic)
             if !isReloadingFromCloud { onLocalMutation?() }
+        }
+    }
+
+    private func loadFolderColors() {
+        if let data = try? Data(contentsOf: folderColorsURL),
+           let decoded = try? JSONDecoder().decode([String: String].self, from: data) {
+            folderColors = decoded
+        } else {
+            folderColors = [:]
+        }
+    }
+
+    private func saveFolderColors() {
+        if let data = try? JSONEncoder().encode(folderColors) {
+            try? data.write(to: folderColorsURL, options: .atomic)
+            if !isReloadingFromCloud { onLocalMutation?() }
+        }
+    }
+
+    func folderColorHex(for path: String) -> String? {
+        folderColors[path]
+    }
+
+    func setFolderColor(_ hex: String?, for path: String) {
+        if let hex, !hex.isEmpty {
+            folderColors[path] = hex
+        } else {
+            folderColors.removeValue(forKey: path)
+        }
+        saveFolderColors()
+    }
+
+    private func remapFolderColors(from oldName: String, to newName: String) {
+        var remapped: [String: String] = [:]
+        var changed = false
+        for (key, value) in folderColors {
+            if key == oldName {
+                remapped[newName] = value
+                changed = true
+            } else if key.hasPrefix(oldName + "/") {
+                remapped[newName + String(key.dropFirst(oldName.count))] = value
+                changed = true
+            } else {
+                remapped[key] = value
+            }
+        }
+        if changed {
+            folderColors = remapped
+            saveFolderColors()
         }
     }
 
@@ -85,12 +151,18 @@ final class DocumentStore: ObservableObject {
                 items[idx].folder = trimmed + String(items[idx].folder.dropFirst(oldName.count))
             }
         }
+        remapFolderColors(from: oldName, to: trimmed)
         saveFolders()
         saveIndex()
     }
 
     func deleteFolder(_ name: String) {
         folders.removeAll { $0 == name || $0.hasPrefix(name + "/") }
+        let removedColors = folderColors.keys.filter { $0 == name || $0.hasPrefix(name + "/") }
+        if !removedColors.isEmpty {
+            for key in removedColors { folderColors.removeValue(forKey: key) }
+            saveFolderColors()
+        }
         for index in items.indices
         where items[index].folder == name || items[index].folder.hasPrefix(name + "/") {
             items[index].folder = "未分类"
@@ -156,6 +228,7 @@ final class DocumentStore: ObservableObject {
                 updated[i].folder = next + String(updated[i].folder.dropFirst(source.count))
             }
             items = updated
+            remapFolderColors(from: source, to: next)
             saveIndex()
         }
         saveFolders()

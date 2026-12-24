@@ -5041,6 +5041,7 @@ struct EditorSettingsSheet: View {
     @AppStorage("pullExtendPages") private var pullExtendPages = true
     @AppStorage("appearanceMode") private var appearanceMode = 0
     @AppStorage("nightPaper") private var nightPaper = true
+    @AppStorage("colorfulFolders") private var colorfulFolders = false
     @AppStorage("keepAwake") private var keepAwake = false
     @AppStorage("hideStatusBar") private var hideStatusBar = false
     @AppStorage("narrowMargins") private var narrowMargins = false
@@ -5282,7 +5283,12 @@ struct EditorSettingsSheet: View {
                             }
                             Toggle("深色模式下使用深色纸张",isOn:$nightPaper)
                         } header: { Text("显示") } footer: {
-                            Text("黑白纸面、文字与笔迹明暗互换，彩色内容保留原色。切回浅色或导出时显示原色。")
+                            Text("采用智能反色，平滑反转纸面、PDF、文字与笔迹的明暗并保留原有色相。切回浅色或导出时显示原色。")
+                        }
+                        Section {
+                            Toggle("彩色文件夹", isOn: $colorfulFolders)
+                        } header: { Text("书架与文件夹") } footer: {
+                            Text("开启后文件夹以主题色卡片高亮显示；长按侧边栏或列表中的文件夹可修改主题颜色。")
                         }
                         Section {
                             Toggle("保持 iPad 活跃",isOn:$keepAwake)

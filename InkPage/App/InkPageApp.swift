@@ -14,17 +14,23 @@ struct InkPageApp: App {
     /// with the selected Light/Dark/System appearance mode.
     static func applyAppearance(_ mode: Int) {
         let style: UIUserInterfaceStyle = mode == 1 ? .light : (mode == 2 ? .dark : .unspecified)
-        for scene in UIApplication.shared.connectedScenes {
-            guard let windowScene = scene as? UIWindowScene else { continue }
-            for window in windowScene.windows {
-                window.overrideUserInterfaceStyle = style
-                var vc = window.rootViewController
-                while let current = vc {
-                    current.overrideUserInterfaceStyle = style
-                    vc = current.presentedViewController
+        let apply: () -> Void = {
+            func applyTree(_ vc: UIViewController?) {
+                guard let vc else { return }
+                vc.overrideUserInterfaceStyle = style
+                for child in vc.children { applyTree(child) }
+                if let presented = vc.presentedViewController { applyTree(presented) }
+            }
+            for scene in UIApplication.shared.connectedScenes {
+                guard let windowScene = scene as? UIWindowScene else { continue }
+                for window in windowScene.windows {
+                    window.overrideUserInterfaceStyle = style
+                    applyTree(window.rootViewController)
                 }
             }
         }
+        apply()
+        DispatchQueue.main.async(execute: apply)
     }
 
     init() {
@@ -53,7 +59,6 @@ struct InkPageApp: App {
                 .environmentObject(store)
                 .environmentObject(cloudSync)
                 .environmentObject(subscription)
-                .preferredColorScheme(appearanceMode == 0 ? nil : (appearanceMode == 1 ? .light : .dark))
                 .onAppear {
                     Self.applyAppearance(appearanceMode)
                     UIApplication.shared.isIdleTimerDisabled = keepAwake && phase == .active

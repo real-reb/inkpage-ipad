@@ -2,13 +2,15 @@ import PDFKit
 import SwiftUI
 
 enum NightPaper {
-    // Work in premultiplied sRGB. Keep chromatic pixels untouched.
+    // Smart inversion (HSL lightness flip L' = 1 - L) preserving exact hue and chroma.
+    // Smoothly inverts light/dark tones without any binary chroma cutoff artifacts.
     static func hex(_ value: String) -> String {
         guard let n = Int(value.hasPrefix("#") ? String(value.dropFirst()) : value, radix:16),
               (0...0xffffff).contains(n) else { return value }
         let r = n >> 16, g = (n >> 8) & 255, b = n & 255
-        guard max(r,g,b) - min(r,g,b) <= 5 else { return value }
-        return String(format:"#%06X", 0xffffff - n)
+        let hi = max(r, max(g, b)), lo = min(r, min(g, b))
+        let shift = 255 - hi - lo
+        return String(format:"#%02X%02X%02X", r + shift, g + shift, b + shift)
     }
 
     static func stroke(_ input: InkStroke, _ enabled: Bool) -> InkStroke {
@@ -61,14 +63,20 @@ enum NightPaper {
             let r = word & 0xFF
             let g = (word >> 8) & 0xFF
             let b = (word >> 16) & 0xFF
-            let hi = max(r, max(g, b))
-            let lo = min(r, min(g, b))
-            if (hi - lo) * 255 <= a * 5 {
-                let nr = a &- min(a, r)
-                let ng = a &- min(a, g)
-                let nb = a &- min(a, b)
-                words[idx] = (a << 24) | (nb << 16) | (ng << 8) | nr
-            }
+            // Smart inversion in premultiplied sRGB: HSL lightness inversion (L' = 1 - L)
+            // preserving exact hue and chroma. Continuous across gradients with zero
+            // stair-stepping, jagged blobs, or anti-aliasing speckle artifacts.
+            let ia = Int(a)
+            let ir = min(ia, Int(r))
+            let ig = min(ia, Int(g))
+            let ib = min(ia, Int(b))
+            let hi = max(ir, max(ig, ib))
+            let lo = min(ir, min(ig, ib))
+            let shift = ia - hi - lo
+            let nr = UInt32(ir + shift)
+            let ng = UInt32(ig + shift)
+            let nb = UInt32(ib + shift)
+            words[idx] = (a << 24) | (nb << 16) | (ng << 8) | nr
         }
         return ctx.makeImage()
     }
