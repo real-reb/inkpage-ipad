@@ -39,6 +39,7 @@ struct InkPageApp: App {
             + InkStream.chunkRevision + PageMetrics.revision
         UserDefaults.standard.set(calibration, forKey: "calibrationRevision")
         AuthorInfo.touch()
+        InkDiagnostics.shared.installCrashAndHitchMonitors()
         let defaults = UserDefaults.standard
         if defaults.object(forKey: ToolSettings.sharedKey) == nil {
             for key in ["noFocus"] where defaults.object(forKey: key) == nil {
@@ -69,6 +70,7 @@ struct InkPageApp: App {
                 }
                 .onChange(of:keepAwake) { enabled in UIApplication.shared.isIdleTimerDisabled = enabled && phase == .active }
                 .onChange(of:phase) { state in
+                    InkDiagnostics.shared.handleScenePhaseChanged(isActive: state == .active, isBackground: state == .background)
                     if state == .active {
                         Self.applyAppearance(appearanceMode)
                         cloudSync.handleSceneDidBecomeActive()

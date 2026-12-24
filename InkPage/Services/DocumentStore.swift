@@ -689,9 +689,14 @@ final class DocumentStore: ObservableObject {
     ) -> [OutlineItem] {
         guard let root = document.outlineRoot else { return [] }
         var items: [OutlineItem] = []
+        var visited = Set<ObjectIdentifier>()
         func walk(_ node: PDFOutline, level: Int) {
-            for idx in 0..<node.numberOfChildren {
-                guard let child = node.child(at: idx) else { continue }
+            guard level <= 16, items.count < 2000 else { return }
+            guard visited.insert(ObjectIdentifier(node)).inserted else { return }
+            let count = node.numberOfChildren
+            guard count > 0 else { return }
+            for idx in 0..<count {
+                guard items.count < 2000, let child = node.child(at: idx) else { continue }
                 let label = child.label?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 let destPage = child.destination?.page ?? (child.action as? PDFActionGoTo)?.destination.page
                 if !label.isEmpty, let destPage {
@@ -804,8 +809,12 @@ final class DocumentStore: ObservableObject {
             if oldToNew[oldIdx] == nil { oldToNew[oldIdx] = newIdx }
         }
         let dstRoot = PDFOutline()
-        func cloneChildren(from srcNode: PDFOutline, into dstNode: PDFOutline) {
-            for i in 0..<srcNode.numberOfChildren {
+        var visited = Set<ObjectIdentifier>()
+        func cloneChildren(from srcNode: PDFOutline, into dstNode: PDFOutline, depth: Int = 0) {
+            guard depth <= 16, visited.insert(ObjectIdentifier(srcNode)).inserted else { return }
+            let count = srcNode.numberOfChildren
+            guard count > 0 else { return }
+            for i in 0..<count {
                 guard let child = srcNode.child(at: i) else { continue }
                 let newChild = PDFOutline()
                 newChild.label = child.label
@@ -825,7 +834,7 @@ final class DocumentStore: ObservableObject {
                         newChild.destination = newDest
                     }
                 }
-                cloneChildren(from: child, into: newChild)
+                cloneChildren(from: child, into: newChild, depth: depth + 1)
                 if newChild.destination != nil || newChild.numberOfChildren > 0 {
                     dstNode.insertChild(newChild, at: dstNode.numberOfChildren)
                 }

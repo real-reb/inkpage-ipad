@@ -318,6 +318,7 @@ final class EditorViewModel: ObservableObject {
     private var scaleTokenCounter = 0
 
     init(item: LibraryItem, store: DocumentStore) {
+        let loadStart = CACurrentMediaTime()
         self.item = item
         self.store = store
         let viewKey = "noteViewSinglePage.\(item.id.uuidString)"
@@ -338,6 +339,18 @@ final class EditorViewModel: ObservableObject {
         self.pageCount = initialCount
         self.pageIDs = (0..<max(1, initialCount)).map { _ in UUID() }
         self.settings = ToolSettings.loadFromDefaults()
+        let loadMS = Int((CACurrentMediaTime() - loadStart) * 1000)
+        let fType = item.isWhiteboard ? "whiteboard" : (item.isNotebook ? "notebook" : "pdf")
+        let metricName = item.isWhiteboard ? "whiteboard_init_load" : "note_init_load"
+        let pageTotal = initialCount
+        Task { @MainActor in
+            InkDiagnostics.shared.updateEnvironment(
+                screen: item.isWhiteboard ? "editor_whiteboard" : "editor_note",
+                fileType: fType,
+                operationState: "editing"
+            )
+            InkDiagnostics.shared.recordPerformanceMetric(metricName, durationMS: loadMS, detail: "fileType=\(fType) pages=\(pageTotal)")
+        }
     }
 
     func receiveSyncedSettings(_ newSettings: ToolSettings) {

@@ -151,19 +151,33 @@ struct LibraryView: View {
     private var isUltraNarrow: Bool { layoutWidth < 460 }
     private var contentHorizontalPadding: CGFloat { isCompactHeader ? 16 : 26 }
 
-    private var columns: [GridItem] {
-        if layoutWidth < 440 {
-            return [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)]
-        } else if layoutWidth < 700 {
-            return [GridItem(.adaptive(minimum: 170, maximum: 230), spacing: 16)]
+    private var activeInlineSidebarWidth: CGFloat {
+        guard !isOverlaySidebar, showingSidebar else { return 0 }
+        return min(410, max(310, floor(layoutWidth * 0.29)))
+    }
+
+    private var gridAvailableWidth: CGFloat {
+        max(280, layoutWidth - activeInlineSidebarWidth - contentHorizontalPadding * 2)
+    }
+
+    private var gridColumnCount: Int {
+        // When sidebar is expanded on wide iPad, show 3 notes per row; otherwise adapt dynamically to window width.
+        if !isOverlaySidebar && showingSidebar {
+            return gridAvailableWidth >= 540 ? 3 : 2
         }
-        // Keep card width strictly invariant across sidebar open/close transitions.
-        let spacing: CGFloat = 20
-        let sidebarW: CGFloat = layoutWidth < 960 ? 286 : 310
-        let openGridW = max(240, layoutWidth - sidebarW - contentHorizontalPadding * 2)
-        let openCols = max(2, Int(floor((openGridW + spacing) / (225 + spacing))))
-        let cardW = min(268, max(210, floor((openGridW - spacing * CGFloat(openCols - 1)) / CGFloat(openCols))))
-        return [GridItem(.adaptive(minimum: cardW, maximum: cardW), spacing: spacing)]
+        let w = gridAvailableWidth
+        if w < 500 { return 2 }
+        if w < 1050 { return 3 }
+        if w < 1420 { return 4 }
+        return 5
+    }
+
+    private var gridColumnSpacing: CGFloat {
+        gridAvailableWidth < 500 ? 16 : 26
+    }
+
+    private var columns: [GridItem] {
+        Array(repeating: GridItem(.flexible(), spacing: gridColumnSpacing), count: gridColumnCount)
     }
 
     private func dismissOverlaySidebarIfNeeded() {
@@ -181,6 +195,11 @@ struct LibraryView: View {
 
     private func openNew(_ item: LibraryItem?, record: Bool = false, page: Int? = nil) {
         guard let item else { return }
+        InkDiagnostics.shared.recordAction(
+            item.isWhiteboard ? "open_new_whiteboard" : "open_new_note",
+            detail: "record=\(record)",
+            flushImmediately: true
+        )
         quickItem = item
         quickInitialPage = page
         wantsRecording = record
@@ -751,7 +770,7 @@ struct LibraryView: View {
                         return "已选中的 \(count) 份笔记和批注将移入「最近删除」，可在设置中恢复。"
                     }()
                     ZStack {
-                        Color.black.opacity(0.32)
+                        Color.black.opacity(0.24)
                             .ignoresSafeArea()
                             .onTapGesture {
                                 withAnimation(.easeOut(duration: 0.18)) {
@@ -766,7 +785,7 @@ struct LibraryView: View {
                                     .font(.system(size: 16, weight: .semibold))
                                     .foregroundStyle(.red)
                                     .frame(width: 34, height: 34)
-                                    .background(Color.red.opacity(0.12), in: Circle())
+                                    .background(Color.red.opacity(0.14), in: Circle())
                                 Text("删除 \(count) 份笔记？")
                                     .font(.headline)
                                     .foregroundStyle(.primary)
@@ -787,15 +806,18 @@ struct LibraryView: View {
                                     Text("取消")
                                         .font(.subheadline.weight(.medium))
                                         .foregroundStyle(.primary)
-                                        .padding(.horizontal, 18)
-                                        .frame(height: 38)
-                                        .background(Color.secondary.opacity(0.14), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                                        .padding(.horizontal, 20)
+                                        .frame(height: 40)
+                                        .liquidGlass(cornerRadius: 999, interactive: true)
+                                        .contentShape(Capsule())
+                                        .hoverEffect(.lift)
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(LiquidGlassCircleButtonStyle())
 
                                 Spacer(minLength: 8)
 
                                 Button {
+                                    InkDiagnostics.shared.recordAction("delete_note", detail: "count=\(count)")
                                     withAnimation(.easeOut(duration: 0.18)) {
                                         if isBatch {
                                             let targets = store.items.filter { selectedItemIDs.contains($0.id) }
@@ -812,44 +834,26 @@ struct LibraryView: View {
                                     Text("删除 \(count) 份笔记")
                                         .font(.subheadline.weight(.semibold))
                                         .foregroundStyle(.white)
-                                        .padding(.horizontal, 18)
-                                        .frame(height: 38)
-                                        .background(Color.red, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                                        .padding(.horizontal, 20)
+                                        .frame(height: 40)
+                                        .background(Color.red, in: Capsule())
+                                        .contentShape(Capsule())
+                                        .hoverEffect(.lift)
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(LiquidGlassCircleButtonStyle())
                             }
                             .padding(.top, 4)
                         }
-                        .padding(20)
-                        .frame(maxWidth: 360)
-                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
-                        )
-                        .shadow(color: .black.opacity(0.22), radius: 24, y: 10)
+                        .padding(22)
+                        .frame(maxWidth: 368)
+                        .liquidGlass(cornerRadius: 24, interactive: false)
+                        .shadow(color: .black.opacity(0.18), radius: 24, y: 10)
                         .padding(.horizontal, 24)
                     }
                     .transition(.opacity.combined(with: .scale(scale: 0.96)))
                 }
             }
             .animation(.easeOut(duration: 0.20), value: deleteTarget != nil || confirmingBatchDelete)
-            .confirmationDialog("删除这个主题？里面的笔记会移到未归档。",
-                                isPresented: Binding(
-                                    get: { deleteFolderTarget != nil },
-                                    set: { if !$0 { deleteFolderTarget = nil } }
-                                ), titleVisibility: .visible) {
-                Button("删除主题", role: .destructive) {
-                    if let deleteFolderTarget {
-                        store.deleteFolder(deleteFolderTarget)
-                        if selectedFolder == deleteFolderTarget {
-                            selectedFolder = nil
-                        }
-                    }
-                    deleteFolderTarget = nil
-                }
-                Button("取消", role: .cancel) { deleteFolderTarget = nil }
-            }
             .alert("提示", isPresented: Binding(
                 get: { store.errorMessage != nil },
                 set: { if !$0 { store.errorMessage = nil } }
@@ -1258,6 +1262,7 @@ struct LibraryView: View {
             isHome = false
             selectedTag = nil
             selectedFolder = path
+            InkDiagnostics.shared.recordAction("select_folder", detail: path == nil ? "all_notes" : "folder")
             if expandable, let path, !expandedFolders.contains(path) {
                 withAnimation(.spring(response: 0.34, dampingFraction: 0.84)) {
                     expandedFolders.insert(path)
@@ -1302,10 +1307,79 @@ struct LibraryView: View {
                     Label("重命名", systemImage: "pencil")
                 }
                 Button(role: .destructive) {
-                    deleteFolderTarget = path
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) {
+                        deleteFolderTarget = path
+                    }
                 } label: {
                     Label("删除", systemImage: "trash")
                 }
+            }
+        }
+        .popover(
+            isPresented: Binding(
+                get: { path != nil && deleteFolderTarget == path },
+                set: { if !$0 && deleteFolderTarget == path { deleteFolderTarget = nil } }
+            ),
+            arrowEdge: .top
+        ) {
+            if let path {
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack(spacing: 10) {
+                        Image(systemName: "trash.fill")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(.red)
+                            .frame(width: 32, height: 32)
+                            .background(Color.red.opacity(0.14), in: Circle())
+                        Text("删除这个主题？")
+                            .font(.headline)
+                            .foregroundStyle(.primary)
+                    }
+
+                    Text("「\(title)」里面的笔记会移到未归档。")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    HStack(spacing: 10) {
+                        Button {
+                            deleteFolderTarget = nil
+                        } label: {
+                            Text("取消")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(.primary)
+                                .padding(.horizontal, 16)
+                                .frame(height: 36)
+                                .liquidGlass(cornerRadius: 999, interactive: true)
+                                .contentShape(Capsule())
+                                .hoverEffect(.lift)
+                        }
+                        .buttonStyle(LiquidGlassCircleButtonStyle())
+
+                        Spacer(minLength: 6)
+
+                        Button {
+                            InkDiagnostics.shared.recordAction("delete_folder")
+                            store.deleteFolder(path)
+                            if selectedFolder == path {
+                                selectedFolder = nil
+                            }
+                            deleteFolderTarget = nil
+                        } label: {
+                            Text("删除主题")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 16)
+                                .frame(height: 36)
+                                .background(Color.red, in: Capsule())
+                                .contentShape(Capsule())
+                                .hoverEffect(.lift)
+                        }
+                        .buttonStyle(LiquidGlassCircleButtonStyle())
+                    }
+                }
+                .padding(18)
+                .frame(width: 288)
+                .presentationCompactAdaptation(.popover)
             }
         }
     }
@@ -1324,39 +1398,45 @@ struct LibraryView: View {
             // Row 1: Notability-style top control bar (clears iPadOS window traffic lights on leading edge)
             HStack(alignment: .center, spacing: isCompactHeader ? 8 : 10) {
                 if isMainAtWindowLeading {
-                    // Grouped [sidebar + settings] Liquid Glass capsule (Notability narrow/closed-sidebar style)
-                    HStack(spacing: 2) {
+                    // Independent circular Liquid Glass buttons for sidebar toggle & settings with tap/hover feedback
+                    HStack(spacing: 8) {
                         Button {
                             withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
                                 drawerDragOffset = 0
                                 isDraggingDrawer = false
                                 showingSidebar.toggle()
+                                InkDiagnostics.shared.recordAction("toggle_sidebar", detail: showingSidebar ? "open" : "close")
                             }
                         } label: {
                             Image(systemName: "sidebar.left")
                                 .font(.system(size: 16, weight: .semibold))
                                 .foregroundStyle(showingSidebar ? Color.markAccent : Color.primary)
-                                .frame(width: 38, height: 38)
+                                .frame(width: 40, height: 40)
+                                .liquidGlass(cornerRadius: 999, interactive: true)
+                                .contentShape(Circle())
+                                .hoverEffect(.lift)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(LiquidGlassCircleButtonStyle())
                         .accessibilityLabel(showingSidebar ? "收起侧栏" : "展开侧栏")
 
                         Button {
+                            InkDiagnostics.shared.recordAction("open_settings", detail: "library_header")
                             showingSettings = true
                         } label: {
                             Image(systemName: "gearshape")
                                 .font(.system(size: 16, weight: .semibold))
                                 .foregroundStyle(.primary)
-                                .frame(width: 38, height: 38)
+                                .frame(width: 40, height: 40)
+                                .liquidGlass(cornerRadius: 999, interactive: true)
+                                .contentShape(Circle())
+                                .hoverEffect(.lift)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(LiquidGlassCircleButtonStyle())
                         .accessibilityLabel("全局设置")
                     }
-                    .padding(.horizontal, 4)
-                    .liquidGlass(cornerRadius: 999, interactive: false)
                 } else {
                     Button {
-                        withAnimation(.easeOut(duration: 0.32)) {
+                        withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
                             drawerDragOffset = 0
                             isDraggingDrawer = false
                             showingSidebar.toggle()
@@ -1367,8 +1447,10 @@ struct LibraryView: View {
                             .foregroundStyle(showingSidebar ? Color.markAccent : Color.primary)
                             .frame(width: 40, height: 40)
                             .liquidGlass(cornerRadius: 999, interactive: true)
+                            .contentShape(Circle())
+                            .hoverEffect(.lift)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(LiquidGlassCircleButtonStyle())
                     .accessibilityLabel("收起侧栏")
                 }
 
@@ -1384,18 +1466,26 @@ struct LibraryView: View {
                         }.buttonStyle(.bordered)
                     }
 
-                    // Grouped [sparkles + ellipsis] Liquid Glass capsule (Notability style)
-                    HStack(spacing: 2) {
+                    // Independent circular Liquid Glass buttons for tips & more menu with tap/hover feedback
+                    HStack(spacing: 8) {
                         if !hideStandaloneSparkles {
                             Button {
                                 showingTips = true
                             } label: {
                                 Image(systemName: "sparkles")
                                     .font(.system(size: 16, weight: .semibold))
-                                    .frame(width: 38, height: 38)
+                                    .foregroundStyle(.primary)
+                                    .frame(width: 40, height: 40)
+                                    .liquidGlass(cornerRadius: 999, interactive: true)
+                                    .contentShape(Circle())
+                                    .hoverEffect(.lift)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(LiquidGlassCircleButtonStyle())
                             .accessibilityLabel("手势与使用技巧")
+                            .popover(isPresented: $showingTips) {
+                                QuickTipsPopover()
+                                    .frame(width: min(340, max(280, layoutWidth - 32)))
+                            }
                         }
 
                         Menu {
@@ -1418,6 +1508,7 @@ struct LibraryView: View {
                                         isHome = false
                                         isListMode.toggle()
                                     }
+                                    InkDiagnostics.shared.recordAction("toggle_view_mode", detail: isListMode ? "list" : "grid")
                                 } label: {
                                     Label(isListMode ? "切换为网格预览" : "切换为紧凑列表",
                                           systemImage: isListMode ? "square.grid.2x2" : "list.bullet")
@@ -1438,6 +1529,7 @@ struct LibraryView: View {
                                     }
                                 }
                                 Button {
+                                    InkDiagnostics.shared.recordAction("open_settings", detail: "more_menu")
                                     showingSettings = true
                                 } label: {
                                     Label("全局设置与工具栏排序", systemImage: "slider.horizontal.3")
@@ -1446,15 +1538,21 @@ struct LibraryView: View {
                         } label: {
                             Image(systemName: "ellipsis")
                                 .font(.system(size: 16, weight: .semibold))
-                                .frame(width: 38, height: 38)
+                                .foregroundStyle(.primary)
+                                .frame(width: 40, height: 40)
+                                .liquidGlass(cornerRadius: 999, interactive: true)
+                                .contentShape(Circle())
+                                .hoverEffect(.lift)
                         }
+                        .buttonStyle(LiquidGlassCircleButtonStyle())
                         .accessibilityLabel("排序与视图菜单")
-                    }
-                    .padding(.horizontal, 4)
-                    .liquidGlass(cornerRadius: 999, interactive: false)
-                    .popover(isPresented: $showingTips) {
-                        QuickTipsPopover()
-                            .frame(width: min(340, max(280, layoutWidth - 32)))
+                        .popover(isPresented: Binding(
+                            get: { hideStandaloneSparkles && showingTips },
+                            set: { if !$0 { showingTips = false } }
+                        )) {
+                            QuickTipsPopover()
+                                .frame(width: min(340, max(280, layoutWidth - 32)))
+                        }
                     }
 
                     newMenu
@@ -1570,7 +1668,7 @@ struct LibraryView: View {
                         Text("匹配的笔记本（\(visibleItems.count)）")
                             .font(.headline)
                             .padding(.horizontal, contentHorizontalPadding)
-                        LazyVGrid(columns: columns, spacing: isUltraNarrow ? 14 : 22) {
+                        LazyVGrid(columns: columns, spacing: isUltraNarrow ? 14 : 28) {
                             ForEach(visibleItems) { item in
                                 noteLink(item) {
                                     DocumentCard(item: item, selectionState: nil)
@@ -1823,12 +1921,14 @@ struct LibraryView: View {
     private var gridContent: some View {
         ScrollView {
             VStack(spacing: 0) { folderLinks }.padding(.horizontal, contentHorizontalPadding)
-            LazyVGrid(columns: columns, spacing: isUltraNarrow ? 14 : 22) {
+            LazyVGrid(columns: columns, spacing: gridColumnSpacing) {
                 ForEach(visibleItems) { item in
                     noteLink(item) { DocumentCard(item:item,selectionState:nil) }
                 }
             }
-            .animation(nil, value: showingSidebar)
+            .animation(.spring(response: 0.36, dampingFraction: 0.86), value: gridColumnCount)
+            .animation(.spring(response: 0.36, dampingFraction: 0.86), value: showingSidebar)
+            .animation(.spring(response: 0.36, dampingFraction: 0.86), value: Int((layoutWidth / 16).rounded()))
             .padding(.horizontal, contentHorizontalPadding)
             .padding(.bottom, 32)
             .sweepSelection(visibleItems.map(\.id),selection:$selectedItemIDs,enabled:isSelecting)
@@ -1848,7 +1948,12 @@ struct LibraryView: View {
                     }
                 }.buttonStyle(.plain)
             } else {
-                NavigationLink { EditorView(item:item,store:store).onAppear { remember(item) } } label: { label() }
+                NavigationLink {
+                    EditorView(item:item,store:store).onAppear {
+                        InkDiagnostics.shared.recordAction("open_existing_note", detail: item.isWhiteboard ? "whiteboard" : "note", flushImmediately: true)
+                        remember(item)
+                    }
+                } label: { label() }
                     .buttonStyle(.plain).contextMenu { itemContextMenu(item) }
             }
         }.sweepItem(item.id,enabled:isSelecting).onDrag { provider(.notes(ids)) } preview: {
@@ -1894,8 +1999,8 @@ struct LibraryView: View {
                     noteLink(item) {
                         HStack(spacing: isUltraNarrow ? 12 : 16) {
                             LibraryCover(item: item)
-                                .frame(width: isUltraNarrow ? 64 : 84, height: isUltraNarrow ? 52 : 68)
-                                .clipShape(RoundedRectangle(cornerRadius: 9))
+                                .frame(width: isUltraNarrow ? 74 : 104, height: isUltraNarrow ? 60 : 82)
+                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                                 .shadow(color: .black.opacity(0.10), radius: 6, y: 2)
                             VStack(alignment:.leading,spacing:5) {
                                 Text(item.title)
@@ -1915,7 +2020,7 @@ struct LibraryView: View {
                                 Text(item.modifiedAt.formatted(.dateTime.year().month().day()))
                                     .font(.subheadline).foregroundStyle(.secondary)
                             }
-                        }.padding(.vertical,8).frame(maxWidth:.infinity).contentShape(Rectangle())
+                        }.padding(.vertical,10).frame(maxWidth:.infinity).contentShape(Rectangle())
 
                     }
                 }
@@ -2172,7 +2277,7 @@ private struct DocumentCard: View {
             // preview box dimensions for portrait A4, landscape slides, and whiteboards,
             // and completely prevents any image from overflowing the card boundary!
             Color(uiColor: .tertiarySystemFill)
-                .aspectRatio(1.24, contentMode: .fit)
+                .aspectRatio(1.12, contentMode: .fit)
                 .overlay {
                     LibraryCover(item: item)
                 }
@@ -2525,5 +2630,20 @@ private struct FolderThemeColorSheet: View {
                 }
             }
         }
+    }
+}
+
+
+/// Provides crisp spring press feedback and subtle highlight for standalone Liquid Glass buttons.
+private struct LiquidGlassCircleButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .overlay {
+                Capsule()
+                    .fill(Color.primary.opacity(configuration.isPressed ? 0.10 : 0))
+                    .allowsHitTesting(false)
+            }
+            .scaleEffect(configuration.isPressed ? 0.92 : 1.0)
+            .animation(.spring(response: 0.22, dampingFraction: 0.72), value: configuration.isPressed)
     }
 }

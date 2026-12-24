@@ -1,10 +1,150 @@
+import Darwin
+import Foundation
+import MetricKit
 import UIKit
 
-/// Session-only aggregate timings. No document identifiers, queries or input points.
+/// Persistent & session diagnostics: frame timings, main-thread hitches, crashes/unclean exits,
+/// MetricKit payloads, memory footprint/peak, load timings, environment snapshots, and
+/// 800-event ring-buffered user-operation breadcrumbs. No note content, ink, or source PDFs.
 @MainActor
-final class InkDiagnostics: NSObject {
+final class InkDiagnostics: NSObject, MXMetricManagerSubscriber {
     static let shared = InkDiagnostics()
+
+    // MARK: - Persistent Diagnostic Models
+
+    struct EnvironmentSnapshot: Codable {
+        let screen: String         // "library" | "editor_note" | "editor_whiteboard" | "settings"
+        let fileType: String       // "none" | "pdf" | "notebook" | "whiteboard"
+        let operationState: String // "idle" | "browsing" | "editing" | "split_view" | "switcher" | "settings"
+        let memoryMB: Double
+        let peakMemoryMB: Double
+    }
+
+    struct ActionBreadcrumb: Codable {
+        let timestamp: String
+        let uptimeMS: Int
+        let action: String
+        let detail: String
+        let environment: EnvironmentSnapshot
+    }
+
+    struct HitchRecord: Codable {
+        let timestamp: String
+        let uptimeMS: Int
+        let kind: String // "frame_gap" | "navigation_gap" | "main_thread_stall"
+        let durationMS: Int
+        let lastAction: String
+        let detail: String
+        let environment: EnvironmentSnapshot
+    }
+
+    struct PerformanceMetric: Codable {
+        let timestamp: String
+        let uptimeMS: Int
+        let metric: String // "note_init_load" | "whiteboard_init_load" | "memory_sample" | "stroke_session"
+        let durationMS: Int
+        let memoryMB: Double
+        let peakMemoryMB: Double
+        let detail: String
+        let environment: EnvironmentSnapshot
+    }
+
+    struct CrashRecord: Codable {
+        let id: String
+        let timestamp: String
+        let appVersion: String
+        let appBuild: String
+        let osVersion: String
+        let kind: String // "ns_exception" | "signal" | "unclean_exit"
+        let reason: String
+        let stack: [String]
+        let environment: EnvironmentSnapshot?
+        let recentActions: [ActionBreadcrumb]
+        let recentHitches: [HitchRecord]
+    }
+
+    private struct Manifest: Codable {
+        let formatVersion: Int
+        let generatedAt: String
+        let appName: String
+        let appVersion: String
+        let appBuild: String
+        let osVersion: String
+        let deviceModel: String
+        let screenResolution: String
+        let maxHz: Int
+        let lowPowerMode: Bool
+        let thermalState: Int
+        let currentMemoryMB: Double
+        let peakMemoryMB: Double
+        let crashCount: Int
+        let hitchCount: Int
+        let performanceMetricCount: Int
+        let actionCount: Int
+        let actionRingCapacity: Int
+        let privacyNotice: String
+        let files: [String]
+    }
+
+    private struct SessionMarker: Codable {
+        let sessionID: String
+        let startedAt: String
+        let appVersion: String
+        let appBuild: String
+        let osVersion: String
+        var cleanExit: Bool
+        var lastUpdatedAt: String
+        var environment: EnvironmentSnapshot?
+        var recentActions: [ActionBreadcrumb]
+        var recentHitches: [HitchRecord]
+    }
+
+    // MARK: - Thread-Safe File Paths & Low-Level Signal Buffer
+
+    private static let actionRingCapacity = 800
+    private static let ioLock = NSLock()
+    private static let isoFormatter: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+
+    private static let diagnosticsDirectory: URL = {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let dir = base.appendingPathComponent("InkPageDiagnostics", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }()
+
+    private static var sessionMarkerURL: URL { diagnosticsDirectory.appendingPathComponent("session_state.json") }
+    private static var crashesURL: URL { diagnosticsDirectory.appendingPathComponent("crashes.json") }
+    private static var hitchesURL: URL { diagnosticsDirectory.appendingPathComponent("hitches.json") }
+    private static var metricsURL: URL { diagnosticsDirectory.appendingPathComponent("performance_metrics.json") }
+    private static var signalFileURL: URL { diagnosticsDirectory.appendingPathComponent("last_signal.txt") }
+    private static var metricKitURL: URL { diagnosticsDirectory.appendingPathComponent("metrickit_diagnostics.json") }
+
+    /// Pre-allocated C path buffer used strictly inside async-signal-safe POSIX signal handler.
+    nonisolated(unsafe) private static var signalPathCString: UnsafeMutablePointer<CChar>? = nil
+    nonisolated(unsafe) private static var latestActionSnapshot: String = "app_launch"
+    nonisolated(unsafe) private static var peakMemoryFootprintMB: Double = 0.0
+
+    // MARK: - Session State
+
     private var rows: [String] = []
+    private var actions: [ActionBreadcrumb] = []
+    private var sessionHitches: [HitchRecord] = []
+    private var currentScreen: String = "library"
+    private var currentFileType: String = "none"
+    private var currentOperationState: String = "idle"
+    private var monitorsInstalled = false
+    private var sessionID = UUID().uuidString
+    private var sessionStartedAt = ""
+    private var lastHitchRecordTime = 0.0
+    private var watchdogTimer: DispatchSourceTimer?
+    private let watchdogQueue = DispatchQueue(label: "InkPage.hitchWatchdog", qos: .utility)
+    private var isAppForeground = true
+
     private var link: CADisplayLink?
     private var started = 0.0
     private var previous = 0.0
@@ -21,8 +161,551 @@ final class InkDiagnostics: NSObject {
     private var sampleMax = 0.0
     func sampled(_ timestamp: Double) { sampleTime = timestamp }
 
-    // Use the same display-link frame budget for navigation and handwriting.
-    // A pen-down takes precedence over an unfinished scroll.
+    // MARK: - Memory Footprint (task_vm_info phys_footprint) & Environment
+
+    nonisolated static func currentMemoryFootprintMB() -> Double {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
+        let kerr: kern_return_t = withUnsafeMutablePointer(to: &info) { ptr in
+            ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { intPtr in
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), intPtr, &count)
+            }
+        }
+        guard kerr == KERN_SUCCESS else { return 0 }
+        let mb = Double(info.phys_footprint) / (1024.0 * 1024.0)
+        let rounded = (mb * 10.0).rounded() / 10.0
+        ioLock.lock()
+        if rounded > peakMemoryFootprintMB {
+            peakMemoryFootprintMB = rounded
+        }
+        ioLock.unlock()
+        return rounded
+    }
+
+    nonisolated static func peakMemoryMB() -> Double {
+        _ = currentMemoryFootprintMB()
+        ioLock.lock()
+        defer { ioLock.unlock() }
+        return peakMemoryFootprintMB
+    }
+
+    func updateEnvironment(screen: String? = nil, fileType: String? = nil, operationState: String? = nil) {
+        if let screen { currentScreen = screen }
+        if let fileType { currentFileType = fileType }
+        if let operationState { currentOperationState = operationState }
+    }
+
+    func currentEnvironment() -> EnvironmentSnapshot {
+        let mem = Self.currentMemoryFootprintMB()
+        let peak = Self.peakMemoryMB()
+        return EnvironmentSnapshot(
+            screen: currentScreen,
+            fileType: currentFileType,
+            operationState: currentOperationState,
+            memoryMB: mem,
+            peakMemoryMB: peak
+        )
+    }
+
+    // MARK: - Crash, Watchdog & MetricKit Setup
+
+    func installCrashAndHitchMonitors() {
+        guard !monitorsInstalled else { return }
+        monitorsInstalled = true
+        sessionStartedAt = Self.nowISO()
+
+        // 1. Ingest any unclean exit / POSIX signal crash from the previous session first.
+        ingestPreviousSessionCrashIfNeeded()
+
+        // 2. Prepare async-signal-safe path and install exception + signal handlers.
+        let pathStr = Self.signalFileURL.path
+        Self.signalPathCString = strdup(pathStr)
+
+        NSSetUncaughtExceptionHandler { exception in
+            InkDiagnostics.persistUncaughtException(
+                name: exception.name.rawValue,
+                reason: exception.reason ?? "Unknown NSException",
+                stack: exception.callStackSymbols
+            )
+        }
+
+        let signals: [Int32] = [SIGABRT, SIGILL, SIGSEGV, SIGFPE, SIGBUS, SIGTRAP]
+        for sig in signals {
+            signal(sig) { signo in
+                if let cPath = InkDiagnostics.signalPathCString {
+                    let fd = open(cPath, O_WRONLY | O_CREAT | O_TRUNC, S_IRUSR | S_IWUSR)
+                    if fd >= 0 {
+                        var buf: [CChar] = [83, 73, 71, 61, 48, 48, 10] // "SIG=00\n"
+                        let absSig = signo < 0 ? 0 : Int(signo)
+                        buf[4] = CChar(48 + (absSig / 10) % 10)
+                        buf[5] = CChar(48 + (absSig % 10))
+                        _ = write(fd, &buf, buf.count)
+                        close(fd)
+                    }
+                }
+                signal(signo, SIG_DFL)
+                raise(signo)
+            }
+        }
+
+        // 3. Subscribe to Apple MetricKit for official crash & hang diagnostics.
+        MXMetricManager.shared.add(self)
+
+        // 4. Write active session marker & start lightweight main-thread hitch watchdog.
+        recordAction("app_launch", detail: "v\(Self.appVersion) (\(Self.appBuild))", flushImmediately: true)
+        startMainThreadWatchdog()
+    }
+
+    func handleScenePhaseChanged(isActive: Bool, isBackground: Bool) {
+        isAppForeground = isActive
+        if isBackground {
+            recordAction("scene_background", detail: "", flushImmediately: false)
+            persistSessionMarker(cleanExit: true)
+        } else if isActive {
+            recordAction("scene_active", detail: "", flushImmediately: false)
+            persistSessionMarker(cleanExit: false)
+        }
+    }
+
+    func recordAction(_ action: String, detail: String = "", flushImmediately: Bool = false) {
+        let env = currentEnvironment()
+        let crumb = ActionBreadcrumb(
+            timestamp: Self.nowISO(),
+            uptimeMS: Int(ProcessInfo.processInfo.systemUptime * 1000),
+            action: action,
+            detail: detail,
+            environment: env
+        )
+        if actions.count >= Self.actionRingCapacity {
+            actions.removeFirst(100)
+        }
+        actions.append(crumb)
+        let summary = detail.isEmpty ? action : "\(action) (\(detail))"
+        Self.ioLock.lock()
+        Self.latestActionSnapshot = summary
+        Self.ioLock.unlock()
+        record("action \(summary) mem=\(env.memoryMB)MB")
+        if flushImmediately || actions.count % 5 == 0 {
+            persistSessionMarker(cleanExit: !isAppForeground)
+        }
+    }
+
+    func recordPerformanceMetric(_ metric: String, durationMS: Int, detail: String = "") {
+        let env = currentEnvironment()
+        let entry = PerformanceMetric(
+            timestamp: Self.nowISO(),
+            uptimeMS: Int(ProcessInfo.processInfo.systemUptime * 1000),
+            metric: metric,
+            durationMS: durationMS,
+            memoryMB: env.memoryMB,
+            peakMemoryMB: env.peakMemoryMB,
+            detail: detail,
+            environment: env
+        )
+        record("perf \(metric) duration_ms=\(durationMS) mem=\(env.memoryMB)MB peak=\(env.peakMemoryMB)MB \(detail)")
+        Self.appendPersistentMetric(entry)
+    }
+
+    private func recordHitch(kind: String, durationMS: Int, detail: String) {
+        let now = CACurrentMediaTime()
+        if kind != "main_thread_stall", now - lastHitchRecordTime < 0.25 { return }
+        lastHitchRecordTime = now
+        let lastAct: String = {
+            Self.ioLock.lock()
+            defer { Self.ioLock.unlock() }
+            return Self.latestActionSnapshot
+        }()
+        let entry = HitchRecord(
+            timestamp: Self.nowISO(),
+            uptimeMS: Int(ProcessInfo.processInfo.systemUptime * 1000),
+            kind: kind,
+            durationMS: durationMS,
+            lastAction: lastAct,
+            detail: detail,
+            environment: currentEnvironment()
+        )
+        if sessionHitches.count >= 250 { sessionHitches.removeFirst(50) }
+        sessionHitches.append(entry)
+        Self.appendPersistentHitch(entry)
+    }
+
+    private func startMainThreadWatchdog() {
+        watchdogTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: watchdogQueue)
+        timer.schedule(deadline: .now() + 1.5, repeating: 1.0, leeway: .milliseconds(150))
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            _ = Self.currentMemoryFootprintMB()
+            let sem = DispatchSemaphore(value: 0)
+            let pingStart = CACurrentMediaTime()
+            var activeNow = false
+            DispatchQueue.main.async {
+                activeNow = self.isAppForeground
+                sem.signal()
+            }
+            if sem.wait(timeout: .now() + 0.25) == .timedOut {
+                let finished = sem.wait(timeout: .now() + 4.0) == .success
+                let elapsedMS = Int((CACurrentMediaTime() - pingStart) * 1000)
+                let detail = finished ? "main_thread_recovered" : "main_thread_blocked_over_4s"
+                DispatchQueue.main.async {
+                    guard self.isAppForeground else { return }
+                    self.record("hitch main_thread_stall duration_ms=\(elapsedMS) \(detail)")
+                    self.recordHitch(kind: "main_thread_stall", durationMS: elapsedMS, detail: detail)
+                    self.persistSessionMarker(cleanExit: false)
+                }
+            } else {
+                _ = activeNow
+            }
+        }
+        timer.resume()
+        watchdogTimer = timer
+    }
+
+    // MARK: - MetricKit Subscriber
+
+    nonisolated func didReceive(_ payloads: [MXDiagnosticPayload]) {
+        guard !payloads.isEmpty else { return }
+        Self.ioLock.lock()
+        defer { Self.ioLock.unlock() }
+        var existing: [String] = []
+        if let data = try? Data(contentsOf: Self.metricKitURL),
+           let decoded = try? JSONDecoder().decode([String].self, from: data) {
+            existing = decoded
+        }
+        for payload in payloads {
+            if let str = String(data: payload.jsonRepresentation(), encoding: .utf8) {
+                existing.append(str)
+            }
+        }
+        if existing.count > 20 {
+            existing.removeFirst(existing.count - 20)
+        }
+        if let data = try? JSONEncoder().encode(existing) {
+            try? data.write(to: Self.metricKitURL, options: .atomic)
+        }
+    }
+
+    // MARK: - Crash Ingestion & Persistence
+
+    private func ingestPreviousSessionCrashIfNeeded() {
+        Self.ioLock.lock()
+        defer { Self.ioLock.unlock() }
+
+        var signalInfo: String? = nil
+        if let sigData = try? Data(contentsOf: Self.signalFileURL),
+           let sigText = String(data: sigData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !sigText.isEmpty {
+            signalInfo = sigText
+            try? FileManager.default.removeItem(at: Self.signalFileURL)
+        }
+
+        if let markerData = try? Data(contentsOf: Self.sessionMarkerURL),
+           let prev = try? JSONDecoder().decode(SessionMarker.self, from: markerData) {
+            if !prev.cleanExit || signalInfo != nil {
+                var crashes = Self.loadCrashesLocked()
+                let alreadyLogged = crashes.contains { $0.id == prev.sessionID }
+                if !alreadyLogged {
+                    let kind = signalInfo != nil ? "signal" : "unclean_exit"
+                    let reason: String = {
+                        if let signalInfo {
+                            return "上次会话异常中断（\(signalInfo)）"
+                        }
+                        return "上次会话在前台未正常退出（可能发生闪退、内存超限或系统终止）"
+                    }()
+                    let record = CrashRecord(
+                        id: prev.sessionID,
+                        timestamp: prev.lastUpdatedAt,
+                        appVersion: prev.appVersion,
+                        appBuild: prev.appBuild,
+                        osVersion: prev.osVersion,
+                        kind: kind,
+                        reason: reason,
+                        stack: [],
+                        environment: prev.environment,
+                        recentActions: Array(prev.recentActions.suffix(50)),
+                        recentHitches: Array(prev.recentHitches.suffix(25))
+                    )
+                    crashes.append(record)
+                    if crashes.count > 40 { crashes.removeFirst(crashes.count - 40) }
+                    Self.saveCrashesLocked(crashes)
+                }
+            }
+        }
+    }
+
+    nonisolated private static func persistUncaughtException(name: String, reason: String, stack: [String]) {
+        ioLock.lock()
+        defer { ioLock.unlock() }
+        var recentActions: [ActionBreadcrumb] = []
+        var recentHitches: [HitchRecord] = []
+        var env: EnvironmentSnapshot? = nil
+        var sid = UUID().uuidString
+        var ver = appVersion
+        var build = appBuild
+        var osVer = ProcessInfo.processInfo.operatingSystemVersionString
+        if let data = try? Data(contentsOf: sessionMarkerURL),
+           let marker = try? JSONDecoder().decode(SessionMarker.self, from: data) {
+            recentActions = Array(marker.recentActions.suffix(50))
+            recentHitches = Array(marker.recentHitches.suffix(25))
+            env = marker.environment
+            sid = marker.sessionID
+            ver = marker.appVersion
+            build = marker.appBuild
+            osVer = marker.osVersion
+        }
+        var crashes = loadCrashesLocked()
+        crashes.removeAll { $0.id == sid }
+        crashes.append(CrashRecord(
+            id: sid,
+            timestamp: nowISO(),
+            appVersion: ver,
+            appBuild: build,
+            osVersion: osVer,
+            kind: "ns_exception",
+            reason: "\(name): \(reason)",
+            stack: stack,
+            environment: env,
+            recentActions: recentActions,
+            recentHitches: recentHitches
+        ))
+        if crashes.count > 40 { crashes.removeFirst(crashes.count - 40) }
+        saveCrashesLocked(crashes)
+    }
+
+    private func persistSessionMarker(cleanExit: Bool) {
+        let marker = SessionMarker(
+            sessionID: sessionID,
+            startedAt: sessionStartedAt.isEmpty ? Self.nowISO() : sessionStartedAt,
+            appVersion: Self.appVersion,
+            appBuild: Self.appBuild,
+            osVersion: UIDevice.current.systemVersion,
+            cleanExit: cleanExit,
+            lastUpdatedAt: Self.nowISO(),
+            environment: currentEnvironment(),
+            recentActions: Array(actions.suffix(60)),
+            recentHitches: Array(sessionHitches.suffix(25))
+        )
+        Self.ioLock.lock()
+        defer { Self.ioLock.unlock() }
+        if let data = try? JSONEncoder().encode(marker) {
+            try? data.write(to: Self.sessionMarkerURL, options: .atomic)
+        }
+    }
+
+    nonisolated private static func loadCrashesLocked() -> [CrashRecord] {
+        guard let data = try? Data(contentsOf: crashesURL),
+              let decoded = try? JSONDecoder().decode([CrashRecord].self, from: data) else { return [] }
+        return decoded
+    }
+
+    nonisolated private static func saveCrashesLocked(_ crashes: [CrashRecord]) {
+        if let data = try? JSONEncoder().encode(crashes) {
+            try? data.write(to: crashesURL, options: .atomic)
+        }
+    }
+
+    nonisolated private static func loadHitchesLocked() -> [HitchRecord] {
+        guard let data = try? Data(contentsOf: hitchesURL),
+              let decoded = try? JSONDecoder().decode([HitchRecord].self, from: data) else { return [] }
+        return decoded
+    }
+
+    nonisolated private static func appendPersistentHitch(_ hitch: HitchRecord) {
+        ioLock.lock()
+        defer { ioLock.unlock() }
+        var all = loadHitchesLocked()
+        all.append(hitch)
+        if all.count > 250 { all.removeFirst(all.count - 250) }
+        if let data = try? JSONEncoder().encode(all) {
+            try? data.write(to: hitchesURL, options: .atomic)
+        }
+    }
+
+    nonisolated private static func loadMetricsLocked() -> [PerformanceMetric] {
+        guard let data = try? Data(contentsOf: metricsURL),
+              let decoded = try? JSONDecoder().decode([PerformanceMetric].self, from: data) else { return [] }
+        return decoded
+    }
+
+    nonisolated private static func appendPersistentMetric(_ metric: PerformanceMetric) {
+        ioLock.lock()
+        defer { ioLock.unlock() }
+        var all = loadMetricsLocked()
+        all.append(metric)
+        if all.count > 300 { all.removeFirst(all.count - 300) }
+        if let data = try? JSONEncoder().encode(all) {
+            try? data.write(to: metricsURL, options: .atomic)
+        }
+    }
+
+    nonisolated private static func nowISO() -> String {
+        isoFormatter.string(from: Date())
+    }
+
+    nonisolated private static var appVersion: String {
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
+    }
+
+    nonisolated private static var appBuild: String {
+        Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
+    }
+
+    // MARK: - Public Summary & Structured ZIP Export for Settings -> 关于应用
+
+    func summaryCounts() -> (crashes: Int, hitches: Int, metrics: Int, actions: Int, peakMemoryMB: Double) {
+        Self.ioLock.lock()
+        let c = Self.loadCrashesLocked().count
+        let h = Self.loadHitchesLocked().count
+        let m = Self.loadMetricsLocked().count
+        Self.ioLock.unlock()
+        return (c, h, m, actions.count, Self.peakMemoryMB())
+    }
+
+    func clearPersistentRecords() {
+        Self.ioLock.lock()
+        try? FileManager.default.removeItem(at: Self.crashesURL)
+        try? FileManager.default.removeItem(at: Self.hitchesURL)
+        try? FileManager.default.removeItem(at: Self.metricsURL)
+        try? FileManager.default.removeItem(at: Self.metricKitURL)
+        Self.ioLock.unlock()
+        sessionHitches.removeAll(keepingCapacity: true)
+        rows.removeAll(keepingCapacity: true)
+        persistSessionMarker(cleanExit: !isAppForeground)
+    }
+
+    func exportAppDiagnosticsArchive() async throws -> URL {
+        persistSessionMarker(cleanExit: !isAppForeground)
+        let sessionPerf = report()
+        let currentActions = actions
+        let deviceModel = UIDevice.current.model
+        let osVersion = "\(UIDevice.current.systemName) \(UIDevice.current.systemVersion)"
+        let screenSize = UIScreen.main.nativeBounds.size
+        let screenRes = "\(Int(screenSize.width))x\(Int(screenSize.height))"
+        let maxHz = UIScreen.main.maximumFramesPerSecond
+        let lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+        let thermal = ProcessInfo.processInfo.thermalState.rawValue
+        let curMem = Self.currentMemoryFootprintMB()
+        let peakMem = Self.peakMemoryMB()
+        let ver = Self.appVersion
+        let build = Self.appBuild
+
+        return try await Task.detached(priority: .userInitiated) {
+            Self.ioLock.lock()
+            let crashes = Self.loadCrashesLocked()
+            let hitches = Self.loadHitchesLocked()
+            let metrics = Self.loadMetricsLocked()
+            let metricKitData = try? Data(contentsOf: Self.metricKitURL)
+            Self.ioLock.unlock()
+
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+
+            var summaryLines: [String] = [
+                "Markable / InkPage 诊断报告",
+                "生成时间: \(Self.nowISO())",
+                "应用版本: \(ver) (Build \(build))",
+                "设备环境: \(deviceModel) · \(osVersion) · \(screenRes) @ \(maxHz)Hz",
+                "内存占用: 当前 \(curMem) MB · 本次会话峰值 \(peakMem) MB",
+                "崩溃/异常退出记录: \(crashes.count) 条",
+                "卡顿/掉帧记录: \(hitches.count) 条",
+                "性能指标采样: \(metrics.count) 条",
+                "操作轨迹（环形缓冲上限 \(Self.actionRingCapacity)）: \(currentActions.count) 条",
+                ""
+            ]
+
+            if let latest = crashes.last {
+                summaryLines.append("=== 最近一次崩溃 / 异常退出 ===")
+                summaryLines.append("时间: \(latest.timestamp) | 类型: \(latest.kind) | 版本: \(latest.appVersion) (\(latest.appBuild))")
+                summaryLines.append("原因: \(latest.reason)")
+                if let env = latest.environment {
+                    summaryLines.append("崩溃时环境: screen=\(env.screen) fileType=\(env.fileType) state=\(env.operationState) mem=\(env.memoryMB)MB peak=\(env.peakMemoryMB)MB")
+                }
+                if !latest.recentActions.isEmpty {
+                    summaryLines.append("崩溃前最后操作:")
+                    for act in latest.recentActions.suffix(20) {
+                        summaryLines.append("  [\(act.timestamp)] \(act.action) \(act.detail) (screen=\(act.environment.screen), mem=\(act.environment.memoryMB)MB)")
+                    }
+                }
+                if !latest.stack.isEmpty {
+                    summaryLines.append("堆栈前 20 帧:")
+                    for frame in latest.stack.prefix(20) {
+                        summaryLines.append("  \(frame)")
+                    }
+                }
+                summaryLines.append("")
+            }
+
+            if !hitches.isEmpty {
+                summaryLines.append("=== 最近卡顿 / 掉帧记录（最多展示 25 条）===")
+                for h in hitches.suffix(25) {
+                    summaryLines.append("  [\(h.timestamp)] \(h.kind) \(h.durationMS)ms | 操作: \(h.lastAction) | screen=\(h.environment.screen) mem=\(h.environment.memoryMB)MB | \(h.detail)")
+                }
+                summaryLines.append("")
+            }
+
+            if !metrics.isEmpty {
+                summaryLines.append("=== 最近性能记录（最多展示 20 条）===")
+                for m in metrics.suffix(20) {
+                    summaryLines.append("  [\(m.timestamp)] \(m.metric) \(m.durationMS)ms | mem=\(m.memoryMB)MB peak=\(m.peakMemoryMB)MB | \(m.detail)")
+                }
+                summaryLines.append("")
+            }
+
+            if !currentActions.isEmpty {
+                summaryLines.append("=== 当前会话最近操作（最多展示 30 条）===")
+                for act in currentActions.suffix(30) {
+                    summaryLines.append("  [\(act.timestamp)] \(act.action) \(act.detail) [\(act.environment.screen)/\(act.environment.fileType)]")
+                }
+            }
+
+            var entries: [AudioArchiveExporter.ZipEntry] = [
+                .init(fileName: "summary.txt", data: Data(summaryLines.joined(separator: "\n").utf8)),
+                .init(fileName: "crash/crashes.json", data: try encoder.encode(crashes)),
+                .init(fileName: "performance/hitches.json", data: try encoder.encode(hitches)),
+                .init(fileName: "performance/metrics.json", data: try encoder.encode(metrics)),
+                .init(fileName: "performance/frame_timings.txt", data: Data(sessionPerf.utf8)),
+                .init(fileName: "events/actions.json", data: try encoder.encode(currentActions))
+            ]
+            if let metricKitData, !metricKitData.isEmpty {
+                entries.append(.init(fileName: "crash/metrickit_diagnostics.json", data: metricKitData))
+            }
+
+            let fileList = ["manifest.json"] + entries.map(\.fileName)
+            let manifest = Manifest(
+                formatVersion: 2,
+                generatedAt: Self.nowISO(),
+                appName: "Markable (InkPage)",
+                appVersion: ver,
+                appBuild: build,
+                osVersion: osVersion,
+                deviceModel: deviceModel,
+                screenResolution: screenRes,
+                maxHz: maxHz,
+                lowPowerMode: lowPower,
+                thermalState: thermal,
+                currentMemoryMB: curMem,
+                peakMemoryMB: peakMem,
+                crashCount: crashes.count,
+                hitchCount: hitches.count,
+                performanceMetricCount: metrics.count,
+                actionCount: currentActions.count,
+                actionRingCapacity: Self.actionRingCapacity,
+                privacyNotice: "No note body text, handwriting strokes, or source PDF files are included.",
+                files: fileList
+            )
+            entries.insert(.init(fileName: "manifest.json", data: try encoder.encode(manifest)), at: 0)
+
+            let stamp = DateFormatter()
+            stamp.dateFormat = "yyyyMMdd-HHmmss"
+            let url = FileManager.default.temporaryDirectory
+                .appendingPathComponent("Markable-Diagnostics-\(stamp.string(from: Date())).zip")
+            try AudioArchiveExporter.writeZip(entries: entries, to: url)
+            return url
+        }.value
+    }
+
+    // MARK: - Frame & Navigation Timing (Existing Session Profiler)
+
     private var navigation: (board: Bool, zoom: CGFloat, last: Double, updates: Int)?
     func viewportChanged(screen: UIScreen, board: Bool, zoom: CGFloat) {
         if navigation == nil {
@@ -70,10 +753,16 @@ final class InkDiagnostics: NSObject {
         frames += 1
         previous = now
         if let navigation {
-            if gap > 1.5*budget {
-                record("navigation gap_us=\(Int(gap*1e6)) zoom=\(Int(navigation.zoom*100)) board=\(navigation.board) peak_draw_us=\(Int(renderMax*1e6))")
+            if gap > 1.5 * budget {
+                let detail = "zoom=\(Int(navigation.zoom*100))% board=\(navigation.board) peak_draw_us=\(Int(renderMax*1e6))"
+                record("navigation gap_us=\(Int(gap*1e6)) \(detail)")
+                if gap >= 0.035 {
+                    recordHitch(kind: "navigation_gap", durationMS: Int(gap * 1000), detail: detail)
+                }
             }
-            if now-navigation.last > 0.12 { finishNavigation() }
+            if now - navigation.last > 0.12 { finishNavigation() }
+        } else if gap >= 0.035 {
+            recordHitch(kind: "frame_gap", durationMS: Int(gap * 1000), detail: "peak_draw_us=\(Int(renderMax*1e6))")
         }
     }
 
@@ -113,7 +802,7 @@ final class InkDiagnostics: NSObject {
         let header = """
         InkPage \(version) (\(build))  \(Date())
         \(device.model) \(device.systemName) \(device.systemVersion)  \(screen.nativeBounds.size) maxHz=\(screen.maximumFramesPerSecond)
-        lowPower=\(ProcessInfo.processInfo.isLowPowerModeEnabled) thermal=\(ProcessInfo.processInfo.thermalState.rawValue)
+        lowPower=\(ProcessInfo.processInfo.isLowPowerModeEnabled) thermal=\(ProcessInfo.processInfo.thermalState.rawValue) peakMemMB=\(Self.peakMemoryMB())
         本次会话，时间为系统运行毫秒。帧间隔为主线程显示回调采样，不代表触笔端到端延迟。
         """
         return ([header] + rows).joined(separator: "\n")

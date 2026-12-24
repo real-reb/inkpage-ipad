@@ -262,6 +262,7 @@ private struct EditorWorkspaceView: View {
     let store: DocumentStore
     @State private var focused = false
     @State private var showingNoteSwitcher = false
+    @State private var switcherMounted = false
     @State private var noteSwitcherSplitMode = false
     @State private var isFullScreenWindowState = true
     @State private var switcherDragOffset: CGFloat = 0
@@ -1886,8 +1887,8 @@ private struct EditorWorkspaceView: View {
 
     // Unified single-container vertical toolbar (Left expands Right, Right expands Left) —
     // identical design language to Top/Bottom rotated 90°, with zero Layer-1 jitter!
-    private func verticalToolPalette(edge: ToolbarDockEdge, maxHeight: CGFloat, dragGesture: some Gesture) -> some View {
-        let mainBarContent = VStack(spacing: 5) {
+    private func verticalToolPalette(edge: ToolbarDockEdge, maxHeight: CGFloat, dragGesture: some Gesture) -> AnyView {
+        let mainBarContent = AnyView(VStack(spacing: 5) {
             ForEach(settings.visibleOrderedTools) { kind in
                 toolButton(kind)
             }
@@ -1897,14 +1898,13 @@ private struct EditorWorkspaceView: View {
             primaryUtilityButton(.search, vertical: true)
         }
         .padding(.vertical, 8)
-        .padding(.horizontal, 6)
+        .padding(.horizontal, 6))
 
-        let mainColumn = ViewThatFits(in: .vertical) {
+        let mainColumn = AnyView(ViewThatFits(in: .vertical) {
             mainBarContent
             ScrollView(.vertical, showsIndicators: false) {
                 mainBarContent
             }
-            .background(ToolbarScrollTouchShield())
             .frame(maxHeight: maxHeight)
         }
         .fixedSize(horizontal: true, vertical: false)
@@ -1915,21 +1915,21 @@ private struct EditorWorkspaceView: View {
                     .onAppear { verticalMainBarHeight = geo.size.height }
                     .onChange(of: geo.size.height) { verticalMainBarHeight = $0 }
             }
-        )
+        ))
 
         let clampedSecondaryHeight = min(maxHeight, verticalMainBarHeight > 60 ? verticalMainBarHeight : maxHeight)
-        let secondaryColumn = ViewThatFits(in: .vertical) {
-            verticalSecondaryStrip
+        let erasedSecondaryStrip = AnyView(verticalSecondaryStrip)
+        let secondaryColumn = AnyView(ViewThatFits(in: .vertical) {
+            erasedSecondaryStrip
             ScrollView(.vertical, showsIndicators: false) {
-                verticalSecondaryStrip
+                erasedSecondaryStrip
             }
-            .background(ToolbarScrollTouchShield())
             .frame(maxHeight: clampedSecondaryHeight)
         }
         .frame(maxHeight: clampedSecondaryHeight)
-        .fixedSize(horizontal: true, vertical: false)
+        .fixedSize(horizontal: true, vertical: false))
 
-        return HStack(alignment: .center, spacing: 0) {
+        return AnyView(HStack(alignment: .center, spacing: 0) {
             if edge == .right && hasVisibleSecondaryOptions {
                 secondaryColumn
                     .transition(.opacity)
@@ -1946,9 +1946,9 @@ private struct EditorWorkspaceView: View {
                     .transition(.opacity)
             }
         }
-        .background(ToolbarScrollTouchShield())
+        .background(Color.black.opacity(0.001))
         .contentShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
-        .liquidGlass(cornerRadius: 22, interactive: false)
+        .liquidGlass(cornerRadius: 22, interactive: false))
     }
 
     private var verticalColorColumn: some View {
@@ -2565,7 +2565,7 @@ private struct EditorWorkspaceView: View {
         }
     }
 
-    private func toolPalette(expandUpward: Bool, maxPrimaryWidth: CGFloat, maxSecondaryWidth: CGFloat, dragGesture: some Gesture) -> some View {
+    private func toolPalette(expandUpward: Bool, maxPrimaryWidth: CGFloat, maxSecondaryWidth: CGFloat, dragGesture: some Gesture) -> AnyView {
         let allEntries = primaryBarEntries
         let slotStride: CGFloat = 38
         let fullWidth = CGFloat(allEntries.count) * slotStride + 32
@@ -2580,7 +2580,7 @@ private struct EditorWorkspaceView: View {
         // even on the last page where fewer entries remain.
         let pageViewportWidth = CGFloat(perPage) * slotStride - 3
 
-        let mainRow = Group {
+        let mainRow = AnyView(Group {
             if needsPaging {
                 HStack(spacing: 3) {
                     HStack(spacing: 3) {
@@ -2654,33 +2654,31 @@ private struct EditorWorkspaceView: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 3)
-        .simultaneousGesture(dragGesture)
+        .simultaneousGesture(dragGesture))
 
         let compactPrimaryWidth = needsPaging
             ? (pageViewportWidth + 46 + 20)
             : (CGFloat(allEntries.count) * slotStride + 26)
         let effectiveCapWidth = min(max(maxPrimaryWidth, maxSecondaryWidth), max(compactPrimaryWidth, 240))
 
-        let secondaryRow = ViewThatFits(in: .horizontal) {
-            VStack(spacing: 6) {
-                horizontalSecondaryRows
-            }
-            .fixedSize(horizontal: true, vertical: false)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                VStack(spacing: 6) {
-                    horizontalSecondaryRows
-                }
+        let erasedHorizontalSecondary = AnyView(VStack(spacing: 6) {
+            horizontalSecondaryRows
+        })
+        let secondaryRow = AnyView(ViewThatFits(in: .horizontal) {
+            erasedHorizontalSecondary
+                .fixedSize(horizontal: true, vertical: false)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
-            }
-            .background(ToolbarScrollTouchShield())
-            .frame(maxWidth: effectiveCapWidth)
-        }
 
-        return VStack(spacing: 0) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                erasedHorizontalSecondary
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+            }
+            .frame(maxWidth: effectiveCapWidth)
+        })
+
+        return AnyView(VStack(spacing: 0) {
             if expandUpward && hasVisibleSecondaryOptions {
                 secondaryRow
                     .transition(.opacity)
@@ -2698,9 +2696,9 @@ private struct EditorWorkspaceView: View {
         }
         .fixedSize(horizontal: !needsPaging && !hasVisibleSecondaryOptions, vertical: false)
         .frame(maxWidth: effectiveCapWidth)
-        .background(ToolbarScrollTouchShield())
+        .background(Color.black.opacity(0.001))
         .contentShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
-        .liquidGlass(cornerRadius: 22, interactive: false)
+        .liquidGlass(cornerRadius: 22, interactive: false))
     }
 
     private func cornerStyleButton(title: String, systemImage: String, rounded: Bool) -> some View {
@@ -3126,7 +3124,7 @@ private struct EditorWorkspaceView: View {
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 8)
-        .background(ToolbarScrollTouchShield())
+        .background(Color.black.opacity(0.001))
         .contentShape(Capsule())
         .liquidGlass(cornerRadius: 999, interactive: false)
         .animation(.spring(response: 0.34, dampingFraction: 0.86), value: isEditingPageJump)
@@ -4059,7 +4057,7 @@ private struct EditorWorkspaceView: View {
             }
         }
         if switcherSelectedFolder == nil && switcherTab == "__recent__" && !recentIDs.isEmpty {
-            let byID = Dictionary(uniqueKeysWithValues: base.map { ($0.id.uuidString, $0) })
+            let byID = Dictionary(base.map { ($0.id.uuidString, $0) }, uniquingKeysWith: { first, _ in first })
             let ordered = recentIDs.compactMap { byID[$0] }
             if !ordered.isEmpty { return ordered }
         }
@@ -4153,7 +4151,8 @@ private struct EditorWorkspaceView: View {
                     .transition(.opacity)
             }
 
-            // 3. Persistent Left Slide-In Note Switcher / Dual-Open Sidebar for silky slide-in & slide-out
+            // 3. Lazily mounted, then persistent Left Slide-In Note Switcher for instant Editor launch & silky slide-in/out
+            if switcherMounted || showingNoteSwitcher || isDraggingSwitcher || switcherDragOffset > 0.5 {
             noteSwitcherSidebar(width: sidebarWidth, chrome: chrome)
                 .frame(width: sidebarWidth, height: size.height)
                 .opacity(isDraggingCard && activeZone != nil ? 0.22 : 1.0)
@@ -4182,6 +4181,7 @@ private struct EditorWorkspaceView: View {
                             }
                         }
                 )
+            }
 
             // 4. Floating dragged note card preview following finger
             if let dragged = switcherDraggedNote {
@@ -4212,6 +4212,33 @@ private struct EditorWorkspaceView: View {
         .animation(.easeOut(duration: 0.16), value: activeZone)
         .onAppear {
             isFullScreenWindowState = chrome.isFullScreenWindow
+            let fType = activeViewModel.item.isWhiteboard ? "whiteboard" : (activeViewModel.item.isNotebook ? "notebook" : "pdf")
+            InkDiagnostics.shared.updateEnvironment(
+                screen: activeViewModel.item.isWhiteboard ? "editor_whiteboard" : "editor_note",
+                fileType: fType,
+                operationState: secondarySession != nil ? "split_view" : "editing"
+            )
+            InkDiagnostics.shared.recordAction(
+                "editor_appear",
+                detail: "fileType=\(fType) pages=\(activeViewModel.pageCount)",
+                flushImmediately: true
+            )
+        }
+        .onDisappear {
+            InkDiagnostics.shared.recordAction("editor_disappear")
+            InkDiagnostics.shared.updateEnvironment(screen: "library", fileType: "none", operationState: "browsing")
+        }
+        .onChange(of: activeViewModel.settings.selectedTool) { newTool in
+            InkDiagnostics.shared.recordAction("switch_tool", detail: newTool.rawValue)
+        }
+        .onChange(of: showingNoteSwitcher) { open in
+            if open {
+                switcherMounted = true
+                InkDiagnostics.shared.recordAction("open_note_switcher", detail: noteSwitcherSplitMode ? "split" : "switch")
+            }
+        }
+        .onChange(of: isDraggingSwitcher) { dragging in
+            if dragging { switcherMounted = true }
         }
         .onChange(of: chrome.size) { _ in
             isFullScreenWindowState = chrome.isFullScreenWindow
@@ -4385,7 +4412,7 @@ private struct EditorWorkspaceView: View {
 
                 // Flat scrollable note list for the selected tab or folder
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 6) {
+                    LazyVStack(alignment: .leading, spacing: 6) {
                         let items = switcherFilteredNotes
                         if items.isEmpty {
                             Text("此分类下暂无笔记")
@@ -5358,6 +5385,8 @@ struct EditorSettingsSheet: View {
     @State private var showingBackupRestoreImporter = false
     @State private var backupAlertTitle: String?
     @State private var backupAlertMessage: String?
+    @State private var exportingAppDiagnostics = false
+    @State private var diagCounts: (crashes: Int, hitches: Int, metrics: Int, actions: Int, peakMemoryMB: Double) = InkDiagnostics.shared.summaryCounts()
 
     var body: some View {
         Group {
@@ -5627,6 +5656,54 @@ struct EditorSettingsSheet: View {
                         Section("Markable") {
                             Text(version)
                             LabeledContent("会员计划", value: subscription.planDisplayName)
+                        }
+                        Section {
+                            LabeledContent("崩溃 / 异常退出记录", value: "\(diagCounts.crashes) 条")
+                            LabeledContent("卡顿 / 掉帧记录", value: "\(diagCounts.hitches) 条")
+                            LabeledContent("性能采样 / 内存峰值", value: "\(diagCounts.metrics) 条 · \(String(format: "%.1f", diagCounts.peakMemoryMB)) MB")
+                            LabeledContent("本次会话操作轨迹", value: "\(diagCounts.actions) 条")
+
+                            Button {
+                                guard !exportingAppDiagnostics else { return }
+                                exportingAppDiagnostics = true
+                                InkDiagnostics.shared.recordAction("export_app_diagnostics")
+                                Task {
+                                    defer { exportingAppDiagnostics = false }
+                                    do {
+                                        let url = try await InkDiagnostics.shared.exportAppDiagnosticsArchive()
+                                        diagCounts = InkDiagnostics.shared.summaryCounts()
+                                        backupExportPayload = ExportActivityPayload(urls: [url], temporary: true)
+                                    } catch {
+                                        backupAlertTitle = "导出诊断数据失败"
+                                        backupAlertMessage = error.localizedDescription
+                                    }
+                                }
+                            } label: {
+                                HStack {
+                                    Label("导出诊断数据", systemImage: "waveform.path.ecg.rectangle")
+                                    Spacer()
+                                    if exportingAppDiagnostics {
+                                        ProgressView()
+                                    }
+                                }
+                            }
+                            .disabled(exportingAppDiagnostics)
+
+                            if diagCounts.crashes > 0 || diagCounts.hitches > 0 || diagCounts.metrics > 0 {
+                                Button(role: .destructive) {
+                                    InkDiagnostics.shared.clearPersistentRecords()
+                                    diagCounts = InkDiagnostics.shared.summaryCounts()
+                                } label: {
+                                    Label("清空已保存的诊断记录", systemImage: "trash")
+                                }
+                            }
+                        } header: {
+                            Text("诊断数据")
+                        } footer: {
+                            Text("导出 ZIP 包含 manifest.json、crash/、performance/、events/（含崩溃堆栈、主线程卡顿、加载耗时、内存峰值及最近 800 条操作轨迹），不含笔记正文、笔迹或 PDF 原文件。")
+                        }
+                        .onAppear {
+                            diagCounts = InkDiagnostics.shared.summaryCounts()
                         }
                     case .toolbar:
                         toolbarRows
@@ -7410,73 +7487,3 @@ private struct ConvertToTextIconView: View {
     }
 }
 
-
-// MARK: - Toolbar Scroll Touch Shield (enables finger + Apple Pencil scrolling & prevents bleed-through to InkCanvasView)
-private struct ToolbarScrollTouchShield: UIViewRepresentable {
-    final class ShieldView: UIView {
-        override init(frame: CGRect) {
-            super.init(frame: frame)
-            backgroundColor = UIColor(white: 0, alpha: 0.001)
-            isUserInteractionEnabled = true
-            isMultipleTouchEnabled = true
-        }
-        required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
-
-        override func didMoveToWindow() {
-            super.didMoveToWindow()
-            configureNearbyScrollViews()
-            DispatchQueue.main.async { [weak self] in
-                self?.configureNearbyScrollViews()
-            }
-        }
-
-        override func layoutSubviews() {
-            super.layoutSubviews()
-            configureNearbyScrollViews()
-        }
-
-        // Absorb stray finger/Pencil touches on gaps inside the toolbar so they NEVER pass through to InkCanvasView underneath.
-        override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {}
-        override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {}
-        override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {}
-        override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {}
-
-        private func configureNearbyScrollViews() {
-            var root: UIView = self
-            for _ in 0..<4 {
-                if let parent = root.superview {
-                    root = parent
-                } else {
-                    break
-                }
-            }
-            let allTouchTypes: [NSNumber] = [
-                NSNumber(value: UITouch.TouchType.direct.rawValue),
-                NSNumber(value: UITouch.TouchType.pencil.rawValue)
-            ]
-            Self.enablePencilScroll(in: root, touchTypes: allTouchTypes)
-        }
-
-        private static func enablePencilScroll(in view: UIView, touchTypes: [NSNumber]) {
-            if let sv = view as? UIScrollView {
-                if sv.bounds.width < 1100 || sv.bounds.height < 220 {
-                    sv.isScrollEnabled = true
-                    sv.delaysContentTouches = false
-                    sv.canCancelContentTouches = true
-                    sv.panGestureRecognizer.allowedTouchTypes = touchTypes
-                }
-            }
-            for sub in view.subviews {
-                enablePencilScroll(in: sub, touchTypes: touchTypes)
-            }
-        }
-    }
-
-    func makeUIView(context: Context) -> ShieldView {
-        ShieldView()
-    }
-
-    func updateUIView(_ uiView: ShieldView, context: Context) {
-        uiView.setNeedsLayout()
-    }
-}
