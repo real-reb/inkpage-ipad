@@ -351,6 +351,9 @@ struct PDFCanvasView: UIViewRepresentable {
                 self.preloadAdjacentPages(around: index)
                 if let scroll = self.configuredScroll,
                    scroll.isDragging || scroll.isDecelerating || scroll.isZooming {
+                    if scroll.isDragging || scroll.isDecelerating {
+                        self.viewModel?.noteDidScroll(isActivelyScrolling: true)
+                    }
                     self.scheduleViewportSettle(delay: 0.14)
                 } else {
                     self.updateCanvasZoomScales()
@@ -381,9 +384,13 @@ struct PDFCanvasView: UIViewRepresentable {
                 guard let self else { return }
                 if let scroll = self.configuredScroll,
                    scroll.isDragging || scroll.isDecelerating || scroll.isZooming {
+                    if scroll.isDragging || scroll.isDecelerating {
+                        self.viewModel?.noteDidScroll(isActivelyScrolling: true)
+                    }
                     self.scheduleViewportSettle(delay: 0.12)
                     return
                 }
+                self.viewModel?.noteDidScroll(isActivelyScrolling: false)
                 self.updateCanvasZoomScales()
             }
             sharpness = job
@@ -960,7 +967,11 @@ struct PDFCanvasView: UIViewRepresentable {
                 scroll?.panGestureRecognizer.addTarget(self,action: #selector(updateGlide(_:)))
                 viewportObservation = scroll?.observe(\.bounds, options: [.new]) { [weak self] scrollView, _ in
                     guard let self else { return }
-                    let isGesturing = scrollView.isDragging || scrollView.isDecelerating || scrollView.isZooming
+                    let isScrolling = scrollView.isDragging || scrollView.isDecelerating
+                    if isScrolling {
+                        self.viewModel?.noteDidScroll(isActivelyScrolling: true)
+                    }
+                    let isGesturing = isScrolling || scrollView.isZooming
                     if isGesturing {
                         if self.viewModel?.isSelectionToolbarVisible == true {
                             self.viewModel?.isSelectionToolbarVisible = false

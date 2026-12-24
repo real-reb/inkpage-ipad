@@ -561,6 +561,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         if let eraseGrid, eraseGrid.changed { content.strokes = eraseGrid.finalStrokes() }
         onEraseEnded?(pageIndex, content)
         isErasing = false
+        eraseBitmapContext = nil
         eraseGrid = nil
         eraserCenter = nil
         previousEraserPoint = nil
@@ -1228,6 +1229,12 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private var viewportIndex: EraseGrid?
     private var eraseGrid: EraseGrid?
     private var isErasing = false
+    // Incremental offscreen dirty-rect bitmap used during live PDF erasing so we never
+    // fall back to full-page 13MP CPU surface redraws of thousands of strokes on main thread.
+    private var eraseBitmapContext: CGContext?
+    private var eraseBitmapArea: CGRect = .zero
+    private var eraseBitmapPxW: Int = 0
+    private var eraseBitmapPxH: Int = 0
 
     // Lasso / shape / tape state
     private(set) var selection: LassoSelection?
@@ -1256,6 +1263,25 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let impact = (impactFeedbackObject as? UIImpactFeedbackGenerator) ?? UIImpactFeedbackGenerator(style: .light, view: self)
         impactFeedbackObject = impact
         impact.impactOccurred(intensity: completed ? 0.75 : 0.52, at: p)
+    }
+
+    /// Crisp per-step tactile feedback when smart-highlighting native PDF text.
+    /// Fires once per newly expanded selection step (1 tick per character when dragging slowly,
+    /// 1 tick per sweep update when dragging quickly across lines).
+    private func smartHighlightStepHaptic() {
+        guard !UserDefaults.standard.bool(forKey: "disablePencilHaptics") else { return }
+        if #available(iOS 17.5, *), let touch = activeTouch, touch.type == .pencil {
+            let p = touch.location(in: self)
+            let feedback = (feedbackObject as? UICanvasFeedbackGenerator) ?? UICanvasFeedbackGenerator(view: self)
+            feedbackObject = feedback
+            feedback.alignmentOccurred(at: p)
+            let impact = (impactFeedbackObject as? UIImpactFeedbackGenerator) ?? UIImpactFeedbackGenerator(style: .light, view: self)
+            impactFeedbackObject = impact
+            impact.impactOccurred(intensity: 0.42, at: p)
+        } else {
+            alignHaptic.selectionChanged()
+            alignHaptic.prepare()
+        }
     }
     private var isDrawingLasso = false
     private var isPendingOutsideLasso = false
@@ -1683,7 +1709,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 self.smartHighlightRects = hit.rects
                 self.renderSmartHighlightPreview()
                 self.requestInkDisplay()
-                self.pencilPulse()
+                self.smartHighlightStepHaptic()
             }
         }
         RunLoop.main.add(timer, forMode: .common)
@@ -4700,7 +4726,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }
         guard let context = UIGraphicsGetCurrentContext(), bounds.width > 0 else { return }
 
-        let pdfStaticHandled = !isInfiniteWhiteboard && staticInkReady && !staticInkLayer.isHidden && !isErasing && replayFrame == nil && !directViewportDraw
+        let pdfStaticHandled = !isInfiniteWhiteboard && staticInkReady && !staticInkLayer.isHidden && (!isErasing || eraseBitmapContext != nil) && replayFrame == nil && !directViewportDraw
         if usesMetalWhiteboard {
             // MetalWhiteboardView already renders template + all static ink/objects in 4x MSAA.
             // Surface only acts as a transparent overlay for transient CPU strokes (pencil dust/dashed/dotted/tape).
@@ -6458,14 +6484,31 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         switch currentTool {
         case .eraser:
             let coalesced = event?.coalescedTouches(for: active) ?? [active]
+            var batchDamage = CGRect.null
+            var batchModified = false
+            var batchFullRedraw = false
+            var lastLocalCenter: CGPoint?
             for touch in coalesced {
                 let loc = touch.location(in: self)
                 if !isInfiniteWhiteboard, !bounds.contains(loc),
                    let cross = onCrossPageLookup?(loc, self), cross.pageIndex != pageIndex {
                     onCrossPageErasePoint?(cross.pageIndex, cross.pagePoint, settings)
                 } else {
-                    applyEraser(at: pagePoint(from: loc), settings: settings)
+                    let pt = pagePoint(from: loc)
+                    lastLocalCenter = pt
+                    let res = applyEraser(at: pt, settings: settings, deferDisplay: true)
+                    if res.modified {
+                        batchModified = true
+                        batchDamage = batchDamage.isNull ? res.damage : batchDamage.union(res.damage)
+                        if res.fullRedraw { batchFullRedraw = true }
+                    }
                 }
+            }
+            if batchModified {
+                flushEraserDisplay(damage: batchDamage, fullRedraw: batchFullRedraw)
+            }
+            if let lastLocalCenter {
+                updateEraserCursorLayer(center: lastLocalCenter, settings: settings)
             }
             return
         case .lasso:
@@ -6761,9 +6804,13 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         default:
             if isSmartHighlightingPDF {
                 if let res = pdfRange(from: smartHighlightStartPoint, to: point) {
+                    let prevLen = smartHighlightText.count
                     smartHighlightText = res.text
                     smartHighlightRects = res.rects
                     renderSmartHighlightPreview()
+                    if res.text.count > prevLen {
+                        smartHighlightStepHaptic()
+                    }
                 }
                 return
             }
@@ -6899,15 +6946,27 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         switch currentTool {
         case .eraser:
             let coalesced = event?.coalescedTouches(for: active) ?? [active]
+            var batchDamage = CGRect.null
+            var batchModified = false
+            var batchFullRedraw = false
             for touch in coalesced {
                 let loc = touch.location(in: self)
                 if !isInfiniteWhiteboard, !bounds.contains(loc),
                    let cross = onCrossPageLookup?(loc, self), cross.pageIndex != pageIndex {
                     onCrossPageErasePoint?(cross.pageIndex, cross.pagePoint, settings)
                 } else {
-                    applyEraser(at: pagePoint(from: loc), settings: settings)
+                    let res = applyEraser(at: pagePoint(from: loc), settings: settings, deferDisplay: true)
+                    if res.modified {
+                        batchModified = true
+                        batchDamage = batchDamage.isNull ? res.damage : batchDamage.union(res.damage)
+                        if res.fullRedraw { batchFullRedraw = true }
+                    }
                 }
             }
+            if batchModified {
+                flushEraserDisplay(damage: batchDamage, fullRedraw: batchFullRedraw)
+            }
+            eraseBitmapContext = nil
             if let eraseGrid, eraseGrid.changed { content.strokes = eraseGrid.finalStrokes() }
             onEraseEnded?(pageIndex, content)
             onCrossPageEraseEnded?()
@@ -7296,6 +7355,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             cacheExcludingSelection = false
             onSelectionDragActiveChanged?(false)
         }
+        eraseBitmapContext = nil
         highlightGlyphs.removeAll(keepingCapacity:true)
         highlightIndex = nil
         lastPulse = nil
@@ -7922,7 +7982,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         )
     }
 
-    private func applyEraser(at center: CGPoint, settings: ToolSettings) {
+    @discardableResult
+    private func applyEraser(at center: CGPoint, settings: ToolSettings, deferDisplay: Bool = false) -> (modified: Bool, damage: CGRect, fullRedraw: Bool) {
         let prev = previousEraserPoint
         previousEraserPoint = center
         eraserCenter = center
@@ -7992,35 +8053,173 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             markupRemoved = next.pdfMarkups.count != beforeCount
         }
         guard strokeModified || tapeRemoved || markupRemoved else {
+            if !deferDisplay {
+                updateEraserCursorLayer(center: center, settings: settings)
+            }
+            return (false, .null, false)
+        }
+        if tapeRemoved || markupRemoved {
+            content = next
+        }
+        let needsFull = tapeRemoved || markupRemoved
+        if !deferDisplay {
+            flushEraserDisplay(damage: damage, fullRedraw: needsFull)
             updateEraserCursorLayer(center: center, settings: settings)
+        }
+        return (true, damage, needsFull)
+    }
+
+    private func ensurePDFEraseBitmapContext() -> CGContext? {
+        if let existing = eraseBitmapContext { return existing }
+        let area = (staticInkReady && !staticInkLayer.frame.isEmpty) ? staticInkLayer.frame : (surface.frame.isEmpty ? bounds : surface.frame)
+        guard area.width > 1, area.height > 1 else { return nil }
+        // Cap live-erasing backing store at ~4MP (16MB) so blitting & incremental dirty-rect updates
+        // stay < 2ms even at 300% zoom; full Retina sharpness restores asynchronously on pen-up.
+        let desiredScale = max(1.0, staticInkReady ? staticInkLayer.contentsScale : computeTargetBackingScale())
+        let maxPixels: CGFloat = 4_000_000
+        let areaPts = max(1, area.width * area.height)
+        let cappedScale = min(desiredScale, sqrt(maxPixels / areaPts))
+        let pxW = max(1, min(4096, Int(ceil(area.width * cappedScale))))
+        let pxH = max(1, min(4096, Int(ceil(area.height * cappedScale))))
+        let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(data: nil, width: pxW, height: pxH, bitsPerComponent: 8,
+                                  bytesPerRow: pxW * 4, space: space, bitmapInfo: bitmapInfo) else {
+            return nil
+        }
+        ctx.setAllowsAntialiasing(true)
+        ctx.setShouldAntialias(true)
+        ctx.clear(CGRect(x: 0, y: 0, width: pxW, height: pxH))
+        if staticInkReady, let existingImg = staticInkLayer.contents, CFGetTypeID(existingImg as CFTypeRef) == CGImage.typeID {
+            let cgImg = existingImg as! CGImage
+            ctx.draw(cgImg, in: CGRect(x: 0, y: 0, width: pxW, height: pxH))
+        } else {
+            // Rare fallback if staticInkLayer wasn't ready yet: seed once.
+            let effSX = CGFloat(pxW) / area.width
+            let effSY = CGFloat(pxH) / area.height
+            ctx.saveGState()
+            ctx.translateBy(x: 0, y: CGFloat(pxH))
+            ctx.scaleBy(x: effSX, y: -effSY)
+            ctx.translateBy(x: -area.minX, y: -area.minY)
+            ctx.translateBy(x: offsetX, y: offsetY)
+            ctx.scaleBy(x: scaleX, y: scaleY)
+            UIGraphicsPushContext(ctx)
+            let worldRect = CGRect(origin: .zero, size: pageSize)
+            StrokeRenderer.drawPage(
+                template: paperStyle.template,
+                content: NightPaper.page(content, night),
+                layers: layers,
+                in: worldRect,
+                cullRect: worldRect,
+                context: ctx,
+                includeGrain: false,
+                infiniteBoard: false,
+                paperStyle: paperStyle,
+                nightPaper: night,
+                preferSprites: true
+            )
+            UIGraphicsPopContext()
+            ctx.restoreGState()
+        }
+        eraseBitmapContext = ctx
+        eraseBitmapArea = area
+        eraseBitmapPxW = pxW
+        eraseBitmapPxH = pxH
+        return ctx
+    }
+
+    private func patchPDFEraseBitmap(damagePageRect: CGRect, fullRedraw: Bool) -> Bool {
+        guard let ctx = ensurePDFEraseBitmapContext(), eraseBitmapArea.width > 0, eraseBitmapArea.height > 0 else {
+            return false
+        }
+        let area = eraseBitmapArea
+        let effSX = CGFloat(eraseBitmapPxW) / area.width
+        let effSY = CGFloat(eraseBitmapPxH) / area.height
+        let worldRect = CGRect(origin: .zero, size: pageSize)
+        let dirtyPage: CGRect = fullRedraw
+            ? CGRect(origin: pagePoint(from: area.origin),
+                     size: CGSize(width: area.width / max(scaleX, 0.0001),
+                                  height: area.height / max(scaleY, 0.0001)))
+            : damagePageRect.insetBy(dx: -6, dy: -6).intersection(worldRect)
+        guard !dirtyPage.isNull, !dirtyPage.isEmpty else { return true }
+
+        var visible = content
+        if let eraseGrid {
+            visible.strokes = eraseGrid.visible(in: dirtyPage)
+        }
+        if inlineText != nil, let id = textModel?.editingText?.id {
+            visible.texts.removeAll { $0.id == id }
+        }
+        if let excludedSel = currentExcludedSelection {
+            visible.strokes.removeAll { excludedSel.strokeIDs.contains($0.id) }
+            visible.texts.removeAll { excludedSel.textIDs.contains($0.id) }
+            visible.images.removeAll { excludedSel.imageIDs.contains($0.id) }
+            visible.tapes.removeAll { excludedSel.tapeIDs.contains($0.id) }
+        }
+
+        ctx.saveGState()
+        ctx.translateBy(x: 0, y: CGFloat(eraseBitmapPxH))
+        ctx.scaleBy(x: effSX, y: -effSY)
+        ctx.translateBy(x: -area.minX, y: -area.minY)
+        ctx.translateBy(x: offsetX, y: offsetY)
+        ctx.scaleBy(x: scaleX, y: scaleY)
+        ctx.clip(to: dirtyPage)
+        ctx.clear(dirtyPage)
+        UIGraphicsPushContext(ctx)
+        StrokeRenderer.drawPage(
+            template: paperStyle.template,
+            content: NightPaper.page(visible, night),
+            layers: layers,
+            in: worldRect,
+            cullRect: dirtyPage,
+            context: ctx,
+            includeGrain: false,
+            infiniteBoard: false,
+            paperStyle: paperStyle,
+            nightPaper: night,
+            preferSprites: true
+        )
+        if !crossPageOverflow.isEmpty {
+            drawCrossPageOverflow(crossPageOverflow, layers: layers, night: night, context: ctx)
+        }
+        UIGraphicsPopContext()
+        ctx.restoreGState()
+
+        if let img = ctx.makeImage() {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            staticInkLayer.contents = img
+            staticInkLayer.frame = area
+            staticInkLayer.contentsScale = CGFloat(eraseBitmapPxW) / area.width
+            staticInkLayer.isHidden = false
+            staticInkReady = true
+            CATransaction.commit()
+        }
+        return true
+    }
+
+    private func flushEraserDisplay(damage: CGRect, fullRedraw: Bool) {
+        if usesMetalWhiteboard {
+            renderMetalWhiteboard()
+            return
+        }
+        if !isInfiniteWhiteboard, patchPDFEraseBitmap(damagePageRect: damage, fullRedraw: fullRedraw) {
             return
         }
         if !isInfiniteWhiteboard && !staticInkLayer.isHidden {
-            if tapeRemoved || markupRemoved {
-                content = next
-            }
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             staticInkLayer.isHidden = true
             requestInkDisplay()
             surface.layer.displayIfNeeded()
             CATransaction.commit()
-            updateEraserCursorLayer(center: center, settings: settings)
             return
         }
-        if tapeRemoved || markupRemoved {
-            content = next
-            if usesMetalWhiteboard {
-                renderMetalWhiteboard()
-            } else {
-                requestInkDisplay()
-            }
-        } else if usesMetalWhiteboard {
-            renderMetalWhiteboard()
+        if fullRedraw {
+            requestInkDisplay()
         } else {
             requestInkDisplay(viewRect(fromPage: damage).insetBy(dx: -4, dy: -4))
         }
-        updateEraserCursorLayer(center: center, settings: settings)
     }
 }
 

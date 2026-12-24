@@ -303,7 +303,7 @@ private struct EditorWorkspaceView: View {
     @State private var isEditingInlineTitle = false
     @State private var inlineTitleDraft = ""
     @FocusState private var inlineTitleFocused: Bool
-    @State private var showingPageJumpPopover = false
+    @State private var isEditingPageJump = false
     @State private var pageJumpInput = ""
     @FocusState private var pageJumpFocused: Bool
     @State private var keyboardMinY: CGFloat = .greatestFiniteMagnitude
@@ -423,6 +423,7 @@ private struct EditorWorkspaceView: View {
                         if !activeViewModel.item.isWhiteboard {
                             let chromeBottom = chrome.frame(in: .global).maxY
                             let kbOverlap = keyboardMinY.isFinite ? max(0, chromeBottom - keyboardMinY + 12) : 0
+                            let pillVisible = activeViewModel.isPageIndicatorVisible || isEditingPageJump
                             HStack {
                                 if paletteDockEdge == .right {
                                     pageIndicator
@@ -432,7 +433,10 @@ private struct EditorWorkspaceView: View {
                                     pageIndicator
                                 }
                             }
-                            .padding(.bottom, showingPageJumpPopover ? kbOverlap : 0)
+                            .opacity(pillVisible ? 1 : 0)
+                            .allowsHitTesting(pillVisible)
+                            .padding(.bottom, isEditingPageJump ? kbOverlap : 0)
+                            .animation(.easeInOut(duration: 0.25), value: pillVisible)
                             .animation(.spring(response: 0.34, dampingFraction: 0.84), value: paletteDockEdgeRaw)
                             .animation(.easeOut(duration: 0.22), value: kbOverlap)
                             .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
@@ -1132,34 +1136,7 @@ private struct EditorWorkspaceView: View {
                 }
             }
 
-            if isSplit {
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(isActive ? Color.markAccent : Color.secondary.opacity(0.4))
-                        .frame(width: 7, height: 7)
-                    Text(viewModel.item.title)
-                        .font(.caption.weight(isActive ? .semibold : .regular))
-                        .lineLimit(1)
-                        .frame(maxWidth: 160)
-                    if let onClosePane {
-                        Button(action: onClosePane) {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("关闭双开")
-                    }
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .liquidGlass(cornerRadius: 999, interactive: false)
-                .padding(.leading, 12)
-                .padding(.bottom, 14)
-                .onTapGesture {
-                    activeSide = side
-                }
-            }
+
         }
         .contentShape(Rectangle())
     }
@@ -1212,14 +1189,19 @@ private struct EditorWorkspaceView: View {
     private func commitPageJump() {
         let maxPage = max(1, activeViewModel.pageCount)
         let digits = pageJumpInput.filter(\.isNumber)
-        guard let entered = Int(digits) else {
-            showingPageJumpPopover = false
-            return
+        if let entered = Int(digits) {
+            let clamped = min(max(1, entered), maxPage)
+            activeViewModel.goToPage(clamped - 1)
         }
-        let clamped = min(max(1, entered), maxPage)
-        activeViewModel.goToPage(clamped - 1)
-        showingPageJumpPopover = false
+        isEditingPageJump = false
         pageJumpFocused = false
+        activeViewModel.setPageJumpEditing(false)
+    }
+
+    private func cancelPageJump() {
+        isEditingPageJump = false
+        pageJumpFocused = false
+        activeViewModel.setPageJumpEditing(false)
     }
 
     private func leftNavCapsule(showTitle: Bool) -> some View {
@@ -2927,70 +2909,70 @@ private struct EditorWorkspaceView: View {
     private var pageIndicator: some View {
         let maxPage = max(1, activeViewModel.pageCount)
         return VStack(spacing: 6) {
-            Button { activeViewModel.goToPage(activeViewModel.currentPage - 1) } label: {
+            Button {
+                activeViewModel.goToPage(activeViewModel.currentPage - 1)
+                activeViewModel.keepPageIndicatorAlive()
+            } label: {
                 Image(systemName: "chevron.up")
             }
             .disabled(activeViewModel.currentPage <= 0)
-            Button {
-                pageJumpInput = "\(activeViewModel.currentPage + 1)"
-                showingPageJumpPopover = true
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
-                    pageJumpFocused = true
-                }
-            } label: {
-                Text("\(activeViewModel.currentPage + 1)")
+            if isEditingPageJump {
+                TextField("\(activeViewModel.currentPage + 1)", text: $pageJumpInput)
+                    .keyboardType(.numberPad)
+                    .focused($pageJumpFocused)
                     .font(.subheadline.monospacedDigit().weight(.semibold))
-                    .foregroundStyle(.primary)
-                    .frame(minWidth: 26, minHeight: 24)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("输入页码跳转")
-            .popover(isPresented: $showingPageJumpPopover, arrowEdge: .bottom) {
-                let parsed = Int(pageJumpInput)
-                let isOutOfRange = parsed != nil && (parsed! < 1 || parsed! > maxPage)
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("跳转到页码")
-                        .font(.subheadline.weight(.semibold))
-                    HStack(spacing: 8) {
-                        TextField("1 - \(maxPage)", text: $pageJumpInput)
-                            .keyboardType(.numberPad)
-                            .focused($pageJumpFocused)
-                            .font(.body.monospacedDigit())
-                            .multilineTextAlignment(.center)
-                            .frame(width: 82)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 7)
-                            .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .strokeBorder(isOutOfRange ? Color.red : Color.primary.opacity(0.16), lineWidth: 1)
-                            )
-                            .onChange(of: pageJumpInput) { value in
-                                let filtered = value.filter(\.isNumber)
-                                if let num = Int(filtered), num > maxPage {
-                                    pageJumpInput = "\(maxPage)"
-                                } else if filtered != value {
-                                    pageJumpInput = filtered
-                                }
-                            }
-                            .onSubmit { commitPageJump() }
-                        Text("/ \(maxPage)")
-                            .font(.subheadline.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                        Button("跳转") {
+                    .multilineTextAlignment(.center)
+                    .frame(width: 40, height: 26)
+                    .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .strokeBorder(Color.markAccent.opacity(0.7), lineWidth: 1.2)
+                    )
+                    .onChange(of: pageJumpInput) { value in
+                        activeViewModel.setPageJumpEditing(true)
+                        let filtered = value.filter(\.isNumber)
+                        if let num = Int(filtered), num > maxPage {
+                            pageJumpInput = "\(maxPage)"
+                        } else if filtered != value {
+                            pageJumpInput = filtered
+                        }
+                    }
+                    .onChange(of: pageJumpFocused) { focused in
+                        if !focused && isEditingPageJump {
                             commitPageJump()
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(Color.markAccent)
-                        .disabled(parsed == nil || parsed! < 1 || parsed! > maxPage)
                     }
-                    Text("有效范围：1 - \(maxPage) 页")
-                        .font(.caption2)
-                        .foregroundStyle(isOutOfRange ? .red : .secondary)
+                    .onSubmit { commitPageJump() }
+                    .toolbar {
+                        ToolbarItemGroup(placement: .keyboard) {
+                            if isEditingPageJump {
+                                Text("1 - \(maxPage) 页")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Button("取消") { cancelPageJump() }
+                                Button("跳转") { commitPageJump() }
+                                    .fontWeight(.semibold)
+                            }
+                        }
+                    }
+            } else {
+                Button {
+                    pageJumpInput = ""
+                    isEditingPageJump = true
+                    activeViewModel.setPageJumpEditing(true)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                        pageJumpFocused = true
+                    }
+                } label: {
+                    Text("\(activeViewModel.currentPage + 1)")
+                        .font(.subheadline.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .frame(minWidth: 26, minHeight: 24)
+                        .contentShape(Rectangle())
                 }
-                .padding(14)
-                .modifier(CompactPopoverAdaptation())
+                .buttonStyle(.plain)
+                .accessibilityLabel("输入页码跳转")
             }
             Rectangle()
                 .fill(Color.secondary.opacity(0.4))
@@ -2998,7 +2980,10 @@ private struct EditorWorkspaceView: View {
             Text("\(activeViewModel.pageCount)")
                 .font(.subheadline.monospacedDigit())
                 .foregroundStyle(.secondary)
-            Button { activeViewModel.goToPage(activeViewModel.currentPage + 1) } label: {
+            Button {
+                activeViewModel.goToPage(activeViewModel.currentPage + 1)
+                activeViewModel.keepPageIndicatorAlive()
+            } label: {
                 Image(systemName: "chevron.down")
             }
             .disabled(activeViewModel.currentPage >= activeViewModel.pageCount - 1)

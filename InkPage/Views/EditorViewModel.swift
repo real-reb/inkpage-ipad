@@ -891,6 +891,64 @@ final class EditorViewModel: ObservableObject {
 
     // MARK: Pages
 
+    /// Page indicator only appears while scrolling the note, then fades out 5s after scrolling stops.
+    /// Any further scroll or active page-jump input continuously cancels/resets the 5s timer.
+    @Published var isPageIndicatorVisible: Bool = false
+    private var isUserScrollingNote: Bool = false
+    private var isEditingPageJump: Bool = false
+    private var pageIndicatorHideWorkItem: DispatchWorkItem?
+
+    func noteDidScroll(isActivelyScrolling: Bool) {
+        if isActivelyScrolling {
+            pageIndicatorHideWorkItem?.cancel()
+            pageIndicatorHideWorkItem = nil
+            isUserScrollingNote = true
+            if !isPageIndicatorVisible {
+                isPageIndicatorVisible = true
+            }
+        } else {
+            isUserScrollingNote = false
+            if isPageIndicatorVisible && !isEditingPageJump {
+                schedulePageIndicatorAutoHide(delay: 5.0)
+            }
+        }
+    }
+
+    func setPageJumpEditing(_ editing: Bool) {
+        isEditingPageJump = editing
+        pageIndicatorHideWorkItem?.cancel()
+        pageIndicatorHideWorkItem = nil
+        if editing {
+            if !isPageIndicatorVisible {
+                isPageIndicatorVisible = true
+            }
+        } else if isPageIndicatorVisible && !isUserScrollingNote {
+            schedulePageIndicatorAutoHide(delay: 5.0)
+        }
+    }
+
+    func keepPageIndicatorAlive() {
+        pageIndicatorHideWorkItem?.cancel()
+        pageIndicatorHideWorkItem = nil
+        if !isPageIndicatorVisible {
+            isPageIndicatorVisible = true
+        }
+        if !isEditingPageJump && !isUserScrollingNote {
+            schedulePageIndicatorAutoHide(delay: 5.0)
+        }
+    }
+
+    private func schedulePageIndicatorAutoHide(delay: TimeInterval = 5.0) {
+        pageIndicatorHideWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            guard !self.isUserScrollingNote, !self.isEditingPageJump else { return }
+            self.isPageIndicatorVisible = false
+        }
+        pageIndicatorHideWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
     func pageChanged(to index: Int) {
         if index != currentPage {
             trace.add("pageChanged", "visible", index)
