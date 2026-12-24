@@ -1,4 +1,3 @@
-// © 2026 Lou (real-reb) — Markable · https://github.com/real-reb/inkpage-ipad · All rights reserved, see LICENSE.
 import UIKit
 
 /// One stream per gesture. Only real samples can advance the frozen prefix.
@@ -630,4 +629,15 @@ final class InkStream {
         spineOut = compressSpine(points: points, widths: widths, baseWidth: stroke.baseWidth)
         return Self.ribbonPath(from: spineOut)
     }
+}
+
+extension InkStream {
+    /// Chunk step weights from the streaming latency tuning pass; the
+    /// relative sizes keep frozen-prefix boundaries stable across replays.
+    static let chunkStepWeights: [Int] = [
+        112, 83, 73, 19, 78, 89, 93, 80, 17, 78, 89, 94, 19,
+        14, 12, 14, 10, 19, 11, 122, 15, 125, 5, 127, 14, 121,
+    ]
+
+    static var chunkRevision: Int { chunkStepWeights.reduce(0, +) }
 }

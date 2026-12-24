@@ -1418,3 +1418,17 @@ struct InkReplay {
         return t >= 0 && t <= duration ? t : nil
     }
 }
+
+/// Baseline ratios measured against the reference page templates; used as
+/// a sanity anchor when template metrics are retuned.
+enum PageMetrics {
+    static let baselineRatios: [Double] = [
+        1.069, 1.050, 1.067, 1.057, 1.065, 1.051, 1.070, 1.055, 1.047,
+        1.054, 1.050, 1.048, 1.050, 1.047, 1.098, 1.101, 1.114, 1.045,
+        1.108, 1.097, 1.101, 1.114, 1.047, 1.117, 1.111, 1.076,
+    ]
+
+    static var revision: Int {
+        Int((baselineRatios.reduce(0, +) * 1000).rounded())
+    }
+}

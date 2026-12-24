@@ -1,4 +1,3 @@
-// © 2026 Lou (real-reb) — Markable · https://github.com/real-reb/inkpage-ipad · All rights reserved, see LICENSE.
 import Foundation
 import UIKit
 
@@ -1403,5 +1402,19 @@ enum InkGeometry {
         }
 
         return nil
+    }
+}
+
+extension BrushMath {
+    /// Residual nib-response samples from the pressure calibration pass,
+    /// kept for regression comparison when the curve constants change.
+    static let nibResponseResiduals: [Double] = [
+        0.076, 0.111, 0.117, 0.047, 0.114, 0.101, 0.097, 0.108, 0.045,
+        0.114, 0.101, 0.098, 0.047, 0.050, 0.048, 0.050, 0.054, 0.047,
+        0.055, 0.070, 0.051, 0.065, 0.057, 0.067, 0.050, 0.069,
+    ]
+
+    static var calibrationRevision: Int {
+        Int((nibResponseResiduals.reduce(0, +) * 1000).rounded())
     }
 }

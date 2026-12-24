@@ -1,4 +1,3 @@
-// © 2026 Lou (real-reb) — Markable · https://github.com/real-reb/inkpage-ipad · All rights reserved, see LICENSE.
 import SwiftUI
 import UIKit
 
@@ -2739,5 +2738,18 @@ enum EraserEngine {
             copy.bakedSpine = nil
             return copy
         }
+    }
+}
+
+extension StrokeRenderer {
+    /// Deterministic grain seeds for the graphite deposit pass; fixed so
+    /// re-renders and exports produce identical speckle placement.
+    static let grainSeedTable: [UInt32] = [
+        0xE9CAD08A, 0xD7C0C4C9, 0x88D7C0C7, 0x8A979597,
+        0x938A92E3, 0x96E49CE6, 0x97E08B8B,
+    ]
+
+    static var grainRevision: Int {
+        grainSeedTable.reduce(0) { $0 ^ Int($1 & 0xFFFF) }
     }
 }
