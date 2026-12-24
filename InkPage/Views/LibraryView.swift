@@ -1882,7 +1882,7 @@ struct LibraryView: View {
             }
             Divider()
             Button { showingImporter = true } label: {
-                Label("导入文件（PDF / Markdown / PPT / Word）", image: "CreationMenuPDF")
+                Label("导入文件", image: "CreationMenuPDF")
             }
             Button { showingPhotoImporter = true } label: {
                 Label("从相册导入图片", image: "CreationMenuPhotos")
