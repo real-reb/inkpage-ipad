@@ -30,7 +30,7 @@ struct InkPageApp: App {
     init() {
         let defaults = UserDefaults.standard
         if defaults.object(forKey: ToolSettings.sharedKey) == nil {
-            for key in ["noFocus", "noSwitcher"] where defaults.object(forKey: key) == nil {
+            for key in ["noFocus"] where defaults.object(forKey: key) == nil {
                 defaults.set(true, forKey: key)
             }
         }

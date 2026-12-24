@@ -250,6 +250,7 @@ private struct EditorWorkspaceView: View {
     @AppStorage("toolbarTopInset") private var toolbarTopInset = 24.0
     @AppStorage("hideStatusBar") private var hideStatusBar = false
     @AppStorage("alignObjects") private var alignObjects = true
+    @AppStorage("noSwitcher") private var noSwitcher = false
     @ObservedObject var activeViewModel: EditorViewModel
     @ObservedObject var activeAudio: AudioService
     @ObservedObject var primaryViewModel: EditorViewModel
@@ -258,14 +259,32 @@ private struct EditorWorkspaceView: View {
     @Binding var activeSide: SplitPaneSide
     let store: DocumentStore
     @State private var focused = false
-    @State private var switchNotes = false
+    @State private var showingNoteSwitcher = false
+    @State private var noteSwitcherSplitMode = false
+    @State private var isFullScreenWindowState = true
+    @State private var switcherDragOffset: CGFloat = 0
+    @State private var isDraggingSwitcher = false
+    @State private var switcherSearchText = ""
+    @State private var switcherSelectedFolder: String? = "__recent__" // "__recent__" | nil (all grouped) | folder path
+    @State private var switcherCollapsedFolders: Set<String> = []
+    @State private var switcherDraggedNote: LibraryItem? = nil
+    @State private var switcherDragPoint: CGPoint = .zero
+    @State private var pendingSplitReversed: Bool? = nil
     let onSwitch:(LibraryItem)->Void
     let onOpenSplit: (LibraryItem) -> Void
     let onCloseSplit: () -> Void
     let onClosePrimary: () -> Void
     @State private var ratio:CGFloat = 0.5
     @State private var dragOrigin:CGFloat?
+    @State private var isDraggingSplitDivider = false
+    @State private var isClosingSplitViaDrag = false
     @State private var reversed = false
+
+    private let minHorizontalSplitPane: CGFloat = 260
+    private let minHorizontalSplitTotal: CGFloat = 560
+    private let minVerticalSplitPane: CGFloat = 190
+    private let splitCloseEdgeThreshold: CGFloat = 115
+    private var canHorizontalSplit: Bool { containerWidth >= minHorizontalSplitTotal }
     @State private var details = false
     @State private var history = false
     @State private var showingInNoteImporter = false
@@ -372,7 +391,12 @@ private struct EditorWorkspaceView: View {
                         notePane(viewModel:primaryViewModel,side:.primary,isSplit:false,isActive:true,onClosePane:nil)
                     }
                 }
-                .onChange(of:secondarySession?.id) { _ in ratio = 0.5; reversed = false; dragOrigin = nil }
+                .onChange(of:secondarySession?.id) { _ in
+                    ratio = 0.5
+                    reversed = pendingSplitReversed ?? false
+                    pendingSplitReversed = nil
+                    dragOrigin = nil
+                }
                 .ignoresSafeArea()
 
                 // Single unified top chrome, floating audio bar, zoom indicator, gesture toast, and page pill.
@@ -433,6 +457,7 @@ private struct EditorWorkspaceView: View {
                         if !hideStatusBar && inset > 0 { toolbarTopInset = Double(inset) }
                     }
                     if !focused { movablePalette(in: chrome) }
+                    noteSwitcherLayer(in: chrome)
                 }
                 .coordinateSpace(name: "editorChrome")
                 if activeViewModel.selection != nil && activeViewModel.isSelectionToolbarVisible {
@@ -633,20 +658,28 @@ private struct EditorWorkspaceView: View {
         }
         .modifier(NoteTranslation(text:$translateShareText))
         .onChange(of:activeViewModel.focusToken) { _ in focused.toggle() }
-        .onChange(of:activeViewModel.switchToken) { _ in switchNotes = true }
-        .sheet(isPresented:$switchNotes) {
-            NavigationStack {
-                List(store.items) { note in
-                    Button(note.title) {
-                        switchNotes = false
-                        if isSplit { onCloseSplit() }
-                        onSwitch(note)
-                    }
-                }.navigationTitle("切换笔记")
+        .onChange(of:activeViewModel.switchToken) { _ in
+            guard !noSwitcher, isFullScreenWindowState else { return }
+            withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
+                noteSwitcherSplitMode = false
+                showingNoteSwitcher = true
+                switcherDragOffset = 0
+                isDraggingSwitcher = false
             }
         }
-        .sheet(isPresented: $showingSplitPicker) {
-            splitPicker
+        .onChange(of: showingSplitPicker) { open in
+            guard open else { return }
+            showingSplitPicker = false
+            withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
+                if showingNoteSwitcher && noteSwitcherSplitMode {
+                    showingNoteSwitcher = false
+                } else {
+                    noteSwitcherSplitMode = true
+                    showingNoteSwitcher = true
+                }
+                switcherDragOffset = 0
+                isDraggingSwitcher = false
+            }
         }
         .sheet(isPresented: $showingGlobalSettings) {
             EditorSettingsSheet(settings: $activeViewModel.settings)
@@ -794,44 +827,108 @@ private struct EditorWorkspaceView: View {
     @ViewBuilder
     private func splitCanvas(_ secondary:SecondaryNoteSession) -> some View {
         GeometryReader { proxy in
-            let vertical = splitVertical
             let w = proxy.size.width, h = proxy.size.height
-            let length = max(1,vertical ? h : w)
-            let cut = length * ratio
+            let allowHoriz = w >= minHorizontalSplitTotal
+            let vertical = splitVertical || !allowHoriz
+            let length = max(1, vertical ? h : w)
+            let minPane = min(length * 0.42, vertical ? minVerticalSplitPane : minHorizontalSplitPane)
+            let closeEdge = min(minPane * 0.65, splitCloseEdgeThreshold)
+            let clampedRatio = max(0, min(1, ratio))
+            let cut = length * clampedRatio
+            let firstSize = cut
+            let secondSize = length - cut
+            let shrinkingFirst = firstSize < minPane
+            let shrinkingSecond = secondSize < minPane
+            let closeReady = (shrinkingFirst && firstSize < closeEdge) || (shrinkingSecond && secondSize < closeEdge)
+
             let dividerDrag = DragGesture(minimumDistance: 4, coordinateSpace: .global)
                 .onChanged { value in
+                    guard !isClosingSplitViaDrag else { return }
                     let initial = dragOrigin ?? ratio
                     dragOrigin = initial
+                    isDraggingSplitDivider = true
                     let delta = vertical ? value.translation.height : value.translation.width
-                    ratio = min(0.75, max(0.25, initial + delta / length))
+                    ratio = max(0, min(1, initial + delta / length))
                 }
                 .onEnded { value in
+                    guard !isClosingSplitViaDrag else { return }
+                    let initial = dragOrigin ?? ratio
                     let delta = vertical ? value.translation.height : value.translation.width
-                    let proposed = (dragOrigin ?? ratio) + delta / length
+                    let predictedDelta = vertical ? value.predictedEndTranslation.height : value.predictedEndTranslation.width
+                    let proposedPx = max(0, min(length, (initial + delta / length) * length))
+                    let predictedPx = (initial + predictedDelta / length) * length
                     dragOrigin = nil
-                    // Minimum ratio is 1/4 (0.25); dragging further past 1/4 closes that side's note!
-                    if proposed < 0.22 || proposed > 0.78 {
-                        if (proposed < 0.22) == reversed { onCloseSplit() } else { onClosePrimary() }
+                    isDraggingSplitDivider = false
+
+                    let closeFirst = proposedPx < closeEdge || (proposedPx < minPane && predictedPx < closeEdge * 0.4)
+                    let closeSecond = (length - proposedPx) < closeEdge || ((length - proposedPx) < minPane && (length - predictedPx) < closeEdge * 0.4)
+
+                    if closeFirst || closeSecond {
+                        isClosingSplitViaDrag = true
+                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                        withAnimation(.spring(response: 0.30, dampingFraction: 0.90)) {
+                            ratio = closeFirst ? 0 : 1
+                        }
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) {
+                            let closingLeading = closeFirst
+                            isClosingSplitViaDrag = false
+                            if closingLeading == reversed {
+                                onCloseSplit()
+                            } else {
+                                onClosePrimary()
+                            }
+                            ratio = 0.5
+                        }
+                    } else if proposedPx < minPane {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        withAnimation(.spring(response: 0.42, dampingFraction: 0.72)) {
+                            ratio = minPane / length
+                        }
+                    } else if (length - proposedPx) < minPane {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        withAnimation(.spring(response: 0.42, dampingFraction: 0.72)) {
+                            ratio = (length - minPane) / length
+                        }
                     }
                 }
+
             ZStack(alignment:.topLeading) {
                 ForEach([false,true],id:\.self) { second in
                     let leading = second == reversed
-                    let size = leading ? cut : length-cut
+                    let size = max(0, leading ? cut : length - cut)
                     let side:SplitPaneSide = second ? .secondary : .primary
+                    let t: CGFloat = size >= minPane ? 1.0 : max(0, min(1, size / max(1, minPane)))
+                    let paneOpacity: Double = size >= minPane ? 1.0 : (0.08 + 0.92 * pow(Double(t), 1.35))
+                    let paneScale: CGFloat = size >= minPane ? 1.0 : (0.955 + 0.045 * t)
+                    let paneBlur: CGFloat = size >= minPane ? 0 : (1 - t) * 3.0
+
                     notePane(viewModel:second ? secondary.viewModel : primaryViewModel,
                              side:side,isSplit:true,isActive:activeSide == side,
                              onClosePane:second ? onCloseSplit : onClosePrimary)
                         .frame(width:vertical ? w : size,height:vertical ? size : h)
                         .clipped()
+                        .opacity(paneOpacity)
+                        .scaleEffect(paneScale)
+                        .blur(radius: paneBlur)
                         .offset(x:vertical || leading ? 0 : cut,y:vertical && !leading ? cut : 0)
                 }
-                Rectangle().fill(Color.secondary.opacity(0.42))
-                    .frame(width:vertical ? w : 2,height:vertical ? 2 : h)
-                    .frame(width:vertical ? w : 28,height:vertical ? 28 : h)
-                    .contentShape(Rectangle())
-                    .gesture(dividerDrag)
-                    .position(x:vertical ? w/2 : cut,y:vertical ? cut : h/2)
+
+                // Divider line + Notability-style teal pill handle
+                ZStack {
+                    Rectangle()
+                        .fill(closeReady ? Color.red.opacity(0.45) : Color.secondary.opacity(0.36))
+                        .frame(width: vertical ? w : 2, height: vertical ? 2 : h)
+                    Capsule()
+                        .fill(closeReady ? Color.red : Color.markAccent)
+                        .frame(width: vertical ? 54 : 5, height: vertical ? 5 : 54)
+                        .opacity(isDraggingSplitDivider ? 1.0 : 0.0)
+                }
+                .frame(width:vertical ? w : 28,height:vertical ? 28 : h)
+                .contentShape(Rectangle())
+                .gesture(dividerDrag)
+                .position(x:vertical ? w/2 : cut,y:vertical ? cut : h/2)
+
+                // Preserved center Swap button (also draggable as divider handle)
                 Button {
                     withAnimation(.easeInOut(duration: 0.18)) {
                         reversed.toggle()
@@ -840,16 +937,43 @@ private struct EditorWorkspaceView: View {
                 } label: {
                     Image(systemName:vertical ? "arrow.up.arrow.down" : "arrow.left.arrow.right")
                         .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(Color.primary)
+                        .foregroundStyle(closeReady ? Color.white : Color.primary)
                         .frame(width:38,height:38)
-                        .background(.regularMaterial,in:Circle())
+                        .background(closeReady ? AnyShapeStyle(Color.red) : AnyShapeStyle(.regularMaterial), in:Circle())
                         .overlay(Circle().strokeBorder(Color.primary.opacity(0.14), lineWidth: 1))
-                        .shadow(color: .black.opacity(0.12), radius: 4, y: 1)
+                        .shadow(color: .black.opacity(0.14), radius: 5, y: 2)
                 }
                 .buttonStyle(.plain)
                 .simultaneousGesture(dividerDrag)
                 .accessibilityLabel("交换两侧笔记（可拖动分割线调节比例）")
                 .position(x:vertical ? w/2 : cut,y:vertical ? cut : h/2)
+
+                // Live floating hint pill when dragging past minimum width/height
+                if isDraggingSplitDivider && (shrinkingFirst || shrinkingSecond) {
+                    let sideName = vertical
+                        ? (shrinkingFirst ? "上方" : "下方")
+                        : (shrinkingFirst ? "左侧" : "右侧")
+                    Text(closeReady ? "松手丝滑关闭\(sideName)笔记" : "继续拖向边缘关闭 · 松手将回弹")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(closeReady ? Color.red.opacity(0.92) : Color.black.opacity(0.78), in: Capsule())
+                        .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
+                        .position(
+                            x: vertical ? w / 2 : min(max(118, cut + (shrinkingFirst ? 96 : -96)), w - 118),
+                            y: vertical ? min(max(96, cut + (shrinkingFirst ? 44 : -44)), h - 72) : h / 2 - 48
+                        )
+                        .allowsHitTesting(false)
+                }
+            }
+            .onChange(of: allowHoriz) { canH in
+                if !canH && !splitVertical {
+                    withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
+                        splitVertical = true
+                        ratio = 0.5
+                    }
+                }
             }
         }
     }
@@ -1215,6 +1339,17 @@ private struct EditorWorkspaceView: View {
                         Button { showingSplitPicker = true } label: {
                             Label(isSplit ? "管理双开笔记" : "双开笔记", systemImage: "rectangle.split.2x1")
                         }
+                        if isSplit && canHorizontalSplit {
+                            Button {
+                                withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
+                                    splitVertical.toggle()
+                                    ratio = 0.5
+                                }
+                            } label: {
+                                Label(splitVertical ? "切换为左右分屏" : "切换为上下分屏",
+                                      systemImage: splitVertical ? "rectangle.split.2x1" : "rectangle.split.1x2")
+                            }
+                        }
                     }
                 }
                 Section("纸张与内容") {
@@ -1330,12 +1465,28 @@ private struct EditorWorkspaceView: View {
             }
             .accessibilityLabel("页面操作")
 
-            // 4) Dual-note split toggle (moves into menu on ultra-compact Slide Over)
+            // 4) Dual-note split toggle + Orientation switch (左右/上下)
             if !ultraCompact {
+                if isSplit && canHorizontalSplit {
+                    Button {
+                        withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
+                            splitVertical.toggle()
+                            ratio = 0.5
+                        }
+                    } label: {
+                        Image(systemName: splitVertical ? "rectangle.split.2x1" : "rectangle.split.1x2")
+                            .foregroundStyle(Color.markAccent)
+                            .frame(width: 34, height: 36)
+                    }
+                    .accessibilityLabel(splitVertical ? "切换为左右分屏" : "切换为上下分屏")
+                }
+
                 Button {
                     showingSplitPicker = true
                 } label: {
-                    Image(systemName: isSplit ? "rectangle.split.2x1.fill" : "rectangle.split.2x1")
+                    Image(systemName: isSplit
+                          ? (splitVertical || !canHorizontalSplit ? "rectangle.split.1x2.fill" : "rectangle.split.2x1.fill")
+                          : "rectangle.split.2x1")
                         .foregroundStyle(isSplit ? Color.markAccent : Color.primary)
                         .frame(width: 34, height: 36)
                 }
@@ -3478,77 +3629,789 @@ private struct EditorWorkspaceView: View {
         }
     }
 
-    // MARK: - Split Picker & OCR Result Sheet
+    // MARK: - Notability-Style Left-Edge Note Switcher Sidebar & Drag-to-Split
 
-    private var splitPicker: some View {
-        NavigationStack {
-            List {
-                if isSplit {
-                    Section("分屏排版") {
-                        Picker("分屏方向", selection: $splitVertical) {
-                            Label("左右分屏", systemImage: "rectangle.split.2x1").tag(false)
-                            Label("上下分屏", systemImage: "rectangle.split.1x2").tag(true)
-                        }
-                        .pickerStyle(.segmented)
-                        Button(role: .destructive) {
-                            showingSplitPicker = false
-                            onCloseSplit()
-                        } label: {
-                            Label("关闭双开笔记", systemImage: "xmark.circle")
-                        }
+    private enum SwitcherDropZone: Equatable {
+        case left, right, top, bottom
+
+        var title: String {
+            switch self {
+            case .left: return "松手在左侧双开"
+            case .right: return "松手在右侧双开"
+            case .top: return "松手在上方双开"
+            case .bottom: return "松手在下方双开"
+            }
+        }
+
+        var icon: String {
+            switch self {
+            case .left: return "rectangle.lefthalf.inset.filled"
+            case .right: return "rectangle.righthalf.inset.filled"
+            case .top: return "rectangle.tophalf.inset.filled"
+            case .bottom: return "rectangle.bottomhalf.inset.filled"
+            }
+        }
+    }
+
+    private func switcherFolderTint(_ path: String) -> Color {
+        if path == "未分类" || path.isEmpty { return .secondary }
+        let palette: [Color] = [.teal, .blue, .purple, .orange, .pink, .green, .indigo, .brown]
+        return palette[path.utf8.reduce(0) { ($0 * 31 + Int($1)) % palette.count }]
+    }
+
+    private func switcherDisplayFolder(_ path: String) -> String {
+        (path == "未分类" || path.isEmpty) ? "未归档" : path
+    }
+
+    private func openSplit(_ candidate: LibraryItem, zone: SwitcherDropZone) {
+        let effectiveZone: SwitcherDropZone = {
+            if !canHorizontalSplit && (zone == .left || zone == .right) {
+                return zone == .left ? .top : .bottom
+            }
+            return zone
+        }()
+        let vertical = (effectiveZone == .top || effectiveZone == .bottom)
+        let rev = (effectiveZone == .left || effectiveZone == .top)
+        splitVertical = vertical
+        pendingSplitReversed = rev
+        reversed = rev
+        onOpenSplit(candidate)
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        closeNoteSwitcher()
+    }
+
+    private func closeNoteSwitcher() {
+        withAnimation(.spring(response: 0.32, dampingFraction: 0.88)) {
+            showingNoteSwitcher = false
+            switcherDragOffset = 0
+            isDraggingSwitcher = false
+            switcherDraggedNote = nil
+        }
+    }
+
+    private func computeDropZone(for point: CGPoint, in size: CGSize, sidebarWidth: CGFloat) -> SwitcherDropZone? {
+        guard point.x > min(sidebarWidth * 0.55, size.width * 0.35) else { return nil }
+        let allowHoriz = size.width >= minHorizontalSplitTotal
+        let relY = point.y / max(1, size.height)
+        if !allowHoriz {
+            // Ultra-narrow window: disable horizontal split, only top / bottom drop zones
+            return relY < 0.5 ? .top : .bottom
+        }
+        // Dragging to top/bottom auto-switches to vertical split; left/right auto-switches to horizontal split
+        if relY < 0.24 { return .top }
+        if relY > 0.74 { return .bottom }
+        let relX = point.x / max(1, size.width)
+        return relX < 0.48 ? .left : .right
+    }
+
+    private var switcherFolders: [String] {
+        var seen: [String] = []
+        for f in store.folders where f != "未分类" && !f.isEmpty {
+            if !seen.contains(f) { seen.append(f) }
+        }
+        for item in store.items where item.folder != "未分类" && !item.folder.isEmpty {
+            if !seen.contains(item.folder) { seen.append(item.folder) }
+        }
+        return seen
+    }
+
+    private var switcherFilteredNotes: [LibraryItem] {
+        let q = switcherSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let base = store.items.filter { item in
+            let matchesQuery = q.isEmpty
+                || item.title.localizedCaseInsensitiveContains(q)
+                || item.folder.localizedCaseInsensitiveContains(q)
+            guard matchesQuery else { return false }
+            if let sel = switcherSelectedFolder {
+                if sel == "__recent__" { return true }
+                if sel == "未分类" { return item.folder == "未分类" || item.folder.isEmpty }
+                return item.folder == sel || item.folder.hasPrefix(sel + "/")
+            }
+            return true
+        }
+        return base.sorted { $0.modifiedAt > $1.modifiedAt }
+    }
+
+    private var switcherGroupedByFolder: [(folder: String, notes: [LibraryItem])] {
+        let items = switcherFilteredNotes
+        var buckets: [String: [LibraryItem]] = [:]
+        for item in items {
+            let key = item.folder.isEmpty ? "未分类" : item.folder
+            buckets[key, default: []].append(item)
+        }
+        var orderedKeys: [String] = []
+        for f in switcherFolders where buckets[f] != nil {
+            orderedKeys.append(f)
+        }
+        for k in buckets.keys.sorted() where !orderedKeys.contains(k) && k != "未分类" {
+            orderedKeys.append(k)
+        }
+        if buckets["未分类"] != nil {
+            orderedKeys.append("未分类")
+        }
+        return orderedKeys.compactMap { key in
+            guard let list = buckets[key], !list.isEmpty else { return nil }
+            return (folder: key, notes: list)
+        }
+    }
+
+    @ViewBuilder
+    private func noteSwitcherLayer(in chrome: GeometryProxy) -> some View {
+        let size = chrome.size
+        let sidebarWidth: CGFloat = min(312, max(262, size.width * 0.80))
+        let rawProgress: CGFloat = {
+            if showingNoteSwitcher {
+                return max(0, min(1, 1 + switcherDragOffset / sidebarWidth))
+            } else {
+                return max(0, min(1, switcherDragOffset / sidebarWidth))
+            }
+        }()
+        let isVisible = showingNoteSwitcher || isDraggingSwitcher || switcherDragOffset > 0.5
+        let isDraggingCard = switcherDraggedNote != nil
+        let activeZone = isDraggingCard ? computeDropZone(for: switcherDragPoint, in: size, sidebarWidth: sidebarWidth) : nil
+
+        let canEdgeSwipeSwitcher = !noSwitcher && chrome.isFullScreenWindow && !showingNoteSwitcher && !focused
+
+        ZStack(alignment: .leading) {
+            // 1. Left-edge interactive swipe-to-open grabber (Full Screen mode only; works on notebooks & whiteboards)
+            if canEdgeSwipeSwitcher {
+                Color.clear
+                    .frame(width: 22, height: max(120, size.height - 84))
+                    .contentShape(Rectangle())
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+                    .highPriorityGesture(
+                        DragGesture(minimumDistance: 10, coordinateSpace: .named("editorChrome"))
+                            .onChanged { value in
+                                guard value.translation.width > 0,
+                                      abs(value.translation.width) > abs(value.translation.height) * 1.15 else { return }
+                                noteSwitcherSplitMode = false
+                                isDraggingSwitcher = true
+                                switcherDragOffset = min(sidebarWidth, max(0, value.translation.width))
+                            }
+                            .onEnded { value in
+                                let shouldOpen = value.translation.width > sidebarWidth * 0.25
+                                    || value.predictedEndTranslation.width > sidebarWidth * 0.42
+                                withAnimation(.spring(response: 0.32, dampingFraction: 0.88)) {
+                                    if shouldOpen { showingNoteSwitcher = true }
+                                    switcherDragOffset = 0
+                                    isDraggingSwitcher = false
+                                }
+                            }
+                    )
+            }
+
+            // 2. Dimmed scrim + Live Drop-Zone highlight overlay
+            if isVisible {
+                Color.black
+                    .opacity((isDraggingCard ? 0.08 : 0.18) * Double(rawProgress))
+                    .ignoresSafeArea()
+                    .onTapGesture {
+                        closeNoteSwitcher()
                     }
-                } else {
-                    Section("分屏方向") {
-                        Picker("分屏方向", selection: $splitVertical) {
-                            Label("左右分屏", systemImage: "rectangle.split.2x1").tag(false)
-                            Label("上下分屏", systemImage: "rectangle.split.1x2").tag(true)
-                        }
-                        .pickerStyle(.segmented)
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityLabel("关闭笔记切换器")
+
+                if let zone = activeZone {
+                    switcherDropZoneOverlay(zone: zone, in: size)
+                        .allowsHitTesting(false)
+                        .transition(.opacity)
+                }
+
+                // 3. Left Slide-In Note Switcher Sidebar (matches Home Library sidebar)
+                noteSwitcherSidebar(width: sidebarWidth, chrome: chrome)
+                    .frame(width: sidebarWidth, height: size.height)
+                    .opacity(isDraggingCard && activeZone != nil ? 0.22 : 1.0)
+                    .offset(x: -sidebarWidth * (1 - rawProgress))
+                    .shadow(color: .black.opacity(0.18 * Double(rawProgress)), radius: 22, x: 6, y: 0)
+                    .simultaneousGesture(
+                        DragGesture(minimumDistance: 16, coordinateSpace: .named("editorChrome"))
+                            .onChanged { value in
+                                guard showingNoteSwitcher,
+                                      switcherDraggedNote == nil,
+                                      value.translation.width < -10,
+                                      abs(value.translation.width) > abs(value.translation.height) * 1.35 else { return }
+                                isDraggingSwitcher = true
+                                switcherDragOffset = max(-sidebarWidth, min(0, value.translation.width))
+                            }
+                            .onEnded { value in
+                                guard isDraggingSwitcher, switcherDraggedNote == nil else { return }
+                                let shouldClose = -value.translation.width > sidebarWidth * 0.25
+                                    || -value.predictedEndTranslation.width > sidebarWidth * 0.40
+                                withAnimation(.spring(response: 0.32, dampingFraction: 0.88)) {
+                                    if shouldClose { showingNoteSwitcher = false }
+                                    switcherDragOffset = 0
+                                    isDraggingSwitcher = false
+                                }
+                            }
+                    )
+            }
+
+            // 4. Floating dragged note card preview following finger
+            if let dragged = switcherDraggedNote {
+                HStack(spacing: 10) {
+                    SwitcherNoteThumb(item: dragged, store: store)
+                        .frame(width: 36, height: 46)
+                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(dragged.title)
+                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(1)
+                        Text(activeZone?.title ?? "向右拖到画布释放以双开")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(activeZone != nil ? Color.markAccent : .secondary)
                     }
                 }
-                Section("选择要在分屏打开的笔记（可选当前笔记实现同步双开）") {
-                    ForEach(store.items) { candidate in
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .frame(maxWidth: 230, alignment: .leading)
+                .liquidGlass(cornerRadius: 16, interactive: false, opacity: 0.88)
+                .shadow(color: .black.opacity(0.22), radius: 16, y: 8)
+                .position(switcherDragPoint)
+                .allowsHitTesting(false)
+            }
+        }
+        .animation(isDraggingSwitcher ? nil : .spring(response: 0.32, dampingFraction: 0.88), value: showingNoteSwitcher)
+        .animation(.easeOut(duration: 0.16), value: activeZone)
+        .onAppear {
+            isFullScreenWindowState = chrome.isFullScreenWindow
+        }
+        .onChange(of: chrome.size) { _ in
+            isFullScreenWindowState = chrome.isFullScreenWindow
+        }
+        .onChange(of: chrome.windowControlsLeadingInset) { _ in
+            isFullScreenWindowState = chrome.isFullScreenWindow
+        }
+    }
+
+    @ViewBuilder
+    private func switcherDropZoneOverlay(zone: SwitcherDropZone, in size: CGSize) -> some View {
+        let inset: CGFloat = 14
+        let rect: CGRect = {
+            switch zone {
+            case .left:
+                return CGRect(x: inset, y: inset, width: size.width * 0.5 - inset * 1.5, height: size.height - inset * 2)
+            case .right:
+                return CGRect(x: size.width * 0.5 + inset * 0.5, y: inset, width: size.width * 0.5 - inset * 1.5, height: size.height - inset * 2)
+            case .top:
+                return CGRect(x: inset, y: inset, width: size.width - inset * 2, height: size.height * 0.45 - inset * 1.5)
+            case .bottom:
+                return CGRect(x: inset, y: size.height * 0.55 + inset * 0.5, width: size.width - inset * 2, height: size.height * 0.45 - inset * 1.5)
+            }
+        }()
+        RoundedRectangle(cornerRadius: 24, style: .continuous)
+            .fill(Color.markAccent.opacity(0.16))
+            .overlay {
+                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                    .strokeBorder(Color.markAccent, style: StrokeStyle(lineWidth: 2.5, dash: [8, 5]))
+            }
+            .overlay {
+                VStack(spacing: 8) {
+                    Image(systemName: zone.icon)
+                        .font(.system(size: 32, weight: .semibold))
+                    Text(zone.title)
+                        .font(.headline)
+                }
+                .foregroundStyle(Color.markAccent)
+                .padding(.horizontal, 18)
+                .padding(.vertical, 12)
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            }
+            .frame(width: max(60, rect.width), height: max(60, rect.height))
+            .position(x: rect.midX, y: rect.midY)
+    }
+
+    private func noteSwitcherSidebar(width: CGFloat, chrome: GeometryProxy) -> some View {
+        let topPad = max(12, chrome.safeAreaInsets.top > 0 ? 10 : 14)
+        let leadingPad: CGFloat = chrome.windowControlsLeadingInset > 0
+            ? max(14, chrome.windowControlsLeadingInset + 8)
+            : 14
+        return VStack(alignment: .leading, spacing: 0) {
+            // Header (clears iPadOS 26 window traffic lights)
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(noteSwitcherSplitMode ? "选择双开笔记" : "笔记切换器")
+                        .font(.headline)
+                    Text(noteSwitcherSplitMode ? "轻点直接双开 · 向右拖出任选方向" : "轻点切换 · 向右拖出双开")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button {
+                    closeNoteSwitcher()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 30, height: 30)
+                        .background(Color(uiColor: .systemBackground).opacity(0.75), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("关闭笔记切换器")
+            }
+            .padding(.leading, leadingPad)
+            .padding(.trailing, 14)
+            .padding(.top, topPad)
+            .padding(.bottom, 10)
+
+            // Active Multi-Note quick controls (Notability Switch Notes / Switch Orientation)
+            if let secondary = secondarySession {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 6) {
+                        Image(systemName: splitVertical ? "rectangle.split.1x2.fill" : "rectangle.split.2x1.fill")
+                            .font(.caption)
+                            .foregroundStyle(Color.markAccent)
+                        Text("正在双开")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Color.markAccent)
+                        Spacer()
                         Button {
-                            showingSplitPicker = false
-                            onOpenSplit(candidate)
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                reversed.toggle()
+                                ratio = 1 - ratio
+                            }
                         } label: {
-                            HStack(spacing: 10) {
-                                Image(systemName: candidate.isWhiteboard
-                                      ? "rectangle.dashed"
-                                      : (candidate.isNotebook ? "note.text" : "doc.richtext"))
-                                    .foregroundStyle(Color.markAccent)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    HStack(spacing: 6) {
-                                        Text(candidate.title).foregroundStyle(.primary)
-                                        if candidate.id == primaryViewModel.item.id {
-                                            Text("当前笔记 · 内容同步")
-                                                .font(.caption2.weight(.semibold))
-                                                .padding(.horizontal, 6)
-                                                .padding(.vertical, 2)
-                                                .background(Color.markAccent.opacity(0.14), in: Capsule())
-                                                .foregroundStyle(Color.markAccent)
-                                        }
-                                    }
-                                    Text(candidate.folder)
-                                        .font(.caption).foregroundStyle(.secondary)
+                            Label("交换", systemImage: splitVertical ? "arrow.up.arrow.down" : "arrow.left.arrow.right")
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(Color(uiColor: .systemBackground), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+
+                        if canHorizontalSplit {
+                            Button {
+                                withAnimation(.easeInOut(duration: 0.20)) {
+                                    splitVertical.toggle()
+                                    ratio = 0.5
                                 }
+                            } label: {
+                                Label(splitVertical ? "左右" : "上下",
+                                      systemImage: splitVertical ? "rectangle.split.2x1" : "rectangle.split.1x2")
+                                    .font(.caption2.weight(.semibold))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(Color(uiColor: .systemBackground), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        Button {
+                            onCloseSplit()
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("关闭双开")
+                    }
+                    HStack(spacing: 6) {
+                        Text(primaryViewModel.item.title)
+                            .font(.caption2)
+                            .lineLimit(1)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(Color.markAccent.opacity(0.14), in: Capsule())
+                        Text("+")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        Text(secondary.viewModel.item.title)
+                            .font(.caption2)
+                            .lineLimit(1)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(Color.primary.opacity(0.08), in: Capsule())
+                    }
+                }
+                .padding(10)
+                .background(Color(uiColor: .tertiarySystemBackground).opacity(0.85),
+                            in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .padding(.horizontal, 12)
+                .padding(.bottom, 10)
+            }
+
+            // Search bar
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                TextField("搜索笔记或文件夹", text: $switcherSearchText)
+                    .font(.subheadline)
+                    .textFieldStyle(.plain)
+                if !switcherSearchText.isEmpty {
+                    Button { switcherSearchText = "" } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(Color(uiColor: .tertiarySystemBackground),
+                        in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(Color.secondary.opacity(0.16), lineWidth: 1)
+            }
+            .padding(.horizontal, 12)
+            .padding(.bottom, 10)
+
+            // Folder filter pills (Recent / All Grouped / Specific Folders)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    switcherFilterPill(title: "最近", icon: "clock", tint: Color.markAccent, active: switcherSelectedFolder == "__recent__") {
+                        switcherSelectedFolder = "__recent__"
+                    }
+                    switcherFilterPill(title: "按文件夹", icon: "folder.fill", tint: .secondary, active: switcherSelectedFolder == nil) {
+                        switcherSelectedFolder = nil
+                    }
+                    ForEach(switcherFolders, id: \.self) { folder in
+                        let leaf = folder.components(separatedBy: "/").last ?? folder
+                        switcherFilterPill(title: leaf, icon: "folder.fill", tint: switcherFolderTint(folder), active: switcherSelectedFolder == folder) {
+                            switcherSelectedFolder = folder
+                        }
+                    }
+                    switcherFilterPill(title: "未归档", icon: "tray", tint: .secondary, active: switcherSelectedFolder == "未分类") {
+                        switcherSelectedFolder = "未分类"
+                    }
+                }
+                .padding(.horizontal, 12)
+            }
+            .padding(.bottom, 10)
+
+            Divider().opacity(0.5)
+
+            // Scrollable note list (Recent flat or Folder-grouped collapsible tree)
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 6) {
+                    if switcherSelectedFolder == nil {
+                        let groups = switcherGroupedByFolder
+                        if groups.isEmpty {
+                            Text("没有匹配的笔记")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 32)
+                        } else {
+                            ForEach(groups, id: \.folder) { group in
+                                let collapsed = switcherCollapsedFolders.contains(group.folder)
+                                Button {
+                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                                        if collapsed { switcherCollapsedFolders.remove(group.folder) }
+                                        else { switcherCollapsedFolders.insert(group.folder) }
+                                    }
+                                } label: {
+                                    HStack(spacing: 8) {
+                                        Image(systemName: group.folder == "未分类" ? "tray.full.fill" : "folder.fill")
+                                            .font(.caption)
+                                            .foregroundStyle(switcherFolderTint(group.folder))
+                                        Text(switcherDisplayFolder(group.folder))
+                                            .font(.caption.weight(.bold))
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                        Spacer()
+                                        Text("\(group.notes.count)")
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(.tertiary)
+                                        Image(systemName: "chevron.right")
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(.tertiary)
+                                            .rotationEffect(.degrees(collapsed ? 0 : 90))
+                                    }
+                                    .padding(.horizontal, 8)
+                                    .padding(.top, 8)
+                                    .padding(.bottom, 4)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+
+                                if !collapsed {
+                                    ForEach(group.notes) { note in
+                                        switcherNoteRow(note, sidebarWidth: width, chrome: chrome)
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        let items = switcherFilteredNotes
+                        if items.isEmpty {
+                            Text("此分类下暂无笔记")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 32)
+                        } else {
+                            ForEach(items) { note in
+                                switcherNoteRow(note, sidebarWidth: width, chrome: chrome)
                             }
                         }
                     }
                 }
-            }
-            .navigationTitle("双开笔记")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { showingSplitPicker = false }
-                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 10)
             }
         }
-        .presentationDetents([.medium, .large])
+        .background {
+            ZStack {
+                Color(uiColor: .secondarySystemGroupedBackground)
+                Circle()
+                    .fill(Color.teal.opacity(0.09))
+                    .frame(width: 260, height: 260)
+                    .blur(radius: 64)
+                    .offset(x: -90, y: 360)
+            }
+            .clipped()
+            .ignoresSafeArea()
+        }
+        .overlay(alignment: .trailing) {
+            Rectangle()
+                .fill(Color.primary.opacity(0.10))
+                .frame(width: 0.5)
+                .ignoresSafeArea()
+        }
+    }
+
+    private func switcherFilterPill(title: String, icon: String, tint: Color, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: icon)
+                    .font(.caption2)
+                    .foregroundStyle(active ? .white : tint)
+                Text(title)
+                    .font(.caption.weight(active ? .semibold : .medium))
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(active ? Color.markAccent : Color(uiColor: .tertiarySystemBackground), in: Capsule())
+            .foregroundStyle(active ? .white : .primary)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func switcherNoteRow(_ note: LibraryItem, sidebarWidth: CGFloat, chrome: GeometryProxy) -> some View {
+        let isPrimary = note.id == primaryViewModel.item.id
+        let isSecondary = secondarySession?.viewModel.item.id == note.id
+        let isCurrent = isPrimary || isSecondary
+        let cardDragGesture = DragGesture(minimumDistance: 16, coordinateSpace: .named("editorChrome"))
+            .onChanged { value in
+                if switcherDraggedNote == nil {
+                    guard value.translation.width > 18,
+                          abs(value.translation.width) > abs(value.translation.height) * 1.45 else { return }
+                    switcherDraggedNote = note
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                }
+                if switcherDraggedNote?.id == note.id {
+                    switcherDragPoint = value.location
+                }
+            }
+            .onEnded { value in
+                guard switcherDraggedNote?.id == note.id else { return }
+                let dropZone = computeDropZone(for: value.location, in: chrome.size, sidebarWidth: sidebarWidth)
+                switcherDraggedNote = nil
+                if let dropZone {
+                    openSplit(note, zone: dropZone)
+                }
+            }
+
+        return HStack(spacing: 10) {
+            SwitcherNoteThumb(item: note, store: store)
+                .frame(width: 44, height: 56)
+                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .strokeBorder(isCurrent ? Color.markAccent : Color.primary.opacity(0.10),
+                                      lineWidth: isCurrent ? 1.5 : 0.7)
+                )
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 5) {
+                    Text(note.title)
+                        .font(.subheadline.weight(isCurrent ? .semibold : .medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                }
+                HStack(spacing: 6) {
+                    if isPrimary {
+                        Text("主屏")
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(Color.markAccent.opacity(0.16), in: Capsule())
+                            .foregroundStyle(Color.markAccent)
+                    } else if isSecondary {
+                        Text("副屏")
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(Color.blue.opacity(0.16), in: Capsule())
+                            .foregroundStyle(.blue)
+                    } else {
+                        Text(switcherDisplayFolder(note.folder).components(separatedBy: "/").last ?? "未归档")
+                            .font(.caption2)
+                            .foregroundStyle(switcherFolderTint(note.folder))
+                            .lineLimit(1)
+                    }
+                    Text(note.modifiedAt.formatted(.dateTime.month().day()))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Spacer(minLength: 4)
+
+            // Trailing Notability 3-dots menu for 1-tap Multi-Note placement
+            Menu {
+                switcherRowMenuItems(note, isPrimary: isPrimary, isSecondary: isSecondary)
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 28, height: 32)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("更多分屏选项")
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 7)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(isCurrent ? Color(uiColor: .systemBackground).opacity(0.90) : Color(uiColor: .systemBackground).opacity(0.55))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(isCurrent ? Color.markAccent.opacity(0.45) : Color.primary.opacity(0.06), lineWidth: 1)
+        )
+        .contentShape(Rectangle())
+        .onTapGesture {
+            if noteSwitcherSplitMode {
+                openSplit(note, zone: (splitVertical || !canHorizontalSplit) ? .bottom : .right)
+            } else {
+                if !isPrimary {
+                    if isSplit { onCloseSplit() }
+                    onSwitch(note)
+                }
+                closeNoteSwitcher()
+            }
+        }
+        .contextMenu {
+            switcherRowMenuItems(note, isPrimary: isPrimary, isSecondary: isSecondary)
+        }
+        .simultaneousGesture(cardDragGesture)
+    }
+
+    @ViewBuilder
+    private func switcherRowMenuItems(_ note: LibraryItem, isPrimary: Bool, isSecondary: Bool) -> some View {
+        if canHorizontalSplit {
+            Button {
+                openSplit(note, zone: .right)
+            } label: {
+                Label("在右侧双开", systemImage: "rectangle.righthalf.inset.filled")
+            }
+            Button {
+                openSplit(note, zone: .left)
+            } label: {
+                Label("在左侧双开", systemImage: "rectangle.lefthalf.inset.filled")
+            }
+        }
+        Button {
+            openSplit(note, zone: .bottom)
+        } label: {
+            Label("在下方双开", systemImage: "rectangle.bottomhalf.inset.filled")
+        }
+        Button {
+            openSplit(note, zone: .top)
+        } label: {
+            Label("在上方双开", systemImage: "rectangle.tophalf.inset.filled")
+        }
+        if !isPrimary {
+            Divider()
+            Button {
+                if isSplit { onCloseSplit() }
+                onSwitch(note)
+                closeNoteSwitcher()
+            } label: {
+                Label("切换为当前笔记", systemImage: "arrow.right.doc.on.clipboard")
+            }
+        }
+        if isSplit && (isPrimary || isSecondary) {
+            Divider()
+            Button {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    reversed.toggle()
+                    ratio = 1 - ratio
+                }
+            } label: {
+                Label("交换两侧笔记", systemImage: splitVertical ? "arrow.up.arrow.down" : "arrow.left.arrow.right")
+            }
+            if canHorizontalSplit {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.20)) {
+                        splitVertical.toggle()
+                        ratio = 0.5
+                    }
+                } label: {
+                    Label(splitVertical ? "切换为左右分屏" : "切换为上下分屏",
+                          systemImage: splitVertical ? "rectangle.split.2x1" : "rectangle.split.1x2")
+                }
+            }
+            Button(role: .destructive) {
+                if isPrimary { onClosePrimary() } else { onCloseSplit() }
+                closeNoteSwitcher()
+            } label: {
+                Label("关闭此分屏", systemImage: "xmark.circle")
+            }
+        }
     }
 
 
+}
+
+private struct SwitcherNoteThumb: View {
+    let item: LibraryItem
+    let store: DocumentStore
+    @State private var image: UIImage?
+    private static let queue = DispatchQueue(label: "InkPage.switcherThumbs", qos: .userInitiated)
+    private static let cache: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.totalCostLimit = 16 * 1024 * 1024
+        return c
+    }()
+
+    var body: some View {
+        let key = "sw-\(item.id)-\(item.modifiedAt.timeIntervalSince1970)"
+        Color(uiColor: .tertiarySystemGroupedBackground)
+            .overlay {
+                if let image {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFill()
+                } else {
+                    Image(systemName: item.isWhiteboard ? "rectangle.dashed" : (item.isNotebook ? "note.text" : "doc.richtext"))
+                        .font(.callout)
+                        .foregroundStyle(Color.markAccent.opacity(0.75))
+                }
+            }
+            .clipped()
+            .task(id: key) {
+                if let cached = Self.cache.object(forKey: key as NSString) {
+                    image = cached
+                    return
+                }
+                let capturedStore = store
+                let capturedItem = item
+                let rendered: UIImage? = await withCheckedContinuation { cont in
+                    Self.queue.async {
+                        cont.resume(returning: autoreleasepool { capturedStore.thumbnail(for: capturedItem) })
+                    }
+                }
+                if let rendered, !Task.isCancelled {
+                    Self.cache.setObject(rendered, forKey: key as NSString, cost: Int(rendered.size.width * rendered.size.height * 4))
+                    image = rendered
+                }
+            }
+    }
 }
 
 // MARK: - Notability-Style Wave Icon & Brush Settings Popover

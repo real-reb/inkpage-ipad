@@ -101,6 +101,22 @@ extension GeometryProxy {
         #endif
         return 0
     }
+
+    /// True only when the app window occupies the full screen (not Split View, Slide Over, Stage Manager, or iPadOS 26 windowed mode).
+    var isFullScreenWindow: Bool {
+        if windowControlsLeadingInset > 0 { return false }
+        let screenSize: CGSize = {
+            for scene in UIApplication.shared.connectedScenes {
+                if let ws = scene as? UIWindowScene, ws.activationState == .foregroundActive {
+                    return ws.screen.bounds.size
+                }
+            }
+            return UIScreen.main.bounds.size
+        }()
+        let fullW = size.width + safeAreaInsets.leading + safeAreaInsets.trailing
+        let fullH = size.height + safeAreaInsets.top + safeAreaInsets.bottom
+        return abs(fullW - screenSize.width) < 4 && abs(fullH - screenSize.height) < 4
+    }
 }
 
 extension View {
