@@ -1720,8 +1720,13 @@ private struct EditorWorkspaceView: View {
         let sideMargin: CGFloat = 12
         let sideReserve: CGFloat = (width >= 1180 ? 500 : 420) + trafficLightReserve
         let maxTopBarWidth = max(210, width - sideReserve)
-        let maxHorizontalBarWidth = edge == .top ? maxTopBarWidth : max(240, width - 28)
-        let maxSecondaryWidth = max(240, width - 28)
+        // Top/bottom bars are centered content-width capsules: reserve both
+        // corner-button areas so the palette never stretches full width or
+        // covers the corner controls.
+        let bottomReserve: CGFloat = 340 + trafficLightReserve
+        let maxHorizontalBarWidth = edge == .top ? maxTopBarWidth
+            : max(240, width - bottomReserve)
+        let maxSecondaryWidth = maxHorizontalBarWidth
         let maxVerticalHeight = max(240, chrome.size.height - verticalSafeTop - bottomMargin - 12)
 
         let dockAlignment: Alignment = {
@@ -2571,6 +2576,7 @@ private struct EditorWorkspaceView: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
+            .frame(maxWidth: maxSecondaryWidth)
 
             ScrollView(.horizontal, showsIndicators: false) {
                 VStack(spacing: 6) {
@@ -2597,6 +2603,7 @@ private struct EditorWorkspaceView: View {
                     .transition(.opacity)
             }
         }
+        .frame(maxWidth: max(maxPrimaryWidth, maxSecondaryWidth))
         .liquidGlass(cornerRadius: 22, interactive: false)
     }
 
