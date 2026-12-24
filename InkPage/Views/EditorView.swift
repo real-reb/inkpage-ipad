@@ -3921,7 +3921,7 @@ private struct EditorWorkspaceView: View {
     }
 
     private func noteSwitcherSidebar(width: CGFloat, chrome: GeometryProxy) -> some View {
-        let topPad = max(12, chrome.safeAreaInsets.top > 0 ? 10 : 14)
+        let topPad: CGFloat = max(12, chrome.safeAreaInsets.top > 0 ? 10 : 14)
         let leadingPad: CGFloat = chrome.windowControlsLeadingInset > 0
             ? max(14, chrome.windowControlsLeadingInset + 8)
             : 14
