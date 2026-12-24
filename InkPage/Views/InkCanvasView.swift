@@ -1116,6 +1116,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private var shapeStart: CGPoint?
     private var shapeCurrent: CGPoint?
     private var tapePoints: [InkPoint] = []
+    private var liveTapeID: UUID = UUID()
     private var tapeSnapPreview: TapeAnnotation?
     private var snapLineLockedAxis: AlignmentGuideEngine.GuideLine.Orientation?
 
@@ -4696,6 +4697,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             StrokeRenderer.drawTape(snappedTape, context: context)
         } else if tapePoints.count > 1 {
             let tape = TapeAnnotation(
+                id: liveTapeID,
                 points: tapePoints,
                 width: settings.width(for: .tape),
                 colorHex: settings.colorHex(for: .tape),
@@ -6093,6 +6095,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     tapeAngle += Double(touch.rollAngle)
                 }
             }
+            liveTapeID = UUID()
             tapePoints = [InkPoint(
                 x: Double(point.x),
                 y: Double(point.y),
@@ -6680,6 +6683,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 break
             }
             let finalTape: TapeAnnotation? = tapeSnapPreview ?? (tapePoints.count > 1 ? TapeAnnotation(
+                id: liveTapeID,
                 points: tapePoints,
                 width: settings.width(for: .tape),
                 colorHex: settings.colorHex(for: .tape),
