@@ -218,7 +218,7 @@ extension PageContent {
                 }
             }
             for tape in tapes where !base.tapeIDs.contains(tape.id) && isLayerEditable(tape.layerID) && isAboveImage(stackRank: tape.stackRank) {
-                guard InkGeometry.tapeBounds(tape).intersects(worldBounds) else { continue }
+                guard InkGeometry.bounds(of: tape.points.map(\.cgPoint)).insetBy(dx: -tape.width, dy: -tape.width).intersects(worldBounds) else { continue }
                 if Self.polylineIntersectsLocalRect(tape.points, toLocal: toLocal, localRect: localRect) {
                     result.tapeIDs.insert(tape.id)
                 }
@@ -285,7 +285,7 @@ extension PageContent {
             }
             for tape in tapes where !base.tapeIDs.contains(tape.id) && isLayerEditable(tape.layerID) {
                 guard isAboveShape(strokeIndex: nil, stackRank: tape.stackRank, isNonStrokeOverlay: true) else { continue }
-                guard InkGeometry.tapeBounds(tape).intersects(worldBounds) else { continue }
+                guard InkGeometry.bounds(of: tape.points.map(\.cgPoint)).insetBy(dx: -tape.width, dy: -tape.width).intersects(worldBounds) else { continue }
                 if Self.polylineIntersectsLocalRect(tape.points, toLocal: toLocal, localRect: localRect) {
                     result.tapeIDs.insert(tape.id)
                 }
