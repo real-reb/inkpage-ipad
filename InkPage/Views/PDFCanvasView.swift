@@ -15,22 +15,33 @@ final class InkPDFView: PDFView {
     var onSelectionHitTest: ((Bool) -> Void)?
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
         if let canvases = canvasesProvider?() {
-            var hitActiveSelection = false
-            for canvas in canvases where canvas.window != nil {
-                let p = convert(point, to: canvas)
-                if canvas.hitsActiveSelectionChrome(atViewPoint: p) {
-                    hitActiveSelection = true
-                }
-            }
-            if event?.type == .touches {
-                onSelectionHitTest?(hitActiveSelection)
-            }
+            let isSingleTouch = (event?.allTouches?.count ?? 0) <= 1
             for canvas in canvases where canvas.window != nil {
                 let p = convert(point, to: canvas)
                 if let hit = canvas.hitTestOutOfBoundsChrome(p, with: event) {
+                    if event?.type == .touches {
+                        let hitsCanvas = (hit is InkCanvasView)
+                        onSelectionHitTest?(isSingleTouch && hitsCanvas && canvas.hitsActiveSelectionChrome(atViewPoint: p))
+                    }
                     return hit
                 }
             }
+            let target = super.hitTest(point, with: event)
+            if event?.type == .touches {
+                let isCanvasTarget = (target is InkCanvasView)
+                var hitActiveSelection = false
+                if isSingleTouch && isCanvasTarget {
+                    for canvas in canvases where canvas.window != nil {
+                        let p = convert(point, to: canvas)
+                        if canvas.hitsActiveSelectionChrome(atViewPoint: p) {
+                            hitActiveSelection = true
+                            break
+                        }
+                    }
+                }
+                onSelectionHitTest?(hitActiveSelection)
+            }
+            return target
         }
         return super.hitTest(point, with: event)
     }
@@ -209,16 +220,51 @@ struct PDFCanvasView: UIViewRepresentable {
            requested >= 0, requested < document.pageCount,
            let page = document.page(at: requested) {
             let focusRect = (viewModel.requestedFocusPage == requested) ? viewModel.requestedFocusRect : nil
-            pdfView.go(to: page)
-            if let focusRect {
+            let isContinuousVertical = pdfView.displayDirection != .horizontal && !pdfView.isUsingPageViewController
+            if isContinuousVertical,
+               let scrollView = Coordinator.findScrollView(in: pdfView),
+               let docView = pdfView.documentView {
                 let pageBounds = page.bounds(for: .cropBox)
-                let pdfRect = CGRect(
-                    x: pageBounds.minX + focusRect.minX,
-                    y: pageBounds.minY + (pageBounds.height - focusRect.maxY),
-                    width: max(focusRect.width, 20),
-                    height: max(focusRect.height, 20)
-                ).insetBy(dx: -40, dy: -40)
-                pdfView.go(to: pdfRect, on: page)
+                let targetPageRect: CGRect
+                if let focusRect {
+                    targetPageRect = CGRect(
+                        x: pageBounds.minX + focusRect.minX,
+                        y: pageBounds.minY + (pageBounds.height - focusRect.maxY),
+                        width: max(focusRect.width, 20),
+                        height: max(focusRect.height, 20)
+                    ).insetBy(dx: -40, dy: -40)
+                } else {
+                    targetPageRect = pageBounds
+                }
+                let rectInPDF = pdfView.convert(targetPageRect, from: page)
+                let rectInScroll = pdfView.convert(rectInPDF, to: scrollView)
+                let minY = -scrollView.adjustedContentInset.top
+                let maxY = max(minY, scrollView.contentSize.height - scrollView.bounds.height + scrollView.adjustedContentInset.bottom)
+                let desiredY: CGFloat
+                if focusRect != nil {
+                    desiredY = rectInScroll.midY - scrollView.bounds.height * 0.45
+                } else {
+                    let topPadding = min(24, max(0, (scrollView.bounds.height - rectInScroll.height) * 0.15))
+                    desiredY = rectInScroll.minY - scrollView.adjustedContentInset.top - topPadding
+                }
+                let clampedY = min(max(desiredY, minY), maxY)
+                if docView.bounds.height > 0 && abs(clampedY - scrollView.contentOffset.y) > 0.5 {
+                    scrollView.setContentOffset(CGPoint(x: scrollView.contentOffset.x, y: clampedY), animated: true)
+                } else {
+                    pdfView.go(to: page)
+                }
+            } else {
+                pdfView.go(to: page)
+                if let focusRect {
+                    let pageBounds = page.bounds(for: .cropBox)
+                    let pdfRect = CGRect(
+                        x: pageBounds.minX + focusRect.minX,
+                        y: pageBounds.minY + (pageBounds.height - focusRect.maxY),
+                        width: max(focusRect.width, 20),
+                        height: max(focusRect.height, 20)
+                    ).insetBy(dx: -40, dy: -40)
+                    pdfView.go(to: pdfRect, on: page)
+                }
             }
             DispatchQueue.main.async {
                 viewModel.requestedPage = nil
@@ -518,8 +564,15 @@ struct PDFCanvasView: UIViewRepresentable {
                 }
                 self?.syncCrossPageOverflow()
             }
-            canvas.onSelectionMoved = { [weak viewModel] page, selection, dx, dy in
+            canvas.onSelectionMoved = { [weak self, weak viewModel] page, selection, dx, dy in
                 viewModel?.moveSelection(page: page, selection: selection, dx: dx, dy: dy)
+                if let self {
+                    self.isDraggingLassoSelection = false
+                    if let pdfView = self.pdfView {
+                        self.configureGestures(pdfView)
+                    }
+                    self.syncCrossPageOverflow()
+                }
             }
             canvas.onCrossPageSelectionMoved = { [weak self, weak viewModel] sourcePage, targetPage, selection, dx, dy, polygon, rectangular, handoffContents, handoffFrame in
                 guard let self, let viewModel else { return }
@@ -546,6 +599,11 @@ struct PDFCanvasView: UIViewRepresentable {
                     srcCanvas.clearSelection(notify: false)
                 }
                 CATransaction.commit()
+                self.isDraggingLassoSelection = false
+                if let pdfView = self.pdfView {
+                    self.configureGestures(pdfView)
+                }
+                self.syncCrossPageOverflow()
                 viewModel.revealSelectionToolbar()
             }
             canvas.onTapeFinished = { [weak viewModel] page, tape in
@@ -568,9 +626,11 @@ struct PDFCanvasView: UIViewRepresentable {
                     ? (srcBounds.minY - pointInSource.y)
                     : (pointInSource.y > srcBounds.maxY ? (pointInSource.y - srcBounds.maxY) : 0)
 
+                // Never route points that are strictly inside the source page to an adjacent page.
+                if srcBounds.contains(pointInSource) { return nil }
                 for (otherIndex, otherCanvas) in self.canvases where otherIndex != sourceCanvas.pageIndex && otherCanvas.window != nil {
                     let ptInOther = sourceCanvas.convert(pointInSource, to: otherCanvas)
-                    if otherCanvas.bounds.insetBy(dx: -8, dy: -8).contains(ptInOther) {
+                    if otherCanvas.bounds.contains(ptInOther) {
                         let clamped = CGPoint(
                             x: min(max(ptInOther.x, 0), otherCanvas.bounds.width),
                             y: min(max(ptInOther.y, 0), otherCanvas.bounds.height)

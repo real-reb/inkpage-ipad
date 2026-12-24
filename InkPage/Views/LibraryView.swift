@@ -144,6 +144,7 @@ struct LibraryView: View {
     @State private var renameFolderTarget: String?
     @State private var renameFolderText = ""
     @State private var deleteFolderTarget: String?
+    @State private var colorFolderTarget: String?
 
     private var isOverlaySidebar: Bool { layoutWidth < 800 }
     private var isCompactHeader: Bool { layoutWidth < 560 }
@@ -167,7 +168,7 @@ struct LibraryView: View {
 
     private func dismissOverlaySidebarIfNeeded() {
         guard isOverlaySidebar, showingSidebar else { return }
-        withAnimation(.easeOut(duration: 0.32)) {
+        withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
             showingSidebar = false
             drawerDragOffset = 0
             isDraggingDrawer = false
@@ -369,8 +370,8 @@ struct LibraryView: View {
             let width = max(geo.size.width, 320)
             let overlayMode = width < 800
             let drawerWidth: CGFloat = overlayMode
-                ? min(310, max(268, width * 0.88))
-                : (width < 960 ? 286 : 310)
+                ? min(380, max(286, width * 0.84))
+                : min(410, max(310, floor(width * 0.29)))
 
             let rawProgress: CGFloat = {
                 guard overlayMode else { return showingSidebar ? 1 : 0 }
@@ -380,106 +381,90 @@ struct LibraryView: View {
                     return max(0, min(1, drawerDragOffset / drawerWidth))
                 }
             }()
-            let drawerVisible = overlayMode && (showingSidebar || isDraggingDrawer || drawerDragOffset > 0.5)
             let drawerOffsetX: CGFloat = -drawerWidth * (1 - rawProgress)
+            let mainLeading: CGFloat = (!overlayMode && showingSidebar) ? drawerWidth : 0
 
+            // Single persistent ZStack across wide & narrow modes so resizing across 800pt never
+            // destroys/recreates mainContent or sidebar (zero flicker) and slide-in/out always animates smoothly.
             ZStack(alignment: .leading) {
-                if overlayMode {
-                    mainContent
-                        .frame(width: width, height: geo.size.height)
+                mainContent
+                    .frame(width: max(320, width - mainLeading), height: geo.size.height)
+                    .offset(x: mainLeading)
 
-                    // Left-edge swipe-to-open grabber when drawer is closed (below top header to avoid blocking buttons)
-                    if !showingSidebar {
-                        Color.clear
-                            .frame(width: 24, height: max(120, geo.size.height - 76))
-                            .contentShape(Rectangle())
-                            .frame(maxHeight: .infinity, alignment: .bottom)
-                            .highPriorityGesture(
-                                DragGesture(minimumDistance: 10, coordinateSpace: .local)
-                                    .onChanged { value in
-                                        guard value.translation.width > 0,
-                                              abs(value.translation.width) > abs(value.translation.height) * 1.15 else { return }
-                                        isDraggingDrawer = true
-                                        drawerDragOffset = min(drawerWidth, max(0, value.translation.width))
+                // Left-edge swipe-to-open grabber in narrow mode when drawer is closed
+                if overlayMode && !showingSidebar {
+                    Color.clear
+                        .frame(width: 24, height: max(120, geo.size.height - 76))
+                        .contentShape(Rectangle())
+                        .frame(maxHeight: .infinity, alignment: .bottom)
+                        .highPriorityGesture(
+                            DragGesture(minimumDistance: 10, coordinateSpace: .local)
+                                .onChanged { value in
+                                    guard value.translation.width > 0,
+                                          abs(value.translation.width) > abs(value.translation.height) * 1.15 else { return }
+                                    isDraggingDrawer = true
+                                    drawerDragOffset = min(drawerWidth, max(0, value.translation.width))
+                                }
+                                .onEnded { value in
+                                    let shouldOpen = value.translation.width > drawerWidth * 0.28
+                                        || value.predictedEndTranslation.width > drawerWidth * 0.45
+                                    withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                                        if shouldOpen { showingSidebar = true }
+                                        drawerDragOffset = 0
+                                        isDraggingDrawer = false
                                     }
-                                    .onEnded { value in
-                                        let shouldOpen = value.translation.width > drawerWidth * 0.28
-                                            || value.predictedEndTranslation.width > drawerWidth * 0.45
-                                        withAnimation(.easeOut(duration: 0.32)) {
-                                            if shouldOpen { showingSidebar = true }
-                                            drawerDragOffset = 0
-                                            isDraggingDrawer = false
-                                        }
-                                    }
-                            )
-                    }
-
-                    // Dimmed scrim backdrop for overlay drawer
-                    if drawerVisible {
-                        Color.black
-                            .opacity(0.28 * Double(rawProgress))
-                            .ignoresSafeArea()
-                            .onTapGesture {
-                                dismissOverlaySidebarIfNeeded()
-                            }
-                            .accessibilityAddTraits(.isButton)
-                            .accessibilityLabel("关闭侧栏")
-
-                        sidebar
-                            .frame(width: drawerWidth, height: geo.size.height)
-                            .overlay(alignment: .trailing) {
-                                Rectangle()
-                                    .fill(Color.primary.opacity(0.10))
-                                    .frame(width: 0.5)
-                                    .ignoresSafeArea()
-                            }
-                            .shadow(color: .black.opacity(0.18 * Double(rawProgress)), radius: 22, x: 6, y: 0)
-                            .offset(x: drawerOffsetX)
-                            .simultaneousGesture(
-                                DragGesture(minimumDistance: 14, coordinateSpace: .local)
-                                    .onChanged { value in
-                                        guard showingSidebar,
-                                              value.translation.width < -6,
-                                              abs(value.translation.width) > abs(value.translation.height) * 1.25 else { return }
-                                        isDraggingDrawer = true
-                                        drawerDragOffset = max(-drawerWidth, min(0, value.translation.width))
-                                    }
-                                    .onEnded { value in
-                                        guard isDraggingDrawer else { return }
-                                        let shouldClose = -value.translation.width > drawerWidth * 0.26
-                                            || -value.predictedEndTranslation.width > drawerWidth * 0.42
-                                        withAnimation(.easeOut(duration: 0.32)) {
-                                            if shouldClose { showingSidebar = false }
-                                            drawerDragOffset = 0
-                                            isDraggingDrawer = false
-                                        }
-                                    }
-                            )
-                    }
-                } else {
-                    let mainLeading: CGFloat = showingSidebar ? drawerWidth : 0
-                    ZStack(alignment: .leading) {
-                        mainContent
-                            .frame(width: max(320, width - mainLeading), height: geo.size.height)
-                            .offset(x: mainLeading)
-
-                        sidebar
-                            .frame(width: drawerWidth, height: geo.size.height)
-                            .overlay(alignment: .trailing) {
-                                Rectangle()
-                                    .fill(Color.primary.opacity(0.10))
-                                    .frame(width: 0.5)
-                                    .ignoresSafeArea()
-                            }
-                            .offset(x: showingSidebar ? 0 : -drawerWidth)
-                            .allowsHitTesting(showingSidebar)
-                            .accessibilityHidden(!showingSidebar)
-                    }
-                    .frame(width: width, height: geo.size.height)
+                                }
+                        )
                 }
+
+                // Persistent dimmed scrim backdrop for smooth fade-in / fade-out in overlay mode
+                Color.black
+                    .opacity(overlayMode ? 0.28 * Double(rawProgress) : 0)
+                    .ignoresSafeArea()
+                    .allowsHitTesting(overlayMode && (showingSidebar || isDraggingDrawer))
+                    .onTapGesture {
+                        dismissOverlaySidebarIfNeeded()
+                    }
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityLabel("关闭侧栏")
+
+                // Persistent sidebar drawer with smooth spring slide-in & slide-out in both wide & narrow modes
+                sidebar
+                    .frame(width: drawerWidth, height: geo.size.height)
+                    .overlay(alignment: .trailing) {
+                        Rectangle()
+                            .fill(Color.primary.opacity(0.10))
+                            .frame(width: 0.5)
+                            .ignoresSafeArea()
+                    }
+                    .shadow(color: .black.opacity(overlayMode ? 0.18 * Double(rawProgress) : 0), radius: 22, x: 6, y: 0)
+                    .offset(x: drawerOffsetX)
+                    .allowsHitTesting(showingSidebar || isDraggingDrawer)
+                    .accessibilityHidden(!showingSidebar)
+                    .simultaneousGesture(
+                        DragGesture(minimumDistance: 14, coordinateSpace: .local)
+                            .onChanged { value in
+                                guard overlayMode, showingSidebar,
+                                      value.translation.width < -6,
+                                      abs(value.translation.width) > abs(value.translation.height) * 1.25 else { return }
+                                isDraggingDrawer = true
+                                drawerDragOffset = max(-drawerWidth, min(0, value.translation.width))
+                            }
+                            .onEnded { value in
+                                guard isDraggingDrawer else { return }
+                                let shouldClose = -value.translation.width > drawerWidth * 0.26
+                                    || -value.predictedEndTranslation.width > drawerWidth * 0.42
+                                withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                                    if shouldClose { showingSidebar = false }
+                                    drawerDragOffset = 0
+                                    isDraggingDrawer = false
+                                }
+                            }
+                    )
             }
+            .frame(width: width, height: geo.size.height, alignment: .leading)
             .clipped()
-            .animation(isDraggingDrawer ? nil : .easeOut(duration: 0.32), value: showingSidebar)
+            .animation(isDraggingDrawer ? nil : .spring(response: 0.34, dampingFraction: 0.86), value: showingSidebar)
             .onAppear {
                 layoutWidth = width
                 windowControlsLeading = geo.windowControlsLeadingInset
@@ -499,7 +484,7 @@ struct LibraryView: View {
                 if wasOverlay != nowOverlay {
                     drawerDragOffset = 0
                     isDraggingDrawer = false
-                    withAnimation(.easeOut(duration: 0.32)) {
+                    withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
                         showingSidebar = !nowOverlay
                     }
                 }
@@ -675,6 +660,23 @@ struct LibraryView: View {
             }
             .sheet(item: $libraryHistoryTarget) { target in
                 NoteDetails(item: target, store: store, history: true)
+            }
+            .sheet(isPresented: Binding(
+                get: { colorFolderTarget != nil },
+                set: { if !$0 { colorFolderTarget = nil } }
+            )) {
+                if let folderPath = colorFolderTarget {
+                    FolderThemeColorSheet(
+                        folderPath: folderPath,
+                        currentHex: store.folderColorHex(for: folderPath),
+                        defaultColor: libraryTint(folderPath, customHex: nil),
+                        onApply: { hex in
+                            store.setFolderColor(hex, for: folderPath)
+                        }
+                    )
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+                }
             }
             .alert("重命名", isPresented: Binding(
                 get: { renameTarget != nil },
@@ -913,6 +915,8 @@ struct LibraryView: View {
 
                 Text("Markable")
                     .font(.headline)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
 
                 Spacer()
 
@@ -927,20 +931,6 @@ struct LibraryView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("新建主题")
-
-                if isOverlaySidebar {
-                    Button {
-                        dismissOverlaySidebarIfNeeded()
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 32, height: 32)
-                            .background(Color(uiColor: .systemBackground).opacity(0.75), in: Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("收起侧栏")
-                }
             }
             .padding(.leading, max(16, windowControlsLeading > 0 ? windowControlsLeading + 8 : 16))
             .padding(.trailing, 16)
@@ -1021,8 +1011,8 @@ struct LibraryView: View {
                                   indent: CGFloat(min(5,parts.count-1))*24, count: store.count(in: path),
                                   expandable: !subfolders(of: path).isEmpty)
                             .transition(.asymmetric(
-                                insertion: .opacity.combined(with: .move(edge: .top)).combined(with: .scale(scale: 0.97, anchor: .top)),
-                                removal: .opacity.combined(with: .move(edge: .top))
+                                insertion: .opacity.combined(with: .offset(y: -12)).combined(with: .scale(scale: 0.96, anchor: .top)),
+                                removal: .opacity.combined(with: .offset(y: -12)).combined(with: .scale(scale: 0.96, anchor: .top))
                             ))
                     }
 
@@ -1176,26 +1166,8 @@ struct LibraryView: View {
 
     @ViewBuilder
     private func folderColorMenu(for path: String) -> some View {
-        let currentHex = store.folderColorHex(for: path)
-        Menu {
-            ForEach(DocumentStore.folderColorPalette, id: \.hex) { entry in
-                Button {
-                    store.setFolderColor(entry.hex, for: path)
-                } label: {
-                    Label(
-                        entry.name,
-                        systemImage: currentHex == entry.hex ? "checkmark.circle.fill" : "circle.fill"
-                    )
-                }
-            }
-            if currentHex != nil {
-                Divider()
-                Button {
-                    store.setFolderColor(nil, for: path)
-                } label: {
-                    Label("恢复默认颜色", systemImage: "arrow.counterclockwise")
-                }
-            }
+        Button {
+            colorFolderTarget = path
         } label: {
             Label("主题颜色", systemImage: "paintpalette")
         }
@@ -1243,7 +1215,7 @@ struct LibraryView: View {
                 .buttonStyle(.plain)
             }
         }
-        .padding(.leading, 12 + indent)
+        .padding(.leading, 12)
         .padding(.trailing, 10)
         .frame(minHeight: 46)
         .background {
@@ -1277,6 +1249,7 @@ struct LibraryView: View {
                     }
             }
         }
+        .padding(.leading, indent)
         .padding(.vertical, isColorful ? 2 : 0)
         .contentShape(Rectangle())
         .overlay { if let path { insertion(path) } }
@@ -1354,7 +1327,7 @@ struct LibraryView: View {
                     // Grouped [sidebar + settings] Liquid Glass capsule (Notability narrow/closed-sidebar style)
                     HStack(spacing: 2) {
                         Button {
-                            withAnimation(.easeOut(duration: 0.32)) {
+                            withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
                                 drawerDragOffset = 0
                                 isDraggingDrawer = false
                                 showingSidebar.toggle()
@@ -2366,6 +2339,190 @@ private struct TaggedPagePreviewImage: View {
             }.value
             await MainActor.run {
                 self.image = rendered
+            }
+        }
+    }
+}
+
+
+/// Custom folder theme color picker supporting full system color wheel/palette and direct #RRGGBB hex code entry.
+private struct FolderThemeColorSheet: View {
+    let folderPath: String
+    let currentHex: String?
+    let defaultColor: Color
+    let onApply: (String?) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var pickedColor: Color
+    @State private var hexInput: String
+    @State private var hexError = false
+
+    init(folderPath: String, currentHex: String?, defaultColor: Color, onApply: @escaping (String?) -> Void) {
+        self.folderPath = folderPath
+        self.currentHex = currentHex
+        self.defaultColor = defaultColor
+        self.onApply = onApply
+        let initialColor = currentHex.map { Color(hex: $0) } ?? defaultColor
+        _pickedColor = State(initialValue: initialColor)
+        let rawHex = (currentHex ?? initialColor.hexString)
+            .replacingOccurrences(of: "#", with: "")
+            .uppercased()
+        _hexInput = State(initialValue: rawHex)
+    }
+
+    private var folderTitle: String {
+        folderPath.components(separatedBy: "/").last ?? folderPath
+    }
+
+    private var normalizedHex: String? {
+        let cleaned = hexInput
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "#", with: "")
+            .uppercased()
+        guard cleaned.count == 6, cleaned.allSatisfy(\.isHexDigit) else { return nil }
+        return "#" + cleaned
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    // Live folder preview (unselected + selected colorful pills)
+                    HStack(spacing: 12) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "folder.fill")
+                                .foregroundStyle(pickedColor)
+                            Text(folderTitle)
+                                .font(.subheadline.weight(.semibold))
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(
+                            pickedColor.opacity(colorScheme == .dark ? 0.24 : 0.16),
+                            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(pickedColor.opacity(colorScheme == .dark ? 0.38 : 0.28), lineWidth: 1)
+                        )
+
+                        HStack(spacing: 8) {
+                            Image(systemName: "folder.fill")
+                                .foregroundStyle(.white)
+                            Text(folderTitle)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(
+                            pickedColor.opacity(colorScheme == .dark ? 0.85 : 0.92),
+                            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        )
+                    }
+
+                    // Full system ColorPicker (wheel / spectrum / RGB sliders / eyedropper)
+                    HStack {
+                        ColorPicker("自选调色盘", selection: $pickedColor, supportsOpacity: false)
+                            .font(.body.weight(.medium))
+                            .onChange(of: pickedColor) { newColor in
+                                let hex = newColor.hexString
+                                    .replacingOccurrences(of: "#", with: "")
+                                    .uppercased()
+                                if hexInput.uppercased() != hex {
+                                    hexInput = hex
+                                }
+                                hexError = false
+                            }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
+                    .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                    // Direct Hex color code input
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("颜色代码（HEX）")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        HStack(spacing: 10) {
+                            HStack(spacing: 4) {
+                                Text("#")
+                                    .font(.body.monospaced().weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                TextField("RRGGBB", text: $hexInput)
+                                    .font(.body.monospaced())
+                                    .autocorrectionDisabled()
+                                    .textInputAutocapitalization(.characters)
+                                    .onChange(of: hexInput) { value in
+                                        let cleaned = value
+                                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                                            .replacingOccurrences(of: "#", with: "")
+                                            .uppercased()
+                                        if cleaned.count == 6, cleaned.allSatisfy(\.isHexDigit) {
+                                            pickedColor = Color(hex: "#" + cleaned)
+                                            hexError = false
+                                        }
+                                    }
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 9)
+                            .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .strokeBorder(hexError ? Color.red : Color.secondary.opacity(0.22), lineWidth: 1)
+                            )
+
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(pickedColor)
+                                .frame(width: 36, height: 36)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
+                                )
+                        }
+                        if hexError {
+                            Text("请输入 6 位十六进制颜色代码，例如 3B82F6")
+                                .font(.caption)
+                                .foregroundStyle(.red)
+                        }
+                    }
+
+                    if currentHex != nil {
+                        Button(role: .destructive) {
+                            onApply(nil)
+                            dismiss()
+                        } label: {
+                            Label("恢复默认颜色", systemImage: "arrow.counterclockwise")
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 10)
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+                .padding(18)
+            }
+            .navigationTitle("文件夹主题颜色")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("应用") {
+                        if let valid = normalizedHex {
+                            onApply(valid)
+                            dismiss()
+                        } else {
+                            hexError = true
+                        }
+                    }
+                    .fontWeight(.semibold)
+                }
             }
         }
     }

@@ -296,6 +296,8 @@ struct WhiteboardCanvasView: UIViewRepresentable {
             }
             canvas.onSelectionMoved = { [weak self] page, selection, dx, dy in
                 self?.viewModel?.moveSelection(page: page, selection: selection, dx: dx, dy: dy)
+                self?.isDraggingLassoSelection = false
+                self?.updateGestureStates()
             }
             canvas.onTapeFinished = { [weak self] page, tape in
                 self?.viewModel?.addTape(page: page, tape: tape)

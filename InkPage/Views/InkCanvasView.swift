@@ -2153,11 +2153,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                        ? box.maxY + gap : max(16 / zoomRenderScale, box.minY - gap))
     }
     private func controlHit(_ point: CGPoint) -> Handle? {
-        guard selection != nil, !lassoPolygon.isEmpty else { return nil }
+        guard let sel = selection, !lassoPolygon.isEmpty else { return nil }
         let box = selectionBox
         let p = viewPoint(fromPage: point)
         func near(_ q: CGPoint) -> Bool { hypot(q.x-p.x,q.y-p.y)*zoomRenderScale < 21 }
-        if near(rotationPoint(box)) { return .rotate }
+        if !sel.isEmpty && near(rotationPoint(box)) { return .rotate }
         return frameCorners(box).contains(where: near) ? .resize : nil
     }
 
@@ -4210,6 +4210,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             }
             CATransaction.commit()
         }
+        onSelectionDragActiveChanged?(false)
         if notify { onSelectionChanged?(nil) }
     }
 
@@ -4560,6 +4561,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         boardTileQueue.async { [weak self] in
             guard let self else { return }
             let format = UIGraphicsImageRendererFormat()
+            format.preferredRange = .standard
             format.scale = targetScale
             format.opaque = true
             let rendered = UIGraphicsImageRenderer(size: size, format: format).image { renderer in
@@ -4861,6 +4863,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 pendingInk = []
                 if isInfiniteWhiteboard && !cacheExcludingSelection && inlineText == nil && window != nil {
                     let format = UIGraphicsImageRendererFormat()
+                    format.preferredRange = .standard
                     format.scale = targetScale
                     format.opaque = true
                     cachedImage = UIGraphicsImageRenderer(size:bounds.size,format:format).image { renderer in
@@ -5480,9 +5483,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
         let visible = selection != nil && !isDrawingLasso && lassoPolygon.count > 1
+        let hasSelectedContent = !(selection?.isEmpty ?? true)
         selectionFrame.isHidden = !visible
         knobs.isHidden = !visible
-        rotationIcon.isHidden = !visible
+        rotationIcon.isHidden = !visible || !hasSelectedContent
         if visible && !isMovingSelection {
             let box = selectionBox
             let r = 5.5 / zoomRenderScale
@@ -5898,6 +5902,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private func cacheJob(scale: CGFloat, margin: CGFloat) -> (() -> UIImage)? {
         guard bounds.width > 0, bounds.height > 0 else { return nil }
         let format = UIGraphicsImageRendererFormat()
+        format.preferredRange = .standard
         format.scale = scale
         format.opaque = isInfiniteWhiteboard
         let area = surface.bounds.insetBy(dx: -margin, dy: -margin)
@@ -6321,9 +6326,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }
 
         // Intercept touches on an active selection's vertex handle / rotation handle / body
-        // even when the current tool is .hand, .shape, or .text (Notability-style direct object editing).
-        let touchCandidate = touches.first(where: { accepts($0, settings: settings) })
-        if let touch = touchCandidate, selection != nil {
+        // even when fingerDrawing is off or the current tool is a brush/.hand/.shape/.text!
+        let selectionTouch = touches.first(where: { $0.type == .direct || $0.type == .pencil })
+        if let touch = selectionTouch, selection != nil {
             let pt = pagePoint(from: touch.location(in: self))
             let isNonBrush = touch.type == .direct || !settings.selectedTool.isDrawingTool
             if isNonBrush {
@@ -6375,9 +6380,16 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             }
         }
 
-        if settings.selectedTool == .hand { return }
+        if settings.selectedTool == .hand {
+            onSelectionDragActiveChanged?(false)
+            return
+        }
 
-        guard let touch = touchCandidate else { return }
+        let touchCandidate = touches.first(where: { accepts($0, settings: settings) })
+        guard let touch = touchCandidate else {
+            onSelectionDragActiveChanged?(false)
+            return
+        }
         if !isInfiniteWhiteboard {
             textModel?.pageChanged(to: pageIndex)
         }
@@ -6899,21 +6911,41 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             }
             var prevSampleInSelf = lastRawPoint ?? livePoints.last
             append(touch: active, event: event, settings: settings)
+            // Zero-lag behind-tip smoothing: smooth the 1...6 samples behind the live nib while keeping
+            // the start and live nib anchored at the Pencil position (smooth curves with zero response lag).
+            let stabLevel = BrushMath.clamp(currentTool == .aeroPen ? max(settings.aeroAutoSmooth, settings.aeroStability) : settings.stabilization, 0, 1)
+            if stabLevel >= 0.05 && livePoints.count >= 4 {
+                let window = min(livePoints.count - 2, 6)
+                let startIdx = max(1, livePoints.count - 1 - window)
+                let endIdx = livePoints.count - 2
+                let blend = 0.18 + 0.34 * stabLevel
+                if startIdx <= endIdx {
+                    var smoothed = livePoints
+                    for idx in startIdx...endIdx {
+                        let prev = livePoints[idx - 1]
+                        let cur = livePoints[idx]
+                        let next = livePoints[idx + 1]
+                        let midX = 0.25 * prev.x + 0.50 * cur.x + 0.25 * next.x
+                        let midY = 0.25 * prev.y + 0.50 * cur.y + 0.25 * next.y
+                        smoothed[idx].x = cur.x + (midX - cur.x) * blend
+                        smoothed[idx].y = cur.y + (midY - cur.y) * blend
+                    }
+                    livePoints = smoothed
+                }
+            }
             // Cross-page writing: stream live spillover ink onto adjacent PDF pages via GPU without false seam hooks
             // and start covering the seam hairline immediately as the brush edge reaches the boundary!
             if !isInfiniteWhiteboard, currentTool.isDrawingTool {
                 let coalesced = event?.coalescedTouches(for: active) ?? [active]
                 var touchedCrossPages = Set<Int>()
                 let maxSeedDist = max(28.0, settings.width(for: currentTool) * 4.5)
-                let edgeMargin = max(3.0, CGFloat(settings.width(for: currentTool)) * scaleY * 0.65)
-                let innerSafeRect = bounds.insetBy(dx: 0, dy: min(edgeMargin, bounds.height * 0.25))
                 for sample in coalesced {
                     let loc = sample.location(in: self)
                     let samplePressure = sample.type == .pencil && sample.maximumPossibleForce > 0
                         ? BrushMath.clamp(Double(sample.force / sample.maximumPossibleForce), 0.03, 1)
                         : 0.5
                     let sampleTime = max(0, sample.timestamp - strokeStartTime)
-                    if !innerSafeRect.contains(loc), let cross = onCrossPageLookup?(loc, self), cross.pageIndex != pageIndex {
+                    if !bounds.contains(loc), let cross = onCrossPageLookup?(loc, self), cross.pageIndex != pageIndex {
                         // Use true un-clamped coordinate in target page so ink right on the seam covers the hairline smoothly.
                         let rawInOther = convert(loc, to: cross.canvas)
                         let rawPagePt = cross.canvas.pagePoint(from: rawInOther)
@@ -6959,7 +6991,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                         }
                     }
                     if bounds.contains(loc) {
-                        if innerSafeRect.contains(loc), let prevCross = activeCrossPage {
+                        if let prevCross = activeCrossPage {
                             touchedCrossPages.insert(prevCross)
                             activeCrossPage = nil
                         }
@@ -7366,8 +7398,63 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     }
                 }
                 if !crossPageSegments.isEmpty {
-                    var committed: [(Int, InkStroke)] = [(pageIndex, stroke)]
-                    commitStrokeLocally(stroke)
+                    // Clip & split source stroke into clean in-bounds segments at y in [0, pageSize.height]
+                    // so out-of-bounds samples NEVER duplicate onto the neighbor page AND re-entries NEVER connect across the seam!
+                    let maxY = Double(pageSize.height)
+                    let minY = 0.0
+                    func splitInBounds(_ pts: [InkPoint]) -> [[InkPoint]] {
+                        guard !pts.isEmpty else { return [] }
+                        func inside(_ p: InkPoint) -> Bool { p.y >= minY && p.y <= maxY }
+                        func boundaryPoint(from a: InkPoint, to b: InkPoint) -> InkPoint {
+                            let targetY = (b.y < minY || a.y < minY) ? minY : maxY
+                            let denom = b.y - a.y
+                            let t = abs(denom) > 1e-6 ? BrushMath.clamp((targetY - a.y) / denom, 0, 1) : 0.5
+                            return InkPoint(
+                                x: a.x + (b.x - a.x) * t,
+                                y: targetY,
+                                pressure: a.pressure + (b.pressure - a.pressure) * t,
+                                altitude: a.altitude + (b.altitude - a.altitude) * t,
+                                azimuth: a.azimuth + (b.azimuth - a.azimuth) * t,
+                                time: a.time + (b.time - a.time) * t
+                            )
+                        }
+                        var result: [[InkPoint]] = []
+                        var current: [InkPoint] = []
+                        for i in 0..<pts.count {
+                            let p = pts[i]
+                            let pIn = inside(p)
+                            if i > 0 {
+                                let prev = pts[i - 1]
+                                let prevIn = inside(prev)
+                                if prevIn && !pIn {
+                                    current.append(boundaryPoint(from: prev, to: p))
+                                    if !current.isEmpty { result.append(current); current = [] }
+                                    continue
+                                } else if !prevIn && pIn {
+                                    current = [boundaryPoint(from: prev, to: p), p]
+                                    continue
+                                }
+                            }
+                            if pIn {
+                                current.append(p)
+                            }
+                        }
+                        if !current.isEmpty { result.append(current) }
+                        return result
+                    }
+
+                    let sourceRuns = splitInBounds(livePoints)
+                    var committed: [(Int, InkStroke)] = []
+                    for run in sourceRuns where !run.isEmpty {
+                        var srcStroke = makeStroke(points: run, tool: currentTool, settings: settings)
+                        srcStroke.restedAtLift = stroke.restedAtLift
+                        srcStroke.writtenAt = stroke.writtenAt
+                        if srcStroke.points.count > 1 && srcStroke.shapeKind == nil && srcStroke.tool != .shape && srcStroke.tool != .pencil {
+                            StrokeRenderer.freeze(&srcStroke, stream: InkStream())
+                        }
+                        commitStrokeLocally(srcStroke)
+                        committed.append((pageIndex, srcStroke))
+                    }
                     for (targetPage, segs) in crossPageSegments {
                         crossPageCanvases[targetPage]?.clearSpilloverPreview()
                         for pts in segs where !pts.isEmpty {
@@ -7422,10 +7509,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
 
     private func resetTouchState() {
-        if isMovingSelection || activeShapeVertexIndex != nil || cacheExcludingSelection {
+        if cacheExcludingSelection {
             cacheExcludingSelection = false
-            onSelectionDragActiveChanged?(false)
         }
+        onSelectionDragActiveChanged?(false)
         eraseBitmapContext = nil
         highlightGlyphs.removeAll(keepingCapacity:true)
         highlightIndex = nil
@@ -7927,31 +8014,16 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                                        minCutoff: params.minCutoff, beta: params.beta)
                 }
             }
-            // Cascaded 2nd-stage time-constant stabilizer for medium/high stabilization (0.20...1.0):
-            // produces buttery-smooth curves on fast waves & loops (GoodNotes/Procreate grade) while
-            // staying near-transparent at low stabilization (< 0.20).
-            if strongLevel >= 0.18 {
-                let norm = BrushMath.clamp((strongLevel - 0.18) / 0.82, 0, 1)
-                if let sx = stabilizerX, let sy = stabilizerY, let st = stabilizerTime {
-                    let dt = max(touch.timestamp - st, 1.0 / 480.0)
-                    let tau = 0.004 + 0.054 * pow(norm, 1.45)
-                    let alpha2 = 1.0 - exp(-dt / tau)
-                    x = sx + (x - sx) * alpha2
-                    y = sy + (y - sy) * alpha2
-                }
-                stabilizerX = x
-                stabilizerY = y
-                stabilizerTime = touch.timestamp
-            } else {
-                stabilizerX = x
-                stabilizerY = y
-                stabilizerTime = touch.timestamp
-            }
+            // Zero-lag stabilizer: keep the live tip tightly locked to the Apple Pencil nib (<= 6pt max)
+            // so pen response speed is never reduced; smoothing is applied behind the tip on trailing samples.
+            stabilizerX = x
+            stabilizerY = y
+            stabilizerTime = touch.timestamp
             if touch.type == .pencil && strongLevel >= 0.02 {
                 let dx = x - location.x, dy = y - location.y
                 let distance = hypot(dx, dy) * scaleX * zoomRenderScale
-                let maxAllowance = activeTool == .ballpoint ? 42.0 : 54.0
-                let allowance = 2.0 + maxAllowance * strongLevel * strongLevel
+                let maxAllowance = 5.5
+                let allowance = 1.2 + maxAllowance * strongLevel
                 if distance > allowance {
                     x = location.x + dx * allowance / distance
                     y = location.y + dy * allowance / distance

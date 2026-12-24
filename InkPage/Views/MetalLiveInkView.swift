@@ -168,11 +168,13 @@ final class MetalLiveInkView: UIView {
         } else {
             uniforms.style.x = 0
         }
+        let drawableW = max(0.5, CGFloat(size.width) / clampedDensity)
+        let drawableH = max(0.5, CGFloat(size.height) / clampedDensity)
         uniforms.transform = SIMD4<Float>(
-            Float(2 * sx / area.width),
-            Float(-2 * sy / area.height),
-            Float(2 * (origin.x - area.minX) / area.width - 1),
-            Float(1 - 2 * (origin.y - area.minY) / area.height)
+            Float(2 * sx / drawableW),
+            Float(-2 * sy / drawableH),
+            Float(2 * (origin.x - area.minX) / drawableW - 1),
+            Float(1 - 2 * (origin.y - area.minY) / drawableH)
         )
         let padding = Double(2.25 / max(clampedDensity * min(sx, sy), 0.01))
         var added = [InkGPUVertex]()
@@ -468,11 +470,13 @@ final class MetalLaserView: UIView {
         let size = CGSize(width: max(1, ceil(area.width * clampedDensity)),
                           height: max(1, ceil(area.height * clampedDensity)))
         if metal.drawableSize != size { metal.drawableSize = size }
+        let drawableW = max(0.5, CGFloat(size.width) / clampedDensity)
+        let drawableH = max(0.5, CGFloat(size.height) / clampedDensity)
         uniforms.transform = SIMD4<Float>(
-            Float(2 * sx / area.width),
-            Float(-2 * sy / area.height),
-            Float(2 * (origin.x - area.minX) / area.width - 1),
-            Float(1 - 2 * (origin.y - area.minY) / area.height)
+            Float(2 * sx / drawableW),
+            Float(-2 * sy / drawableH),
+            Float(2 * (origin.x - area.minX) / drawableW - 1),
+            Float(1 - 2 * (origin.y - area.minY) / drawableH)
         )
         return clampedDensity
     }

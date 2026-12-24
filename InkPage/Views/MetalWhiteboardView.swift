@@ -111,6 +111,7 @@ final class MetalWhiteboardView: UIView {
         let templatePipeline: MTLRenderPipelineState
         let strokeAlphaPipeline: MTLRenderPipelineState
         let strokeUnionPipeline: MTLRenderPipelineState
+        let pencilPipeline: MTLRenderPipelineState
         let quadPipeline: MTLRenderPipelineState
         let rectPipeline: MTLRenderPipelineState
         let sampler: MTLSamplerState
@@ -127,6 +128,7 @@ final class MetalWhiteboardView: UIView {
               let inkV = library.makeFunction(name: "wbInkVertex"),
               let inkAlphaF = library.makeFunction(name: "wbInkAlphaFragment"),
               let inkUnionF = library.makeFunction(name: "wbInkUnionFragment"),
+              let pencilF = library.makeFunction(name: "wbPencilFragment"),
               let quadV = library.makeFunction(name: "wbQuadVertex"),
               let quadF = library.makeFunction(name: "wbQuadFragment"),
               let rectV = library.makeFunction(name: "wbRectVertex"),
@@ -173,6 +175,7 @@ final class MetalWhiteboardView: UIView {
         guard let templatePipeline = makeAlphaPipeline(v: tplV, f: tplF, samples: msaaCount),
               let strokeAlphaPipeline = makeAlphaPipeline(v: inkV, f: inkAlphaF, samples: msaaCount),
               let strokeUnionPipeline = try? device.makeRenderPipelineState(descriptor: unionDesc),
+              let pencilPipeline = makeAlphaPipeline(v: inkV, f: pencilF, samples: msaaCount),
               let quadPipeline = makeAlphaPipeline(v: quadV, f: quadF, samples: msaaCount),
               let rectPipeline = makeAlphaPipeline(v: rectV, f: rectF, samples: msaaCount),
               let sampler = device.makeSamplerState(descriptor: samplerDesc) else { return nil }
@@ -184,6 +187,7 @@ final class MetalWhiteboardView: UIView {
             templatePipeline: templatePipeline,
             strokeAlphaPipeline: strokeAlphaPipeline,
             strokeUnionPipeline: strokeUnionPipeline,
+            pencilPipeline: pencilPipeline,
             quadPipeline: quadPipeline,
             rectPipeline: rectPipeline,
             sampler: sampler
@@ -275,7 +279,6 @@ final class MetalWhiteboardView: UIView {
     private static func isDirectVectorStroke(_ stroke: InkStroke) -> Bool {
         guard !stroke.points.isEmpty else { return false }
         if stroke.tool == .shape || stroke.shapeKind != nil { return false }
-        if stroke.tool == .pencil { return false }
         if let style = stroke.lineStyle, style == .dashed || style == .dotted { return false }
         return true
     }
@@ -304,6 +307,11 @@ final class MetalWhiteboardView: UIView {
         h.combine(s.flowTiltShade)
         h.combine(s.flowFeatherGrain)
         h.combine(s.landingWidthRatio)
+        if let spine = s.bakedSpine {
+            h.combine(spine.count)
+            if let f = spine.first { h.combine(f.w) }
+            if let l = spine.last { h.combine(l.w) }
+        }
         return h.finalize()
     }
 
@@ -312,16 +320,27 @@ final class MetalWhiteboardView: UIView {
         if let hit = strokeCache[stroke.id], hit.fingerprint == fp {
             return hit
         }
-        let stream = InkStream()
         var vertices = [InkGPUVertex]()
         // Generous world-space AA padding so capsules remain anti-aliased even at 15% zoom.
         let padding = max(3.5, stroke.baseWidth * 0.25)
         var times = [Float]()
-        let collect: InkStream.MeshSink = { pts, widths in
+        if let spine = stroke.bakedSpine, spine.count >= 2, stroke.tool != .pencil {
+            let pts = spine.map { InkPoint(x: $0.x, y: $0.y, pressure: 0.5, altitude: .pi / 2, azimuth: 0, time: 0) }
+            let widths = spine.map(\.w)
             MetalLiveInkView.appendCapsules(pts, widths, padding: padding, into: &vertices)
-            for point in pts.dropFirst(pts.count == 1 ? 0 : 1) { times.append(Float(point.time)) }
+            let totalDur = max(0.01, (stroke.points.last?.time ?? 0) - (stroke.points.first?.time ?? 0))
+            let denom = max(1, pts.count - 1)
+            for i in 1..<pts.count {
+                times.append(Float(totalDur * Double(i) / Double(denom)))
+            }
+        } else {
+            let stream = InkStream()
+            let collect: InkStream.MeshSink = { pts, widths in
+                MetalLiveInkView.appendCapsules(pts, widths, padding: padding, into: &vertices)
+                for point in pts.dropFirst(pts.count == 1 ? 0 : 1) { times.append(Float(point.time)) }
+            }
+            stream.mesh(stroke, predictions: [], finished: true, append: collect, tail: collect)
         }
-        stream.mesh(stroke, predictions: [], finished: true, append: collect, tail: collect)
         guard !vertices.isEmpty else { return nil }
         let byteLen = vertices.count * MemoryLayout<InkGPUVertex>.stride
         guard let buffer = device.makeBuffer(bytes: vertices, length: byteLen, options: .storageModeShared) else {
@@ -638,7 +657,7 @@ final class MetalWhiteboardView: UIView {
     // MARK: - Main Render Pass (< 0.5 ms CPU)
 
     private enum DrawCommand {
-        case directStroke(mesh: CachedStrokeMesh, count: Int, r: Float, g: Float, b: Float, alpha: Float)
+        case directStroke(mesh: CachedStrokeMesh, count: Int, r: Float, g: Float, b: Float, alpha: Float, isPencil: Bool)
         case unionScratch(slot: Int, alpha: Float)
         case objectQuad(texture: MTLTexture, rect: CGRect, alpha: Float)
     }
@@ -740,7 +759,8 @@ final class MetalWhiteboardView: UIView {
                 let rgba = MetalLiveInkView.resolvedRGBA(for: s, layerOpacity: effOpacity)
                 // Route ALL translucent or 20%-dimmed eraser-hover strokes through unionScratch
                 // so overlapping capsule joints composite uniformly at 20% opacity (matching audio replay)!
-                if (mesh.isTranslucent || rgba.a < 0.995) && unionJobs.count < maxScratchSlots {
+                let isPencil = (s.tool == .pencil)
+                if !isPencil && (mesh.isTranslucent || rgba.a < 0.995) && unionJobs.count < maxScratchSlots {
                     // Merge adjacent translucent strokes that share the exact same color & alpha into one union pass!
                     if let lastCmd = commands.last,
                        case .unionScratch(let slot, let existingAlpha) = lastCmd,
@@ -755,18 +775,19 @@ final class MetalWhiteboardView: UIView {
                         commands.append(.unionScratch(slot: slot, alpha: Float(rgba.a)))
                     }
                 } else {
-                    commands.append(.directStroke(mesh: mesh, count: mesh.vertexCount, r: rgba.r, g: rgba.g, b: rgba.b, alpha: Float(rgba.a)))
+                    commands.append(.directStroke(mesh: mesh, count: mesh.vertexCount, r: rgba.r, g: rgba.g, b: rgba.b, alpha: Float(rgba.a), isPencil: isPencil))
                 }
                 if progressive, let cursor, cursor > 0 {
                     let count = mesh.prefixCount(at: cursor)
                     if count > 0 {
-                        commands.append(.directStroke(mesh: mesh, count: count, r: rgba.r, g: rgba.g, b: rgba.b, alpha: 1))
+                        commands.append(.directStroke(mesh: mesh, count: count, r: rgba.r, g: rgba.g, b: rgba.b, alpha: 1, isPencil: isPencil))
                     }
                 }
             } else {
                 let item = RasterItem.stroke(rawStroke)
                 let rect = item.worldRect
-                let allowSync = handoff || (CACurrentMediaTime() - drawStart) < 0.004
+                let isSmallObj = rect.width * screenScale * zoom <= 320 && rect.height * screenScale * zoom <= 320
+                let allowSync = handoff || (isSmallObj && (CACurrentMediaTime() - drawStart) < 0.002)
                 guard rect.intersects(visibleWorld),
                       let tex = cachedObjectTexture(for: item, screenScale: screenScale, zoom: zoom,
                                                     visibleWorld: visibleWorld, night: scene.night, isNavigating: scene.isNavigating && !handoff,
@@ -947,15 +968,16 @@ final class MetalWhiteboardView: UIView {
 
         for cmd in commands {
             switch cmd {
-            case .directStroke(let mesh, let count, let r, let g, let b, let alpha):
-                if activePipelineTag != 1 {
-                    encoder.setRenderPipelineState(res.strokeAlphaPipeline)
-                    activePipelineTag = 1
+            case .directStroke(let mesh, let count, let r, let g, let b, let alpha, let isPencil):
+                let targetTag = isPencil ? 3 : 1
+                if activePipelineTag != targetTag {
+                    encoder.setRenderPipelineState(isPencil ? res.pencilPipeline : res.strokeAlphaPipeline)
+                    activePipelineTag = targetTag
                 }
                 var u = StrokeUniforms(
                     transform: worldTransform,
                     color: SIMD4<Float>(r, g, b, 1.0),
-                    style: SIMD4<Float>(mesh.grain, alpha, 0, 0)
+                    style: SIMD4<Float>(mesh.grain, alpha, Float(zoom), 0)
                 )
                 encoder.setVertexBuffer(mesh.buffer, offset: 0, index: 0)
                 encoder.setVertexBytes(&u, length: MemoryLayout<StrokeUniforms>.stride, index: 1)
@@ -1178,6 +1200,42 @@ fragment float4 wbInkUnionFragment(InkRaster in [[stage_in]], constant StrokeUni
         a *= 1.0f - (0.28f * u.style.x) * grain;
     }
     return float4(u.color.rgb * a, a);
+}
+
+static inline float wbHash21(float2 p) {
+    float3 p3 = fract(float3(p.xyx) * 0.1031f);
+    p3 += dot(p3, p3.yzx + 33.33f);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+static inline float wbValueNoise(float2 p) {
+    float2 i = floor(p);
+    float2 f = fract(p);
+    float2 u = f * f * (3.0f - 2.0f * f);
+    float a = wbHash21(i);
+    float b = wbHash21(i + float2(1.0f, 0.0f));
+    float c = wbHash21(i + float2(0.0f, 1.0f));
+    float d = wbHash21(i + float2(1.0f, 1.0f));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+// Hardware-accelerated 2B graphite pencil fragment shader (eliminates CPU dust rasterization stalls).
+fragment float4 wbPencilFragment(InkRaster in [[stage_in]], constant StrokeUniforms &u [[buffer(1)]]) {
+    float d = sdUnevenCapsuleWB(in.uv, in.shape.x, in.shape.y, in.shape.z);
+    float radius = max(max(in.shape.y, in.shape.z), 0.35f);
+    float fw = max(length(float2(dfdx(d), dfdy(d))), 0.00001f);
+    float edgeMask = smoothstep(max(0.85f * fw, radius * 0.22f), -max(0.85f * fw, radius * 0.38f), d);
+    if (edgeMask <= 0.002f) { discard_fragment(); }
+    float coarseTooth = wbValueNoise(in.page * 0.72f);
+    float midTooth = wbValueNoise(in.page * 1.95f + float2(13.7f, 29.1f));
+    float fineGrain = wbHash21(floor(in.page * 3.8f));
+    float tooth = 0.50f * coarseTooth + 0.32f * midTooth + 0.18f * fineGrain;
+    float core = clamp(-d / radius, 0.0f, 1.0f);
+    float threshold = mix(0.62f, 0.24f, sqrt(core));
+    float deposit = smoothstep(threshold - 0.18f, threshold + 0.24f, tooth);
+    float finalA = edgeMask * deposit * clamp(0.72f + 0.24f * core, 0.0f, 1.0f) * u.style.y;
+    if (finalA <= 0.004f) { discard_fragment(); }
+    return float4(u.color.rgb * finalA, finalA);
 }
 
 struct QuadVertex {

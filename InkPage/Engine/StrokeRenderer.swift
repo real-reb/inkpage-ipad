@@ -263,22 +263,38 @@ enum StrokeRenderer {
                 for v in content.images where inLayer(v.layerID) { entries.append((order[v.id] ?? 0,.photo(v))) }
                 for v in content.texts where inLayer(v.layerID) { entries.append((order[v.id] ?? 0,.box(v))) }
                 for v in content.tapes where inLayer(v.layerID) { entries.append((order[v.id] ?? 0,.tape(v))) }
+                var pendingTapeRun: [TapeAnnotation] = []
+                func flushTapeRun() {
+                    guard !pendingTapeRun.isEmpty else { return }
+                    drawTapeGroup(pendingTapeRun, context: context)
+                    pendingTapeRun.removeAll(keepingCapacity: true)
+                }
                 for (_,part) in entries.sorted(by: { $0.0 < $1.0 }) {
                     switch part {
                     case .ink(let v):
+                        flushTapeRun()
                         if let visibleRect, !InkGeometry.strokeBounds(v).intersects(visibleRect) { continue }
                         paint(v)
                     case .photo(let v):
+                        flushTapeRun()
                         if let visibleRect, !rotatedBounds(CGRect(x:v.x,y:v.y,width:v.width,height:v.height),v.rotation).intersects(visibleRect) { continue }
                         drawImage(v,context:context)
-                    case .box(let v): drawText(v,context:context)
+                    case .box(let v):
+                        flushTapeRun()
+                        drawText(v,context:context)
                     case .tape(let v):
                         let dimmed = dimmedTapeIDs.contains(v.id)
-                        if dimmed { context.saveGState(); context.setAlpha(CGFloat(layer.opacity) * 0.20) }
-                        drawTape(v,context:context)
-                        if dimmed { context.restoreGState() }
+                        if !dimmed && !v.revealed {
+                            pendingTapeRun.append(v)
+                        } else {
+                            flushTapeRun()
+                            if dimmed { context.saveGState(); context.setAlpha(CGFloat(layer.opacity) * 0.20) }
+                            drawTape(v,context:context)
+                            if dimmed { context.restoreGState() }
+                        }
                     }
                 }
+                flushTapeRun()
                 context.restoreGState()
                 continue
             }
@@ -345,6 +361,7 @@ enum StrokeRenderer {
                 if let visibleRect, !actualTextRect(text).intersects(visibleRect) { continue }
                 drawText(text, context: context)
             }
+            var unrevealedTapes: [TapeAnnotation] = []
             for tape in content.tapes where inLayer(tape.layerID) {
                 if let visibleRect {
                     let tapeBounds = InkGeometry.bounds(of: tape.points.map(\.cgPoint))
@@ -352,9 +369,20 @@ enum StrokeRenderer {
                     if !tapeBounds.intersects(visibleRect) { continue }
                 }
                 let dimmed = dimmedTapeIDs.contains(tape.id)
-                if dimmed { context.saveGState(); context.setAlpha(CGFloat(layer.opacity) * 0.20) }
-                drawTape(tape, context: context)
-                if dimmed { context.restoreGState() }
+                if !dimmed && !tape.revealed {
+                    unrevealedTapes.append(tape)
+                } else {
+                    if !unrevealedTapes.isEmpty {
+                        drawTapeGroup(unrevealedTapes, context: context)
+                        unrevealedTapes.removeAll(keepingCapacity: true)
+                    }
+                    if dimmed { context.saveGState(); context.setAlpha(CGFloat(layer.opacity) * 0.20) }
+                    drawTape(tape, context: context)
+                    if dimmed { context.restoreGState() }
+                }
+            }
+            if !unrevealedTapes.isEmpty {
+                drawTapeGroup(unrevealedTapes, context: context)
             }
             for image in content.images where image.aboveContent == true && inLayer(image.layerID) {
                 let imgRect = rotatedBounds(CGRect(x: image.x, y: image.y, width: image.width, height: image.height), image.rotation)
@@ -1012,22 +1040,8 @@ enum StrokeRenderer {
         }
         let unifiedPath: CGPath = fillPath
 
-        // 5. Compute dominant stroke direction normal biased toward bottom-right light falloff.
-        let overallDx = pts[n - 1].x - pts[0].x
-        let overallDy = pts[n - 1].y - pts[0].y
-        let overallLen = hypot(overallDx, overallDy)
-        var shadowNormal: CGPoint
-        if overallLen > 1e-3 {
-            var nx = -overallDy / overallLen
-            var ny = overallDx / overallLen
-            if nx * 0.45 + ny * 0.89 < 0 {
-                nx = -nx
-                ny = -ny
-            }
-            shadowNormal = CGPoint(x: nx, y: ny)
-        } else {
-            shadowNormal = CGPoint(x: 0.35, y: 0.94)
-        }
+        // 5. Fixed global bottom-right light normal so tape shadow NEVER flips 180° or teleports while curving.
+        let shadowNormal = CGPoint(x: 0.42, y: 0.91)
 
         let avgNib = nibs[n / 2]
         let leftIsShadowSide = (avgNib.x * shadowNormal.x + avgNib.y * shadowNormal.y) >= 0
@@ -1259,8 +1273,8 @@ enum StrokeRenderer {
             height: geom.shadowNormal.y * shadowDist + 0.45
         )
         let shadowAlpha = min(0.20, max(0.11, 0.10 + width * 0.0024))
-        // Always use the exact same CTM-invariant 3-tier feathered shadow & rim during live preview
-        // and final commit (no Gaussian blur, zero offscreen layers) so pen-up never pops or flickers.
+        // Always use the exact same CTM-invariant 3-tier feathered shadow during live preview
+        // and final commit (no interior rail stroke through overlaps) so pen-up never pops or flickers.
         fillWithSoftShadow(
             path: fillPath,
             fillColor: base.withAlphaComponent(1.0).cgColor,
@@ -1269,16 +1283,6 @@ enum StrokeRenderer {
             alpha: shadowAlpha,
             in: context
         )
-        context.saveGState()
-        context.setAllowsAntialiasing(true)
-        context.setShouldAntialias(true)
-        context.addPath(geom.shadowEdgePath)
-        context.setStrokeColor(darkerEdge.withAlphaComponent(0.22).cgColor)
-        context.setLineWidth(1.0)
-        context.setLineCap(.round)
-        context.setLineJoin(.round)
-        context.strokePath()
-        context.restoreGState()
 
         // 2. Clipped unified interior: page-anchored 45° diagonal sheen (zero drift while drawing).
         let stripeBounds = (!clipBox.isNull && !clipBox.isEmpty) ? stripBounds.intersection(clipBox.insetBy(dx: -8, dy: -8)) : stripBounds
@@ -1288,6 +1292,108 @@ enum StrokeRenderer {
             context.clip(using: .winding)
             drawPageAnchoredTapeStripes(in: stripeBounds, width: width, context: context)
             context.restoreGState()
+        }
+    }
+
+    /// Renders a batch of contiguous unrevealed tapes with a true outer union envelope shadow:
+    /// Pass 1 draws all drop shadows, Pass 2 fills all opaque tape bodies (erasing every interior overlap shadow),
+    /// Pass 3 draws unified page-anchored diagonal sheen stripes across the union silhouette.
+    static func drawTapeGroup(_ tapes: [TapeAnnotation], context: CGContext) {
+        guard !tapes.isEmpty else { return }
+        if tapes.count == 1 {
+            drawTape(tapes[0], context: context)
+            return
+        }
+        let clipBox = context.boundingBoxOfClipPath
+        struct PreparedTape {
+            let tape: TapeAnnotation
+            let fillPath: CGPath
+            let bounds: CGRect
+            let width: CGFloat
+            let color: CGColor
+            let shadowOffset: CGSize
+            let shadowBlur: CGFloat
+            let shadowAlpha: CGFloat
+        }
+        var prepared: [PreparedTape] = []
+        prepared.reserveCapacity(tapes.count)
+        for tape in tapes {
+            guard !tape.revealed else {
+                drawTape(tape, context: context)
+                continue
+            }
+            guard let geom = buildTapeRibbonGeometry(tape, cacheGeometry: true) else { continue }
+            let fillPath = geom.fillPath
+            let stripBounds = fillPath.boundingBoxOfPath
+            if !clipBox.isNull && !clipBox.isEmpty && !stripBounds.insetBy(dx: -12, dy: -12).intersects(clipBox) {
+                continue
+            }
+            let width = max(4, CGFloat(tape.width))
+            let base = UIColor(hex: tape.colorHex)
+            let shadowDist = min(3.4, max(0.9, width * 0.065))
+            let shadowBlur = min(3.6, max(1.2, width * 0.082))
+            let shadowOffset = CGSize(
+                width: geom.shadowNormal.x * shadowDist + 0.35,
+                height: geom.shadowNormal.y * shadowDist + 0.45
+            )
+            let shadowAlpha = min(0.20, max(0.11, 0.10 + width * 0.0024))
+            prepared.append(PreparedTape(
+                tape: tape,
+                fillPath: fillPath,
+                bounds: stripBounds,
+                width: width,
+                color: base.withAlphaComponent(1.0).cgColor,
+                shadowOffset: shadowOffset,
+                shadowBlur: shadowBlur,
+                shadowAlpha: shadowAlpha
+            ))
+        }
+        guard !prepared.isEmpty else { return }
+
+        // Pass 1: Union outer shadow tiers for all tapes in the group.
+        context.saveGState()
+        context.setAllowsAntialiasing(true)
+        context.setShouldAntialias(true)
+        for item in prepared {
+            let tiers: [(CGFloat, CGFloat)] = [
+                (1.15, item.shadowAlpha * 0.24),
+                (0.70, item.shadowAlpha * 0.34),
+                (0.32, item.shadowAlpha * 0.42),
+            ]
+            for (scale, a) in tiers {
+                context.saveGState()
+                context.translateBy(x: item.shadowOffset.width * scale, y: item.shadowOffset.height * scale)
+                context.setFillColor(UIColor(white: 0, alpha: a).cgColor)
+                context.addPath(item.fillPath)
+                context.fillPath(using: .winding)
+                context.restoreGState()
+            }
+        }
+        context.restoreGState()
+
+        // Pass 2: Opaque matte bodies (completely masks every interior overlap shadow -> clean outer envelope).
+        context.saveGState()
+        context.setAllowsAntialiasing(true)
+        context.setShouldAntialias(true)
+        for item in prepared {
+            context.setFillColor(item.color)
+            context.addPath(item.fillPath)
+            context.fillPath(using: .winding)
+        }
+        context.restoreGState()
+
+        // Pass 3: Unified page-anchored 45° diagonal sheen clipped to each tape body.
+        for item in prepared {
+            let stripeBounds = (!clipBox.isNull && !clipBox.isEmpty)
+                ? item.bounds.intersection(clipBox.insetBy(dx: -8, dy: -8))
+                : item.bounds
+            if !stripeBounds.isNull && !stripeBounds.isEmpty {
+                context.saveGState()
+                context.addPath(item.fillPath)
+                context.clip(using: .winding)
+                drawPageAnchoredTapeStripes(in: stripeBounds, width: item.width, context: context)
+                context.restoreGState()
+            }
         }
     }
 
@@ -2737,7 +2843,8 @@ enum EraserEngine {
                 let nb = spine[i + 1]
                 let pa = InkPoint(x: na.x, y: na.y, pressure: 0.5, altitude: .pi / 2, azimuth: 0, time: 0)
                 let pb = InkPoint(x: nb.x, y: nb.y, pressure: 0.5, altitude: .pi / 2, azimuth: 0, time: 0)
-                let segReach = radius + max(na.w, nb.w) * 0.5
+                // Cut strictly at the visual eraser preview circle radius so nearby untouched strokes are NEVER modified.
+                let segReach = radius
                 guard let (tEnter, tExit) = BrushMath.circleIntersectionInterval(
                     a: pa, b: pb, center: center, radius: segReach
                 ) else {
@@ -2758,12 +2865,14 @@ enum EraserEngine {
             }
             flushSpine()
             if !spineModified { return [stroke] }
+            let refWidth = max(0.5, stroke.baseWidth)
             return spineRuns.map { run in
                 var copy = stroke
                 copy.id = UUID()
                 copy.bakedSpine = run
                 copy.points = run.map {
-                    InkPoint(x: $0.x, y: $0.y, pressure: 0.5, altitude: .pi / 2, azimuth: 0, time: 0)
+                    let derivedP = BrushMath.clamp($0.w / refWidth, 0.05, 1.0)
+                    return InkPoint(x: $0.x, y: $0.y, pressure: derivedP, altitude: .pi / 2, azimuth: 0, time: 0)
                 }
                 return copy
             }

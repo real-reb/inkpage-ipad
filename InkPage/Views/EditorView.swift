@@ -266,8 +266,15 @@ private struct EditorWorkspaceView: View {
     @State private var isFullScreenWindowState = true
     @State private var switcherDragOffset: CGFloat = 0
     @State private var isDraggingSwitcher = false
+    @AppStorage("library.starred") private var switcherStarredRaw = ""
+    @AppStorage("library.recent") private var switcherRecentRaw = ""
+    @Environment(\.colorScheme) private var colorScheme
+    @AppStorage("colorfulFolders") private var switcherColorfulFolders = false
     @State private var switcherSearchText = ""
-    @State private var switcherSelectedFolder: String? = "__recent__" // "__recent__" | nil (all grouped) | folder path
+    @State private var switcherTab: String = "__all__" // "__all__" | "__recent__" | "__starred__" | "__unfiled__"
+    @State private var switcherSelectedFolder: String? = nil // nil = use switcherTab; non-nil = specific folder path
+    @State private var showingSwitcherFolderDrawer = false
+    @State private var switcherExpandedFolders: Set<String> = []
     @State private var switcherCollapsedFolders: Set<String> = []
     @State private var switcherDraggedNote: LibraryItem? = nil
     @State private var switcherDragPoint: CGPoint = .zero
@@ -439,8 +446,9 @@ private struct EditorWorkspaceView: View {
                             .allowsHitTesting(pillVisible)
                             .padding(.bottom, isEditingPageJump ? kbOverlap : 0)
                             .animation(.easeInOut(duration: 0.25), value: pillVisible)
-                            .animation(.spring(response: 0.34, dampingFraction: 0.84), value: paletteDockEdgeRaw)
-                            .animation(.easeOut(duration: 0.22), value: kbOverlap)
+                            .animation(.spring(response: 0.36, dampingFraction: 0.86), value: paletteDockEdgeRaw)
+                            .animation(.spring(response: 0.34, dampingFraction: 0.86), value: isEditingPageJump)
+                            .animation(.spring(response: 0.34, dampingFraction: 0.86), value: kbOverlap)
                             .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
                                 if let rect = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect {
                                     keyboardMinY = rect.minY
@@ -474,7 +482,8 @@ private struct EditorWorkspaceView: View {
                                 let top = frame.minY - origin.y
                                 let bottom = frame.maxY - origin.y
                                 let half = min(selectionBarWidth/2 + 4, geo.size.width / 2)
-                                let y = (imageSelected || singleText) && top > 112 ? top - 50 : (bottom + 86 < geo.size.height ? bottom + 50 : top - 50)
+                                let topClearance: CGFloat = effectiveToolbarDockEdge == .top ? 128 : 80
+                                let y = top > topClearance ? (top - 48) : (bottom + 114 < geo.size.height ? bottom + 74 : max(topClearance - 32, top - 48))
                                 let needsScroll = selectionBarWidth > geo.size.width - 16
                                 Group {
                                     if needsScroll {
@@ -517,6 +526,8 @@ private struct EditorWorkspaceView: View {
                             .position(x: min(max(190, x), max(190, geo.size.width - 190)),
                                       y: min(max(44, y), geo.size.height - 40))
                     }
+                    .transition(.identity)
+                    .transaction { $0.disablesAnimations = true }
                 }
                 if let markupSel = activeViewModel.selectedPDFMarkup,
                    let markup = activeViewModel.currentSelectedMarkup() {
@@ -530,6 +541,8 @@ private struct EditorWorkspaceView: View {
                             .position(x: min(max(165, x), max(165, geo.size.width - 165)),
                                       y: min(max(44, y), geo.size.height - 40))
                     }
+                    .transition(.identity)
+                    .transaction { $0.disablesAnimations = true }
                 }
             }
 
@@ -676,7 +689,7 @@ private struct EditorWorkspaceView: View {
         .onChange(of: showingSplitPicker) { open in
             guard open else { return }
             showingSplitPicker = false
-            withAnimation(.easeOut(duration: 0.32)) {
+            withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
                 if showingNoteSwitcher && noteSwitcherSplitMode {
                     showingNoteSwitcher = false
                 } else {
@@ -1145,12 +1158,34 @@ private struct EditorWorkspaceView: View {
 
     // MARK: - Top Navigation Bar & Floating Notability Toolbox
 
-    private var effectiveToolbarDockEdge: ToolbarDockEdge {
+    private func resolvedToolbarDockEdge(forWidth width: CGFloat, trafficLightReserve: CGFloat = 0) -> ToolbarDockEdge {
         let saved = paletteDockEdge
-        if saved == .top && containerWidth < 600 {
+        guard saved == .top else { return saved }
+        let usableWidth = max(200, width - trafficLightReserve)
+        let showTitle = usableWidth >= 560 && width >= 1180
+        let leftW: CGFloat = showTitle ? 270 : 126
+        let hideStandaloneSettings = usableWidth < 1080
+        let compactExport = usableWidth < 1100
+        let rightW: CGFloat = (hideStandaloneSettings ? 186 : 226) + (compactExport ? 0 : 42)
+        let availableCenter = usableWidth - leftW - rightW - 28
+        let neededPrimaryW = CGFloat(primaryBarEntries.count) * 40 + 36
+        if usableWidth < 860 || availableCenter < min(neededPrimaryW, 390) {
             return .bottom
         }
-        return saved
+        return .top
+    }
+
+    private var effectiveToolbarDockEdge: ToolbarDockEdge {
+        resolvedToolbarDockEdge(forWidth: containerWidth, trafficLightReserve: 0)
+    }
+
+    private var toolbarPopoverArrowEdge: Edge {
+        switch effectiveToolbarDockEdge {
+        case .top: return .top
+        case .bottom: return .bottom
+        case .left: return .leading
+        case .right: return .trailing
+        }
     }
 
     private func unifiedTopBar(windowControlsLeading: CGFloat) -> some View {
@@ -1160,12 +1195,13 @@ private struct EditorWorkspaceView: View {
         let availableBarWidth = max(200, containerWidth - leadingAvoidance)
         let showTitleInCapsule = availableBarWidth >= 560 && (containerWidth >= 1180 || effEdge != .top)
         let compactExport = availableBarWidth < 1100
+        let hideStandaloneSettings = availableBarWidth < 1080
         let ultraCompactRight = availableBarWidth < 430
         return HStack(alignment: .top, spacing: 8) {
             leftNavCapsule(showTitle: showTitleInCapsule)
                 .padding(.leading, leadingAvoidance)
             Spacer(minLength: 0)
-            rightNavCapsule(compactExport: compactExport, ultraCompact: ultraCompactRight)
+            rightNavCapsule(compactExport: compactExport, hideStandaloneSettings: hideStandaloneSettings, ultraCompact: ultraCompactRight)
         }
         .frame(maxWidth: .infinity)
         .animation(.easeOut(duration: 0.20), value: leadingAvoidance)
@@ -1273,7 +1309,7 @@ private struct EditorWorkspaceView: View {
         .liquidGlass(cornerRadius: 999, interactive: false)
     }
 
-    private func rightNavCapsule(compactExport: Bool, ultraCompact: Bool = false) -> some View {
+    private func rightNavCapsule(compactExport: Bool, hideStandaloneSettings: Bool = false, ultraCompact: Bool = false) -> some View {
         HStack(spacing: 2) {
             // 1) Layers (moves into menu on ultra-compact Slide Over so nav bar stays clean)
             if !ultraCompact {
@@ -1284,8 +1320,8 @@ private struct EditorWorkspaceView: View {
                 .accessibilityLabel("图层")
             }
 
-            // 2) Settings (moves into menu on ultra-compact Slide Over)
-            if !ultraCompact {
+            // 2) Settings (moves into `...` menu early when width is constrained to prevent toolbar collision)
+            if !ultraCompact && !hideStandaloneSettings {
                 Button { showingGlobalSettings = true } label: {
                     Image(systemName: "slider.horizontal.3")
                         .frame(width: 34, height: 36)
@@ -1593,6 +1629,7 @@ private struct EditorWorkspaceView: View {
     @State private var isDraggingPalette = false
     @State private var hoveredDockEdge: ToolbarDockEdge? = nil
     @State private var toolbarPageIndex: Int = 0
+    @State private var toolbarPageDragOffset: CGFloat = 0
     @State private var showingVerticalWidthPopover = false
     @State private var showingVerticalOpacityPopover = false
     @State private var showingVerticalFontPopover = false
@@ -1686,18 +1723,20 @@ private struct EditorWorkspaceView: View {
         let top = 6 + (hideStatusBar ? max(0, CGFloat(toolbarTopInset) - chrome.safeAreaInsets.top) : 0)
         let width = chrome.size.width
         let trafficLightReserve: CGFloat = chrome.windowControlsLeadingInset > 0 ? max(0, chrome.windowControlsLeadingInset - 4) : 0
-        let isUltraNarrow = (width - trafficLightReserve) < 600
-        let edge: ToolbarDockEdge = (paletteDockEdge == .top && isUltraNarrow) ? .bottom : paletteDockEdge
-        // Top stays single-row on portrait (>= 600pt); side docks leave room below header pills.
+        let edge: ToolbarDockEdge = resolvedToolbarDockEdge(forWidth: width, trafficLightReserve: trafficLightReserve)
+        // Top stays single-row only when there is clean clearance from both corner capsules; otherwise auto-docks to bottom.
         let verticalSafeTop = top + 54
         let bottomMargin: CGFloat = 16
         let sideMargin: CGFloat = 12
-        let sideReserve: CGFloat = (width >= 1180 ? 500 : 420) + trafficLightReserve
-        let maxTopBarWidth = max(210, width - sideReserve)
-        // Top/bottom bars are centered content-width capsules: reserve both
-        // corner-button areas so the palette never stretches full width or
-        // covers the corner controls.
-        let bottomReserve: CGFloat = 340 + trafficLightReserve
+        let usableWidth = max(200, width - trafficLightReserve)
+        let showTitle = usableWidth >= 560 && width >= 1180
+        let hideStandaloneSettings = usableWidth < 1080
+        let compactExport = usableWidth < 1100
+        let leftReserve: CGFloat = showTitle ? 276 : 132
+        let rightReserve: CGFloat = (hideStandaloneSettings ? 192 : 232) + (compactExport ? 0 : 42)
+        let sideReserve: CGFloat = leftReserve + rightReserve + 28 + trafficLightReserve
+        let maxTopBarWidth = max(220, width - sideReserve)
+        let bottomReserve: CGFloat = width < 700 ? 32 : 120
         let maxHorizontalBarWidth = edge == .top ? maxTopBarWidth
             : max(240, width - bottomReserve)
         let maxSecondaryWidth = maxHorizontalBarWidth
@@ -1712,26 +1751,46 @@ private struct EditorWorkspaceView: View {
             }
         }()
 
-        let dragGesture = DragGesture(minimumDistance: 12, coordinateSpace: .named("editorChrome"))
-            .onChanged { value in
-                if !isDraggingPalette {
-                    withAnimation(.easeOut(duration: 0.18)) {
-                        isDraggingPalette = true
-                    }
-                }
-                paletteDragTranslation = value.translation
-                let nextHover = detectHoveredDockEdge(for: value.location, in: chrome, topInset: top)
-                if nextHover != hoveredDockEdge {
-                    hoveredDockEdge = nextHover
-                    if nextHover != nil {
+        // Repositioning the toolbar ONLY triggers after a long-press on the primary toolbar
+        // (finger or Apple Pencil) followed by dragging; taps and direct swipes never move it.
+        let dragGesture = LongPressGesture(minimumDuration: 0.35, maximumDistance: 12)
+            .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .named("editorChrome")))
+            .onChanged { phase in
+                switch phase {
+                case .first:
+                    break
+                case .second(true, let drag):
+                    if !isDraggingPalette {
                         UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        withAnimation(.easeOut(duration: 0.16)) {
+                            isDraggingPalette = true
+                        }
                     }
+                    if let value = drag {
+                        paletteDragTranslation = value.translation
+                        let nextHover = detectHoveredDockEdge(for: value.location, in: chrome, topInset: top)
+                        if nextHover != hoveredDockEdge {
+                            hoveredDockEdge = nextHover
+                            if nextHover != nil {
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            }
+                        }
+                    }
+                case .second(false, _):
+                    break
                 }
             }
-            .onEnded { value in
-                let finalTarget = hoveredDockEdge
-                    ?? detectHoveredDockEdge(for: value.predictedEndLocation, in: chrome, topInset: top)
-                    ?? detectHoveredDockEdge(for: value.location, in: chrome, topInset: top)
+            .onEnded { phase in
+                let dragValue: DragGesture.Value? = {
+                    if case .second(true, let drag) = phase { return drag }
+                    return nil
+                }()
+                let finalTarget: ToolbarDockEdge? = {
+                    guard isDraggingPalette, let value = dragValue else { return nil }
+                    return hoveredDockEdge
+                        ?? detectHoveredDockEdge(for: value.predictedEndLocation, in: chrome, topInset: top)
+                        ?? detectHoveredDockEdge(for: value.location, in: chrome, topInset: top)
+                }()
                 withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
                     if let target = finalTarget {
                         paletteDockEdgeRaw = target.rawValue
@@ -1799,7 +1858,7 @@ private struct EditorWorkspaceView: View {
                     .frame(width: w, height: h)
             }
             .accessibilityLabel("录音")
-            .popover(isPresented: $showingAudio) {
+            .popover(isPresented: $showingAudio, arrowEdge: toolbarPopoverArrowEdge) {
                 AudioNotesView(audio: activeAudio) {
                     withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
                         showingThumbnails = false
@@ -1845,6 +1904,7 @@ private struct EditorWorkspaceView: View {
             ScrollView(.vertical, showsIndicators: false) {
                 mainBarContent
             }
+            .background(ToolbarScrollTouchShield())
             .frame(maxHeight: maxHeight)
         }
         .fixedSize(horizontal: true, vertical: false)
@@ -1863,6 +1923,7 @@ private struct EditorWorkspaceView: View {
             ScrollView(.vertical, showsIndicators: false) {
                 verticalSecondaryStrip
             }
+            .background(ToolbarScrollTouchShield())
             .frame(maxHeight: clampedSecondaryHeight)
         }
         .frame(maxHeight: clampedSecondaryHeight)
@@ -1885,6 +1946,8 @@ private struct EditorWorkspaceView: View {
                     .transition(.opacity)
             }
         }
+        .background(ToolbarScrollTouchShield())
+        .contentShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
         .liquidGlass(cornerRadius: 22, interactive: false)
     }
 
@@ -1937,7 +2000,7 @@ private struct EditorWorkspaceView: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel("更多颜色")
-            .popover(isPresented: $showingPalette) {
+            .popover(isPresented: $showingPalette, arrowEdge: toolbarPopoverArrowEdge) {
                 PalettePanel(viewModel: activeViewModel)
                     .frame(width: 360, height: 460)
             }
@@ -1985,7 +2048,7 @@ private struct EditorWorkspaceView: View {
                 .accessibilityLabel("预设粗细 \(slot + 1)，再次点击微调")
             }
         }
-        .popover(isPresented: $showingVerticalWidthPopover) {
+        .popover(isPresented: $showingVerticalWidthPopover, arrowEdge: toolbarPopoverArrowEdge) {
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
                     Text("\(tool.title)粗细")
@@ -2088,7 +2151,7 @@ private struct EditorWorkspaceView: View {
                             .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
                     }
                     .buttonStyle(.plain)
-                    .popover(isPresented: $showingVerticalWidthPopover) {
+                    .popover(isPresented: $showingVerticalWidthPopover, arrowEdge: toolbarPopoverArrowEdge) {
                         VStack(alignment: .leading, spacing: 10) {
                             Text("激光笔粗细").font(.subheadline.weight(.semibold))
                             Slider(value: Binding(get: { settings.width(for: .laserPointer) },
@@ -2127,7 +2190,7 @@ private struct EditorWorkspaceView: View {
                             .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
                     }
                     .buttonStyle(.plain)
-                    .popover(isPresented: $showingVerticalFontPopover) {
+                    .popover(isPresented: $showingVerticalFontPopover, arrowEdge: toolbarPopoverArrowEdge) {
                         fontSizeSlider.padding(16)
                     }
                     Button {
@@ -2152,7 +2215,7 @@ private struct EditorWorkspaceView: View {
                             .font(.system(size: 15))
                             .frame(width: 30, height: 28)
                     }
-                    .popover(isPresented: $showingBoxDefaults) {
+                    .popover(isPresented: $showingBoxDefaults, arrowEdge: toolbarPopoverArrowEdge) {
                         BoxDefaults(settings: $activeViewModel.settings, paper: nil).frame(width: 360, height: 420)
                     }
                 } else if tool == .highlighter {
@@ -2168,7 +2231,7 @@ private struct EditorWorkspaceView: View {
                             .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 7))
                     }
                     .buttonStyle(.plain)
-                    .popover(isPresented: $showingVerticalOpacityPopover) {
+                    .popover(isPresented: $showingVerticalOpacityPopover, arrowEdge: toolbarPopoverArrowEdge) {
                         VStack(alignment: .leading, spacing: 10) {
                             Text("荧光笔不透明度").font(.subheadline.weight(.semibold))
                             HStack {
@@ -2254,7 +2317,7 @@ private struct EditorWorkspaceView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("选择内容")
-                .popover(isPresented: $showFilters) {
+                .popover(isPresented: $showFilters, arrowEdge: toolbarPopoverArrowEdge) {
                     VStack(spacing: 14) {
                         ForEach(["手写", "荧光笔", "形状", "图片", "文本框", "胶带"], id: \.self) { kind in
                             Toggle(kind, isOn: Binding(get: { !activeViewModel.settings.excludedKinds.contains(kind) }, set: { enabled in
@@ -2368,7 +2431,7 @@ private struct EditorWorkspaceView: View {
                     Divider().frame(height: 22)
                     if tool == .text {
                         fontSizeSlider
-                        Button { showingBoxDefaults = true } label: { Image(systemName:"gearshape").frame(width:36,height:36) }.popover(isPresented:$showingBoxDefaults) { BoxDefaults(settings:$activeViewModel.settings, paper:nil).frame(width:360,height:420) }
+                        Button { showingBoxDefaults = true } label: { Image(systemName:"gearshape").frame(width:36,height:36) }.popover(isPresented: $showingBoxDefaults, arrowEdge: toolbarPopoverArrowEdge) { BoxDefaults(settings:$activeViewModel.settings, paper:nil).frame(width:360,height:420) }
                         Toggle("粗体", isOn: Binding(
                             get: { settings.textBold },
                             set: { activeViewModel.settings.textBold = $0 }
@@ -2454,7 +2517,7 @@ private struct EditorWorkspaceView: View {
         if showColorRow && tool == .lasso {
             HStack(spacing:12) {
             Button("选择内容") { showFilters.toggle() }
-            .popover(isPresented:$showFilters) {
+            .popover(isPresented: $showFilters, arrowEdge: toolbarPopoverArrowEdge) {
                 VStack(spacing:14) {
                 ForEach(["手写","荧光笔","形状","图片","文本框","胶带"],id: \.self) { kind in
                     Toggle(kind,isOn:Binding(get:{ !activeViewModel.settings.excludedKinds.contains(kind) },set:{ enabled in
@@ -2528,10 +2591,40 @@ private struct EditorWorkspaceView: View {
                                     && idx < min(allEntries.count, (safePage + 1) * perPage))
                         }
                     }
-                    .offset(x: -CGFloat(safePage * perPage) * slotStride)
+                    .offset(x: -CGFloat(safePage * perPage) * slotStride + toolbarPageDragOffset)
                     .frame(width: pageViewportWidth, height: 34, alignment: .leading)
+                    .contentShape(Rectangle())
                     .clipped()
-                    .animation(.easeOut(duration: 0.32), value: safePage)
+                    .animation(.spring(response: 0.30, dampingFraction: 0.86), value: safePage)
+                    .simultaneousGesture(
+                        DragGesture(minimumDistance: 10, coordinateSpace: .local)
+                            .onChanged { value in
+                                guard !isDraggingPalette else { return }
+                                guard abs(value.translation.width) > abs(value.translation.height) * 1.1 else { return }
+                                let dx = value.translation.width
+                                let atLeadingEdge = safePage == 0 && dx > 0
+                                let atTrailingEdge = safePage >= pageCount - 1 && dx < 0
+                                toolbarPageDragOffset = (atLeadingEdge || atTrailingEdge) ? dx * 0.25 : dx
+                            }
+                            .onEnded { value in
+                                guard !isDraggingPalette else {
+                                    toolbarPageDragOffset = 0
+                                    return
+                                }
+                                let dx = value.translation.width
+                                let predicted = value.predictedEndTranslation.width
+                                var nextPage = safePage
+                                if (dx < -28 || predicted < -55), safePage < pageCount - 1 {
+                                    nextPage = safePage + 1
+                                } else if (dx > 28 || predicted > 55), safePage > 0 {
+                                    nextPage = safePage - 1
+                                }
+                                withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
+                                    toolbarPageIndex = nextPage
+                                    toolbarPageDragOffset = 0
+                                }
+                            }
+                    )
 
                     Divider().frame(height: 20)
                     Button {
@@ -2563,22 +2656,28 @@ private struct EditorWorkspaceView: View {
         .padding(.vertical, 3)
         .simultaneousGesture(dragGesture)
 
+        let compactPrimaryWidth = needsPaging
+            ? (pageViewportWidth + 46 + 20)
+            : (CGFloat(allEntries.count) * slotStride + 26)
+        let effectiveCapWidth = min(max(maxPrimaryWidth, maxSecondaryWidth), max(compactPrimaryWidth, 240))
+
         let secondaryRow = ViewThatFits(in: .horizontal) {
             VStack(spacing: 6) {
                 horizontalSecondaryRows
             }
-            .padding(.horizontal, 12)
+            .fixedSize(horizontal: true, vertical: false)
+            .padding(.horizontal, 10)
             .padding(.vertical, 6)
-            .frame(maxWidth: maxSecondaryWidth)
 
             ScrollView(.horizontal, showsIndicators: false) {
                 VStack(spacing: 6) {
                     horizontalSecondaryRows
                 }
-                .padding(.horizontal, 12)
+                .padding(.horizontal, 10)
                 .padding(.vertical, 6)
             }
-            .frame(maxWidth: maxSecondaryWidth)
+            .background(ToolbarScrollTouchShield())
+            .frame(maxWidth: effectiveCapWidth)
         }
 
         return VStack(spacing: 0) {
@@ -2586,17 +2685,21 @@ private struct EditorWorkspaceView: View {
                 secondaryRow
                     .transition(.opacity)
                 Divider()
-                    .padding(.horizontal, 12)
+                    .padding(.horizontal, 10)
             }
             mainRow
+                .fixedSize(horizontal: !needsPaging, vertical: false)
             if !expandUpward && hasVisibleSecondaryOptions {
                 Divider()
-                    .padding(.horizontal, 12)
+                    .padding(.horizontal, 10)
                 secondaryRow
                     .transition(.opacity)
             }
         }
-        .frame(maxWidth: max(maxPrimaryWidth, maxSecondaryWidth))
+        .fixedSize(horizontal: !needsPaging && !hasVisibleSecondaryOptions, vertical: false)
+        .frame(maxWidth: effectiveCapWidth)
+        .background(ToolbarScrollTouchShield())
+        .contentShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
         .liquidGlass(cornerRadius: 22, interactive: false)
     }
 
@@ -2710,7 +2813,7 @@ private struct EditorWorkspaceView: View {
                 }
             }
             .accessibilityLabel("更多颜色")
-            .popover(isPresented: $showingPalette) {
+            .popover(isPresented: $showingPalette, arrowEdge: toolbarPopoverArrowEdge) {
                 PalettePanel(viewModel: activeViewModel)
                     .frame(width: 360, height: 460)
             }
@@ -2760,7 +2863,7 @@ private struct EditorWorkspaceView: View {
                 .accessibilityLabel("预设粗细 \(slot + 1)，再次点击微调")
             }
         }
-        .popover(isPresented: $showingWidthFinePopover) {
+        .popover(isPresented: $showingWidthFinePopover, arrowEdge: toolbarPopoverArrowEdge) {
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
                     Text("\(tool.title)粗细")
@@ -2830,7 +2933,7 @@ private struct EditorWorkspaceView: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel("笔刷样式与笔画稳定设置")
-        .popover(isPresented: $showingBrushPopover, arrowEdge: .top) {
+        .popover(isPresented: $showingBrushPopover, arrowEdge: toolbarPopoverArrowEdge) {
             NotabilityBrushPopover(viewModel: activeViewModel)
         }
     }
@@ -2910,14 +3013,21 @@ private struct EditorWorkspaceView: View {
 
     private var pageIndicator: some View {
         let maxPage = max(1, activeViewModel.pageCount)
-        return VStack(spacing: 6) {
+        return VStack(spacing: 4) {
             Button {
                 activeViewModel.goToPage(activeViewModel.currentPage - 1)
                 activeViewModel.keepPageIndicatorAlive()
             } label: {
                 Image(systemName: "chevron.up")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(activeViewModel.currentPage <= 0 ? Color.secondary.opacity(0.35) : Color.primary)
+                    .frame(width: 34, height: 30)
+                    .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
             .disabled(activeViewModel.currentPage <= 0)
+            .accessibilityLabel("上一页")
+
             if isEditingPageJump {
                 TextField("\(activeViewModel.currentPage + 1)", text: $pageJumpInput)
                     .keyboardType(.numberPad)
@@ -2930,6 +3040,7 @@ private struct EditorWorkspaceView: View {
                         RoundedRectangle(cornerRadius: 7, style: .continuous)
                             .strokeBorder(Color.markAccent.opacity(0.7), lineWidth: 1.2)
                     )
+                    .transition(.opacity.combined(with: .scale(scale: 0.92)))
                     .onChange(of: pageJumpInput) { value in
                         activeViewModel.setPageJumpEditing(true)
                         let filtered = value.filter(\.isNumber)
@@ -2941,10 +3052,16 @@ private struct EditorWorkspaceView: View {
                     }
                     .onChange(of: pageJumpFocused) { focused in
                         if !focused && isEditingPageJump {
+                            withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                                commitPageJump()
+                            }
+                        }
+                    }
+                    .onSubmit {
+                        withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
                             commitPageJump()
                         }
                     }
-                    .onSubmit { commitPageJump() }
                     .toolbar {
                         ToolbarItemGroup(placement: .keyboard) {
                             if isEditingPageJump {
@@ -2952,16 +3069,26 @@ private struct EditorWorkspaceView: View {
                                     .font(.caption.monospacedDigit())
                                     .foregroundStyle(.secondary)
                                 Spacer()
-                                Button("取消") { cancelPageJump() }
-                                Button("跳转") { commitPageJump() }
-                                    .fontWeight(.semibold)
+                                Button("取消") {
+                                    withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                                        cancelPageJump()
+                                    }
+                                }
+                                Button("跳转") {
+                                    withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                                        commitPageJump()
+                                    }
+                                }
+                                .fontWeight(.semibold)
                             }
                         }
                     }
             } else {
                 Button {
                     pageJumpInput = ""
-                    isEditingPageJump = true
+                    withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                        isEditingPageJump = true
+                    }
                     activeViewModel.setPageJumpEditing(true)
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
                         pageJumpFocused = true
@@ -2970,10 +3097,11 @@ private struct EditorWorkspaceView: View {
                     Text("\(activeViewModel.currentPage + 1)")
                         .font(.subheadline.monospacedDigit().weight(.semibold))
                         .foregroundStyle(.primary)
-                        .frame(minWidth: 26, minHeight: 24)
+                        .frame(minWidth: 30, minHeight: 26)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .transition(.opacity)
                 .accessibilityLabel("输入页码跳转")
             }
             Rectangle()
@@ -2987,12 +3115,21 @@ private struct EditorWorkspaceView: View {
                 activeViewModel.keepPageIndicatorAlive()
             } label: {
                 Image(systemName: "chevron.down")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(activeViewModel.currentPage >= activeViewModel.pageCount - 1 ? Color.secondary.opacity(0.35) : Color.primary)
+                    .frame(width: 34, height: 30)
+                    .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
             .disabled(activeViewModel.currentPage >= activeViewModel.pageCount - 1)
+            .accessibilityLabel("下一页")
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 12)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 8)
+        .background(ToolbarScrollTouchShield())
+        .contentShape(Capsule())
         .liquidGlass(cornerRadius: 999, interactive: false)
+        .animation(.spring(response: 0.34, dampingFraction: 0.86), value: isEditingPageJump)
     }
 
     private func convertWriting() {
@@ -3105,7 +3242,7 @@ private struct EditorWorkspaceView: View {
                 }.accessibilityLabel("编辑文本")
                 Button { showingLassoColorPopover.toggle() } label: {
                     Image(systemName: "paintpalette").frame(width: 42, height: 44)
-                }.popover(isPresented: $showingLassoColorPopover) {
+                }.popover(isPresented: $showingLassoColorPopover, arrowEdge: toolbarPopoverArrowEdge) {
                     HStack(spacing: 10) {
                         ForEach(["#1C1C1E", "#0A5CFF", "#FF3B30", "#15803D", "#AF52DE"], id: \.self) { hex in
                             Button {
@@ -3259,7 +3396,7 @@ private struct EditorWorkspaceView: View {
                 lassoTextLabel("样式")
             }
             .accessibilityLabel("样式")
-            .popover(isPresented: $showingLassoColorPopover, arrowEdge: .top) {
+            .popover(isPresented: $showingLassoColorPopover, arrowEdge: toolbarPopoverArrowEdge) {
                 VStack(spacing: 12) {
                     // Horizontal row of pure color circles (no hex codes)
                     HStack(spacing: 11) {
@@ -3449,16 +3586,15 @@ private struct EditorWorkspaceView: View {
         func makeBody(configuration: Configuration) -> some View {
             configuration.label.contentShape(Rectangle())
                 .background {
-                    if #available(iOS 26.0, *), configuration.isPressed {
-                        Color.clear.glassEffect(.regular.interactive(), in: Capsule())
-                            .overlay(Capsule().fill(Color.teal.opacity(0.19))).allowsHitTesting(false)
-                    } else {
-                        Capsule().fill(Color.primary.opacity(configuration.isPressed ? 0.12 : 0))
-                    }
+                    // Use a stable capsule highlight instead of dynamically inserting/removing `.glassEffect`
+                    // on press, which on iOS 26 detaches a Liquid Glass portal blob toward (0,0) when tapping/deleting.
+                    Capsule()
+                        .fill(configuration.isPressed ? Color.teal.opacity(0.20) : Color.clear)
+                        .allowsHitTesting(false)
                 }
                 .hoverEffect(.highlight)
-                .scaleEffect(configuration.isPressed ? 1.08 : 1)
-                .animation(.spring(response: 0.22,dampingFraction: 0.78),value: configuration.isPressed)
+                .scaleEffect(configuration.isPressed ? 1.06 : 1)
+                .animation(.easeOut(duration: 0.16), value: configuration.isPressed)
         }
     }
 
@@ -3469,14 +3605,13 @@ private struct EditorWorkspaceView: View {
                 .frame(width: width, height: 44)
                 .contentShape(Rectangle())
                 .background {
-                    if #available(iOS 26.0, *), configuration.isPressed {
-                        Color.clear.glassEffect(.regular.interactive(),in: Capsule())
-                            .overlay(Capsule().fill(Color.teal.opacity(0.19))).allowsHitTesting(false)
-                    } else { Capsule().fill(Color.primary.opacity(configuration.isPressed ? 0.1 : 0)) }
+                    Capsule()
+                        .fill(configuration.isPressed ? Color.teal.opacity(0.20) : Color.clear)
+                        .allowsHitTesting(false)
                 }
                 .hoverEffect(.highlight)
-                .scaleEffect(configuration.isPressed ? 1.06 : 1)
-                .animation(.spring(response: 0.22,dampingFraction: 0.78),value: configuration.isPressed)
+                .scaleEffect(configuration.isPressed ? 1.04 : 1)
+                .animation(.easeOut(duration: 0.16), value: configuration.isPressed)
         }
     }
 
@@ -3812,8 +3947,37 @@ private struct EditorWorkspaceView: View {
 
     private func switcherFolderTint(_ path: String) -> Color {
         if path == "未分类" || path.isEmpty { return .secondary }
+        if let customHex = store.folderColorHex(for: path), !customHex.isEmpty {
+            return Color(hex: customHex)
+        }
         let palette: [Color] = [.teal, .blue, .purple, .orange, .pink, .green, .indigo, .brown]
         return palette[path.utf8.reduce(0) { ($0 * 31 + Int($1)) % palette.count }]
+    }
+
+    private var switcherTopLevelFolders: [String] {
+        var seen: [String] = []
+        for folder in store.folders where folder != "未分类" && !folder.isEmpty {
+            let top = folder.components(separatedBy: "/").first ?? folder
+            if !seen.contains(top) { seen.append(top) }
+        }
+        return seen
+    }
+
+    private func switcherSubfolders(of top: String) -> [String] {
+        var seen = Set<String>()
+        return store.folders.compactMap { path in
+            guard path.hasPrefix(top + "/"),
+                  let child = path.dropFirst(top.count + 1).split(separator: "/").first else { return nil }
+            let full = top + "/" + child
+            return seen.insert(full).inserted ? full : nil
+        }
+    }
+
+    private var switcherFolderTree: [String] {
+        func branch(_ path: String) -> [String] {
+            [path] + (switcherExpandedFolders.contains(path) ? switcherSubfolders(of: path).flatMap(branch) : [])
+        }
+        return switcherTopLevelFolders.flatMap(branch)
     }
 
     private func switcherDisplayFolder(_ path: String) -> String {
@@ -3838,7 +4002,8 @@ private struct EditorWorkspaceView: View {
     }
 
     private func closeNoteSwitcher() {
-        withAnimation(.easeOut(duration: 0.32)) {
+        withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+            showingSwitcherFolderDrawer = false
             showingNoteSwitcher = false
             switcherDragOffset = 0
             isDraggingSwitcher = false
@@ -3874,17 +4039,29 @@ private struct EditorWorkspaceView: View {
 
     private var switcherFilteredNotes: [LibraryItem] {
         let q = switcherSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let starredSet = Set(switcherStarredRaw.components(separatedBy: ",").filter { !$0.isEmpty })
+        let recentIDs = switcherRecentRaw.components(separatedBy: ",").filter { !$0.isEmpty }
         let base = store.items.filter { item in
             let matchesQuery = q.isEmpty
                 || item.title.localizedCaseInsensitiveContains(q)
                 || item.folder.localizedCaseInsensitiveContains(q)
             guard matchesQuery else { return false }
-            if let sel = switcherSelectedFolder {
-                if sel == "__recent__" { return true }
-                if sel == "未分类" { return item.folder == "未分类" || item.folder.isEmpty }
-                return item.folder == sel || item.folder.hasPrefix(sel + "/")
+            if let folder = switcherSelectedFolder {
+                return item.folder == folder || item.folder.hasPrefix(folder + "/")
             }
-            return true
+            switch switcherTab {
+            case "__starred__":
+                return starredSet.contains(item.id.uuidString)
+            case "__unfiled__":
+                return item.folder == "未分类" || item.folder.isEmpty
+            default:
+                return true
+            }
+        }
+        if switcherSelectedFolder == nil && switcherTab == "__recent__" && !recentIDs.isEmpty {
+            let byID = Dictionary(uniqueKeysWithValues: base.map { ($0.id.uuidString, $0) })
+            let ordered = recentIDs.compactMap { byID[$0] }
+            if !ordered.isEmpty { return ordered }
         }
         return base.sorted { $0.modifiedAt > $1.modifiedAt }
     }
@@ -3915,7 +4092,9 @@ private struct EditorWorkspaceView: View {
     @ViewBuilder
     private func noteSwitcherLayer(in chrome: GeometryProxy) -> some View {
         let size = chrome.size
-        let sidebarWidth: CGFloat = min(312, max(262, size.width * 0.80))
+        let sidebarWidth: CGFloat = size.width < 800
+            ? min(380, max(286, size.width * 0.84))
+            : min(460, max(320, floor(size.width / 3.0)))
         let rawProgress: CGFloat = {
             if showingNoteSwitcher {
                 return max(0, min(1, 1 + switcherDragOffset / sidebarWidth))
@@ -3923,7 +4102,7 @@ private struct EditorWorkspaceView: View {
                 return max(0, min(1, switcherDragOffset / sidebarWidth))
             }
         }()
-        let isVisible = showingNoteSwitcher || isDraggingSwitcher || switcherDragOffset > 0.5
+        let isInteractive = showingNoteSwitcher || isDraggingSwitcher
         let isDraggingCard = switcherDraggedNote != nil
         let activeZone = isDraggingCard ? computeDropZone(for: switcherDragPoint, in: size, sidebarWidth: sidebarWidth) : nil
 
@@ -3948,7 +4127,7 @@ private struct EditorWorkspaceView: View {
                             .onEnded { value in
                                 let shouldOpen = value.translation.width > sidebarWidth * 0.25
                                     || value.predictedEndTranslation.width > sidebarWidth * 0.42
-                                withAnimation(.easeOut(duration: 0.32)) {
+                                withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
                                     if shouldOpen { showingNoteSwitcher = true }
                                     switcherDragOffset = 0
                                     isDraggingSwitcher = false
@@ -3957,51 +4136,52 @@ private struct EditorWorkspaceView: View {
                     )
             }
 
-            // 2. Dimmed scrim + Live Drop-Zone highlight overlay
-            if isVisible {
-                Color.black
-                    .opacity((isDraggingCard ? 0.08 : 0.18) * Double(rawProgress))
-                    .ignoresSafeArea()
-                    .onTapGesture {
-                        closeNoteSwitcher()
-                    }
-                    .accessibilityAddTraits(.isButton)
-                    .accessibilityLabel("关闭笔记切换器")
-
-                if let zone = activeZone {
-                    switcherDropZoneOverlay(zone: zone, in: size)
-                        .allowsHitTesting(false)
-                        .transition(.opacity)
+            // 2. Persistent dimmed scrim + Live Drop-Zone highlight overlay (never torn down mid-close)
+            Color.black
+                .opacity((isDraggingCard ? 0.08 : 0.18) * Double(rawProgress))
+                .ignoresSafeArea()
+                .allowsHitTesting(isInteractive)
+                .onTapGesture {
+                    closeNoteSwitcher()
                 }
+                .accessibilityAddTraits(.isButton)
+                .accessibilityLabel("关闭笔记切换器")
 
-                // 3. Left Slide-In Note Switcher Sidebar (matches Home Library sidebar)
-                noteSwitcherSidebar(width: sidebarWidth, chrome: chrome)
-                    .frame(width: sidebarWidth, height: size.height)
-                    .opacity(isDraggingCard && activeZone != nil ? 0.22 : 1.0)
-                    .offset(x: -sidebarWidth * (1 - rawProgress))
-                    .shadow(color: .black.opacity(0.18 * Double(rawProgress)), radius: 22, x: 6, y: 0)
-                    .simultaneousGesture(
-                        DragGesture(minimumDistance: 16, coordinateSpace: .named("editorChrome"))
-                            .onChanged { value in
-                                guard showingNoteSwitcher,
-                                      switcherDraggedNote == nil,
-                                      value.translation.width < -10,
-                                      abs(value.translation.width) > abs(value.translation.height) * 1.35 else { return }
-                                isDraggingSwitcher = true
-                                switcherDragOffset = max(-sidebarWidth, min(0, value.translation.width))
-                            }
-                            .onEnded { value in
-                                guard isDraggingSwitcher, switcherDraggedNote == nil else { return }
-                                let shouldClose = -value.translation.width > sidebarWidth * 0.25
-                                    || -value.predictedEndTranslation.width > sidebarWidth * 0.40
-                                withAnimation(.easeOut(duration: 0.32)) {
-                                    if shouldClose { showingNoteSwitcher = false }
-                                    switcherDragOffset = 0
-                                    isDraggingSwitcher = false
-                                }
-                            }
-                    )
+            if let zone = activeZone {
+                switcherDropZoneOverlay(zone: zone, in: size)
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
             }
+
+            // 3. Persistent Left Slide-In Note Switcher / Dual-Open Sidebar for silky slide-in & slide-out
+            noteSwitcherSidebar(width: sidebarWidth, chrome: chrome)
+                .frame(width: sidebarWidth, height: size.height)
+                .opacity(isDraggingCard && activeZone != nil ? 0.22 : 1.0)
+                .offset(x: -sidebarWidth * (1 - rawProgress))
+                .shadow(color: .black.opacity(0.18 * Double(rawProgress)), radius: 22, x: 6, y: 0)
+                .allowsHitTesting(isInteractive)
+                .accessibilityHidden(!showingNoteSwitcher)
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 16, coordinateSpace: .named("editorChrome"))
+                        .onChanged { value in
+                            guard showingNoteSwitcher,
+                                  switcherDraggedNote == nil,
+                                  value.translation.width < -10,
+                                  abs(value.translation.width) > abs(value.translation.height) * 1.35 else { return }
+                            isDraggingSwitcher = true
+                            switcherDragOffset = max(-sidebarWidth, min(0, value.translation.width))
+                        }
+                        .onEnded { value in
+                            guard isDraggingSwitcher, switcherDraggedNote == nil else { return }
+                            let shouldClose = -value.translation.width > sidebarWidth * 0.25
+                                || -value.predictedEndTranslation.width > sidebarWidth * 0.40
+                            withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                                if shouldClose { showingNoteSwitcher = false }
+                                switcherDragOffset = 0
+                                isDraggingSwitcher = false
+                            }
+                        }
+                )
 
             // 4. Floating dragged note card preview following finger
             if let dragged = switcherDraggedNote {
@@ -4027,7 +4207,8 @@ private struct EditorWorkspaceView: View {
                 .allowsHitTesting(false)
             }
         }
-        .animation(isDraggingSwitcher ? nil : .spring(response: 0.32, dampingFraction: 0.88), value: showingNoteSwitcher)
+        .clipped()
+        .animation(isDraggingSwitcher ? nil : .spring(response: 0.34, dampingFraction: 0.86), value: showingNoteSwitcher)
         .animation(.easeOut(duration: 0.16), value: activeZone)
         .onAppear {
             isFullScreenWindowState = chrome.isFullScreenWindow
@@ -4082,215 +4263,129 @@ private struct EditorWorkspaceView: View {
         let leadingPad: CGFloat = chrome.windowControlsLeadingInset > 0
             ? max(14, chrome.windowControlsLeadingInset + 8)
             : 14
-        return VStack(alignment: .leading, spacing: 0) {
-            // Header (clears iPadOS 26 window traffic lights)
-            HStack(spacing: 8) {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(noteSwitcherSplitMode ? "选择双开笔记" : "笔记切换器")
-                        .font(.headline)
-                    Text(noteSwitcherSplitMode ? "轻点直接双开 · 向右拖出任选方向" : "轻点切换 · 向右拖出双开")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-                Button {
-                    closeNoteSwitcher()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 30, height: 30)
-                        .background(Color(uiColor: .systemBackground).opacity(0.75), in: Circle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("关闭笔记切换器")
+        let nestedDrawerWidth = min(width * 0.88, max(240, width - 36))
+        let activeHeaderTitle: String = {
+            if let folder = switcherSelectedFolder {
+                return folder.components(separatedBy: "/").last ?? folder
             }
-            .padding(.leading, leadingPad)
-            .padding(.trailing, 14)
-            .padding(.top, topPad)
-            .padding(.bottom, 10)
+            switch switcherTab {
+            case "__recent__": return "最近"
+            case "__starred__": return "收藏"
+            case "__unfiled__": return "未归档"
+            default: return "所有笔记"
+            }
+        }()
+        let tabItems: [(id: String, title: String)] = [
+            ("__all__", "所有笔记"),
+            ("__recent__", "最近"),
+            ("__starred__", "收藏"),
+            ("__unfiled__", "未归档")
+        ]
 
-            // Active Multi-Note quick controls (Notability Switch Notes / Switch Orientation)
-            if let secondary = secondarySession {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 6) {
-                        Image(systemName: splitVertical ? "rectangle.split.1x2.fill" : "rectangle.split.2x1.fill")
-                            .font(.caption)
-                            .foregroundStyle(Color.markAccent)
-                        Text("正在双开")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(Color.markAccent)
-                        Spacer()
-                        Button {
-                            withAnimation(.easeInOut(duration: 0.18)) {
-                                reversed.toggle()
-                                ratio = 1 - ratio
-                            }
-                        } label: {
-                            Label("交换", systemImage: splitVertical ? "arrow.up.arrow.down" : "arrow.left.arrow.right")
-                                .font(.caption2.weight(.semibold))
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .background(Color(uiColor: .systemBackground), in: Capsule())
+        return ZStack(alignment: .leading) {
+            VStack(alignment: .leading, spacing: 0) {
+                // Header: top-left folder-drawer toggle + close button (clears iPadOS 26 traffic lights)
+                HStack(spacing: 10) {
+                    Button {
+                        withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                            showingSwitcherFolderDrawer.toggle()
+                        }
+                    } label: {
+                        Image(systemName: "sidebar.left")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(showingSwitcherFolderDrawer ? Color.markAccent : Color.primary)
+                            .frame(width: 34, height: 34)
+                            .background(Color(uiColor: .systemBackground).opacity(0.80), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("展开文件夹侧栏")
+
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(activeHeaderTitle)
+                            .font(.title3.weight(.bold))
+                            .lineLimit(1)
+                        Text(noteSwitcherSplitMode ? "轻点直接双开 · 向右拖出任选方向" : "轻点切换 · 向右拖出双开")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button {
+                        closeNoteSwitcher()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 30, height: 30)
+                            .background(Color(uiColor: .systemBackground).opacity(0.75), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("关闭笔记切换器")
+                }
+                .padding(.leading, leadingPad)
+                .padding(.trailing, 14)
+                .padding(.top, topPad)
+                .padding(.bottom, 10)
+
+                // Search bar
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    TextField("搜索笔记或文件夹", text: $switcherSearchText)
+                        .font(.subheadline)
+                        .textFieldStyle(.plain)
+                    if !switcherSearchText.isEmpty {
+                        Button { switcherSearchText = "" } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.secondary)
                         }
                         .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Color(uiColor: .tertiarySystemBackground),
+                            in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(Color.secondary.opacity(0.16), lineWidth: 1)
+                }
+                .padding(.horizontal, 12)
+                .padding(.bottom, 8)
 
-                        if canHorizontalSplit {
+                // Fixed 4 category tabs: 所有笔记 / 最近 / 收藏 / 未归档 (no folder pills)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 18) {
+                        ForEach(tabItems, id: \.id) { tab in
+                            let isActive = switcherSelectedFolder == nil && switcherTab == tab.id
                             Button {
-                                withAnimation(.easeInOut(duration: 0.20)) {
-                                    splitVertical.toggle()
-                                    ratio = 0.5
-                                }
+                                switcherSelectedFolder = nil
+                                switcherTab = tab.id
                             } label: {
-                                Label(splitVertical ? "左右" : "上下",
-                                      systemImage: splitVertical ? "rectangle.split.2x1" : "rectangle.split.1x2")
-                                    .font(.caption2.weight(.semibold))
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 4)
-                                    .background(Color(uiColor: .systemBackground), in: Capsule())
+                                Text(tab.title)
+                                    .font(.subheadline.weight(isActive ? .semibold : .medium))
+                                    .foregroundStyle(isActive ? Color.primary : Color.secondary)
+                                    .frame(minHeight: 36)
+                                    .overlay(alignment: .bottom) {
+                                        if isActive {
+                                            Capsule()
+                                                .fill(Color.markAccent)
+                                                .frame(height: 2.5)
+                                        }
+                                    }
                             }
                             .buttonStyle(.plain)
                         }
-
-                        Button {
-                            onCloseSplit()
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("关闭双开")
                     }
-                    HStack(spacing: 6) {
-                        Text(primaryViewModel.item.title)
-                            .font(.caption2)
-                            .lineLimit(1)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
-                            .background(Color.markAccent.opacity(0.14), in: Capsule())
-                        Text("+")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                        Text(secondary.viewModel.item.title)
-                            .font(.caption2)
-                            .lineLimit(1)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
-                            .background(Color.primary.opacity(0.08), in: Capsule())
-                    }
+                    .padding(.horizontal, 14)
                 }
-                .padding(10)
-                .background(Color(uiColor: .tertiarySystemBackground).opacity(0.85),
-                            in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .padding(.horizontal, 12)
-                .padding(.bottom, 10)
-            }
+                .padding(.bottom, 6)
 
-            // Search bar
-            HStack(spacing: 8) {
-                Image(systemName: "magnifyingglass")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                TextField("搜索笔记或文件夹", text: $switcherSearchText)
-                    .font(.subheadline)
-                    .textFieldStyle(.plain)
-                if !switcherSearchText.isEmpty {
-                    Button { switcherSearchText = "" } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(Color(uiColor: .tertiarySystemBackground),
-                        in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(Color.secondary.opacity(0.16), lineWidth: 1)
-            }
-            .padding(.horizontal, 12)
-            .padding(.bottom, 10)
+                Divider().opacity(0.5)
 
-            // Folder filter pills (Recent / All Grouped / Specific Folders)
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    switcherFilterPill(title: "最近", icon: "clock", tint: Color.markAccent, active: switcherSelectedFolder == "__recent__") {
-                        switcherSelectedFolder = "__recent__"
-                    }
-                    switcherFilterPill(title: "按文件夹", icon: "folder.fill", tint: .secondary, active: switcherSelectedFolder == nil) {
-                        switcherSelectedFolder = nil
-                    }
-                    ForEach(switcherFolders, id: \.self) { folder in
-                        let leaf = folder.components(separatedBy: "/").last ?? folder
-                        switcherFilterPill(title: leaf, icon: "folder.fill", tint: switcherFolderTint(folder), active: switcherSelectedFolder == folder) {
-                            switcherSelectedFolder = folder
-                        }
-                    }
-                    switcherFilterPill(title: "未归档", icon: "tray", tint: .secondary, active: switcherSelectedFolder == "未分类") {
-                        switcherSelectedFolder = "未分类"
-                    }
-                }
-                .padding(.horizontal, 12)
-            }
-            .padding(.bottom, 10)
-
-            Divider().opacity(0.5)
-
-            // Scrollable note list (Recent flat or Folder-grouped collapsible tree)
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 6) {
-                    if switcherSelectedFolder == nil {
-                        let groups = switcherGroupedByFolder
-                        if groups.isEmpty {
-                            Text("没有匹配的笔记")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 32)
-                        } else {
-                            ForEach(groups, id: \.folder) { group in
-                                let collapsed = switcherCollapsedFolders.contains(group.folder)
-                                Button {
-                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
-                                        if collapsed { switcherCollapsedFolders.remove(group.folder) }
-                                        else { switcherCollapsedFolders.insert(group.folder) }
-                                    }
-                                } label: {
-                                    HStack(spacing: 8) {
-                                        Image(systemName: group.folder == "未分类" ? "tray.full.fill" : "folder.fill")
-                                            .font(.caption)
-                                            .foregroundStyle(switcherFolderTint(group.folder))
-                                        Text(switcherDisplayFolder(group.folder))
-                                            .font(.caption.weight(.bold))
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(1)
-                                        Spacer()
-                                        Text("\(group.notes.count)")
-                                            .font(.caption2.monospacedDigit())
-                                            .foregroundStyle(.tertiary)
-                                        Image(systemName: "chevron.right")
-                                            .font(.caption2.weight(.semibold))
-                                            .foregroundStyle(.tertiary)
-                                            .rotationEffect(.degrees(collapsed ? 0 : 90))
-                                    }
-                                    .padding(.horizontal, 8)
-                                    .padding(.top, 8)
-                                    .padding(.bottom, 4)
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-
-                                if !collapsed {
-                                    ForEach(group.notes) { note in
-                                        switcherNoteRow(note, sidebarWidth: width, chrome: chrome)
-                                    }
-                                }
-                            }
-                        }
-                    } else {
+                // Flat scrollable note list for the selected tab or folder
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 6) {
                         let items = switcherFilteredNotes
                         if items.isEmpty {
                             Text("此分类下暂无笔记")
@@ -4304,11 +4399,108 @@ private struct EditorWorkspaceView: View {
                             }
                         }
                     }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 10)
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 10)
             }
+
+            // Dimmed scrim inside noteSwitcherSidebar when nested folder drawer is open
+            Color.black
+                .opacity(showingSwitcherFolderDrawer ? 0.24 : 0)
+                .ignoresSafeArea()
+                .allowsHitTesting(showingSwitcherFolderDrawer)
+                .onTapGesture {
+                    withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                        showingSwitcherFolderDrawer = false
+                    }
+                }
+
+            // Nested Folder Sidebar Drawer (mirrors Home Library sidebar from "笔记" downward, without "首页")
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 10) {
+                    Button {
+                        withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                            showingSwitcherFolderDrawer = false
+                        }
+                    } label: {
+                        Image(systemName: "sidebar.left")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(Color.markAccent)
+                            .frame(width: 34, height: 34)
+                            .background(Color(uiColor: .systemBackground).opacity(0.80), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("收起文件夹侧栏")
+
+                    Text("Markable")
+                        .font(.headline)
+                        .lineLimit(1)
+                    Spacer()
+                }
+                .padding(.leading, leadingPad)
+                .padding(.trailing, 14)
+                .padding(.top, topPad)
+                .padding(.bottom, 12)
+
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 4) {
+                        // Starts directly from "笔记" (no "首页" row)
+                        switcherSidebarFolderRow(
+                            title: "笔记",
+                            path: nil,
+                            color: .secondary,
+                            indent: 0,
+                            count: store.items.count,
+                            expandable: false
+                        )
+
+                        HStack {
+                            Text("文件夹")
+                                .font(.subheadline.bold())
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.top, 14)
+                        .padding(.bottom, 4)
+
+                        ForEach(switcherFolderTree, id: \.self) { path in
+                            let parts = path.split(separator: "/")
+                            switcherSidebarFolderRow(
+                                title: String(parts.last ?? ""),
+                                path: path,
+                                color: switcherFolderTint(path),
+                                indent: CGFloat(min(5, parts.count - 1)) * 22,
+                                count: store.count(in: path),
+                                expandable: !switcherSubfolders(of: path).isEmpty
+                            )
+                            .transition(.asymmetric(
+                                insertion: .opacity.combined(with: .offset(y: -12)).combined(with: .scale(scale: 0.96, anchor: .top)),
+                                removal: .opacity.combined(with: .offset(y: -12)).combined(with: .scale(scale: 0.96, anchor: .top))
+                            ))
+                        }
+                    }
+                    .animation(.spring(response: 0.34, dampingFraction: 0.84), value: switcherExpandedFolders)
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 24)
+                }
+            }
+            .frame(width: nestedDrawerWidth)
+            .frame(maxHeight: .infinity)
+            .background(Color(uiColor: .secondarySystemGroupedBackground))
+            .overlay(alignment: .trailing) {
+                Rectangle()
+                    .fill(Color.primary.opacity(0.10))
+                    .frame(width: 0.5)
+                    .ignoresSafeArea()
+            }
+            .shadow(color: .black.opacity(showingSwitcherFolderDrawer ? 0.20 : 0), radius: 18, x: 4, y: 0)
+            .offset(x: showingSwitcherFolderDrawer ? 0 : -nestedDrawerWidth)
+            .allowsHitTesting(showingSwitcherFolderDrawer)
+            .accessibilityHidden(!showingSwitcherFolderDrawer)
         }
+        .clipped()
+        .animation(.spring(response: 0.34, dampingFraction: 0.86), value: showingSwitcherFolderDrawer)
         .background {
             ZStack {
                 Color(uiColor: .secondarySystemGroupedBackground)
@@ -4326,6 +4518,91 @@ private struct EditorWorkspaceView: View {
                 .fill(Color.primary.opacity(0.10))
                 .frame(width: 0.5)
                 .ignoresSafeArea()
+        }
+    }
+
+    private func switcherSidebarFolderRow(title: String, path: String?, color: Color,
+                                          indent: CGFloat, count: Int,
+                                          expandable: Bool) -> some View {
+        let selected = (path == nil && switcherSelectedFolder == nil) || (path != nil && switcherSelectedFolder == path)
+        let isColorful = switcherColorfulFolders && path != nil
+        let isColorfulSelected = isColorful && selected
+        return HStack(spacing: 10) {
+            Image(systemName: path == nil ? "tray.full.fill" : "folder.fill")
+                .font(.system(size: 14))
+                .foregroundStyle(isColorfulSelected ? .white : color)
+                .frame(width: 18)
+            Text(title)
+                .font(.body.weight((selected || isColorful) ? .semibold : .regular))
+                .foregroundStyle(isColorfulSelected ? .white : .primary)
+                .lineLimit(1)
+            Spacer()
+            if count > 0 {
+                Text("\(count)")
+                    .font(.subheadline.monospacedDigit())
+                    .foregroundStyle(isColorfulSelected ? Color.white.opacity(0.88) : .secondary)
+            }
+            if expandable, let path {
+                let isExpanded = switcherExpandedFolders.contains(path)
+                Button {
+                    withAnimation(.spring(response: 0.34, dampingFraction: 0.84)) {
+                        if isExpanded {
+                            switcherExpandedFolders.remove(path)
+                        } else {
+                            switcherExpandedFolders.insert(path)
+                        }
+                    }
+                } label: {
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(isColorfulSelected ? Color.white.opacity(0.88) : .secondary)
+                        .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                        .animation(.spring(response: 0.30, dampingFraction: 0.82), value: isExpanded)
+                        .frame(width: 24, height: 24)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.leading, 12)
+        .padding(.trailing, 10)
+        .frame(minHeight: 44)
+        .background {
+            if isColorfulSelected {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(color.opacity(colorScheme == .dark ? 0.85 : 0.92))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.18), lineWidth: 1)
+                    }
+            } else if isColorful {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(color.opacity(colorScheme == .dark ? 0.24 : 0.16))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(color.opacity(colorScheme == .dark ? 0.38 : 0.28), lineWidth: 1)
+                    }
+            } else if selected {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(Color(uiColor: .systemBackground).opacity(0.82))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+                    }
+            }
+        }
+        .padding(.leading, indent)
+        .padding(.vertical, isColorful ? 2 : 0)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            if let path {
+                switcherSelectedFolder = path
+            } else {
+                switcherSelectedFolder = nil
+                switcherTab = "__all__"
+            }
+            withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                showingSwitcherFolderDrawer = false
+            }
         }
     }
 
@@ -5142,89 +5419,95 @@ struct EditorSettingsSheet: View {
 
     private var panel: some View {
         GeometryReader { geometry in
-            HStack(spacing: geometry.size.width >= 700 ? 20 : 6) {
-                let wide = geometry.size.width >= 700
-                if wide || narrowDetail == nil {
-                ScrollView {
+            let wide = geometry.size.width >= 700
+            let menuColumn: some View = ScrollView {
                 VStack(spacing: 6) {
                     ForEach(Pane.allCases, id: \.self) { entry in
                         Button {
                             pane = entry
                             detailNavigationPath = NavigationPath()
-                            paneResetToken = UUID()
-                            if !wide {
-                                withAnimation(.easeOut(duration: 0.28)) { narrowDetail = entry }
+                            if wide {
+                                paneResetToken = UUID()
+                            } else {
+                                withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) { narrowDetail = entry }
                             }
                         } label: {
-                            HStack(spacing: wide ? 14 : 6) {
-                                if wide || geometry.size.width >= 360 { Image(systemName: entry.icon).frame(width:24) }
-                                Text(entry.rawValue).font(.system(size:wide ? 18 : 15)).fixedSize(horizontal:false,vertical:true)
+                            HStack(spacing: 14) {
+                                Image(systemName: entry.icon)
+                                    .font(.system(size: 18, weight: .medium))
+                                    .frame(width: 26)
+                                Text(entry.rawValue)
+                                    .font(.system(size: 18))
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Spacer(minLength: 4)
+                                if !wide {
+                                    Image(systemName: "chevron.right")
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .foregroundStyle(.tertiary)
+                                }
                             }
                             .fontWeight(pane == entry ? .bold : .regular)
-                            .padding(.horizontal,10)
-                            .frame(maxWidth:.infinity,minHeight:54,alignment:.leading)
-                            .background(Color.primary.opacity(pane == entry ? 0.08 : 0),in:RoundedRectangle(cornerRadius:10))
+                            .padding(.horizontal, wide ? 12 : 14)
+                            .frame(maxWidth: .infinity, minHeight: 54, alignment: .leading)
+                            .background(Color.primary.opacity(pane == entry ? 0.08 : 0), in: RoundedRectangle(cornerRadius: 10))
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel(entry.rawValue)
                         .accessibilityAddTraits(pane == entry ? .isSelected : [])
                     }
-                }.padding(.horizontal,wide ? 16 : 4).padding(.top,wide ? 24 : 56)
-                }
-                .safeAreaInset(edge:.bottom,spacing:0) {
-                    VStack(alignment:.leading,spacing:10) {
-                        Button {
-                            pane = .subscription
-                            detailNavigationPath = NavigationPath()
+                }.padding(.horizontal, wide ? 16 : 12).padding(.top, wide ? 24 : 56)
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                VStack(alignment: .leading, spacing: 10) {
+                    Button {
+                        pane = .subscription
+                        detailNavigationPath = NavigationPath()
+                        if wide {
                             paneResetToken = UUID()
-                            if !wide {
-                                withAnimation(.easeOut(duration: 0.28)) { narrowDetail = .subscription }
-                            }
-                        } label: {
-                            HStack(spacing: 8) {
-                                Image("PlusBadge")
-                                    .resizable()
-                                    .scaledToFit()
-                                    .frame(height: 18)
-                                if wide {
-                                    Text(subscription.isPlusActive ? "Plus 已激活" : "升级 Plus")
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(.primary)
-                                }
-                                Spacer(minLength: 0)
-                                Image(systemName: "chevron.right")
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(.tertiary)
-                            }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 8)
-                            .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Color.primary.opacity(0.08), lineWidth: 0.7))
+                        } else {
+                            withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) { narrowDetail = .subscription }
                         }
-                        .buttonStyle(.plain)
-                        Divider()
-                        Text(version).font(.caption).foregroundStyle(.secondary)
-                            .fixedSize(horizontal:false,vertical:true)
-                    }.padding(wide ? 16 : 6).background(Color(uiColor:.systemGroupedBackground))
-                }
-                .frame(width: wide ? min(320, geometry.size.width * 0.34) : geometry.size.width)
-                .overlay(alignment: .topTrailing) {
-                    // Narrow level-1 menu hides the NavigationStack (and its
-                    // toolbar close button), so provide the same × here.
-                    if !wide {
-                        Button { dismiss() } label: {
-                            Image(systemName: "xmark")
-                                .frame(width: 32, height: 32)
-                                .contentShape(Rectangle())
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image("PlusBadge")
+                                .resizable()
+                                .scaledToFit()
+                                .frame(height: 18)
+                            Text(subscription.isPlusActive ? "Plus 已激活" : "升级 Plus")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.primary)
+                            Spacer(minLength: 0)
+                            Image(systemName: "chevron.right")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.tertiary)
                         }
-                        .accessibilityLabel("关闭设置")
-                        .padding(.top, 10)
-                        .padding(.trailing, 12)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Color.primary.opacity(0.08), lineWidth: 0.7))
                     }
+                    .buttonStyle(.plain)
+                    Divider()
+                    Text(version).font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }.padding(wide ? 16 : 12).background(Color(uiColor: .systemGroupedBackground))
+            }
+            .frame(width: wide ? min(320, geometry.size.width * 0.34) : geometry.size.width)
+            .overlay(alignment: .topTrailing) {
+                if !wide {
+                    Button { dismiss() } label: {
+                        Image(systemName: "xmark")
+                            .frame(width: 32, height: 32)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("关闭设置")
+                    .padding(.top, 10)
+                    .padding(.trailing, 12)
                 }
-                .transition(.move(edge: .leading).combined(with: .opacity))
-                }
+            }
+
+            let detailBlock: some View = Group {
                 if wide || narrowDetail != nil {
                 NavigationStack(path: $detailNavigationPath) {
                 Form {
@@ -5357,7 +5640,7 @@ struct EditorSettingsSheet: View {
                 if !wide && narrowDetail != nil {
                     ToolbarItem(placement: .navigationBarLeading) {
                         Button {
-                            withAnimation(.easeOut(duration: 0.28)) { narrowDetail = nil }
+                            withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) { narrowDetail = nil }
                         } label: {
                             HStack(spacing: 2) {
                                 Image(systemName: "chevron.left")
@@ -5372,12 +5655,34 @@ struct EditorSettingsSheet: View {
                 }
             }
                 }
-                .id("\(pane.rawValue)-\(paneResetToken.uuidString)")
-                .transition(.move(edge: .trailing).combined(with: .opacity))
+                .id(wide ? "\(pane.rawValue)-\(paneResetToken.uuidString)" : "narrow-detail-stack")
+                .transition(.move(edge: .trailing))
+                .zIndex(1)
                 }
             }
-            .animation(.easeOut(duration: 0.28), value: narrowDetail)
-            .background(Color(uiColor:.systemGroupedBackground))
+
+            Group {
+                if wide {
+                    HStack(spacing: 20) {
+                        menuColumn
+                        detailBlock
+                    }
+                } else {
+                    ZStack {
+                        if narrowDetail == nil {
+                            menuColumn
+                                .frame(width: geometry.size.width, height: geometry.size.height)
+                                .transition(.move(edge: .leading))
+                                .zIndex(0)
+                        }
+                        detailBlock
+                            .frame(width: geometry.size.width, height: geometry.size.height)
+                    }
+                    .clipped()
+                    .animation(.spring(response: 0.34, dampingFraction: 0.88), value: narrowDetail)
+                }
+            }
+            .background(Color(uiColor: .systemGroupedBackground))
         }
     }
 
@@ -7102,5 +7407,76 @@ private struct ConvertToTextIconView: View {
                 .offset(x: -0.5, y: 0.5)
         }
         .frame(width: 22, height: 22)
+    }
+}
+
+
+// MARK: - Toolbar Scroll Touch Shield (enables finger + Apple Pencil scrolling & prevents bleed-through to InkCanvasView)
+private struct ToolbarScrollTouchShield: UIViewRepresentable {
+    final class ShieldView: UIView {
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            backgroundColor = UIColor(white: 0, alpha: 0.001)
+            isUserInteractionEnabled = true
+            isMultipleTouchEnabled = true
+        }
+        required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            configureNearbyScrollViews()
+            DispatchQueue.main.async { [weak self] in
+                self?.configureNearbyScrollViews()
+            }
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            configureNearbyScrollViews()
+        }
+
+        // Absorb stray finger/Pencil touches on gaps inside the toolbar so they NEVER pass through to InkCanvasView underneath.
+        override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {}
+        override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {}
+        override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {}
+        override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {}
+
+        private func configureNearbyScrollViews() {
+            var root: UIView = self
+            for _ in 0..<4 {
+                if let parent = root.superview {
+                    root = parent
+                } else {
+                    break
+                }
+            }
+            let allTouchTypes: [NSNumber] = [
+                NSNumber(value: UITouch.TouchType.direct.rawValue),
+                NSNumber(value: UITouch.TouchType.pencil.rawValue)
+            ]
+            Self.enablePencilScroll(in: root, touchTypes: allTouchTypes)
+        }
+
+        private static func enablePencilScroll(in view: UIView, touchTypes: [NSNumber]) {
+            if let sv = view as? UIScrollView {
+                if sv.bounds.width < 1100 || sv.bounds.height < 220 {
+                    sv.isScrollEnabled = true
+                    sv.delaysContentTouches = false
+                    sv.canCancelContentTouches = true
+                    sv.panGestureRecognizer.allowedTouchTypes = touchTypes
+                }
+            }
+            for sub in view.subviews {
+                enablePencilScroll(in: sub, touchTypes: touchTypes)
+            }
+        }
+    }
+
+    func makeUIView(context: Context) -> ShieldView {
+        ShieldView()
+    }
+
+    func updateUIView(_ uiView: ShieldView, context: Context) {
+        uiView.setNeedsLayout()
     }
 }
