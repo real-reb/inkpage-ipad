@@ -196,7 +196,7 @@ enum StrokeRenderer {
                 let effOpacity = CGFloat(layer.opacity) * (dimmed ? 0.20 : 1.0)
                 guard let replay, let onset = replay.offset(stroke),
                       replay.elapsed - onset < (stroke.points.last?.time ?? 0) else {
-                    if stroke.tool == .pencil, [7,8,9].contains(stroke.inkVersion ?? 0), stroke.shapeKind == nil {
+                    if stroke.tool == .pencil, [7,8,9,11].contains(stroke.inkVersion ?? 0) {
                         if infiniteBoard {
                             drawDust(stroke,context:context,opacity: dimmed ? 1.0 : effOpacity, preferSprites: preferSprites)
                         } else {
@@ -208,7 +208,7 @@ enum StrokeRenderer {
                     return
                 }
                 let cursor = replay.elapsed - onset
-                if stroke.tool == .pencil && (stroke.inkVersion == 7 || stroke.inkVersion == 8 || stroke.inkVersion == 9 || stroke.inkVersion == 11) && stroke.shapeKind == nil {
+                if stroke.tool == .pencil && (stroke.inkVersion == 7 || stroke.inkVersion == 8 || stroke.inkVersion == 9 || stroke.inkVersion == 11) {
                     drawDust(stroke, context: context, cursor: cursor, opacity: effOpacity, preferSprites: preferSprites)
                     return
                 }
@@ -1319,15 +1319,16 @@ enum StrokeRenderer {
                 seed = seed &* 6364136223846793005 &+ 1442695040888963407
                 return Double(seed >> 32) / 4294967296.0
             }
-            let count = level == 3 ? 9 + (key / 8) * 7 : (4 + (key / 8) * 5) * (level + 1)
+            // GoodNotes-inspired 2B graphite tooth: denser fine-grain core with organic feathered paper pores at rim.
+            let count = level == 3 ? 18 + (key / 8) * 11 : (4 + (key / 8) * 5) * (level + 1)
             let phase = level == 0 ? 0 : random() * 2 * Double.pi
             for i in 0..<count {
                 // Jittered golden angle keeps the core populated without a grid.
                 let angle = level == 0 ? 2 * Double.pi * random()
                     : phase + Double(i) * 2.39996323 + (random() - 0.5) * 0.48
                 let u = level == 0 ? random() : (Double(i) + random()) / Double(count)
-                let grainSize = level == 3 ? 0.019 + 0.054 * pow(random(), 1.6) : 0.0
-                let radius = level == 3 ? (0.5 - grainSize) * pow(u, 0.56) : 0.47 * pow(u, level == 0 ? 0.61 : 0.69)
+                let grainSize = level == 3 ? 0.023 + 0.048 * pow(random(), 1.45) : 0.0
+                let radius = level == 3 ? (0.49 - grainSize) * pow(u, 0.72) : 0.47 * pow(u, level == 0 ? 0.61 : 0.69)
                 let x = radius * cos(angle), y = radius * sin(angle)
                 let r = level == 3 ? grainSize : (0.032 + random() * 0.051) * (level == 2 ? 0.71 : (level == 1 ? 0.83 : 1))
                 let start = random() * 2 * Double.pi
@@ -1357,7 +1358,7 @@ enum StrokeRenderer {
                 let x = d/2 + CGFloat(i)*((size.width-d)/CGFloat(max(1,steps)))
                 let transform = CGAffineTransform(a:d,b:0,c:0,d:d,tx:x,ty:size.height/2)
                 let stamp = Path(dust[24 + ((i*5) & 7)]).applying(transform)
-                context.fill(stamp,with:.color(color.opacity(0.58 * clampedDensity)))
+                context.fill(stamp,with:.color(color.opacity(0.72 * clampedDensity)))
             }
         }.frame(width:26,height:16)
     }
@@ -1513,10 +1514,10 @@ enum StrokeRenderer {
         let level = stroke.inkVersion == 11 ? 3 : (stroke.inkVersion == 8 ? tier(stroke.baseWidth) : 0)
         let dust = particles(level)
         let footprint = stroke.baseWidth * pixelScale * 2.88
-        let side = footprint <= 16 ? 16 : (footprint <= 32 ? 32 : (footprint <= 64 ? 64 : (footprint <= 128 ? 128 : 256)))
+        let side = footprint <= 16 ? 16 : (footprint <= 32 ? 32 : (footprint <= 64 ? 64 : (footprint <= 128 ? 128 : (footprint <= 256 ? 256 : 512))))
         let sprites = (context.width > 0 || stream != nil || preferSprites)
             ? atlas(stroke.colorHex,ink:ink.cgColor,level:level,side:side) : nil
-        if sprites != nil { context.interpolationQuality = .low }
+        if sprites != nil { context.interpolationQuality = .medium }
         let soft = stroke.inkVersion == 9 || stroke.inkVersion == 11
         func stamp(_ p:InkPoint, _ index:Int) {
             guard clip.contains(p.cgPoint) else { return }
@@ -1528,13 +1529,18 @@ enum StrokeRenderer {
             hash = (hash ^ (hash >> 15)) &* 0x846ca68b
             let key = band * 8 + Int(hash >> 29)
             let baseAlpha: Double
+            let isGoodNotesPencil = stroke.inkVersion == 11
             if stroke.pencilOpacity != nil || !BrushMath.pencilHasPressure(stroke) {
                 let density = BrushMath.clamp(stroke.pencilOpacity ?? 1.0, 0.2, 1.0)
                 if !BrushMath.pencilHasPressure(stroke) {
-                    baseAlpha = (soft ? 0.56 : 0.68) * density
+                    baseAlpha = (isGoodNotesPencil ? 0.72 : (soft ? 0.56 : 0.68)) * density
+                } else if isGoodNotesPencil {
+                    baseAlpha = (0.22 + 0.64 * f) * density
                 } else {
                     baseAlpha = (soft ? (0.10 + 0.52 * f) : (0.13 + 0.77 * f)) * density
                 }
+            } else if isGoodNotesPencil {
+                baseAlpha = 0.22 + 0.64 * f
             } else {
                 baseAlpha = soft ? (0.12 + 0.48 * f) : (0.13 + 0.77 * f)
             }
@@ -1552,7 +1558,7 @@ enum StrokeRenderer {
             context.restoreGState()
         }
         stamp(first,0)
-        let step = max(0.04,stroke.baseWidth * (level == 0 ? 0.25 : 0.22))
+        let step = max(0.04,stroke.baseWidth * (level == 3 ? 0.17 : (level == 0 ? 0.25 : 0.22)))
         var next = step
         var idx = 1
         if let stream, stream.step != step {
@@ -1616,7 +1622,7 @@ enum StrokeRenderer {
 
     static func draw(_ stroke: InkStroke, context: CGContext, includeGrain: Bool = true, cacheGeometry: Bool = true, preferSprites: Bool = false) {
         guard !stroke.points.isEmpty else { return }
-        if stroke.tool == .pencil && (stroke.inkVersion == 7 || stroke.inkVersion == 8 || stroke.inkVersion == 9 || stroke.inkVersion == 11) && stroke.shapeKind == nil { drawDust(stroke,context:context,preferSprites:preferSprites); return }
+        if stroke.tool == .pencil && (stroke.inkVersion == 7 || stroke.inkVersion == 8 || stroke.inkVersion == 9 || stroke.inkVersion == 11) { drawDust(stroke,context:context,preferSprites:preferSprites); return }
 
         // 1) Crisp geometric rendering for shapes (no Catmull-Rom spline distortion!).
         if stroke.tool == .shape || stroke.shapeKind != nil {

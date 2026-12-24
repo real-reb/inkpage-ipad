@@ -869,7 +869,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         staticInkLayer.isHidden = isErasing || replayFrame != nil
         staticInkReady = true
         CATransaction.commit()
-        return abs(entry.scale - min(max(scale, 1.0), 3.0)) < 0.35
+        return abs(entry.scale - max(scale, 1.0)) < 0.35
     }
     private var hoveredWholeEraseStrokeIDs: Set<UUID> = []
     private var hoveredWholeEraseTapeIDs: Set<UUID> = []
@@ -904,7 +904,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             onPresented?()
             return
         }
-        let needsSurfaceOverlay = (!usingGPU && (!livePoints.isEmpty || tapePoints.count > 1 || tapeSnapPreview != nil || handoffTape != nil || awaitingSurfaceHandoff))
+        let needsSurfaceOverlay = (!usingGPU && (!livePoints.isEmpty || snapPreview?.tool == .pencil || tapePoints.count > 1 || tapeSnapPreview != nil || handoffTape != nil || awaitingSurfaceHandoff))
         if surface.isHidden == needsSurfaceOverlay {
             surface.isHidden = !needsSurfaceOverlay
             if needsSurfaceOverlay {
@@ -961,8 +961,22 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             clearDeferredDragPreview()
             return
         }
-        let area = areaOverride ?? surface.bounds
         let targetScale = scaleOverride ?? surface.contentScaleFactor
+        let area: CGRect = {
+            let base = areaOverride ?? surface.bounds
+            if areaOverride == nil, let window, max(base.width, base.height) * targetScale > 4096 {
+                let visible = convert(window.bounds, from: window).intersection(bounds)
+                if !visible.isEmpty {
+                    let limit = 4096 / max(targetScale, 0.1)
+                    let clamped = visible.insetBy(
+                        dx: -max(0, (limit - visible.width) / 2),
+                        dy: -max(0, (limit - visible.height) / 2)
+                    ).intersection(bounds)
+                    if !clamped.isEmpty { return clamped }
+                }
+            }
+            return base
+        }()
         guard !area.isEmpty, targetScale > 0.1 else {
             bumpPDFRenderGeneration()
             pdfAsyncRenderInFlight = false
@@ -1113,7 +1127,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 }
                 self.staticInkLayer.contents = cgImage
                 self.staticInkLayer.frame = area
-                self.staticInkLayer.contentsScale = targetScale
+                self.staticInkLayer.contentsScale = effectiveScaleX
                 self.staticInkLayer.isHidden = self.isErasing || self.replayFrame != nil
                 self.staticInkReady = true
                 self.cachedImage = nil
@@ -1163,7 +1177,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let needsPreload = !staticInkReady || !staticInkLayer.frame.contains(required)
         if needsPreload {
             let retina = window.screen.scale
-            let targetScale = min(max(retina * factor, 1.0), 4.0)
+            let targetScale = min(max(retina * factor, 1.0), 16.0)
             var area = Self.renderWindow(page: bounds, visible: visible, magnification: factor)
             let limit = 4096 / max(targetScale, 0.1)
             if max(area.width, area.height) > limit {
@@ -4096,7 +4110,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             if let editor = inlineText { repositionTextChromeDuringNavigation(editor) }
         }
         let target = retina*factor
-        guard surface.bounds != area || abs(surface.contentScaleFactor-target) > 0.001 else { return }
+        let staticNeedsScale = !isInfiniteWhiteboard && staticInkReady && abs(staticInkLayer.contentsScale - target) > 0.05
+        guard surface.bounds != area || abs(surface.contentScaleFactor-target) > 0.001 || staticNeedsScale else { return }
         viewportRebuildCount += 1
         directViewportDraw = duringPinch && !isInfiniteWhiteboard
         UIView.performWithoutAnimation {
@@ -4885,8 +4900,13 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             StrokeRenderer.draw(NightPaper.stroke(spillover, night), context: context, cacheGeometry: false, preferSprites: true)
         }
 
-        if let snapped = snapPreview, !usesMetalWhiteboard {
-            StrokeRenderer.draw(NightPaper.stroke(snapped,night), context: context, cacheGeometry: false)
+        if let snapped = snapPreview, (!usesMetalWhiteboard || snapped.tool == .pencil) {
+            let st = NightPaper.stroke(snapped, night)
+            if st.tool == .pencil {
+                StrokeRenderer.drawDust(st, context: context, opacity: CGFloat(layers.first(where: { $0.id == activeLayerID })?.opacity ?? 1), preferSprites: true)
+            } else {
+                StrokeRenderer.draw(st, context: context, cacheGeometry: false)
+            }
         } else if snapPreview == nil, !usingGPU, livePoints.isEmpty, let handoff = handoffCPUStroke {
             let stroke = NightPaper.stroke(handoff, night)
             if stroke.tool == .pencil {
@@ -4951,6 +4971,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         var dotBuilt = false
         var usingMetal = false
         var metalPrepared = false
+        var metalStableCount = 0
+        var metalStableVerts = 0
+        var metalStableWidth: Double?
 
         var parts: [CAShapeLayer] { [rim, core] }
     }
@@ -5171,20 +5194,40 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 ok = laserView.updateTrail(points: [head], widths: [w], color: color,
                                            area: area, density: density, origin: origin, sx: scaleX, sy: scaleY)
             } else {
-                let slice = BrushMath.fairLocalSlice(real: beam.samples, start: 0, end: beam.samples.count - 1, baseWidth: Double(diameter))
-                let pts = slice.points
-                var widths = [Double]()
-                widths.reserveCapacity(pts.count)
-                for pt in pts {
+                let end = beam.samples.count - 1
+                let start = beam.metalStableCount
+                let slice = BrushMath.fairLocalSlice(real: beam.samples, start: start, end: end, baseWidth: Double(diameter))
+                var tailPts = [InkPoint]()
+                var tailWidths = [Double]()
+                let count = end - start + 1
+                tailPts.reserveCapacity(count)
+                tailWidths.reserveCapacity(count)
+                for i in start...end {
+                    let pt = slice.points[i - slice.offset]
+                    tailPts.append(pt)
                     let w = pencil ? FlowBezier.baseWidth(w0: Double(diameter), pressure: pt.pressure, velocity: 0, flex: settings.aeroFlex) : Double(diameter)
-                    if let prev = widths.last {
-                        widths.append(prev * 0.42 + w * 0.58)
-                    } else {
-                        widths.append(w)
-                    }
+                    let prev = tailWidths.last ?? beam.metalStableWidth ?? w
+                    tailWidths.append(i == start ? prev : prev * 0.42 + w * 0.58)
                 }
-                ok = laserView.updateTrail(points: pts, widths: widths, color: color,
-                                           area: area, density: density, origin: origin, sx: scaleX, sy: scaleY)
+                let newStable = max(start, end - 6)
+                let lockSegs = max(0, newStable - start)
+                if let nextPrefixVerts = laserView.updateTrailTail(
+                    prefixVertexCount: beam.metalStableVerts,
+                    lockSegmentCount: lockSegs,
+                    tailPoints: tailPts,
+                    tailWidths: tailWidths,
+                    color: color,
+                    area: area, density: density, origin: origin, sx: scaleX, sy: scaleY
+                ) {
+                    if lockSegs > 0 {
+                        beam.metalStableWidth = tailWidths[lockSegs]
+                        beam.metalStableCount = newStable
+                        beam.metalStableVerts = nextPrefixVerts
+                    }
+                    ok = true
+                } else {
+                    ok = false
+                }
             }
             if ok { return }
             beam.usingMetal = false
@@ -6137,7 +6180,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             snapLineLockedAxis = nil
         }
         let pressure = livePoints.reduce(0.0) { $0 + $1.pressure } / Double(livePoints.count)
-        snapOriginal = vertices.map { InkPoint(x: $0.x,y: $0.y,pressure: pressure,altitude: 1,azimuth: 0,time: 0) }
+        let avgAltitude = livePoints.reduce(0.0) { $0 + $1.altitude } / Double(max(1, livePoints.count))
+        snapOriginal = vertices.map { InkPoint(x: $0.x,y: $0.y,pressure: pressure,altitude: avgAltitude,azimuth: 0,time: 0) }
         var stroke = makeStroke(points: snapOriginal, tool: tool, settings: settings)
         stroke.shapeKind = kind
         stroke.shapeRoundedCorners = false
@@ -6154,7 +6198,13 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         snapPreview = stroke
         predictions = []
         if usesMetalWhiteboard {
-            renderShapePreviewLayer(stroke: stroke)
+            if tool == .pencil {
+                renderShapePreviewLayer(stroke: nil)
+                if surface.isHidden { surface.isHidden = false }
+                surface.setNeedsDisplay()
+            } else {
+                renderShapePreviewLayer(stroke: stroke)
+            }
             return
         }
         inkDamage = inkDamage.union(damage(snapOriginal[...], width: stroke.baseWidth))
@@ -6199,7 +6249,13 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let previous = damage(snapPreview!.points[...], width: stroke.baseWidth)
         snapPreview = stroke
         if usesMetalWhiteboard {
-            renderShapePreviewLayer(stroke: stroke)
+            if stroke.tool == .pencil {
+                renderShapePreviewLayer(stroke: nil)
+                if surface.isHidden { surface.isHidden = false }
+                surface.setNeedsDisplay()
+            } else {
+                renderShapePreviewLayer(stroke: stroke)
+            }
             return
         }
         let area = previous.union(damage(stroke.points[...], width: stroke.baseWidth))

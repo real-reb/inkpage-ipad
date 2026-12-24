@@ -399,11 +399,15 @@ final class MetalLaserView: UIView {
 
     private struct ColoredLaserStroke {
         var color: SIMD4<Float>
+        var vertexCount: Int
+        var buffer: MTLBuffer?
         var vertices: [InkGPUVertex]
     }
 
     private var committedStrokes = [ColoredLaserStroke]()
     private var activeVertices = [InkGPUVertex]()
+    private var activeVertexBuffer: MTLBuffer?
+    private var activeVertexBufferCapacity: Int = 0
     private var activeColor = SIMD4<Float>(1, 0.12, 0.1, 1)
     private var uniforms = Uniforms()
     private var link: CADisplayLink?
@@ -527,6 +531,40 @@ final class MetalLaserView: UIView {
         return true
     }
 
+    /// O(1) incremental laser trail update: keeps the already-locked prefix vertices intact
+    /// and rebuilds only the trailing tail segments, returning the new locked prefix vertex count.
+    func updateTrailTail(prefixVertexCount: Int, lockSegmentCount: Int,
+                         tailPoints: [InkPoint], tailWidths: [Double], color: UIColor,
+                         area: CGRect, density: CGFloat, origin: CGPoint, sx: CGFloat, sy: CGFloat) -> Int? {
+        guard !tailPoints.isEmpty,
+              let clampedDensity = configureSurface(area: area, density: density, origin: origin, sx: sx, sy: sy) else {
+            return nil
+        }
+        setColor(color)
+        let keepCount = min(max(0, prefixVertexCount), activeVertices.count)
+        if activeVertices.count > keepCount {
+            activeVertices.removeLast(activeVertices.count - keepCount)
+        }
+        let maxW = tailWidths.max() ?? 4.0
+        let pad = maxW * 0.5 * 3.3 + Double(1.5 / max(clampedDensity * min(sx, sy), 0.01))
+        var newLockedVerts = keepCount
+        if lockSegmentCount > 0 && lockSegmentCount < tailPoints.count {
+            let lockedPts = Array(tailPoints[0...lockSegmentCount])
+            let lockedW = Array(tailWidths[0...lockSegmentCount])
+            MetalLiveInkView.appendCapsules(lockedPts, lockedW, padding: pad, into: &activeVertices)
+            newLockedVerts = activeVertices.count
+            let remPts = Array(tailPoints[lockSegmentCount...])
+            let remW = Array(tailWidths[lockSegmentCount...])
+            if remPts.count >= 2 {
+                MetalLiveInkView.appendCapsules(remPts, remW, padding: pad, into: &activeVertices)
+            }
+        } else {
+            MetalLiveInkView.appendCapsules(tailPoints, tailWidths, padding: pad, into: &activeVertices)
+        }
+        requestRender()
+        return newLockedVerts
+    }
+
     func syncTransform(area: CGRect, density: CGFloat, origin: CGPoint, sx: CGFloat, sy: CGFloat) {
         guard !isHidden, hasActiveContent else { return }
         guard configureSurface(area: area, density: density, origin: origin, sx: sx, sy: sy) != nil else { return }
@@ -552,13 +590,26 @@ final class MetalLaserView: UIView {
             return
         }
         if !activeVertices.isEmpty {
-            committedStrokes.append(ColoredLaserStroke(color: activeColor, vertices: activeVertices))
+            let vCount = activeVertices.count
+            let bytes = vCount * MemoryLayout<InkGPUVertex>.stride
+            var bakedBuf: MTLBuffer? = nil
+            if bytes >= 4096, let (device, _, _) = MetalLiveInkView.sharedResources,
+               let buf = device.makeBuffer(length: bytes, options: .storageModeShared) {
+                activeVertices.withUnsafeBytes { buf.contents().copyMemory(from: $0.baseAddress!, byteCount: bytes) }
+                bakedBuf = buf
+            }
+            committedStrokes.append(ColoredLaserStroke(
+                color: activeColor,
+                vertexCount: vCount,
+                buffer: bakedBuf,
+                vertices: bakedBuf == nil ? activeVertices : []
+            ))
             activeVertices.removeAll(keepingCapacity: true)
-            // Cap retained trail vertices to keep GPU cost bounded under marathon sessions.
-            let maxVerts = 24_000
-            var totalVerts = committedStrokes.reduce(0) { $0 + $1.vertices.count }
+            // Cap retained trail vertices to keep GPU fragment overdraw locked at 120fps.
+            let maxVerts = 12_000
+            var totalVerts = committedStrokes.reduce(0) { $0 + $1.vertexCount }
             while totalVerts > maxVerts && committedStrokes.count > 1 {
-                totalVerts -= committedStrokes.removeFirst().vertices.count
+                totalVerts -= committedStrokes.removeFirst().vertexCount
             }
         }
         guard !committedStrokes.isEmpty else { clear(); return }
@@ -641,27 +692,38 @@ final class MetalLaserView: UIView {
         encoder.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
 
-        func drawVerts(_ verts: [InkGPUVertex]) {
-            guard !verts.isEmpty else { return }
-            let bytes = verts.count * MemoryLayout<InkGPUVertex>.stride
-            if bytes < 4096 {
-                verts.withUnsafeBytes { encoder.setVertexBytes($0.baseAddress!, length: bytes, index: 0) }
-                encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: verts.count)
-            } else if let buf = device.makeBuffer(length: bytes, options: .storageModeShared) {
-                verts.withUnsafeBytes { buf.contents().copyMemory(from: $0.baseAddress!, byteCount: bytes) }
-                encoder.setVertexBuffer(buf, offset: 0, index: 0)
-                encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: verts.count)
-            }
-        }
         for stroke in committedStrokes {
+            guard stroke.vertexCount > 0 else { continue }
             uniforms.color = stroke.color
             encoder.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
-            drawVerts(stroke.vertices)
+            if let buf = stroke.buffer {
+                encoder.setVertexBuffer(buf, offset: 0, index: 0)
+                encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: stroke.vertexCount)
+            } else if !stroke.vertices.isEmpty {
+                let bytes = stroke.vertices.count * MemoryLayout<InkGPUVertex>.stride
+                stroke.vertices.withUnsafeBytes { encoder.setVertexBytes($0.baseAddress!, length: bytes, index: 0) }
+                encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: stroke.vertices.count)
+            }
         }
         if !activeVertices.isEmpty {
             uniforms.color = activeColor
             encoder.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
-            drawVerts(activeVertices)
+            let bytes = activeVertices.count * MemoryLayout<InkGPUVertex>.stride
+            if bytes < 4096 {
+                activeVertices.withUnsafeBytes { encoder.setVertexBytes($0.baseAddress!, length: bytes, index: 0) }
+                encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: activeVertices.count)
+            } else {
+                if activeVertexBuffer == nil || activeVertexBufferCapacity < bytes {
+                    let cap = max(bytes, max(16384, activeVertexBufferCapacity * 2))
+                    activeVertexBuffer = device.makeBuffer(length: cap, options: .storageModeShared)
+                    activeVertexBufferCapacity = activeVertexBuffer != nil ? cap : 0
+                }
+                if let buf = activeVertexBuffer {
+                    activeVertices.withUnsafeBytes { buf.contents().copyMemory(from: $0.baseAddress!, byteCount: bytes) }
+                    encoder.setVertexBuffer(buf, offset: 0, index: 0)
+                    encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: activeVertices.count)
+                }
+            }
         }
 
         encoder.endEncoding()

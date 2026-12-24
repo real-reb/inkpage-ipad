@@ -84,16 +84,18 @@ final class MetalWhiteboardView: UIView {
         let night: Bool
         let rasterScale: CGFloat
         let worldRect: CGRect
+        let isCropped: Bool
         let texture: MTLTexture
         let byteSize: Int
         var lastUsedFrame: UInt64
 
         init(fingerprint: Int, night: Bool, rasterScale: CGFloat, worldRect: CGRect,
-             texture: MTLTexture, byteSize: Int, frame: UInt64) {
+             isCropped: Bool = false, texture: MTLTexture, byteSize: Int, frame: UInt64) {
             self.fingerprint = fingerprint
             self.night = night
             self.rasterScale = rasterScale
             self.worldRect = worldRect
+            self.isCropped = isCropped
             self.texture = texture
             self.byteSize = byteSize
             self.lastUsedFrame = frame
@@ -427,18 +429,18 @@ final class MetalWhiteboardView: UIView {
     }
 
     private func desiredObjectScale(for rect: CGRect, screenScale: CGFloat, zoom: CGFloat) -> CGFloat {
-        let raw = max(0.5, min(6.0, zoom * screenScale))
+        let raw = max(0.5, min(16.0, zoom * screenScale))
         // Half-octave LOD snapping prevents unnecessary re-rasterization across small zoom changes.
         let lod = CGFloat(pow(2.0, ceil(log2(Double(raw)) * 2.0) / 2.0))
         let maxSide = max(rect.width, rect.height, 1)
-        let cap: CGFloat = 1536.0
+        let cap: CGFloat = 3072.0
         return max(0.25, min(lod, cap / maxSide))
     }
 
     private static func rasterizeItem(_ item: RasterItem, worldRect: CGRect, scale: CGFloat,
                                       night: Bool, device: MTLDevice) -> (MTLTexture, Int)? {
-        let w = max(2, min(2048, Int(ceil(worldRect.width * scale))))
-        let h = max(2, min(2048, Int(ceil(worldRect.height * scale))))
+        let w = max(2, min(4096, Int(ceil(worldRect.width * scale))))
+        let h = max(2, min(4096, Int(ceil(worldRect.height * scale))))
         let bytesPerRow = w * 4
         let byteSize = bytesPerRow * h
         let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
@@ -455,7 +457,7 @@ final class MetalWhiteboardView: UIView {
         switch item {
         case .stroke(let s):
             let ns = NightPaper.stroke(s, night)
-            if ns.tool == .pencil, [7, 8, 9, 11].contains(ns.inkVersion ?? 0), ns.shapeKind == nil {
+            if ns.tool == .pencil, [7, 8, 9, 11].contains(ns.inkVersion ?? 0) {
                 StrokeRenderer.drawDust(ns, context: ctx, opacity: 1.0)
             } else {
                 StrokeRenderer.draw(ns, context: ctx, includeGrain: true)
@@ -485,7 +487,7 @@ final class MetalWhiteboardView: UIView {
     }
 
     private func enqueueAsyncRaster(item: RasterItem, id: UUID, fp: Int, rect: CGRect,
-                                    scale: CGFloat, night: Bool, device: MTLDevice) {
+                                    isCropped: Bool, scale: CGFloat, night: Bool, device: MTLDevice) {
         guard !pendingAsyncObjects.contains(id) else { return }
         pendingAsyncObjects.insert(id)
         Self.objectRenderQueue.async { [weak self] in
@@ -496,7 +498,7 @@ final class MetalWhiteboardView: UIView {
                 if let (tex, bytes) = built {
                     self.storeObjectTexture(
                         CachedObjectTexture(fingerprint: fp, night: night, rasterScale: scale,
-                                            worldRect: rect, texture: tex, byteSize: bytes, frame: self.frameCounter),
+                                            worldRect: rect, isCropped: isCropped, texture: tex, byteSize: bytes, frame: self.frameCounter),
                         for: id
                     )
                     self.needsRedraw = true
@@ -507,46 +509,69 @@ final class MetalWhiteboardView: UIView {
     }
 
     private func cachedObjectTexture(for item: RasterItem, screenScale: CGFloat, zoom: CGFloat,
-                                     night: Bool, isNavigating: Bool, allowSync: Bool,
+                                     visibleWorld: CGRect, night: Bool, isNavigating: Bool, allowSync: Bool,
                                      device: MTLDevice) -> CachedObjectTexture? {
         let id = item.id
         let fp = item.fingerprint
-        let rect = item.worldRect
-        guard rect.width > 0.2, rect.height > 0.2, rect.width.isFinite, rect.height.isFinite else { return nil }
-        let targetScale = desiredObjectScale(for: rect, screenScale: screenScale, zoom: zoom)
+        let fullRect = item.worldRect
+        guard fullRect.width > 0.2, fullRect.height > 0.2, fullRect.width.isFinite, fullRect.height.isFinite else { return nil }
+
+        // For large strokes/tapes viewed at high zoom, rasterize a generous viewport-cropped slice
+        // at full native pixel density instead of downscaling the entire bounding box.
+        let rawNative = max(0.5, min(16.0, zoom * screenScale))
+        let lodNative = CGFloat(pow(2.0, ceil(log2(Double(rawNative)) * 2.0) / 2.0))
+        let canCrop: Bool
+        switch item {
+        case .stroke, .tape: canCrop = true
+        case .text, .image: canCrop = false
+        }
+        var rasterRect = fullRect
+        var isCropped = false
+        if canCrop, max(fullRect.width, fullRect.height) * lodNative > 3072.0,
+           !visibleWorld.isEmpty, visibleWorld.width.isFinite, visibleWorld.height.isFinite {
+            let paddedVisible = visibleWorld.insetBy(dx: -visibleWorld.width * 0.75, dy: -visibleWorld.height * 0.75)
+            let clipped = fullRect.intersection(paddedVisible)
+            if !clipped.isEmpty, clipped.width > 0.2, clipped.height > 0.2 {
+                rasterRect = clipped
+                isCropped = clipped != fullRect
+            }
+        }
+        let targetScale = desiredObjectScale(for: rasterRect, screenScale: screenScale, zoom: zoom)
 
         if let hit = objectCache[id], hit.fingerprint == fp, hit.night == night {
             hit.lastUsedFrame = frameCounter
-            // During active pan/pinch, NEVER stall to re-rasterize; keep stretching existing crisp GPU texture!
-            if !isNavigating {
+            let visiblePiece = fullRect.intersection(visibleWorld)
+            let coverageMissed = hit.isCropped && !visiblePiece.isEmpty && !hit.worldRect.insetBy(dx: -0.5, dy: -0.5).contains(visiblePiece)
+            // During active pan/pinch, NEVER stall to re-rasterize; only refresh async when zoom settles or crop edge is reached.
+            if coverageMissed || !isNavigating {
                 let ratio = targetScale / max(hit.rasterScale, 0.01)
-                if ratio > 1.55 || ratio < 0.55 {
-                    enqueueAsyncRaster(item: item, id: id, fp: fp, rect: rect, scale: targetScale, night: night, device: device)
+                if coverageMissed || ratio > 1.22 || ratio < 0.72 || (hit.isCropped && !isCropped) {
+                    enqueueAsyncRaster(item: item, id: id, fp: fp, rect: rasterRect, isCropped: isCropped, scale: targetScale, night: night, device: device)
                 }
             }
             return hit
         }
 
-        // If we already have a prior GPU texture for this same object (e.g., translated tape or resized
+        // If we already have a prior uncropped GPU texture for this same object (e.g., translated tape or resized
         // image/shape/text), immediately reuse it at the NEW `rect` and refresh asynchronously so
         // drag/resize commits NEVER hitch the main thread or flicker back to an old position!
-        if let stale = objectCache[id], stale.night == night {
+        if let stale = objectCache[id], stale.night == night, !stale.isCropped, !isCropped {
             stale.lastUsedFrame = frameCounter
-            enqueueAsyncRaster(item: item, id: id, fp: fp, rect: rect, scale: targetScale, night: night, device: device)
+            enqueueAsyncRaster(item: item, id: id, fp: fp, rect: rasterRect, isCropped: false, scale: targetScale, night: night, device: device)
             return stale
         }
 
         // Brand-new uncached object: rasterize async during navigation or once this frame's 4 ms budget is spent.
         if isNavigating || !allowSync {
-            enqueueAsyncRaster(item: item, id: id, fp: fp, rect: rect, scale: targetScale, night: night, device: device)
+            enqueueAsyncRaster(item: item, id: id, fp: fp, rect: rasterRect, isCropped: isCropped, scale: targetScale, night: night, device: device)
             return objectCache[id]
         }
 
-        guard let (tex, bytes) = Self.rasterizeItem(item, worldRect: rect, scale: targetScale, night: night, device: device) else {
+        guard let (tex, bytes) = Self.rasterizeItem(item, worldRect: rasterRect, scale: targetScale, night: night, device: device) else {
             return nil
         }
         let entry = CachedObjectTexture(fingerprint: fp, night: night, rasterScale: targetScale,
-                                        worldRect: rect, texture: tex, byteSize: bytes, frame: frameCounter)
+                                        worldRect: rasterRect, isCropped: isCropped, texture: tex, byteSize: bytes, frame: frameCounter)
         storeObjectTexture(entry, for: id)
         return entry
     }
@@ -557,7 +582,7 @@ final class MetalWhiteboardView: UIView {
         }
         objectCache[id] = entry
         objectCacheBytes += entry.byteSize
-        let limit = 64 * 1024 * 1024
+        let limit = 96 * 1024 * 1024
         if objectCacheBytes > limit {
             let sorted = objectCache.sorted { $0.value.lastUsedFrame < $1.value.lastUsedFrame }
             for (oldID, oldEntry) in sorted {
@@ -738,9 +763,9 @@ final class MetalWhiteboardView: UIView {
                 let allowSync = handoff || (CACurrentMediaTime() - drawStart) < 0.004
                 guard rect.intersects(visibleWorld),
                       let tex = cachedObjectTexture(for: item, screenScale: screenScale, zoom: zoom,
-                                                    night: scene.night, isNavigating: scene.isNavigating && !handoff,
+                                                    visibleWorld: visibleWorld, night: scene.night, isNavigating: scene.isNavigating && !handoff,
                                                     allowSync: allowSync, device: res.device) else { return }
-                commands.append(.objectQuad(texture: tex.texture, rect: rect, alpha: Float(effOpacity)))
+                commands.append(.objectQuad(texture: tex.texture, rect: tex.isCropped ? tex.worldRect : rect, alpha: Float(effOpacity)))
             }
         }
 
@@ -751,7 +776,7 @@ final class MetalWhiteboardView: UIView {
             let allowSync = handoff || (CACurrentMediaTime() - drawStart) < 0.004
             guard rect.intersects(visibleWorld),
                   let tex = cachedObjectTexture(for: item, screenScale: screenScale, zoom: zoom,
-                                                night: scene.night, isNavigating: scene.isNavigating,
+                                                visibleWorld: visibleWorld, night: scene.night, isNavigating: scene.isNavigating,
                                                 allowSync: allowSync, device: res.device) else { return }
             commands.append(.objectQuad(texture: tex.texture, rect: rect, alpha: Float(layerOpacity)))
         }
@@ -764,7 +789,7 @@ final class MetalWhiteboardView: UIView {
             let allowSync = handoff || (CACurrentMediaTime() - drawStart) < 0.004
             guard rect.intersects(visibleWorld),
                   let tex = cachedObjectTexture(for: item, screenScale: screenScale, zoom: zoom,
-                                                night: scene.night, isNavigating: scene.isNavigating,
+                                                visibleWorld: visibleWorld, night: scene.night, isNavigating: scene.isNavigating,
                                                 allowSync: allowSync, device: res.device) else { return }
             commands.append(.objectQuad(texture: tex.texture, rect: rect, alpha: Float(layerOpacity)))
         }
@@ -777,9 +802,9 @@ final class MetalWhiteboardView: UIView {
             let allowSync = handoff || (CACurrentMediaTime() - drawStart) < 0.004
             guard rect.intersects(visibleWorld),
                   let tex = cachedObjectTexture(for: item, screenScale: screenScale, zoom: zoom,
-                                                night: scene.night, isNavigating: scene.isNavigating && !handoff,
+                                                visibleWorld: visibleWorld, night: scene.night, isNavigating: scene.isNavigating && !handoff,
                                                 allowSync: allowSync, device: res.device) else { return }
-            commands.append(.objectQuad(texture: tex.texture, rect: rect, alpha: Float(effOpacity)))
+            commands.append(.objectQuad(texture: tex.texture, rect: tex.isCropped ? tex.worldRect : rect, alpha: Float(effOpacity)))
         }
 
         for layer in effectiveLayers where layer.visible {
