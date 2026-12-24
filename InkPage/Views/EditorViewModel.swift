@@ -78,6 +78,17 @@ final class EditorViewModel: ObservableObject {
     @Published var activePDFTextSelection: ActivePDFTextSelection?
     @Published var selectedPDFMarkup: SelectedPDFMarkupState?
     @Published var item: LibraryItem
+    /// Per-note view mode override (nil = follow global default, false = Seamless, true = Single Page).
+    @Published var noteViewModeOverride: Bool? = nil
+
+    var effectiveSinglePage: Bool {
+        noteViewModeOverride ?? UserDefaults.standard.bool(forKey: "singlePage")
+    }
+
+    func setNoteSinglePage(_ singlePage: Bool) {
+        noteViewModeOverride = singlePage
+        UserDefaults.standard.set(singlePage, forKey: "noteViewSinglePage.\(item.id.uuidString)")
+    }
     private var preservePreviewsOnNextDocumentSet = false
     private var preserveSessionOnNextDocumentSet = false
     @Published var document: PDFDocument? {
@@ -306,6 +317,10 @@ final class EditorViewModel: ObservableObject {
     init(item: LibraryItem, store: DocumentStore) {
         self.item = item
         self.store = store
+        let viewKey = "noteViewSinglePage.\(item.id.uuidString)"
+        if UserDefaults.standard.object(forKey: viewKey) != nil {
+            self.noteViewModeOverride = UserDefaults.standard.bool(forKey: viewKey)
+        }
         let loadedDocument = store.loadDocument(for: item)
         self.document = loadedDocument
         self.ink = store.loadInk(for: item)
@@ -2019,6 +2034,23 @@ final class EditorViewModel: ObservableObject {
         mutateContent(page: page) { content in
             content.tapes.append(tape)
         }
+    }
+
+    func addTapesAcrossPages(_ entries: [(Int, TapeAnnotation)]) {
+        guard !entries.isEmpty else { return }
+        let finishTrace = traceMutation()
+        defer { finishTrace() }
+        snapshotForUndo()
+        for (page, rawTape) in entries {
+            var tape = rawTape
+            if tape.layerID == nil { tape.layerID = ink.activeLayer.id }
+            var content = ink.content(for: page)
+            content.tapes.append(tape)
+            ink.setContent(content, for: page)
+            _ = bumpPageRevision(page)
+        }
+        inkVersion += 1
+        scheduleSave()
     }
 
     func toggleTape(page: Int, tapeID: UUID) {

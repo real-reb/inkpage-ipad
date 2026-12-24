@@ -1385,6 +1385,21 @@ private struct EditorWorkspaceView: View {
                     }
                     if !activeViewModel.item.isWhiteboard {
                         Menu {
+                            Button {
+                                activeViewModel.setNoteSinglePage(false)
+                            } label: {
+                                Label("无缝（上下连续）", systemImage: !activeViewModel.effectiveSinglePage ? "checkmark" : "rectangle.split.1x2")
+                            }
+                            Button {
+                                activeViewModel.setNoteSinglePage(true)
+                            } label: {
+                                Label("单页（左右翻页）", systemImage: activeViewModel.effectiveSinglePage ? "checkmark" : "book.pages")
+                            }
+                        } label: {
+                            Label("视图设置（\(activeViewModel.effectiveSinglePage ? "单页" : "无缝")）",
+                                  systemImage: activeViewModel.effectiveSinglePage ? "book.pages" : "rectangle.split.1x2")
+                        }
+                        Menu {
                             Button { activeViewModel.addBlankPageAfterCurrent() } label: {
                                 Label("添加空白页（在后面）", systemImage: "doc.badge.plus")
                             }

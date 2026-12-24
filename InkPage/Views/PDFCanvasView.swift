@@ -34,6 +34,7 @@ struct PDFCanvasView: UIViewRepresentable {
     @AppStorage("nightPaper") var nightEnabled = true
     @AppStorage("singlePage") var singlePage = false
     @AppStorage("narrowMargins") var narrowMargins = false
+    private var effectiveSinglePage: Bool { viewModel.noteViewModeOverride ?? singlePage }
     var night: Bool { nightEnabled && paperScheme == .dark }
     @ObservedObject var viewModel: EditorViewModel
     var isActive = true
@@ -58,7 +59,7 @@ struct PDFCanvasView: UIViewRepresentable {
         }
         pdfView.pageOverlayViewProvider = context.coordinator
         pdfView.autoScales = true
-        context.coordinator.applyDisplayLayout(to: pdfView, singlePage: singlePage, narrowMargins: narrowMargins)
+        context.coordinator.applyDisplayLayout(to: pdfView, singlePage: effectiveSinglePage, narrowMargins: narrowMargins)
         pdfView.backgroundColor = .secondarySystemBackground
         pdfView.minScaleFactor = 0.4
         pdfView.maxScaleFactor = 6.0
@@ -155,7 +156,7 @@ struct PDFCanvasView: UIViewRepresentable {
         context.coordinator.night = night
         context.coordinator.viewModel = viewModel
         context.coordinator.onActivate = onActivate
-        context.coordinator.applyDisplayLayout(to: pdfView, singlePage: singlePage, narrowMargins: narrowMargins)
+        context.coordinator.applyDisplayLayout(to: pdfView, singlePage: effectiveSinglePage, narrowMargins: narrowMargins)
 
         let docNeedsReload = context.coordinator.usesIndependentDocument
             ? (context.coordinator.lastPageSession != viewModel.pageSession)
@@ -430,6 +431,7 @@ struct PDFCanvasView: UIViewRepresentable {
             canvases[index] = canvas
             canvas.isInfiniteWhiteboard = false
             canvas.pageIndex = index
+            canvas.showTopSeamHairline = (view.displayDirection != .horizontal) && index > 0
             canvas.pdfPage = page
             canvas.pageSize = page.bounds(for: .cropBox).size
             canvas.applyPaper(night, page:page)
@@ -496,7 +498,7 @@ struct PDFCanvasView: UIViewRepresentable {
             canvas.onSelectionMoved = { [weak viewModel] page, selection, dx, dy in
                 viewModel?.moveSelection(page: page, selection: selection, dx: dx, dy: dy)
             }
-            canvas.onCrossPageSelectionMoved = { [weak self, weak viewModel] sourcePage, targetPage, selection, dx, dy in
+            canvas.onCrossPageSelectionMoved = { [weak self, weak viewModel] sourcePage, targetPage, selection, dx, dy, polygon, rectangular, handoffContents, handoffFrame in
                 guard let self, let viewModel else { return }
                 let updated = viewModel.moveSelectionAcrossPages(
                     from: sourcePage,
@@ -505,20 +507,29 @@ struct PDFCanvasView: UIViewRepresentable {
                     dx: dx,
                     dy: dy
                 )
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                if let dstCanvas = self.canvases[targetPage] {
+                    if let handoffContents, let handoffFrame {
+                        dstCanvas.installCrossPageDragHandoff(contents: handoffContents, frame: handoffFrame)
+                    }
+                    dstCanvas.appliedContentRevision = viewModel.pageRevision(for: targetPage)
+                    dstCanvas.content = viewModel.ink.content(for: targetPage)
+                    dstCanvas.adoptExternalSelection(updated, polygon: polygon, rectangular: rectangular)
+                }
                 if let srcCanvas = self.canvases[sourcePage] {
                     srcCanvas.appliedContentRevision = viewModel.pageRevision(for: sourcePage)
                     srcCanvas.content = viewModel.ink.content(for: sourcePage)
                     srcCanvas.clearSelection(notify: false)
                 }
-                if let dstCanvas = self.canvases[targetPage] {
-                    dstCanvas.appliedContentRevision = viewModel.pageRevision(for: targetPage)
-                    dstCanvas.content = viewModel.ink.content(for: targetPage)
-                    dstCanvas.adoptExternalSelection(updated)
-                }
+                CATransaction.commit()
                 viewModel.revealSelectionToolbar()
             }
             canvas.onTapeFinished = { [weak viewModel] page, tape in
                 viewModel?.addTape(page: page, tape: tape)
+            }
+            canvas.onCrossPageTapesFinished = { [weak viewModel] entries in
+                viewModel?.addTapesAcrossPages(entries)
             }
             canvas.onTapeToggle = { [weak viewModel] page, tapeID in
                 viewModel?.toggleTape(page: page, tapeID: tapeID)
@@ -689,34 +700,57 @@ struct PDFCanvasView: UIViewRepresentable {
         private var pullAnchorTranslation: CGFloat?
 
         func applyDisplayLayout(to pdfView: PDFView, singlePage: Bool, narrowMargins: Bool) {
+            let modeChanged = lastAppliedLayout.map { $0.0 != singlePage } ?? true
             let marginChanged = lastAppliedLayout.map { $0.1 != narrowMargins } ?? false
             if let last = lastAppliedLayout, last.0 == singlePage && last.1 == narrowMargins { return }
+            let preservedPage = pdfView.currentPage
             lastAppliedLayout = (singlePage, narrowMargins)
-            pdfView.displayMode = .singlePageContinuous
             if singlePage {
-                // Single-page mode: horizontal left-right browsing & left-right pull-to-add-page.
+                // Single-page mode (Notability-style): horizontal one-page-at-a-time swipe paging.
                 pdfView.displayDirection = .horizontal
+                pdfView.displayMode = .singlePage
+                if !pdfView.isUsingPageViewController {
+                    pdfView.usePageViewController(true, withViewOptions: [
+                        UIPageViewController.OptionsKey.interPageSpacing: narrowMargins ? 8 : 16
+                    ])
+                }
                 pdfView.pageShadowsEnabled = true
-                pdfView.pageBreakMargins = UIEdgeInsets(top: narrowMargins ? 4 : 16,
-                                                        left: narrowMargins ? 2 : 28,
-                                                        bottom: narrowMargins ? 4 : 16,
-                                                        right: narrowMargins ? 2 : 28)
+                pdfView.pageBreakMargins = UIEdgeInsets(top: narrowMargins ? 4 : 12,
+                                                        left: narrowMargins ? 2 : 18,
+                                                        bottom: narrowMargins ? 4 : 12,
+                                                        right: narrowMargins ? 2 : 18)
             } else {
-                // Seamless mode: vertical browsing with minimal hairline divider and Notability-style Wide vs Narrow outer margins.
+                // Seamless mode: vertical continuous scroll with zero gap so cross-page ink is completely continuous;
+                // each page draws an ultra-thin under-ink hairline at y=0 so the divider never covers strokes.
+                if pdfView.isUsingPageViewController {
+                    pdfView.usePageViewController(false, withViewOptions: nil)
+                }
+                pdfView.displayMode = .singlePageContinuous
                 pdfView.displayDirection = .vertical
                 pdfView.pageShadowsEnabled = false
-                pdfView.pageBreakMargins = UIEdgeInsets(top: 1.5,
+                pdfView.pageBreakMargins = UIEdgeInsets(top: 0,
                                                         left: narrowMargins ? 0 : 28,
-                                                        bottom: 1.5,
+                                                        bottom: 0,
                                                         right: narrowMargins ? 0 : 28)
+            }
+            for (idx, canvas) in canvases {
+                canvas.showTopSeamHairline = !singlePage && idx > 0
             }
             if let scroll = Self.findScrollView(in: pdfView) {
                 scroll.alwaysBounceHorizontal = singlePage
                 scroll.alwaysBounceVertical = !singlePage
-                scroll.isPagingEnabled = false
+                if !pdfView.isUsingPageViewController {
+                    scroll.isPagingEnabled = false
+                }
             }
             pdfView.layoutDocumentView()
-            if marginChanged {
+            if let preservedPage, modeChanged {
+                pdfView.go(to: preservedPage)
+            }
+            if modeChanged {
+                configureGestures(pdfView, force: true)
+            }
+            if marginChanged || modeChanged {
                 for canvas in canvases.values { canvas.refresh() }
             }
         }

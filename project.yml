@@ -45,7 +45,7 @@ targets:
         TARGETED_DEVICE_FAMILY: "2"
         SWIFT_VERSION: "5.0"
         MARKETING_VERSION: "1.2"
-        CURRENT_PROJECT_VERSION: "84"
+        CURRENT_PROJECT_VERSION: "85"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         GENERATE_INFOPLIST_FILE: "NO"
         INFOPLIST_FILE: InkPage/Info.plist
@@ -69,7 +69,7 @@ targets:
         TARGETED_DEVICE_FAMILY: "2"
         SWIFT_VERSION: "5.0"
         MARKETING_VERSION: "1.2"
-        CURRENT_PROJECT_VERSION: "84"
+        CURRENT_PROJECT_VERSION: "85"
         GENERATE_INFOPLIST_FILE: "NO"
         INFOPLIST_FILE: InkPageWidget/Info.plist
         CODE_SIGN_ENTITLEMENTS: InkPageWidget/InkPageWidget.entitlements
