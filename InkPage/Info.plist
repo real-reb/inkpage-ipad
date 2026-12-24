@@ -2,35 +2,6 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>UTExportedTypeDeclarations</key>
-    <array>
-        <dict>
-            <key>UTTypeIdentifier</key>
-            <string>com.lou.inkpage.page-order</string>
-            <key>UTTypeConformsTo</key>
-            <array><string>public.data</string></array>
-            <key>UTTypeDescription</key>
-            <string>InkPage Page Order</string>
-        </dict>
-        <dict>
-            <key>UTTypeIdentifier</key>
-            <string>com.lou.inkpage.mark</string>
-            <key>UTTypeConformsTo</key>
-            <array>
-                <string>public.zip-archive</string>
-                <string>public.data</string>
-            </array>
-            <key>UTTypeDescription</key>
-            <string>Markable 笔记文件</string>
-            <key>UTTypeTagSpecification</key>
-            <dict>
-                <key>public.filename-extension</key>
-                <array>
-                    <string>mark</string>
-                </array>
-            </dict>
-        </dict>
-    </array>
 	<key>CADisableMinimumFrameDurationOnPhone</key>
 	<true/>
 	<key>CFBundleDevelopmentRegion</key>
@@ -45,6 +16,10 @@
 	<string>6.0</string>
 	<key>CFBundleName</key>
 	<string>$(PRODUCT_NAME)</string>
+	<key>NSHumanReadableCopyright</key>
+	<string>© 2026 Lou (real-reb). All rights reserved. https://github.com/real-reb/inkpage-ipad</string>
+	<key>MarkableAuthor</key>
+	<string>Lou (real-reb) · MARKABLE-LOU-REALREB-2026-7F3A9C2E-inkpage-ipad</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
@@ -71,8 +46,6 @@
 	</array>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Markable 使用麦克风录制与笔记同步的录音。</string>
-	<key>NSSpeechRecognitionUsageDescription</key>
-	<string>Markable 使用设备端离线语音识别为您的录音笔记生成带时间戳的文字字幕。</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>Markable 从照片图库读取并插入图片到笔记。</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
@@ -83,43 +56,8 @@
 	<true/>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<true/>
-	<key>NSUbiquitousContainers</key>
-	<dict>
-		<key>iCloud.com.lou.inkpage</key>
-		<dict>
-			<key>NSUbiquitousContainerIsDocumentScopePublic</key>
-			<true/>
-			<key>NSUbiquitousContainerSupportedFolderLevels</key>
-			<string>Any</string>
-			<key>NSUbiquitousContainerName</key>
-			<string>Markable</string>
-		</dict>
-	</dict>
-	<key>CFBundleURLTypes</key>
-	<array>
-		<dict>
-			<key>CFBundleURLName</key>
-			<string>com.lou.inkpage</string>
-			<key>CFBundleURLSchemes</key>
-			<array>
-				<string>markable</string>
-			</array>
-		</dict>
-	</array>
 	<key>CFBundleDocumentTypes</key>
 	<array>
-		<dict>
-			<key>CFBundleTypeName</key>
-			<string>Markable Document</string>
-			<key>CFBundleTypeRole</key>
-			<string>Editor</string>
-			<key>LSHandlerRank</key>
-			<string>Owner</string>
-			<key>LSItemContentTypes</key>
-			<array>
-				<string>com.lou.inkpage.mark</string>
-			</array>
-		</dict>
 		<dict>
 			<key>CFBundleTypeName</key>
 			<string>PDF Document</string>

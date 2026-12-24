@@ -462,6 +462,19 @@ final class CloudSyncService: ObservableObject {
         do {
             try fm.createDirectory(at: cloudLibrary, withIntermediateDirectories: true)
             try fm.createDirectory(at: localLibrary, withIntermediateDirectories: true)
+            // 作者信息随 iCloud 传输数据一同同步（明显水印）。
+            try? AuthorInfo.authorFileContents.write(
+                to: cloudLibrary.appendingPathComponent("AUTHOR.txt"),
+                atomically: true, encoding: .utf8)
+            try? AuthorInfo.authorFileContents.write(
+                to: localLibrary.appendingPathComponent("AUTHOR.txt"),
+                atomically: true, encoding: .utf8)
+            let kvs = NSUbiquitousKeyValueStore.default
+            kvs.set(AuthorInfo.author, forKey: "markableAuthor")
+            kvs.set(AuthorInfo.repository, forKey: "markableRepository")
+            kvs.set(AuthorInfo.copyright, forKey: "markableCopyright")
+            kvs.set(AuthorInfo.fingerprint, forKey: "markableAuthorFingerprint")
+            kvs.synchronize()
 
             let coordinator = NSFileCoordinator(filePresenter: nil)
             var coordErr: NSError?

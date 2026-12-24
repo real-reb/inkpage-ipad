@@ -713,7 +713,7 @@ final class EditorViewModel: ObservableObject {
                 content.pdfMarkups[n].rects = content.pdfMarkups[n].rects.map { $0.applying(transform) }
             }
             revised.setContent(content, for: index)
-            let renderer = UIGraphicsPDFRenderer(bounds: CGRect(origin: .zero, size: target))
+            let renderer = UIGraphicsPDFRenderer(bounds: CGRect(origin: .zero, size: target), format: AuthorInfo.pdfFormat(title: item.title))
             let data = renderer.pdfData { output in
                 output.beginPage()
                 let cg = output.cgContext

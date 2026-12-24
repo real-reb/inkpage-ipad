@@ -32,6 +32,7 @@ struct InkPageApp: App {
         let calibration = BrushMath.calibrationRevision + StrokeRenderer.grainRevision
             + InkStream.chunkRevision + PageMetrics.revision
         UserDefaults.standard.set(calibration, forKey: "calibrationRevision")
+        AuthorInfo.touch()
         let defaults = UserDefaults.standard
         if defaults.object(forKey: ToolSettings.sharedKey) == nil {
             for key in ["noFocus"] where defaults.object(forKey: key) == nil {

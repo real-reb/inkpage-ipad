@@ -27,6 +27,9 @@ final class DocumentStore: ObservableObject {
 
     init() {
         try? fileManager.createDirectory(at: libraryURL, withIntermediateDirectories: true)
+        try? AuthorInfo.authorFileContents.write(
+            to: libraryURL.appendingPathComponent("AUTHOR.txt"),
+            atomically: true, encoding: .utf8)
         loadIndex()
         pruneHistory()
         loadFolders()
@@ -623,7 +626,8 @@ final class DocumentStore: ObservableObject {
         guard !images.isEmpty else { return nil }
         let pageSize = CGSize(width: 595, height: 842)
         let renderer = UIGraphicsPDFRenderer(
-            bounds: CGRect(origin: .zero, size: pageSize))
+            bounds: CGRect(origin: .zero, size: pageSize),
+            format: AuthorInfo.pdfFormat(title: "Markable 扫描"))
         let data = renderer.pdfData { context in
             for image in images {
                 context.beginPage()
@@ -807,9 +811,14 @@ final class DocumentStore: ObservableObject {
     }
 
     func saveInk(_ ink: DocumentInkData, for item: LibraryItem) throws {
-        let data = try JSONEncoder().encode(ink)
+        var stamped = ink
+        stamped.author = AuthorInfo.fileStamp
+        let data = try JSONEncoder().encode(stamped)
+        try? AuthorInfo.authorFileContents.write(
+            to: folderURL(for: item).appendingPathComponent("AUTHOR.txt"),
+            atomically: true, encoding: .utf8)
         try data.write(to: inkURL(for: item), options: .atomic)
-        GlobalSearchService.shared.updateSingleNote(item, ink: ink, store: self)
+        GlobalSearchService.shared.updateSingleNote(item, ink: stamped, store: self)
         if !isReloadingFromCloud { onLocalMutation?() }
     }
 
@@ -953,7 +962,8 @@ final class DocumentStore: ObservableObject {
 
     static func blankPDFData(pageSize: CGSize, pages: Int) -> Data {
         let bounds = CGRect(origin: .zero, size: pageSize)
-        let renderer = UIGraphicsPDFRenderer(bounds: bounds)
+        let renderer = UIGraphicsPDFRenderer(
+            bounds: bounds, format: AuthorInfo.pdfFormat(title: "Markable"))
         return renderer.pdfData { context in
             for _ in 0..<max(pages, 1) {
                 context.beginPage()
@@ -1208,7 +1218,7 @@ final class DocumentStore: ObservableObject {
                 guard let image = renderWhiteboardImage(
                     ink: filtered, maxDimension: 2600,
                     includeBackground: options.includeBackground
-                ), let data = image.pngData() else { return [] }
+                ), let data = AuthorInfo.pngData(image, title: item.title) else { return [] }
                 let url = fileManager.temporaryDirectory
                     .appendingPathComponent("\(safeTitle).png")
                 do { try data.write(to: url, options: .atomic); return [url] }
@@ -1216,7 +1226,8 @@ final class DocumentStore: ObservableObject {
             }
             let worldRect = Self.whiteboardWorldRect(ink: filtered, padding: 56)
             let pageBounds = CGRect(origin: .zero, size: worldRect.size)
-            let renderer = UIGraphicsPDFRenderer(bounds: pageBounds)
+            let renderer = UIGraphicsPDFRenderer(
+                bounds: pageBounds, format: AuthorInfo.pdfFormat(title: item.title))
             let data = renderer.pdfData { context in
                 context.beginPage(withBounds: pageBounds, pageInfo: [:])
                 let cg = context.cgContext
@@ -1250,7 +1261,7 @@ final class DocumentStore: ObservableObject {
                 guard let image = renderPageImage(
                     item: item, ink: filtered, page: pageIndex, scale: 2.2,
                     includeBackground: options.includeBackground),
-                      let data = image.pngData() else { continue }
+                      let data = AuthorInfo.pngData(image, title: item.title) else { continue }
                 let url = fileManager.temporaryDirectory
                     .appendingPathComponent("\(safeTitle)-第\(pageIndex + 1)页.png")
                 if (try? data.write(to: url, options: .atomic)) != nil {
@@ -1264,7 +1275,8 @@ final class DocumentStore: ObservableObject {
         guard let firstPage = document.page(at: pages[0]) else { return [] }
         let renderer = UIGraphicsPDFRenderer(
             bounds: CGRect(origin: .zero,
-                           size: firstPage.bounds(for: .cropBox).size))
+                           size: firstPage.bounds(for: .cropBox).size),
+            format: AuthorInfo.pdfFormat(title: item.title))
         let data = renderer.pdfData { context in
             for index in pages {
                 guard let page = document.page(at: index) else { continue }

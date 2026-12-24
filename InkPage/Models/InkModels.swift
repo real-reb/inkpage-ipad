@@ -722,6 +722,8 @@ struct OutlineItem: Codable, Equatable, Identifiable {
 }
 
 struct DocumentInkData: Codable, Equatable {
+    /// 作者戳（明显水印）：随 ink.json 本地保存与 iCloud 同步，旧文件缺失时解码补齐。
+    var author: String? = AuthorInfo.fileStamp
     var version: Int = 2
     var template: PageTemplate = .none
     /// Optional rich document paper style (color, spacing, custom PDF/image template).
@@ -752,11 +754,12 @@ struct DocumentInkData: Codable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case version, template, paperStyle, pagePaperStyles, pageTags, pages, textPages, imagePages, tapePages, markupPages, layers, activeLayerID, bookmarks, outline, lastEditedWorldRect
+        case author, version, template, paperStyle, pagePaperStyles, pageTags, pages, textPages, imagePages, tapePages, markupPages, layers, activeLayerID, bookmarks, outline, lastEditedWorldRect
     }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        author = try container.decodeIfPresent(String.self, forKey: .author) ?? AuthorInfo.fileStamp
         version = try container.decodeIfPresent(Int.self, forKey: .version) ?? 1
         template = try container.decodeIfPresent(PageTemplate.self, forKey: .template) ?? .none
         paperStyle = try container.decodeIfPresent(PaperStyle.self, forKey: .paperStyle)
@@ -1308,6 +1311,8 @@ struct ToolSettings: Codable, Equatable {
 // MARK: - Library item
 
 struct LibraryItem: Codable, Identifiable, Equatable {
+    /// 作者戳（明显水印）：随 library.json 与 .mark 清单保存/同步，旧文件缺失时解码补齐。
+    var author: String? = AuthorInfo.fileStamp
     var deletedAt: Date? = nil
     var id: UUID = UUID()
     var title: String
@@ -1334,7 +1339,7 @@ struct LibraryItem: Codable, Identifiable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case deletedAt, id, title, createdAt, modifiedAt, pageCount, isNotebook, isWhiteboard, folder
+        case author, deletedAt, id, title, createdAt, modifiedAt, pageCount, isNotebook, isWhiteboard, folder
     }
 
     init(from decoder: Decoder) throws {
@@ -1349,6 +1354,7 @@ struct LibraryItem: Codable, Identifiable, Equatable {
         isWhiteboard = try container.decodeIfPresent(Bool.self, forKey: .isWhiteboard)
             ?? (title.hasPrefix("白板"))
         folder = try container.decodeIfPresent(String.self, forKey: .folder) ?? "未分类"
+        author = try container.decodeIfPresent(String.self, forKey: .author) ?? AuthorInfo.fileStamp
     }
 }
 

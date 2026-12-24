@@ -39,6 +39,11 @@ struct MarkArchiveManifest: Codable {
     var exportedAt: Date = Date()
     var item: LibraryItem
     var hasAudio: Bool = false
+    /// 作者信息（明显水印）：旧归档缺失时解码用默认值，兼容打开。
+    var author: String = AuthorInfo.author
+    var copyright: String = AuthorInfo.copyright
+    var repository: String = AuthorInfo.repository
+    var authorFingerprint: String = AuthorInfo.fingerprint
 }
 
 struct MarkBackupCollectionManifest: Codable {
@@ -56,6 +61,11 @@ struct MarkBackupCollectionManifest: Codable {
     var exportedAt: Date = Date()
     var folders: [String]
     var entries: [Entry]
+    /// 作者信息（明显水印）：旧备份缺失时解码用默认值，兼容打开。
+    var author: String = AuthorInfo.author
+    var copyright: String = AuthorInfo.copyright
+    var repository: String = AuthorInfo.repository
+    var authorFingerprint: String = AuthorInfo.fingerprint
 }
 
 // MARK: - `.mark` Exporter & Importer
@@ -137,9 +147,12 @@ enum MarkArchiveService {
             hasAudio: hasAudio
         )
         let manifestData = try encoder.encode(manifest)
-        let inkData = try JSONEncoder().encode(ink)
+        var stampedInk = ink
+        stampedInk.author = AuthorInfo.fileStamp
+        let inkData = try JSONEncoder().encode(stampedInk)
 
         var entries: [AudioArchiveExporter.ZipEntry] = [
+            AudioArchiveExporter.ZipEntry(fileName: "AUTHOR.txt", data: Data(AuthorInfo.authorFileContents.utf8), modifiedDate: item.modifiedAt),
             AudioArchiveExporter.ZipEntry(fileName: "manifest.json", data: manifestData, modifiedDate: item.modifiedAt),
             AudioArchiveExporter.ZipEntry(fileName: "ink.json", data: inkData, modifiedDate: item.modifiedAt)
         ]
@@ -333,6 +346,8 @@ enum MarkArchiveService {
         )
         let manifestData = try encoder.encode(collectionManifest)
         zipEntries.insert(AudioArchiveExporter.ZipEntry(fileName: "backup-manifest.json", data: manifestData), at: 0)
+        zipEntries.insert(AudioArchiveExporter.ZipEntry(
+            fileName: "AUTHOR.txt", data: Data(AuthorInfo.authorFileContents.utf8)), at: 0)
 
         let stamp = DateFormatter()
         stamp.dateFormat = "yyyyMMdd-HHmmss"
