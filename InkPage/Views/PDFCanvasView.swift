@@ -12,8 +12,19 @@ final class InkPDFView: PDFView {
         updateWritingInset?()
     }
     var canvasesProvider: (() -> [InkCanvasView])?
+    var onSelectionHitTest: ((Bool) -> Void)?
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
         if let canvases = canvasesProvider?() {
+            var hitActiveSelection = false
+            for canvas in canvases where canvas.window != nil {
+                let p = convert(point, to: canvas)
+                if canvas.hitsActiveSelectionChrome(atViewPoint: p) {
+                    hitActiveSelection = true
+                }
+            }
+            if event?.type == .touches {
+                onSelectionHitTest?(hitActiveSelection)
+            }
             for canvas in canvases where canvas.window != nil {
                 let p = convert(point, to: canvas)
                 if let hit = canvas.hitTestOutOfBoundsChrome(p, with: event) {
@@ -56,6 +67,9 @@ struct PDFCanvasView: UIViewRepresentable {
         let pdfView = InkPDFView()
         pdfView.canvasesProvider = { [weak coord = context.coordinator] in
             coord?.activeCanvases ?? []
+        }
+        pdfView.onSelectionHitTest = { [weak coord = context.coordinator] hits in
+            coord?.handleSelectionHitTest(hits)
         }
         pdfView.pageOverlayViewProvider = context.coordinator
         pdfView.autoScales = true
@@ -494,6 +508,7 @@ struct PDFCanvasView: UIViewRepresentable {
                 if let pdfView = self?.pdfView {
                     self?.configureGestures(pdfView)
                 }
+                self?.syncCrossPageOverflow()
             }
             canvas.onSelectionMoved = { [weak viewModel] page, selection, dx, dy in
                 viewModel?.moveSelection(page: page, selection: selection, dx: dx, dy: dy)
@@ -662,7 +677,10 @@ struct PDFCanvasView: UIViewRepresentable {
                             canvas.applyScaleToLasso(factor: scaleEvent.factor, center: scaleEvent.center)
                         }
                         if clearSelection || viewModel.selection == nil || viewModel.selection?.pageIndex != index {
-                            canvas.clearSelection()
+                            canvas.clearSelection(notify: false)
+                        } else if let sel = viewModel.selection, sel.pageIndex == index, canvas.selection != sel {
+                            viewModel.selectionCanvas = canvas
+                            canvas.adoptSelection(sel)
                         }
                     }
 
@@ -671,6 +689,74 @@ struct PDFCanvasView: UIViewRepresentable {
                     canvas.searchHighlightRects = viewModel.searchHighlights[index] ?? []
                     canvas.isUserInteractionEnabled = true
                 }
+                syncCrossPageOverflow()
+            }
+        }
+
+        /// Immediately locks/unlocks PDFView's scroll pan recognizer BEFORE `touchesBegan` when a touch lands
+        /// on an already-selected image, shape, or lasso selection (even when the floating toolbar is hidden).
+        func handleSelectionHitTest(_ hitsActiveSelection: Bool) {
+            if hitsActiveSelection {
+                if !isDraggingLassoSelection {
+                    isDraggingLassoSelection = true
+                    if let pdfView { configureGestures(pdfView) }
+                }
+            } else if isDraggingLassoSelection && !canvases.values.contains(where: { $0.hasActiveTouch }) {
+                isDraggingLassoSelection = false
+                if let pdfView { configureGestures(pdfView) }
+            }
+        }
+
+        /// Computes seamless cross-page overflow slices for images & shapes straddling the boundary
+        /// between adjacent PDF pages so media objects are never clipped in half at page seams.
+        func syncCrossPageOverflow() {
+            guard let viewModel, let pdfView else { return }
+            let isSeamlessVertical = pdfView.displayDirection != .horizontal
+            guard isSeamlessVertical, let doc = pdfView.document else {
+                for canvas in canvases.values { canvas.setCrossPageOverflow([]) }
+                return
+            }
+            let pageCount = doc.pageCount
+            let draggedSel: LassoSelection? = isDraggingLassoSelection ? viewModel.selection : nil
+            for (index, canvas) in canvases {
+                guard let curPage = doc.page(at: index) else {
+                    canvas.setCrossPageOverflow([])
+                    continue
+                }
+                let curSize = curPage.bounds(for: .cropBox).size
+                var slices: [InkCanvasView.CrossPageOverflowSlice] = []
+                for neighbor in [index - 1, index + 1] where neighbor >= 0 && neighbor < pageCount {
+                    guard let nPage = doc.page(at: neighbor) else { continue }
+                    let nSize = nPage.bounds(for: .cropBox).size
+                    let nContent = viewModel.ink.content(for: neighbor)
+                    guard !nContent.images.isEmpty || !nContent.strokes.isEmpty else { continue }
+                    let isAbove = (neighbor == index - 1)
+                    let offset = CGPoint(
+                        x: (curSize.width - nSize.width) * 0.5,
+                        y: isAbove ? -nSize.height : curSize.height
+                    )
+                    let exclImg = (draggedSel?.pageIndex == neighbor) ? draggedSel!.imageIDs : []
+                    let exclStr = (draggedSel?.pageIndex == neighbor) ? draggedSel!.strokeIDs : []
+                    let overflowImages = nContent.images.filter { img in
+                        guard !exclImg.contains(img.id) else { return false }
+                        let r = StrokeRenderer.rotatedBounds(CGRect(x: img.x, y: img.y, width: img.width, height: img.height), img.rotation)
+                        return isAbove ? (r.maxY > nSize.height + 0.5) : (r.minY < -0.5)
+                    }
+                    let overflowShapes = nContent.strokes.filter { s in
+                        guard !exclStr.contains(s.id), (s.tool == .shape || s.shapeKind != nil) else { return false }
+                        let r = InkGeometry.strokeBounds(s)
+                        return isAbove ? (r.maxY > nSize.height + 0.5) : (r.minY < -0.5)
+                    }
+                    if !overflowImages.isEmpty || !overflowShapes.isEmpty {
+                        slices.append(InkCanvasView.CrossPageOverflowSlice(
+                            sourcePage: neighbor,
+                            offset: offset,
+                            images: overflowImages,
+                            shapes: overflowShapes
+                        ))
+                    }
+                }
+                canvas.setCrossPageOverflow(slices)
             }
         }
 
@@ -750,6 +836,7 @@ struct PDFCanvasView: UIViewRepresentable {
             if modeChanged {
                 configureGestures(pdfView, force: true)
             }
+            syncCrossPageOverflow()
             if marginChanged || modeChanged {
                 for canvas in canvases.values { canvas.refresh() }
             }

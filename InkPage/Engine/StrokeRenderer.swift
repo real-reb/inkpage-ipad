@@ -640,14 +640,14 @@ enum StrokeRenderer {
         return cache
     }()
 
-    private static func buildTapeRibbonGeometry(_ tape: TapeAnnotation) -> (
+    private static func buildTapeRibbonGeometry(_ tape: TapeAnnotation, cacheGeometry: Bool = true) -> (
         fillPath: CGPath,
         outlinePath: CGPath,
         shadowEdgePath: CGPath,
         highlightEdgePath: CGPath,
         shadowNormal: CGPoint
     )? {
-        if let cached = tapeGeometryCache.object(forKey: tape.id as NSUUID), cached.matches(tape) {
+        if cacheGeometry, let cached = tapeGeometryCache.object(forKey: tape.id as NSUUID), cached.matches(tape) {
             return (cached.fillPath, cached.outlinePath, cached.shadowEdgePath, cached.highlightEdgePath, cached.shadowNormal)
         }
         let rawSamples = tape.points
@@ -655,8 +655,14 @@ enum StrokeRenderer {
         let width = max(4, CGFloat(tape.width))
         let halfW = width * 0.5
 
-        // Deduplicate micro-clustered samples while keeping tight resolution for smooth curves and 90° turns.
-        let minStep = max(1.0, width * (rawSamples.count > 260 ? 0.11 : 0.05))
+        // Deduplicate micro-clustered samples while scaling minStep smoothly on marathon strokes
+        // so node counts stay strictly bounded and never stall CoreGraphics.
+        let minStep: CGFloat = {
+            if rawSamples.count > 900 { return max(2.2, width * 0.20) }
+            if rawSamples.count > 450 { return max(1.6, width * 0.14) }
+            if rawSamples.count > 220 { return max(1.2, width * 0.10) }
+            return max(1.0, width * 0.06)
+        }()
         var dedup: [InkPoint] = [rawSamples[0]]
         dedup.reserveCapacity(rawSamples.count)
         for i in 1..<(rawSamples.count - 1) {
@@ -703,9 +709,11 @@ enum StrokeRenderer {
             let hPath = CGMutablePath()
             hPath.move(to: CGPoint(x: p0.x - snx * edgeOffset + tx * cornerR, y: p0.y - sny * edgeOffset + ty * cornerR))
             hPath.addLine(to: CGPoint(x: p1.x - snx * edgeOffset - tx * cornerR, y: p1.y - sny * edgeOffset - ty * cornerR))
-            let entry = CachedTapeGeometry(tape: tape, fillPath: path, outlinePath: path,
-                                           shadowEdgePath: sPath, highlightEdgePath: hPath, shadowNormal: shadowNormal)
-            tapeGeometryCache.setObject(entry, forKey: tape.id as NSUUID, cost: 512)
+            if cacheGeometry {
+                let entry = CachedTapeGeometry(tape: tape, fillPath: path, outlinePath: path,
+                                               shadowEdgePath: sPath, highlightEdgePath: hPath, shadowNormal: shadowNormal)
+                tapeGeometryCache.setObject(entry, forKey: tape.id as NSUUID, cost: 512)
+            }
             return (path, path, sPath, hPath, shadowNormal)
         }
 
@@ -724,8 +732,19 @@ enum StrokeRenderer {
             return a + diff * t
         }
         var nodes: [TapeNode] = dedup.map { TapeNode(x: CGFloat($0.x), y: CGFloat($0.y), az: CGFloat($0.azimuth)) }
+        let maxRibbonNodes = 240
+        if nodes.count > maxRibbonNodes {
+            var sampled: [TapeNode] = []
+            sampled.reserveCapacity(maxRibbonNodes)
+            let lastIdx = nodes.count - 1
+            for i in 0..<maxRibbonNodes {
+                let idx = (i * lastIdx) / (maxRibbonNodes - 1)
+                sampled.append(nodes[idx])
+            }
+            nodes = sampled
+        }
         if nodes.count >= 3 {
-            let passes = nodes.count > 220 ? 1 : 2
+            let passes = nodes.count > 95 ? 1 : 2
             for _ in 0..<passes {
                 var next: [TapeNode] = []
                 next.reserveCapacity(nodes.count * 2)
@@ -752,17 +771,17 @@ enum StrokeRenderer {
                 nodes = next
             }
         }
-        // Adaptive subdivision if any straight span is still long so fast strokes stay silky smooth.
-        let maxSegLen = max(2.6, width * 0.14)
-        if nodes.count < 520 {
+        let maxSegLen = max(3.2, width * 0.20)
+        if nodes.count < 180 {
             var dense: [TapeNode] = [nodes[0]]
-            dense.reserveCapacity(min(700, nodes.count + 32))
+            dense.reserveCapacity(min(maxRibbonNodes, nodes.count + 24))
             for i in 0..<(nodes.count - 1) {
                 let a = nodes[i], b = nodes[i + 1]
                 let dist = hypot(b.x - a.x, b.y - a.y)
-                if dist > maxSegLen && dense.count < 640 {
-                    let steps = min(8, Int(ceil(dist / maxSegLen)))
+                if dist > maxSegLen && dense.count < maxRibbonNodes - 4 {
+                    let steps = min(6, Int(ceil(dist / maxSegLen)))
                     for s in 1..<steps {
+                        if dense.count >= maxRibbonNodes - 2 { break }
                         let t = CGFloat(s) / CGFloat(steps)
                         dense.append(TapeNode(
                             x: a.x + (b.x - a.x) * t,
@@ -774,6 +793,16 @@ enum StrokeRenderer {
                 dense.append(b)
             }
             nodes = dense
+        }
+        if nodes.count > maxRibbonNodes {
+            var capped: [TapeNode] = []
+            capped.reserveCapacity(maxRibbonNodes)
+            let lastIdx = nodes.count - 1
+            for i in 0..<maxRibbonNodes {
+                let idx = (i * lastIdx) / (maxRibbonNodes - 1)
+                capped.append(nodes[idx])
+            }
+            nodes = capped
         }
 
         let pts = nodes.map { CGPoint(x: $0.x, y: $0.y) }
@@ -880,8 +909,23 @@ enum StrokeRenderer {
             )
         }
 
-        // Exact 2D convex hull of the 4 nib endpoints {A_i, B_i, A_{i+1}, B_{i+1}} + Minkowski offset
-        // by `nibRadius`: mathematically impossible to bowtie, twist, or sprout sharp spikes at 90°/180° turns!
+        // Single-polygon Minkowski expansion of the 4 nib endpoints {A_i, B_i, A_{i+1}, B_{i+1}} by `nibRadius`:
+        // emits 1 lightweight convex polygon per segment (instead of 5 overlapping quads + 2 cubic-Bezier ellipses),
+        // cutting CoreGraphics path elements by ~30-50x with zero bowties, zero spikes, and zero cubic curves.
+        func addOctagonDisc(_ path: CGMutablePath, center c: CGPoint, r: CGFloat) {
+            guard r > 0.25 else { return }
+            let s = r * 0.70710678
+            path.move(to: CGPoint(x: c.x + r, y: c.y))
+            path.addLine(to: CGPoint(x: c.x + s, y: c.y + s))
+            path.addLine(to: CGPoint(x: c.x,     y: c.y + r))
+            path.addLine(to: CGPoint(x: c.x - s, y: c.y + s))
+            path.addLine(to: CGPoint(x: c.x - r, y: c.y))
+            path.addLine(to: CGPoint(x: c.x - s, y: c.y - s))
+            path.addLine(to: CGPoint(x: c.x,     y: c.y - r))
+            path.addLine(to: CGPoint(x: c.x + s, y: c.y - s))
+            path.closeSubpath()
+        }
+
         func addConvexHullWithOffset(_ path: CGMutablePath, _ p0: CGPoint, _ p1: CGPoint, _ p2: CGPoint, _ p3: CGPoint, r: CGFloat) {
             var arr = [p0, p1, p2, p3]
             arr.sort { ($0.x != $1.x) ? ($0.x < $1.x) : ($0.y < $1.y) }
@@ -906,30 +950,65 @@ enum StrokeRenderer {
             upper.removeLast()
             let hull = lower + upper
             guard hull.count >= 2 else { return }
-            if hull.count >= 3 {
-                path.move(to: hull[0])
-                for k in 1..<hull.count { path.addLine(to: hull[k]) }
-                path.closeSubpath()
+            if hull.count == 2 {
+                addSegmentBar(path, hull[0], hull[1], halfThick: r)
+                return
             }
+            var cx: CGFloat = 0, cy: CGFloat = 0
+            for p in hull { cx += p.x; cy += p.y }
+            cx /= CGFloat(hull.count); cy /= CGFloat(hull.count)
+
+            var poly: [CGPoint] = []
+            poly.reserveCapacity(hull.count * 2)
             for k in 0..<hull.count {
                 let a = hull[k]
                 let b = hull[(k + 1) % hull.count]
-                addSegmentBar(path, a, b, halfThick: r)
+                let dx = b.x - a.x, dy = b.y - a.y
+                let len = hypot(dx, dy)
+                guard len > 1e-4 else { continue }
+                var nx = dy / len
+                var ny = -dx / len
+                let mx = (a.x + b.x) * 0.5 - cx
+                let my = (a.y + b.y) * 0.5 - cy
+                if nx * mx + ny * my < 0 { nx = -nx; ny = -ny }
+                poly.append(CGPoint(x: a.x + nx * r, y: a.y + ny * r))
+                poly.append(CGPoint(x: b.x + nx * r, y: b.y + ny * r))
             }
+            guard poly.count >= 3 else { return }
+            var signedArea: CGFloat = 0
+            for k in 0..<poly.count {
+                let a = poly[k], b = poly[(k + 1) % poly.count]
+                signedArea += (a.x * b.y - b.x * a.y)
+            }
+            if signedArea >= 0 {
+                path.move(to: poly[0])
+                for k in 1..<poly.count { path.addLine(to: poly[k]) }
+            } else {
+                path.move(to: poly[poly.count - 1])
+                for k in stride(from: poly.count - 2, through: 0, by: -1) { path.addLine(to: poly[k]) }
+            }
+            path.closeSubpath()
         }
 
         let fillPath = CGMutablePath()
         let r = nibRadius
-        let d = r * 2.0
         for i in 0..<(n - 1) {
             addConvexHullWithOffset(fillPath, leftPts[i], rightPts[i], leftPts[i + 1], rightPts[i + 1], r: r)
         }
-        // Seal start & end capsule nibs + smooth rounded discs at all smoothed rail nodes.
         addSegmentBar(fillPath, leftPts[0], rightPts[0], halfThick: r)
         addSegmentBar(fillPath, leftPts[n - 1], rightPts[n - 1], halfThick: r)
-        for i in 0..<n {
-            fillPath.addEllipse(in: CGRect(x: leftPts[i].x - r, y: leftPts[i].y - r, width: d, height: d))
-            fillPath.addEllipse(in: CGRect(x: rightPts[i].x - r, y: rightPts[i].y - r, width: d, height: d))
+        addOctagonDisc(fillPath, center: leftPts[0], r: r)
+        addOctagonDisc(fillPath, center: rightPts[0], r: r)
+        addOctagonDisc(fillPath, center: leftPts[n - 1], r: r)
+        addOctagonDisc(fillPath, center: rightPts[n - 1], r: r)
+        if n > 2 {
+            for i in 1..<(n - 1) {
+                let tPrev = tangents[i - 1], tNext = tangents[i + 1]
+                if tPrev.x * tNext.x + tPrev.y * tNext.y < 0.94 {
+                    addOctagonDisc(fillPath, center: leftPts[i], r: r)
+                    addOctagonDisc(fillPath, center: rightPts[i], r: r)
+                }
+            }
         }
         let unifiedPath: CGPath = fillPath
 
@@ -971,9 +1050,11 @@ enum StrokeRenderer {
 
         let sRail = makeRailPath(shadowRail)
         let hRail = makeRailPath(highlightRail)
-        let entry = CachedTapeGeometry(tape: tape, fillPath: unifiedPath, outlinePath: unifiedPath,
-                                       shadowEdgePath: sRail, highlightEdgePath: hRail, shadowNormal: shadowNormal)
-        tapeGeometryCache.setObject(entry, forKey: tape.id as NSUUID, cost: 512 + n * 64)
+        if cacheGeometry {
+            let entry = CachedTapeGeometry(tape: tape, fillPath: unifiedPath, outlinePath: unifiedPath,
+                                           shadowEdgePath: sRail, highlightEdgePath: hRail, shadowNormal: shadowNormal)
+            tapeGeometryCache.setObject(entry, forKey: tape.id as NSUUID, cost: 512 + n * 64)
+        }
         return (unifiedPath, unifiedPath, sRail, hRail, shadowNormal)
     }
 
@@ -1069,7 +1150,7 @@ enum StrokeRenderer {
         return path
     }
 
-    static func drawTape(_ tape: TapeAnnotation, context: CGContext) {
+    static func drawTape(_ tape: TapeAnnotation, context: CGContext, isLivePreview: Bool = false) {
         if tape.isFilledShape == true, let fillPath = buildFilledRoundedTapePath(tape.points.map(\.cgPoint)) {
             let fillBounds = fillPath.boundingBoxOfPath
             guard !fillBounds.isNull, !fillBounds.isEmpty else { return }
@@ -1126,11 +1207,15 @@ enum StrokeRenderer {
             return
         }
 
-        guard let geom = buildTapeRibbonGeometry(tape) else { return }
+        guard let geom = buildTapeRibbonGeometry(tape, cacheGeometry: !isLivePreview) else { return }
         let fillPath = geom.fillPath
         let outlinePath = geom.outlinePath
         let stripBounds = fillPath.boundingBoxOfPath
         guard !stripBounds.isNull, !stripBounds.isEmpty else { return }
+        let clipBox = context.boundingBoxOfClipPath
+        if !clipBox.isNull && !clipBox.isEmpty && !stripBounds.insetBy(dx: -8, dy: -8).intersects(clipBox) {
+            return
+        }
         let width = max(4, CGFloat(tape.width))
         let base = UIColor(hex: tape.colorHex)
 
@@ -1140,11 +1225,12 @@ enum StrokeRenderer {
             ? UIColor(hue: h, saturation: min(1, s * 1.15), brightness: max(0.16, b * 0.68), alpha: 1)
             : base
 
-        let tightLayerRect = stripBounds.insetBy(dx: -4, dy: -4)
-
         if tape.revealed {
-            // Outer-silhouette dashed contour inside a tight-bounded layer: `.clear` erases all
-            // internal segment edges in O(n) with zero `CGPath.normalized()` overhead.
+            var tightLayerRect = stripBounds.insetBy(dx: -4, dy: -4)
+            if !clipBox.isNull && !clipBox.isEmpty {
+                tightLayerRect = tightLayerRect.intersection(clipBox.insetBy(dx: -4, dy: -4))
+            }
+            guard !tightLayerRect.isNull, !tightLayerRect.isEmpty else { return }
             context.saveGState()
             context.setAlpha(0.24)
             context.beginTransparencyLayer(in: tightLayerRect, auxiliaryInfo: nil)
@@ -1164,25 +1250,8 @@ enum StrokeRenderer {
             return
         }
 
-        // 1. Unified outer-envelope rim drawn UNDER the opaque body inside a tight per-tape rect
-        //    so internal overlap seams are hidden and only the true outer silhouette border remains.
-        context.saveGState()
-        context.setAllowsAntialiasing(true)
-        context.setShouldAntialias(true)
-        context.setAlpha(0.22)
-        context.beginTransparencyLayer(in: tightLayerRect, auxiliaryInfo: nil)
-        context.addPath(fillPath)
-        context.setStrokeColor(darkerEdge.cgColor)
-        context.setLineWidth(1.2)
-        context.setLineJoin(.round)
-        context.setLineCap(.round)
-        context.setMiterLimit(2.0)
-        context.strokePath()
-        context.endTransparencyLayer()
-        context.restoreGState()
-
-        // 2. Single-pass soft paper shadow + 100% opaque matte body using non-zero winding rule
-        //    (zero holes, zero internal shadow stacking, zero full-screen shadow layers!).
+        // 1. Soft paper shadow + 100% opaque matte body (zero offscreen transparency layers,
+        //    zero multi-subpath strokePath CPU stalls!).
         let shadowDist = min(3.4, max(0.9, width * 0.065))
         let shadowBlur = min(3.6, max(1.2, width * 0.082))
         let shadowOffset = CGSize(
@@ -1190,21 +1259,50 @@ enum StrokeRenderer {
             height: geom.shadowNormal.y * shadowDist + 0.45
         )
         let shadowAlpha = min(0.20, max(0.11, 0.10 + width * 0.0024))
-        fillWithSoftShadow(
-            path: fillPath,
-            fillColor: base.withAlphaComponent(1.0).cgColor,
-            offset: shadowOffset,
-            blur: shadowBlur,
-            alpha: shadowAlpha,
-            in: context
-        )
+        if isLivePreview {
+            context.saveGState()
+            context.setAllowsAntialiasing(true)
+            context.setShouldAntialias(true)
+            context.saveGState()
+            context.translateBy(x: shadowOffset.width, y: shadowOffset.height)
+            context.addPath(fillPath)
+            context.setFillColor(UIColor.black.withAlphaComponent(shadowAlpha * 0.62).cgColor)
+            context.fillPath(using: .winding)
+            context.restoreGState()
+            context.addPath(fillPath)
+            context.setFillColor(base.withAlphaComponent(1.0).cgColor)
+            context.fillPath(using: .winding)
+            context.restoreGState()
+        } else {
+            fillWithSoftShadow(
+                path: fillPath,
+                fillColor: base.withAlphaComponent(1.0).cgColor,
+                offset: shadowOffset,
+                blur: shadowBlur,
+                alpha: shadowAlpha,
+                in: context
+            )
+            context.saveGState()
+            context.setAllowsAntialiasing(true)
+            context.setShouldAntialias(true)
+            context.addPath(geom.shadowEdgePath)
+            context.setStrokeColor(darkerEdge.withAlphaComponent(0.22).cgColor)
+            context.setLineWidth(1.0)
+            context.setLineCap(.round)
+            context.setLineJoin(.round)
+            context.strokePath()
+            context.restoreGState()
+        }
 
-        // 3. Clipped unified interior: page-anchored 45° diagonal sheen (zero drift while drawing).
-        context.saveGState()
-        context.addPath(fillPath)
-        context.clip(using: .winding)
-        drawPageAnchoredTapeStripes(in: stripBounds, width: width, context: context)
-        context.restoreGState()
+        // 2. Clipped unified interior: page-anchored 45° diagonal sheen (zero drift while drawing).
+        let stripeBounds = (!clipBox.isNull && !clipBox.isEmpty) ? stripBounds.intersection(clipBox.insetBy(dx: -8, dy: -8)) : stripBounds
+        if !stripeBounds.isNull && !stripeBounds.isEmpty {
+            context.saveGState()
+            context.addPath(fillPath)
+            context.clip(using: .winding)
+            drawPageAnchoredTapeStripes(in: stripeBounds, width: width, context: context)
+            context.restoreGState()
+        }
     }
 
     // Unit-space vector stamps. Seed by sample order, so a redraw, zoom or

@@ -900,7 +900,6 @@ private struct EditorWorkspaceView: View {
                     let t: CGFloat = size >= minPane ? 1.0 : max(0, min(1, size / max(1, minPane)))
                     let paneOpacity: Double = size >= minPane ? 1.0 : (0.08 + 0.92 * pow(Double(t), 1.35))
                     let paneScale: CGFloat = size >= minPane ? 1.0 : (0.955 + 0.045 * t)
-                    let paneBlur: CGFloat = size >= minPane ? 0 : (1 - t) * 3.0
 
                     notePane(viewModel:second ? secondary.viewModel : primaryViewModel,
                              side:side,isSplit:true,isActive:activeSide == side,
@@ -909,7 +908,6 @@ private struct EditorWorkspaceView: View {
                         .clipped()
                         .opacity(paneOpacity)
                         .scaleEffect(paneScale)
-                        .blur(radius: paneBlur)
                         .offset(x:vertical || leading ? 0 : cut,y:vertical && !leading ? cut : 0)
                 }
 
@@ -3280,9 +3278,10 @@ private struct EditorWorkspaceView: View {
             }
             if activeViewModel.selection?.strokeIDs.isEmpty == false {
                 Button { activeViewModel.isSelectionToolbarVisible = false; convertWriting() } label: {
-                    Image(systemName: "textformat.abc").frame(width: 42, height: 44)
+                    ConvertToTextIconView()
+                        .frame(width: 42, height: 44)
                 }
-                .accessibilityLabel("转换")
+                .accessibilityLabel("手写转文本")
             }
             Menu {
                 layerTargets
@@ -6876,5 +6875,41 @@ private struct CompactPopoverAdaptation: ViewModifier {
         } else {
             content
         }
+    }
+}
+
+/// Custom vector icon: handwriting squiggle -> arrow -> "Aa" (avoids iOS Chinese localization of `textformat.abc` as "甲乙丙").
+private struct ConvertToTextIconView: View {
+    var body: some View {
+        HStack(spacing: 2.5) {
+            Canvas { ctx, size in
+                var p = Path()
+                p.move(to: CGPoint(x: 1.0, y: size.height * 0.72))
+                p.addCurve(
+                    to: CGPoint(x: size.width * 0.56, y: size.height * 0.24),
+                    control1: CGPoint(x: size.width * 0.16, y: size.height * 0.18),
+                    control2: CGPoint(x: size.width * 0.42, y: size.height * 0.84)
+                )
+                p.addCurve(
+                    to: CGPoint(x: size.width - 1.0, y: size.height * 0.68),
+                    control1: CGPoint(x: size.width * 0.72, y: size.height * 0.08),
+                    control2: CGPoint(x: size.width * 0.80, y: size.height * 0.82)
+                )
+                ctx.stroke(
+                    p,
+                    with: .foreground,
+                    style: StrokeStyle(lineWidth: 1.65, lineCap: .round, lineJoin: .round)
+                )
+            }
+            .frame(width: 12, height: 14)
+
+            Image(systemName: "arrow.right")
+                .font(.system(size: 8.5, weight: .bold))
+
+            Text(verbatim: "Aa")
+                .font(.system(size: 12.5, weight: .semibold, design: .rounded))
+                .tracking(-0.4)
+        }
+        .fixedSize()
     }
 }

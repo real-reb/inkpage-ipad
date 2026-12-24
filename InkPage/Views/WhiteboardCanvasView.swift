@@ -78,7 +78,7 @@ struct WhiteboardCanvasView: UIViewRepresentable {
                 canvas.applyScaleToLasso(factor: scaleEvent.factor, center: scaleEvent.center)
             }
             if clearSelection || viewModel.selection == nil {
-                canvas.clearSelection()
+                canvas.clearSelection(notify: false)
             }
         }
 

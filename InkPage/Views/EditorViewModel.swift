@@ -1463,6 +1463,7 @@ final class EditorViewModel: ObservableObject {
         }
         selection = sel
         if let canvas = selectionCanvas, canvas.pageIndex == sel.pageIndex {
+            canvas.appliedContentRevision = pageRevision(for: sel.pageIndex)
             canvas.content = updatedPage
             canvas.adoptSelection(sel)
             canvas.refresh()

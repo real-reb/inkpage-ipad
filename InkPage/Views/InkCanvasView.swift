@@ -418,12 +418,76 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     var onCrossPageStrokesFinished: (([(Int, InkStroke)]) -> Void)?
     var onCrossPageErasePoint: ((Int, CGPoint, ToolSettings) -> Void)?
     var onCrossPageEraseEnded: (() -> Void)?
-    private var crossPageSamples: [Int: [InkPoint]] = [:]
+    private var crossPageSegments: [Int: [[InkPoint]]] = [:]
+    private var activeCrossPage: Int?
     private var crossPageCanvases: [Int: InkCanvasView] = [:]
-    private var spilloverStroke: InkStroke?
+    private var spilloverStrokes: [InkStroke] = []
+    private var spilloverUsesGPU = false
+    func setSpilloverPreview(active: InkStroke?, completed: [InkStroke]) {
+        let hadCPU = !spilloverStrokes.isEmpty
+        var cpuList = completed
+        var renderedActiveOnGPU = false
+        if let active, !active.points.isEmpty,
+           !cpuOnly, window != nil,
+           [.aeroPen, .fountainPen, .ballpoint, .highlighter, .inkFeather].contains(active.tool),
+           (active.lineStyle == nil || active.lineStyle == .uniform || active.lineStyle == .variable) {
+            if gpuInk == nil {
+                let view = MetalLiveInkView()
+                view.isHidden = true
+                view.isOpaque = false
+                view.isUserInteractionEnabled = false
+                insertSubview(view, aboveSubview: surface)
+                view.fallback = { [weak self] in self?.useSoftwareInk() }
+                gpuInk = view
+            }
+            let area = usesMetalWhiteboard ? bounds : (surface.bounds.isEmpty ? bounds : surface.bounds)
+            let density = usesMetalWhiteboard ? (window?.screen.scale ?? UIScreen.main.scale) : surface.contentScaleFactor
+            let activeOpacity = CGFloat(layers.first(where: { $0.id == active.layerID })?.opacity ?? 1.0)
+            renderedActiveOnGPU = gpuInk?.update(
+                NightPaper.stroke(active, night),
+                predictions: [],
+                area: area,
+                density: density,
+                origin: CGPoint(x: offsetX, y: offsetY),
+                sx: scaleX,
+                sy: scaleY,
+                layerOpacity: activeOpacity
+            ) == true
+        }
+        if !renderedActiveOnGPU {
+            if spilloverUsesGPU {
+                gpuInk?.clear()
+                spilloverUsesGPU = false
+            }
+            if let active, !active.points.isEmpty {
+                cpuList.append(active)
+            }
+        } else {
+            spilloverUsesGPU = true
+        }
+        let cpuChanged = (cpuList.count != spilloverStrokes.count) ||
+            (cpuList.last?.points.count != spilloverStrokes.last?.points.count)
+        spilloverStrokes = cpuList
+        if cpuChanged || (hadCPU && cpuList.isEmpty) {
+            requestInkDisplay()
+        }
+    }
+    func clearSpilloverPreview() {
+        if spilloverUsesGPU {
+            gpuInk?.clear()
+            spilloverUsesGPU = false
+        }
+        if !spilloverStrokes.isEmpty {
+            spilloverStrokes.removeAll()
+            requestInkDisplay()
+        }
+    }
     func setSpilloverStroke(_ stroke: InkStroke?) {
-        spilloverStroke = stroke
-        requestInkDisplay()
+        if let stroke {
+            setSpilloverPreview(active: stroke, completed: [])
+        } else {
+            clearSpilloverPreview()
+        }
     }
     private var crossPageTapeSamples: [Int: [InkPoint]] = [:]
     private var crossPageTapeCanvases: [Int: InkCanvasView] = [:]
@@ -433,6 +497,57 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         requestInkDisplay()
     }
     private var crossPageLaserCanvases: [Int: InkCanvasView] = [:]
+    private var fadingCrossPageLaserCanvases: [Int: InkCanvasView] = [:]
+
+    /// Media objects (images & shapes) owned by an adjacent PDF page that protrude across the seam onto this page.
+    struct CrossPageOverflowSlice: Equatable {
+        let sourcePage: Int
+        let offset: CGPoint
+        let images: [ImageAnnotation]
+        let shapes: [InkStroke]
+    }
+    private(set) var crossPageOverflow: [CrossPageOverflowSlice] = []
+    func setCrossPageOverflow(_ slices: [CrossPageOverflowSlice]) {
+        guard crossPageOverflow != slices else { return }
+        crossPageOverflow = slices
+        invalidateCache()
+    }
+    private func drawCrossPageOverflow(
+        _ slices: [CrossPageOverflowSlice],
+        layers: [InkLayer],
+        night: Bool,
+        context: CGContext
+    ) {
+        guard !slices.isEmpty else { return }
+        let effectiveLayers = layers.isEmpty ? [InkLayer(name: "图层 1")] : layers
+        let layerMap = Dictionary(uniqueKeysWithValues: effectiveLayers.map { ($0.id, $0) })
+        let fallbackLayer = effectiveLayers[0]
+        func layerFor(_ id: UUID?) -> InkLayer {
+            if let id, let found = layerMap[id] { return found }
+            return fallbackLayer
+        }
+        for slice in slices {
+            context.saveGState()
+            context.translateBy(x: slice.offset.x, y: slice.offset.y)
+            for img in slice.images {
+                let lyr = layerFor(img.layerID)
+                guard lyr.visible else { continue }
+                context.saveGState()
+                context.setAlpha(CGFloat(lyr.opacity))
+                StrokeRenderer.drawImage(img, context: context)
+                context.restoreGState()
+            }
+            for shape in slice.shapes {
+                let lyr = layerFor(shape.layerID)
+                guard lyr.visible else { continue }
+                context.saveGState()
+                context.setAlpha(CGFloat(lyr.opacity))
+                StrokeRenderer.draw(NightPaper.stroke(shape, night), context: context, includeGrain: false, preferSprites: true)
+                context.restoreGState()
+            }
+            context.restoreGState()
+        }
+    }
     func applyExternalEraser(at point: CGPoint, settings: ToolSettings) {
         if !isErasing {
             isErasing = true
@@ -916,6 +1031,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let dimStrokes = hoveredWholeEraseStrokeIDs
         let dimTapes = hoveredWholeEraseTapeIDs
         let dimMarkups = hoveredWholeEraseMarkupIDs
+        let overflowSlices = crossPageOverflow
         pageRenderQueue.async { [weak self] in
             guard let self, self.isPDFRenderGenerationCurrent(gen) else { return }
             let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
@@ -958,6 +1074,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 nightPaper: isNight,
                 preferSprites: true
             )
+            if !overflowSlices.isEmpty {
+                self.drawCrossPageOverflow(overflowSlices, layers: lyr, night: isNight, context: ctx)
+            }
             UIGraphicsPopContext()
             guard self.isPDFRenderGenerationCurrent(gen) else { return }
             let cgImage = ctx.makeImage()
@@ -1194,6 +1313,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         staticInkLayer.isHidden = true
         layer.insertSublayer(staticInkLayer, below: surface.layer)
         seamHairlineLayer.isHidden = true
+        seamHairlineLayer.zPosition = -10
         layer.insertSublayer(seamHairlineLayer, below: staticInkLayer)
         surface.layer.addSublayer(navigationLayer)
         layer.addSublayer(dragLayer)
@@ -4055,6 +4175,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 part.setAffineTransform(.identity)
             }
             if let newSelection {
+                textModel?.selectionCanvas = self
                 rectangleOutline = true
                 lassoPolygon = rotatableSelectionCorners(newSelection) ?? controls(newSelection.bounds)
             } else {
@@ -4131,6 +4252,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             isEditable($0.layerID) && StrokeRenderer.actualTextRect($0).insetBy(dx: -8, dy: -6).contains(point)
         }) {
             if text.groupID != nil || settingsProvider().selectedTool == .lasso {
+                model.selectionCanvas = self
                 model.selectObjects(in: content, page: pageIndex, id: text.id, group: text.groupID)
                 model.revealSelectionToolbar()
             } else {
@@ -4145,6 +4267,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 .applying(CGAffineTransform(rotationAngle: -($0.rotation ?? 0)))
             return CGRect(x: 0, y: 0, width: $0.width, height: $0.height).contains(local)
         }) {
+            model.selectionCanvas = self
             model.selectObjects(in: content, page: pageIndex, id: image.id, group: image.groupID)
             return
         }
@@ -4154,6 +4277,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             guard isEditable($0.layerID), ($0.tool == .shape || $0.shapeKind != nil) else { return false }
             return BrushMath.strokeHit($0, center: point, radius: shapeHitRadius)
         }) {
+            model.selectionCanvas = self
             model.selectObjects(in: content, page: pageIndex, id: shape.id, group: shape.groupID)
             return
         }
@@ -4291,6 +4415,13 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     @objc private func pasteFromMenu() {
         dismissPaste()
         textModel?.pasteInk(at: pasteTargetPoint, page: pageIndex)
+    }
+
+    /// True if `viewPt` (in canvas coordinates) hits an active selection body, resize/rotate handle, or shape vertex handle.
+    func hitsActiveSelectionChrome(atViewPoint viewPt: CGPoint) -> Bool {
+        guard selection != nil else { return false }
+        let pt = pagePoint(from: viewPt)
+        return hitShapeVertexIndex(at: pt) != nil || hitTestsActiveSelection(pt)
     }
 
     /// True if `pagePt` lies inside the active lasso loop or its padded selection bounds.
@@ -4724,7 +4855,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             }
         }
 
-        if let spillover = spilloverStroke, !spillover.points.isEmpty {
+        for spillover in spilloverStrokes where !spillover.points.isEmpty {
             StrokeRenderer.draw(NightPaper.stroke(spillover, night), context: context, cacheGeometry: false, preferSprites: true)
         }
 
@@ -4756,7 +4887,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         // Live shape preview is now rendered at 120fps on GPU `shapePreviewLayer` (zero CPU redraws!).
 
         if let spillTape = spilloverTape, spillTape.points.count > 1 {
-            StrokeRenderer.drawTape(spillTape, context: context)
+            StrokeRenderer.drawTape(spillTape, context: context, isLivePreview: true)
         }
         if let snappedTape = tapeSnapPreview {
             StrokeRenderer.drawTape(snappedTape, context: context)
@@ -4767,7 +4898,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 width: settings.width(for: .tape),
                 colorHex: settings.colorHex(for: .tape),
                 layerID: activeLayerID)
-            StrokeRenderer.drawTape(tape, context: context)
+            StrokeRenderer.drawTape(tape, context: context, isLivePreview: true)
         } else if let tape = handoffTape {
             StrokeRenderer.drawTape(tape, context: context)
         }
@@ -4908,8 +5039,21 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         renderCurrentBeam(isPencil: isPencil, settings: settings)
     }
 
-    func endExternalLaser() {
-        endLaserTouch()
+    func holdExternalLaserFade() {
+        gpuLaser?.holdFade()
+        if trails.superlayer != nil {
+            fadeGeneration &+= 1
+            expires = 0
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            trails.removeAnimation(forKey: "fade")
+            trails.opacity = 1
+            CATransaction.commit()
+        }
+    }
+
+    func endExternalLaser(fadeBeginTime: CFTimeInterval? = nil) {
+        endLaserTouch(fadeBeginTime: fadeBeginTime)
     }
 
     private func drawBeam(_ touches:[UITouch], settings:ToolSettings) {
@@ -5189,16 +5333,31 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }
     }
 
-    private func endLaserTouch() {
-        if !crossPageLaserCanvases.isEmpty {
-            let others = crossPageLaserCanvases.values
+    private func endLaserTouch(fadeBeginTime: CFTimeInterval? = nil) {
+        let sharedBegin = fadeBeginTime ?? (CACurrentMediaTime() + 0.35)
+        let isTrailBeam = beam?.isTrail ?? true
+        if !crossPageLaserCanvases.isEmpty || !fadingCrossPageLaserCanvases.isEmpty {
+            var allPeers = fadingCrossPageLaserCanvases
+            for (k, v) in crossPageLaserCanvases { allPeers[k] = v }
             crossPageLaserCanvases.removeAll()
-            for other in others { other.endExternalLaser() }
+            if isTrailBeam {
+                fadingCrossPageLaserCanvases = allPeers
+            } else {
+                fadingCrossPageLaserCanvases.removeAll()
+            }
+            for other in allPeers.values {
+                other.endExternalLaser(fadeBeginTime: sharedBegin)
+            }
         }
-        guard let current = beam else { return }
+        guard let current = beam else {
+            if let gpuLaser, gpuLaser.hasActiveContent {
+                gpuLaser.endStroke(isTrail: true, fadeBeginTime: sharedBegin)
+            }
+            return
+        }
         beam = nil
         if current.usingMetal {
-            gpuLaser?.endStroke(isTrail: current.isTrail)
+            gpuLaser?.endStroke(isTrail: current.isTrail, fadeBeginTime: sharedBegin)
             return
         }
         if !current.isTrail {
@@ -5212,11 +5371,12 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             guard let self, self.fadeGeneration == generation else { return }
             for tier in self.trailTiers { tier.sublayers = nil }
             self.trails.removeFromSuperlayer()
+            self.fadingCrossPageLaserCanvases.removeAll()
         }
         let fade = CABasicAnimation(keyPath:"opacity")
         fade.fromValue = 1
         fade.toValue = 0
-        fade.beginTime = CACurrentMediaTime() + 0.35
+        fade.beginTime = sharedBegin
         fade.fillMode = .backwards
         fade.duration = 1.05
         expires = fade.beginTime + fade.duration
@@ -6252,6 +6412,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 time: 0
             )]
         case .laserPointer:
+            if settings.laserMode != .dot && !fadingCrossPageLaserCanvases.isEmpty {
+                for other in fadingCrossPageLaserCanvases.values {
+                    other.holdExternalLaserFade()
+                }
+            }
             beam = Beam()
             drawBeam([touch],settings:settings)
             return
@@ -6480,6 +6645,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             if let prev = tapePoints.last {
                 dirtyPoints.append(prev.cgPoint)
             }
+            var touchedCrossTapePages = Set<Int>()
             for touchSample in coalesced {
                 let loc = touchSample.location(in: self)
                 let sampleAzimuth: Double = {
@@ -6517,17 +6683,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     if shouldAppend {
                         crossPageTapeSamples[cross.pageIndex, default: []].append(crossPt)
                         crossPageTapeCanvases[cross.pageIndex] = cross.canvas
-                        let pts = crossPageTapeSamples[cross.pageIndex] ?? []
-                        if pts.count > 1 {
-                            let spillTape = TapeAnnotation(
-                                id: UUID(),
-                                points: pts,
-                                width: settings.width(for: .tape),
-                                colorHex: settings.colorHex(for: .tape),
-                                layerID: activeLayerID
-                            )
-                            cross.canvas.setSpilloverTape(spillTape)
-                        }
+                        touchedCrossTapePages.insert(cross.pageIndex)
                     }
                 }
                 let samplePt = pagePoint(from: loc)
@@ -6543,6 +6699,19 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 )
                 tapePoints.append(sample)
                 dirtyPoints.append(samplePt)
+            }
+            for targetPage in touchedCrossTapePages {
+                if let targetCanvas = crossPageTapeCanvases[targetPage],
+                   let pts = crossPageTapeSamples[targetPage], pts.count > 1 {
+                    let spillTape = TapeAnnotation(
+                        id: liveTapeID,
+                        points: pts,
+                        width: settings.width(for: .tape),
+                        colorHex: settings.colorHex(for: .tape),
+                        layerID: activeLayerID
+                    )
+                    targetCanvas.setSpilloverTape(spillTape)
+                }
             }
             if dirtyPoints.count > 1 {
                 if settings.shapeSnapEnabled || !UserDefaults.standard.bool(forKey: "noStraight") {
@@ -6610,41 +6779,98 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 resizeSnap(to: point)
                 return
             }
+            var prevSampleInSelf = lastRawPoint ?? livePoints.last
             append(touch: active, event: event, settings: settings)
-            // Cross-page writing: if Apple Pencil moves into an adjacent PDF page, stream live spillover ink there!
+            // Cross-page writing: stream live spillover ink onto adjacent PDF pages via GPU without false seam hooks
+            // and start covering the seam hairline immediately as the brush edge reaches the boundary!
             if !isInfiniteWhiteboard, currentTool.isDrawingTool {
                 let coalesced = event?.coalescedTouches(for: active) ?? [active]
+                var touchedCrossPages = Set<Int>()
+                let maxSeedDist = max(28.0, settings.width(for: currentTool) * 4.5)
+                let edgeMargin = max(3.0, CGFloat(settings.width(for: currentTool)) * scaleY * 0.65)
+                let innerSafeRect = bounds.insetBy(dx: 0, dy: min(edgeMargin, bounds.height * 0.25))
                 for sample in coalesced {
                     let loc = sample.location(in: self)
-                    if !bounds.contains(loc), let cross = onCrossPageLookup?(loc, self), cross.pageIndex != pageIndex {
-                        if crossPageSamples[cross.pageIndex] == nil, let prev = lastRawPoint ?? livePoints.last {
-                            let prevInOther = convert(viewPoint(fromPage: prev.cgPoint), to: cross.canvas)
-                            let seedPage = cross.canvas.pagePoint(from: prevInOther)
-                            let seed = InkPoint(
-                                x: Double(seedPage.x), y: Double(seedPage.y),
-                                pressure: prev.pressure, altitude: prev.altitude,
-                                azimuth: prev.azimuth, time: prev.time
-                            )
-                            crossPageSamples[cross.pageIndex] = [seed]
-                        }
+                    let samplePressure = sample.type == .pencil && sample.maximumPossibleForce > 0
+                        ? BrushMath.clamp(Double(sample.force / sample.maximumPossibleForce), 0.03, 1)
+                        : 0.5
+                    let sampleTime = max(0, sample.timestamp - strokeStartTime)
+                    if !innerSafeRect.contains(loc), let cross = onCrossPageLookup?(loc, self), cross.pageIndex != pageIndex {
+                        // Use true un-clamped coordinate in target page so ink right on the seam covers the hairline smoothly.
+                        let rawInOther = convert(loc, to: cross.canvas)
+                        let rawPagePt = cross.canvas.pagePoint(from: rawInOther)
                         var pt = InkPoint(
-                            x: Double(cross.pagePoint.x),
-                            y: Double(cross.pagePoint.y),
-                            pressure: sample.type == .pencil && sample.maximumPossibleForce > 0
-                                ? BrushMath.clamp(Double(sample.force / sample.maximumPossibleForce), 0.03, 1)
-                                : 0.5,
+                            x: Double(rawPagePt.x),
+                            y: Double(rawPagePt.y),
+                            pressure: samplePressure,
                             altitude: Double(sample.altitudeAngle),
                             azimuth: Double(sample.azimuthAngle(in: self)),
-                            time: max(0, sample.timestamp - strokeStartTime)
+                            time: sampleTime
                         )
-                        if let last = crossPageSamples[cross.pageIndex]?.last {
-                            if hypot(pt.x - last.x, pt.y - last.y) * Double(scaleX * zoomRenderScale) < 0.2 { continue }
-                            if pt.time <= last.time { pt.time = last.time + 0.001 }
+                        if activeCrossPage != cross.pageIndex {
+                            // Starting a fresh entry into `cross.pageIndex`: begin a brand-new segment so repeated
+                            // seam crossings never connect with a false hook line.
+                            var newSeg: [InkPoint] = []
+                            if let prev = prevSampleInSelf {
+                                let prevInOther = convert(viewPoint(fromPage: prev.cgPoint), to: cross.canvas)
+                                let seedPage = cross.canvas.pagePoint(from: prevInOther)
+                                if hypot(Double(seedPage.x) - pt.x, Double(seedPage.y) - pt.y) <= maxSeedDist {
+                                    let seed = InkPoint(
+                                        x: Double(seedPage.x), y: Double(seedPage.y),
+                                        pressure: prev.pressure, altitude: prev.altitude,
+                                        azimuth: prev.azimuth, time: min(prev.time, max(0, pt.time - 0.001))
+                                    )
+                                    newSeg.append(seed)
+                                }
+                            }
+                            newSeg.append(pt)
+                            crossPageSegments[cross.pageIndex, default: []].append(newSeg)
+                            activeCrossPage = cross.pageIndex
+                            crossPageCanvases[cross.pageIndex] = cross.canvas
+                            touchedCrossPages.insert(cross.pageIndex)
+                        } else if var segs = crossPageSegments[cross.pageIndex], !segs.isEmpty {
+                            let lastIdx = segs.count - 1
+                            if let last = segs[lastIdx].last {
+                                if hypot(pt.x - last.x, pt.y - last.y) * Double(scaleX * zoomRenderScale) < 0.2 { continue }
+                                if pt.time <= last.time { pt.time = last.time + 0.001 }
+                            }
+                            segs[lastIdx].append(pt)
+                            crossPageSegments[cross.pageIndex] = segs
+                            crossPageCanvases[cross.pageIndex] = cross.canvas
+                            touchedCrossPages.insert(cross.pageIndex)
                         }
-                        crossPageSamples[cross.pageIndex, default: []].append(pt)
-                        crossPageCanvases[cross.pageIndex] = cross.canvas
-                        let spill = makeStroke(points: crossPageSamples[cross.pageIndex] ?? [], tool: currentTool, settings: settings)
-                        cross.canvas.setSpilloverStroke(spill)
+                    }
+                    if bounds.contains(loc) {
+                        if innerSafeRect.contains(loc), let prevCross = activeCrossPage {
+                            touchedCrossPages.insert(prevCross)
+                            activeCrossPage = nil
+                        }
+                        let selfPt = pagePoint(from: loc)
+                        prevSampleInSelf = InkPoint(
+                            x: Double(selfPt.x), y: Double(selfPt.y),
+                            pressure: samplePressure,
+                            altitude: Double(sample.altitudeAngle),
+                            azimuth: Double(sample.azimuthAngle(in: self)),
+                            time: sampleTime
+                        )
+                    }
+                }
+                // Update target page spillover previews ONCE per touch frame (GPU fast path, renders above seam hairline).
+                for targetPage in touchedCrossPages {
+                    guard let targetCanvas = crossPageCanvases[targetPage],
+                          let segs = crossPageSegments[targetPage], !segs.isEmpty else { continue }
+                    let isCurrentlyActive = (activeCrossPage == targetPage)
+                    if isCurrentlyActive {
+                        let completedSegs = segs.dropLast().filter { !$0.isEmpty }.map {
+                            makeStroke(points: $0, tool: currentTool, settings: settings)
+                        }
+                        let activeSeg = makeStroke(points: segs.last ?? [], tool: currentTool, settings: settings)
+                        targetCanvas.setSpilloverPreview(active: activeSeg, completed: completedSegs)
+                    } else {
+                        let allCompleted = segs.filter { !$0.isEmpty }.map {
+                            makeStroke(points: $0, tool: currentTool, settings: settings)
+                        }
+                        targetCanvas.setSpilloverPreview(active: nil, completed: allCompleted)
                     }
                 }
             }
@@ -7009,22 +7235,25 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                         StrokeRenderer.freeze(&stroke, stream: inkStream)
                     }
                 }
-                if !crossPageSamples.isEmpty {
+                if !crossPageSegments.isEmpty {
                     var committed: [(Int, InkStroke)] = [(pageIndex, stroke)]
                     commitStrokeLocally(stroke)
-                    for (targetPage, pts) in crossPageSamples where !pts.isEmpty {
-                        var otherStroke = makeStroke(points: pts, tool: currentTool, settings: settings)
-                        otherStroke.restedAtLift = stroke.restedAtLift
-                        otherStroke.writtenAt = stroke.writtenAt
-                        if otherStroke.points.count > 1 && otherStroke.shapeKind == nil && otherStroke.tool != .shape && otherStroke.tool != .pencil {
-                            StrokeRenderer.freeze(&otherStroke, stream: InkStream())
+                    for (targetPage, segs) in crossPageSegments {
+                        crossPageCanvases[targetPage]?.clearSpilloverPreview()
+                        for pts in segs where !pts.isEmpty {
+                            var otherStroke = makeStroke(points: pts, tool: currentTool, settings: settings)
+                            otherStroke.restedAtLift = stroke.restedAtLift
+                            otherStroke.writtenAt = stroke.writtenAt
+                            if otherStroke.points.count > 1 && otherStroke.shapeKind == nil && otherStroke.tool != .shape && otherStroke.tool != .pencil {
+                                StrokeRenderer.freeze(&otherStroke, stream: InkStream())
+                            }
+                            crossPageCanvases[targetPage]?.commitStrokeLocally(otherStroke)
+                            committed.append((targetPage, otherStroke))
                         }
-                        crossPageCanvases[targetPage]?.setSpilloverStroke(nil)
-                        crossPageCanvases[targetPage]?.commitStrokeLocally(otherStroke)
-                        committed.append((targetPage, otherStroke))
                     }
-                    crossPageSamples.removeAll()
+                    crossPageSegments.removeAll()
                     crossPageCanvases.removeAll()
+                    activeCrossPage = nil
                     if let onCrossPageStrokesFinished {
                         onCrossPageStrokesFinished(committed)
                     } else {
@@ -7110,10 +7339,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             isErasing = false
             invalidateCache()
         }
-        if !crossPageCanvases.isEmpty {
-            for canvas in crossPageCanvases.values { canvas.setSpilloverStroke(nil) }
+        if !crossPageCanvases.isEmpty || !crossPageSegments.isEmpty {
+            for canvas in crossPageCanvases.values { canvas.clearSpilloverPreview() }
             crossPageCanvases.removeAll()
-            crossPageSamples.removeAll()
+            crossPageSegments.removeAll()
+            activeCrossPage = nil
         }
         if !crossPageTapeCanvases.isEmpty {
             for canvas in crossPageTapeCanvases.values { canvas.setSpilloverTape(nil) }

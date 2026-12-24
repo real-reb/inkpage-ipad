@@ -533,7 +533,20 @@ final class MetalLaserView: UIView {
         scheduleDisplayLink()
     }
 
-    func endStroke(isTrail: Bool) {
+    func holdFade() {
+        guard !committedStrokes.isEmpty || !activeVertices.isEmpty else { return }
+        fadeGeneration &+= 1
+        isFading = false
+        expires = 0
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.removeAnimation(forKey: "laserFade")
+        layer.opacity = 1
+        CATransaction.commit()
+        scheduleDisplayLink()
+    }
+
+    func endStroke(isTrail: Bool, fadeBeginTime: CFTimeInterval? = nil) {
         if !isTrail {
             clear()
             return
@@ -562,7 +575,7 @@ final class MetalLaserView: UIView {
         let fade = CABasicAnimation(keyPath: "opacity")
         fade.fromValue = 1.0
         fade.toValue = 0.0
-        fade.beginTime = CACurrentMediaTime() + 0.35
+        fade.beginTime = fadeBeginTime ?? (CACurrentMediaTime() + 0.35)
         fade.fillMode = .backwards
         fade.duration = 1.05
         expires = fade.beginTime + fade.duration
