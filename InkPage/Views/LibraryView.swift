@@ -1908,19 +1908,6 @@ struct LibraryView: View {
             Label("移动到主题", systemImage: "folder")
         }
         Button {
-            libraryInfoTarget = item
-        } label: {
-            Label("笔记信息", systemImage: "info.circle")
-        }
-        Button {
-            libraryHistoryTarget = item
-        } label: {
-            Label("版本历史", systemImage: "clock.arrow.circlepath")
-        }
-        Button { exportItem = item } label: {
-            Label("导出为…", systemImage: "square.and.arrow.up.on.square")
-        }
-        Button {
             DispatchQueue.global(qos: .userInitiated).async {
                 let ink = store.loadInk(for: item)
                 let count = item.isWhiteboard ? 1 : (store.loadDocument(for: item)?.pageCount ?? item.pageCount)
@@ -1934,6 +1921,19 @@ struct LibraryView: View {
             }
         } label: {
             Label("快速导出", systemImage: "square.and.arrow.up")
+        }
+        Button { exportItem = item } label: {
+            Label("导出为…", systemImage: "square.and.arrow.up.on.square")
+        }
+        Button {
+            libraryInfoTarget = item
+        } label: {
+            Label("笔记信息", systemImage: "info.circle")
+        }
+        Button {
+            libraryHistoryTarget = item
+        } label: {
+            Label("版本历史", systemImage: "clock.arrow.circlepath")
         }
         Button(role: .destructive) {
             deleteTarget = item

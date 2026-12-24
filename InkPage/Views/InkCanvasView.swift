@@ -1238,6 +1238,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private var filterY = OneEuroFilter()
     private var filterPressure = OneEuroFilter()
     private var flowFilter = FlowBezierFilter()
+    private var stabilizerX: Double?
+    private var stabilizerY: Double?
+    private var stabilizerTime: TimeInterval?
     private var eraserCenter: CGPoint?
     private var previousEraserPoint: CGPoint?
     private var viewportIndex: EraseGrid?
@@ -5728,6 +5731,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             copy.points = stroke.points.map {
                 var pt = $0; pt.x += dx; pt.y += dy; return pt
             }
+            if let spine = stroke.bakedSpine {
+                copy.bakedSpine = spine.map { BakedInkNode(x: $0.x + dx, y: $0.y + dy, w: $0.w) }
+            }
             return copy
         }
         updated.texts = updated.texts.map { text in
@@ -6411,6 +6417,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }
         cpuOnly = false
         filterX.reset(); filterY.reset(); filterPressure.reset(); flowFilter.reset()
+        stabilizerX = nil; stabilizerY = nil; stabilizerTime = nil
         lastRawPoint = nil
         livePoints = []
         inkStream = InkStream()
@@ -7888,48 +7895,65 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         var y = Double(location.y)
         if filtered {
             let activeTool = lockedTool ?? settings.selectedTool
+            let strongLevel: Double
             if activeTool == .laserPointer || activeTool == .aeroPen || activeTool == .inkFeather || activeTool == .fountainPen {
                 let smoothStrength: Double
                 switch activeTool {
                 case .aeroPen, .laserPointer: smoothStrength = settings.aeroAutoSmooth
-                case .inkFeather: smoothStrength = min(settings.stabilization, 0.40)
                 default: smoothStrength = settings.stabilization
                 }
                 let stability = activeTool == .aeroPen ? settings.aeroStability : 0
-                let limitStrength = max(stability, smoothStrength)
+                let limitStrength = BrushMath.clamp(max(stability, smoothStrength), 0, 1)
+                strongLevel = limitStrength
                 let (fx, fy) = flowFilter.filter(x: x, y: y, timestamp: touch.timestamp, autoSmooth: smoothStrength, stability: stability)
                 x = fx
                 y = fy
-                if touch.type == .pencil && limitStrength >= 0.02 {
-                    let dx = x - location.x, dy = y - location.y
-                    let distance = hypot(dx, dy) * scaleX * zoomRenderScale
-                    let allowance = 1.5 + 18.0 * limitStrength * limitStrength
-                    if distance > allowance {
-                        x = location.x + dx * allowance / distance
-                        y = location.y + dy * allowance / distance
-                        flowFilter.clampTo(x: x, y: y)
-                    }
-                }
             } else {
                 let stabilization = BrushMath.clamp(settings.stabilization, 0, 1)
+                strongLevel = stabilization
                 if stabilization >= 0.02 {
                     let params = OneEuroFilter.parameters(stabilization: stabilization, ballpoint: activeTool == .ballpoint)
                     x = filterX.filter(x, timestamp: touch.timestamp,
                                        minCutoff: params.minCutoff, beta: params.beta)
                     y = filterY.filter(y, timestamp: touch.timestamp,
                                        minCutoff: params.minCutoff, beta: params.beta)
-                    // Scale max positional lag allowance smoothly with stabilization (7.5pt max for ballpoint, 23pt for other tools)
-                    // so high stabilization actually smooths hand tremor instead of clamping back to raw jitter.
-                    if touch.type == .pencil {
-                        let dx = x - location.x, dy = y - location.y
-                        let distance = hypot(dx, dy) * scaleX * zoomRenderScale
-                        let allowance = 1.0 + (activeTool == .ballpoint ? 6.5 : 22.0) * stabilization * stabilization
-                        if distance > allowance {
-                            x = location.x + dx * allowance / distance
-                            y = location.y + dy * allowance / distance
-                            filterX.clampValue(x)
-                            filterY.clampValue(y)
-                        }
+                }
+            }
+            // Cascaded 2nd-stage time-constant stabilizer for medium/high stabilization (0.20...1.0):
+            // produces buttery-smooth curves on fast waves & loops (GoodNotes/Procreate grade) while
+            // staying near-transparent at low stabilization (< 0.20).
+            if strongLevel >= 0.18 {
+                let norm = BrushMath.clamp((strongLevel - 0.18) / 0.82, 0, 1)
+                if let sx = stabilizerX, let sy = stabilizerY, let st = stabilizerTime {
+                    let dt = max(touch.timestamp - st, 1.0 / 480.0)
+                    let tau = 0.004 + 0.054 * pow(norm, 1.45)
+                    let alpha2 = 1.0 - exp(-dt / tau)
+                    x = sx + (x - sx) * alpha2
+                    y = sy + (y - sy) * alpha2
+                }
+                stabilizerX = x
+                stabilizerY = y
+                stabilizerTime = touch.timestamp
+            } else {
+                stabilizerX = x
+                stabilizerY = y
+                stabilizerTime = touch.timestamp
+            }
+            if touch.type == .pencil && strongLevel >= 0.02 {
+                let dx = x - location.x, dy = y - location.y
+                let distance = hypot(dx, dy) * scaleX * zoomRenderScale
+                let maxAllowance = activeTool == .ballpoint ? 42.0 : 54.0
+                let allowance = 2.0 + maxAllowance * strongLevel * strongLevel
+                if distance > allowance {
+                    x = location.x + dx * allowance / distance
+                    y = location.y + dy * allowance / distance
+                    stabilizerX = x
+                    stabilizerY = y
+                    if activeTool == .laserPointer || activeTool == .aeroPen || activeTool == .inkFeather || activeTool == .fountainPen {
+                        flowFilter.clampTo(x: x, y: y)
+                    } else {
+                        filterX.clampValue(x)
+                        filterY.clampValue(y)
                     }
                 }
             }

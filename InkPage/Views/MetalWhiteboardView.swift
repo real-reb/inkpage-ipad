@@ -242,8 +242,9 @@ final class MetalWhiteboardView: UIView {
             pendingPresentedCallbacks.append(onPresented)
         }
         needsRedraw = true
-        // A replay tick and a camera change can arrive in the same display interval.
-        if scene.replay != nil && onPresented == nil {
+        // Coalesce high-frequency pan/zoom/replay updates to CADisplayLink (screen Hz) so
+        // 120-240Hz touch events never exhaust all 3 CAMetalLayer drawables and stall nextDrawable() for 16-33ms.
+        if (scene.isNavigating || scene.replay != nil) && onPresented == nil {
             scheduleRedraw()
         } else {
             drawIfPossible()
@@ -664,11 +665,13 @@ final class MetalWhiteboardView: UIView {
         // Atomically exchange the translucent preview and committed texture.
         let handoff = !pendingPresentedCallbacks.isEmpty
         if metal.presentsWithTransaction != handoff { metal.presentsWithTransaction = handoff }
+        let drawableStart = CACurrentMediaTime()
         guard let drawable = metal.nextDrawable() else {
             frameSemaphore.signal()
             scheduleRedraw()
             return
         }
+        let drawableUS = Int((CACurrentMediaTime() - drawableStart) * 1e6)
         guard let command = res.queue.makeCommandBuffer() else {
             frameSemaphore.signal()
             return
@@ -1013,6 +1016,7 @@ final class MetalWhiteboardView: UIView {
         }
 
         encoder.endEncoding()
+        let encodeEnd = CACurrentMediaTime()
         let sem = frameSemaphore
         let callbacks = pendingPresentedCallbacks
         pendingPresentedCallbacks.removeAll(keepingCapacity: true)
@@ -1030,6 +1034,15 @@ final class MetalWhiteboardView: UIView {
             command.commit()
         }
 
+        let drawEnd = CACurrentMediaTime()
+        let totalUS = Int((drawEnd - drawStart) * 1e6)
+        if totalUS >= 10_000 {
+            let encodeUS = Int((encodeEnd - drawableStart) * 1e6) - drawableUS
+            let commitUS = Int((drawEnd - encodeEnd) * 1e6)
+            InkDiagnostics.shared.record(
+                "wb_slow total_us=\(totalUS) nextDrawable_us=\(drawableUS) encode_us=\(encodeUS) commit_us=\(commitUS) cmds=\(commands.count) strokes=\(activeStrokes.count) cache_mb=\(objectCacheBytes / (1024 * 1024)) handoff=\(handoff) nav=\(scene.isNavigating)"
+            )
+        }
         InkDiagnostics.shared.rendered(since: drawStart)
     }
 

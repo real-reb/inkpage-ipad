@@ -3062,24 +3062,40 @@ private struct EditorWorkspaceView: View {
         }
     }
 
+    @ViewBuilder private func lassoTextLabel(_ title: String, destructive: Bool = false) -> some View {
+        Text(title)
+            .font(.system(size: 13.5, weight: .medium))
+            .foregroundStyle(destructive ? Color.red : Color.primary)
+            .lineLimit(1)
+            .fixedSize()
+            .padding(.horizontal, 11)
+            .frame(height: 40)
+            .contentShape(Rectangle())
+    }
+
     @ViewBuilder private var selectionBar: some View {
         if let actions = activeViewModel.selection?.regionActions {
             HStack(spacing: 0) {
-                ForEach(actions, id: \.self) { action in
+                ForEach(Array(actions.enumerated()), id: \.element) { idx, action in
+                    if idx > 0 {
+                        Divider().frame(height: 16).opacity(0.30)
+                    }
                     Button {
                         switch action {
                         case .copy: activeViewModel.copyInk()
                         case .paste: activeViewModel.pasteInk()
                         }
                     } label: {
-                        Image(systemName: action == .copy ? "doc.on.doc" : "doc.on.clipboard")
-                            .frame(width: 42, height: 44)
+                        lassoTextLabel(action.rawValue)
                     }
                     .accessibilityLabel(action.rawValue)
                 }
-            }.buttonStyle(SelectionIconStyle())
-                .foregroundStyle(.primary).padding(.horizontal, 6)
-                .liquidGlass(cornerRadius: 999, interactive: false)
+            }
+            .buttonStyle(SelectionIconStyle())
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 6)
+            .frame(height: 44)
+            .liquidGlass(cornerRadius: 999, interactive: false)
         } else if singleText {
             HStack(spacing: 0) {
                 Button { activeViewModel.selectionCanvas?.editSelectedText() } label: {
@@ -3105,7 +3121,46 @@ private struct EditorWorkspaceView: View {
                 Button { activeViewModel.deleteSelection() } label: {
                     Image(systemName: "trash").foregroundStyle(.red).frame(width: 42, height: 44)
                 }.accessibilityLabel("删除")
-                Menu { layerTargets } label: {
+                Menu {
+                    Button { activeViewModel.selectionCanvas?.editSelectedText() } label: {
+                        Label("编辑文本", systemImage: "pencil")
+                    }
+                    Button { showingLassoColorPopover = true } label: {
+                        Label("文字颜色", systemImage: "paintpalette")
+                    }
+                    Divider()
+                    Button { activeViewModel.duplicateSelection() } label: {
+                        Label("复制", systemImage: "plus.square.on.square")
+                    }
+                    Button { activeViewModel.copyInk(cut: true) } label: {
+                        Label("剪切", systemImage: "scissors")
+                    }
+                    Button { activeViewModel.copyInk() } label: {
+                        Label("拷贝", systemImage: "doc.on.doc")
+                    }
+                    Button { activeViewModel.pasteInk() } label: {
+                        Label("粘贴", systemImage: "doc.on.clipboard")
+                    }
+                    Divider()
+                    Button { activeViewModel.reorderSelection(.up) } label: {
+                        Label("上移一层", systemImage: "square.3.layers.3d.top.filled")
+                    }
+                    Button { activeViewModel.reorderSelection(.down) } label: {
+                        Label("下移一层", systemImage: "square.3.layers.3d.bottom.filled")
+                    }
+                    layerTargets
+                    Divider()
+                    Button { activeViewModel.groupSelection(true) } label: {
+                        Label("组合", systemImage: "rectangle.3.group")
+                    }
+                    Button { activeViewModel.groupSelection(false) } label: {
+                        Label("取消组合", systemImage: "square.dashed")
+                    }
+                    Divider()
+                    Button(role: .destructive) { activeViewModel.deleteSelection() } label: {
+                        Label("删除", systemImage: "trash")
+                    }
+                } label: {
                     Image(systemName: "ellipsis.circle").frame(width: 42, height: 44)
                 }.accessibilityLabel("更多")
             }.buttonStyle(SelectionIconStyle()).padding(.horizontal, 6).liquidGlass(cornerRadius: 999)
@@ -3132,9 +3187,14 @@ private struct EditorWorkspaceView: View {
                 }.accessibilityLabel("删除")
                 Menu {
                     Button {
+                        if let target = selectedImage { croppingImage = target }
+                    } label: {
+                        Label("裁剪", systemImage: "crop")
+                    }
+                    Button {
                         activeViewModel.convertSelectedImageToInk()
                     } label: {
-                        Label("转为墨水", systemImage: "scribble.variable")
+                        Label("转墨水字迹", systemImage: "scribble.variable")
                     }
                     .disabled(activeViewModel.isConvertingImageToInk)
                     if isCropped {
@@ -3153,7 +3213,37 @@ private struct EditorWorkspaceView: View {
                         Label("垂直翻转", systemImage: "arrow.up.and.down.righttriangle.up.righttriangle.down")
                     }
                     Divider()
+                    Button { activeViewModel.duplicateSelection() } label: {
+                        Label("复制", systemImage: "plus.square.on.square")
+                    }
+                    Button { activeViewModel.copyInk(cut: true) } label: {
+                        Label("剪切", systemImage: "scissors")
+                    }
+                    Button { activeViewModel.copyInk() } label: {
+                        Label("拷贝", systemImage: "doc.on.doc")
+                    }
+                    Button { activeViewModel.pasteInk() } label: {
+                        Label("粘贴", systemImage: "doc.on.clipboard")
+                    }
+                    Divider()
+                    Button { activeViewModel.reorderSelection(.up) } label: {
+                        Label("上移一层", systemImage: "square.3.layers.3d.top.filled")
+                    }
+                    Button { activeViewModel.reorderSelection(.down) } label: {
+                        Label("下移一层", systemImage: "square.3.layers.3d.bottom.filled")
+                    }
                     layerTargets
+                    Divider()
+                    Button { activeViewModel.groupSelection(true) } label: {
+                        Label("组合", systemImage: "rectangle.3.group")
+                    }
+                    Button { activeViewModel.groupSelection(false) } label: {
+                        Label("取消组合", systemImage: "square.dashed")
+                    }
+                    Divider()
+                    Button(role: .destructive) { activeViewModel.deleteSelection() } label: {
+                        Label("删除", systemImage: "trash")
+                    }
                 } label: {
                     Image(systemName: "ellipsis.circle").frame(width: 42, height: 44)
                 }.accessibilityLabel("更多")
@@ -3164,7 +3254,7 @@ private struct EditorWorkspaceView: View {
     private var lassoBar: some View {
         HStack(spacing: 0) {
             Button { showingLassoColorPopover.toggle() } label: {
-                Image(systemName: "paintpalette").frame(width: 42, height: 44)
+                lassoTextLabel("样式")
             }
             .accessibilityLabel("样式")
             .popover(isPresented: $showingLassoColorPopover, arrowEdge: .top) {
@@ -3233,53 +3323,91 @@ private struct EditorWorkspaceView: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
             }
-            HStack(spacing: 0) { editButtons }
-            stepButtons
-            if activeViewModel.selectedAlignableCount >= 2 {
-                Menu {
-                    Section("对齐") {
-                        ForEach([EditorViewModel.MultiObjectAlignment.left, .centerX, .right, .top, .centerY, .bottom]) { mode in
-                            Button {
-                                activeViewModel.alignSelectedObjects(mode)
-                            } label: {
-                                Label(mode.title, systemImage: mode.systemImage)
-                            }
-                        }
-                    }
-                    if activeViewModel.selectedAlignableCount >= 3 {
-                        Section("等距分布") {
-                            Button {
-                                activeViewModel.alignSelectedObjects(.distributeH)
-                            } label: {
-                                Label(EditorViewModel.MultiObjectAlignment.distributeH.title,
-                                      systemImage: EditorViewModel.MultiObjectAlignment.distributeH.systemImage)
-                            }
-                            Button {
-                                activeViewModel.alignSelectedObjects(.distributeV)
-                            } label: {
-                                Label(EditorViewModel.MultiObjectAlignment.distributeV.title,
-                                      systemImage: EditorViewModel.MultiObjectAlignment.distributeV.systemImage)
-                            }
-                        }
-                    }
-                } label: {
-                    Image(systemName: "align.horizontal.left")
-                        .frame(width: 42, height: 44)
-                        .contentShape(Rectangle())
-                }
-                .menuStyle(.button)
-                .buttonStyle(.plain)
-                .accessibilityLabel("对齐与分布")
-            }
+            Divider().frame(height: 16).opacity(0.30)
+            Button { activeViewModel.copyInk() } label: {
+                lassoTextLabel("拷贝")
+            }.accessibilityLabel("拷贝")
+            Divider().frame(height: 16).opacity(0.30)
+            Button { activeViewModel.copyInk(cut: true) } label: {
+                lassoTextLabel("剪切")
+            }.accessibilityLabel("剪切")
+            Divider().frame(height: 16).opacity(0.30)
+            Button { activeViewModel.duplicateSelection() } label: {
+                lassoTextLabel("复制")
+            }.accessibilityLabel("复制")
             if activeViewModel.selection?.strokeIDs.isEmpty == false {
+                Divider().frame(height: 16).opacity(0.30)
                 Button { activeViewModel.isSelectionToolbarVisible = false; convertWriting() } label: {
-                    ConvertToTextIconView()
-                        .frame(width: 42, height: 44)
+                    lassoTextLabel("转换")
                 }
-                .accessibilityLabel("手写转文本")
+                .accessibilityLabel("转换")
             }
+            Divider().frame(height: 16).opacity(0.30)
+            Button { activeViewModel.deleteSelection() } label: {
+                lassoTextLabel("删除", destructive: true)
+            }.accessibilityLabel("删除")
+            Divider().frame(height: 16).opacity(0.30)
             Menu {
+                Button { showingLassoColorPopover = true } label: {
+                    Label("样式", systemImage: "paintpalette")
+                }
+                if activeViewModel.selection?.strokeIDs.isEmpty == false {
+                    Button { activeViewModel.isSelectionToolbarVisible = false; convertWriting() } label: {
+                        Label("转换", systemImage: "textformat.abc")
+                    }
+                }
+                Divider()
+                Button { activeViewModel.copyInk() } label: {
+                    Label("拷贝", systemImage: "doc.on.doc")
+                }
+                Button { activeViewModel.copyInk(cut: true) } label: {
+                    Label("剪切", systemImage: "scissors")
+                }
+                Button { activeViewModel.pasteInk() } label: {
+                    Label("粘贴", systemImage: "doc.on.clipboard")
+                }
+                Button { activeViewModel.duplicateSelection() } label: {
+                    Label("复制", systemImage: "plus.square.on.square")
+                }
+                Divider()
+                Button { activeViewModel.reorderSelection(.up) } label: {
+                    Label("上移一层", systemImage: "square.3.layers.3d.top.filled")
+                }
+                Button { activeViewModel.reorderSelection(.down) } label: {
+                    Label("下移一层", systemImage: "square.3.layers.3d.bottom.filled")
+                }
                 layerTargets
+                if activeViewModel.selectedAlignableCount >= 2 {
+                    Menu {
+                        Section("对齐") {
+                            ForEach([EditorViewModel.MultiObjectAlignment.left, .centerX, .right, .top, .centerY, .bottom]) { mode in
+                                Button {
+                                    activeViewModel.alignSelectedObjects(mode)
+                                } label: {
+                                    Label(mode.title, systemImage: mode.systemImage)
+                                }
+                            }
+                        }
+                        if activeViewModel.selectedAlignableCount >= 3 {
+                            Section("等距分布") {
+                                Button {
+                                    activeViewModel.alignSelectedObjects(.distributeH)
+                                } label: {
+                                    Label(EditorViewModel.MultiObjectAlignment.distributeH.title,
+                                          systemImage: EditorViewModel.MultiObjectAlignment.distributeH.systemImage)
+                                }
+                                Button {
+                                    activeViewModel.alignSelectedObjects(.distributeV)
+                                } label: {
+                                    Label(EditorViewModel.MultiObjectAlignment.distributeV.title,
+                                          systemImage: EditorViewModel.MultiObjectAlignment.distributeV.systemImage)
+                                }
+                            }
+                        }
+                    } label: {
+                        Label("对齐与分布", systemImage: "align.horizontal.left")
+                    }
+                }
                 Divider()
                 Button { activeViewModel.scaleSelection(factor: 1.18) } label: {
                     Label("放大", systemImage: "plus.magnifyingglass")
@@ -3294,13 +3422,23 @@ private struct EditorWorkspaceView: View {
                 Button { activeViewModel.groupSelection(false) } label: {
                     Label("取消组合", systemImage: "square.dashed")
                 }
+                Divider()
+                Button(role: .destructive) { activeViewModel.deleteSelection() } label: {
+                    Label("删除", systemImage: "trash")
+                }
             } label: {
-                Image(systemName: "ellipsis.circle").frame(width: 42, height: 44).contentShape(Rectangle())
-            }.menuStyle(.button).buttonStyle(.plain).accessibilityLabel("更多")
+                Image(systemName: "ellipsis.circle")
+                    .font(.system(size: 16, weight: .medium))
+                    .frame(width: 38, height: 40)
+                    .contentShape(Rectangle())
+            }
+            .menuStyle(.button)
+            .buttonStyle(.plain)
+            .accessibilityLabel("更多")
         }
         .buttonStyle(SelectionIconStyle())
         .foregroundStyle(.primary)
-        .padding(.horizontal, 5)
+        .padding(.horizontal, 6)
         .frame(height: 44)
         .liquidGlass(cornerRadius: 999, interactive: false)
     }

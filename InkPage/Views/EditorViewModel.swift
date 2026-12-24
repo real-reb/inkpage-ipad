@@ -156,6 +156,9 @@ final class EditorViewModel: ObservableObject {
         didSet {
             if oldValue.selectedTool != settings.selectedTool {
                 if settings.selectedTool == .eraser { toolBeforeEraser = oldValue.selectedTool }
+                if settings.selectedTool != .lasso && (selection != nil || selectionCanvas?.selection != nil) {
+                    clearSelection()
+                }
                 if showTextEditor {
                     UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
                 }
@@ -1194,6 +1197,7 @@ final class EditorViewModel: ObservableObject {
         selection = nil
         isSelectionToolbarVisible = false
         selectionClearToken += 1
+        selectionCanvas?.clearSelection(notify: false)
     }
 
     func toggleShapeFill(page:Int,id:UUID) {
@@ -1819,8 +1823,13 @@ final class EditorViewModel: ObservableObject {
             for i in content.images.indices where sel.imageIDs.contains(content.images[i].id) { content.images[i].groupID = id }
             for i in content.tapes.indices where sel.tapeIDs.contains(content.tapes[i].id) { content.tapes[i].groupID = id }
         }
+        let updatedPage = ink.content(for: sel.pageIndex)
+        if let canvas = selectionCanvas, canvas.pageIndex == sel.pageIndex {
+            canvas.appliedContentRevision = pageRevision(for: sel.pageIndex)
+            canvas.content = updatedPage
+        }
         if let id, let anchor = sel.strokeIDs.first ?? sel.imageIDs.first ?? sel.textIDs.first ?? sel.tapeIDs.first {
-            selectObjects(in: ink.content(for: sel.pageIndex), page: sel.pageIndex, id: anchor, group: id, showTools: false)
+            selectObjects(in: updatedPage, page: sel.pageIndex, id: anchor, group: id, showTools: false)
         } else {
             selectionCanvas?.adoptSelection(sel)
         }
