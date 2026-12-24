@@ -90,6 +90,19 @@ struct LiquidGlassModifier: ViewModifier {
     }
 }
 
+extension GeometryProxy {
+    /// Leading horizontal inset reserved for iPadOS 26 top-leading window controls ("traffic lights").
+    /// Returns 0 on iOS < 26 or when running full-screen without corner window controls.
+    var windowControlsLeadingInset: CGFloat {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            return containerCornerInsets.topLeading.width
+        }
+        #endif
+        return 0
+    }
+}
+
 extension View {
     /// Floating translucent Liquid Glass panel (toolbox, top bar capsules, zoom pill…).
     func liquidGlass(cornerRadius: CGFloat = 24,

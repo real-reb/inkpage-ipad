@@ -97,6 +97,11 @@ struct LibraryView: View {
     @State private var showingImporter = false
     @State private var pendingImportRequest: ImportRequest?
     @State private var showingSidebar = true
+    @State private var layoutWidth: CGFloat = 1024
+    @State private var windowControlsLeading: CGFloat = 0
+    @State private var hasInitializedSidebarLayout = false
+    @State private var drawerDragOffset: CGFloat = 0
+    @State private var isDraggingDrawer = false
     @State private var showingPhotoImporter = false
     @State private var showingScanner = false
     @State private var showingSettings = false
@@ -133,7 +138,28 @@ struct LibraryView: View {
     @State private var renameFolderText = ""
     @State private var deleteFolderTarget: String?
 
-    private let columns = [GridItem(.adaptive(minimum: 225, maximum: 280), spacing: 20)]
+    private var isOverlaySidebar: Bool { layoutWidth < 800 }
+    private var isCompactHeader: Bool { layoutWidth < 560 }
+    private var isUltraNarrow: Bool { layoutWidth < 460 }
+    private var contentHorizontalPadding: CGFloat { isCompactHeader ? 16 : 26 }
+
+    private var columns: [GridItem] {
+        if layoutWidth < 440 {
+            return [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)]
+        } else if layoutWidth < 700 {
+            return [GridItem(.adaptive(minimum: 170, maximum: 230), spacing: 16)]
+        }
+        return [GridItem(.adaptive(minimum: 225, maximum: 280), spacing: 20)]
+    }
+
+    private func dismissOverlaySidebarIfNeeded() {
+        guard isOverlaySidebar, showingSidebar else { return }
+        withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
+            showingSidebar = false
+            drawerDragOffset = 0
+            isDraggingDrawer = false
+        }
+    }
     @State private var quickItem: LibraryItem?
     @State private var quickInitialPage: Int? = nil
     @State private var openQuickItem = false
@@ -181,8 +207,8 @@ struct LibraryView: View {
                             }
                     }.buttonStyle(.plain).accessibilityAddTraits(tab == option ? .isSelected : [])
                 }
-            }.padding(.horizontal,26)
-        }.padding(.bottom,12)
+            }.padding(.horizontal, contentHorizontalPadding)
+        }.padding(.bottom, 12)
     }
 
     private var visibleItems: [LibraryItem] {
@@ -247,24 +273,149 @@ struct LibraryView: View {
     }
 
     private var libraryRootContainer: some View {
-        HStack(spacing: 0) {
-            if showingSidebar {
-                sidebar
-                    .frame(width: 310)
-                    .transition(.asymmetric(
-                        insertion: .move(edge: .leading).combined(with: .opacity),
-                        removal: .move(edge: .leading).combined(with: .opacity)
-                    ))
-                Rectangle()
-                    .fill(Color.primary.opacity(0.10))
-                    .frame(width: 0.5)
-                    .ignoresSafeArea()
-                    .transition(.opacity)
+        GeometryReader { geo in
+            let width = max(geo.size.width, 320)
+            let overlayMode = width < 800
+            let drawerWidth: CGFloat = overlayMode
+                ? min(310, max(268, width * 0.88))
+                : (width < 960 ? 286 : 310)
+
+            let rawProgress: CGFloat = {
+                guard overlayMode else { return showingSidebar ? 1 : 0 }
+                if showingSidebar {
+                    return max(0, min(1, 1 + drawerDragOffset / drawerWidth))
+                } else {
+                    return max(0, min(1, drawerDragOffset / drawerWidth))
+                }
+            }()
+            let drawerVisible = overlayMode && (showingSidebar || isDraggingDrawer || drawerDragOffset > 0.5)
+            let drawerOffsetX: CGFloat = -drawerWidth * (1 - rawProgress)
+
+            ZStack(alignment: .leading) {
+                if overlayMode {
+                    mainContent
+                        .frame(width: width, height: geo.size.height)
+
+                    // Left-edge swipe-to-open grabber when drawer is closed (below top header to avoid blocking buttons)
+                    if !showingSidebar {
+                        Color.clear
+                            .frame(width: 24, height: max(120, geo.size.height - 76))
+                            .contentShape(Rectangle())
+                            .frame(maxHeight: .infinity, alignment: .bottom)
+                            .highPriorityGesture(
+                                DragGesture(minimumDistance: 10, coordinateSpace: .local)
+                                    .onChanged { value in
+                                        guard value.translation.width > 0,
+                                              abs(value.translation.width) > abs(value.translation.height) * 1.15 else { return }
+                                        isDraggingDrawer = true
+                                        drawerDragOffset = min(drawerWidth, max(0, value.translation.width))
+                                    }
+                                    .onEnded { value in
+                                        let shouldOpen = value.translation.width > drawerWidth * 0.28
+                                            || value.predictedEndTranslation.width > drawerWidth * 0.45
+                                        withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
+                                            if shouldOpen { showingSidebar = true }
+                                            drawerDragOffset = 0
+                                            isDraggingDrawer = false
+                                        }
+                                    }
+                            )
+                    }
+
+                    // Dimmed scrim backdrop for overlay drawer
+                    if drawerVisible {
+                        Color.black
+                            .opacity(0.28 * Double(rawProgress))
+                            .ignoresSafeArea()
+                            .onTapGesture {
+                                dismissOverlaySidebarIfNeeded()
+                            }
+                            .accessibilityAddTraits(.isButton)
+                            .accessibilityLabel("关闭侧栏")
+
+                        sidebar
+                            .frame(width: drawerWidth, height: geo.size.height)
+                            .overlay(alignment: .trailing) {
+                                Rectangle()
+                                    .fill(Color.primary.opacity(0.10))
+                                    .frame(width: 0.5)
+                                    .ignoresSafeArea()
+                            }
+                            .shadow(color: .black.opacity(0.18 * Double(rawProgress)), radius: 22, x: 6, y: 0)
+                            .offset(x: drawerOffsetX)
+                            .simultaneousGesture(
+                                DragGesture(minimumDistance: 14, coordinateSpace: .local)
+                                    .onChanged { value in
+                                        guard showingSidebar,
+                                              value.translation.width < -6,
+                                              abs(value.translation.width) > abs(value.translation.height) * 1.25 else { return }
+                                        isDraggingDrawer = true
+                                        drawerDragOffset = max(-drawerWidth, min(0, value.translation.width))
+                                    }
+                                    .onEnded { value in
+                                        guard isDraggingDrawer else { return }
+                                        let shouldClose = -value.translation.width > drawerWidth * 0.26
+                                            || -value.predictedEndTranslation.width > drawerWidth * 0.42
+                                        withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
+                                            if shouldClose { showingSidebar = false }
+                                            drawerDragOffset = 0
+                                            isDraggingDrawer = false
+                                        }
+                                    }
+                            )
+                    }
+                } else {
+                    HStack(spacing: 0) {
+                        if showingSidebar {
+                            sidebar
+                                .frame(width: drawerWidth)
+                                .transition(.asymmetric(
+                                    insertion: .move(edge: .leading).combined(with: .opacity),
+                                    removal: .move(edge: .leading).combined(with: .opacity)
+                                ))
+                            Rectangle()
+                                .fill(Color.primary.opacity(0.10))
+                                .frame(width: 0.5)
+                                .ignoresSafeArea()
+                                .transition(.opacity)
+                        }
+                        mainContent
+                    }
+                    .frame(width: width, height: geo.size.height)
+                }
             }
-            mainContent
+            .clipped()
+            .animation(isDraggingDrawer ? nil : .spring(response: 0.34, dampingFraction: 0.88, blendDuration: 0.10), value: showingSidebar)
+            .onAppear {
+                layoutWidth = width
+                windowControlsLeading = geo.windowControlsLeadingInset
+                if !hasInitializedSidebarLayout {
+                    hasInitializedSidebarLayout = true
+                    if width < 800 {
+                        showingSidebar = false
+                    }
+                }
+            }
+            .onChange(of: geo.size.width) { newWidth in
+                let clamped = max(newWidth, 320)
+                let wasOverlay = layoutWidth < 800
+                let nowOverlay = clamped < 800
+                layoutWidth = clamped
+                windowControlsLeading = geo.windowControlsLeadingInset
+                if wasOverlay != nowOverlay {
+                    drawerDragOffset = 0
+                    isDraggingDrawer = false
+                    withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
+                        showingSidebar = !nowOverlay
+                    }
+                }
+            }
+            .onChange(of: geo.windowControlsLeadingInset) { inset in
+                withAnimation(.easeOut(duration: 0.20)) {
+                    windowControlsLeading = inset
+                }
+            }
         }
-        .clipped()
-        .animation(.spring(response: 0.36, dampingFraction: 0.86, blendDuration: 0.12), value: showingSidebar)
         .background(Color(uiColor: .systemBackground))
         .navigationBarHidden(true)
         .toolbar(.hidden, for: .navigationBar)
@@ -556,8 +707,23 @@ struct LibraryView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("新建主题")
+
+                if isOverlaySidebar {
+                    Button {
+                        dismissOverlaySidebarIfNeeded()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 32, height: 32)
+                            .background(Color(uiColor: .systemBackground).opacity(0.75), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("收起侧栏")
+                }
             }
-            .padding(.horizontal, 16)
+            .padding(.leading, max(16, windowControlsLeading > 0 ? windowControlsLeading + 8 : 16))
+            .padding(.trailing, 16)
             .padding(.vertical, 14)
 
             HStack(spacing: 8) {
@@ -565,6 +731,12 @@ struct LibraryView: View {
                     .foregroundStyle(.secondary)
                 TextField("搜索标题、PDF、手写、#标签、转写", text: $searchText)
                     .textFieldStyle(.plain)
+                    .submitLabel(.search)
+                    .onSubmit {
+                        if !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            dismissOverlaySidebarIfNeeded()
+                        }
+                    }
                 if !searchText.isEmpty {
                     Button { searchText = "" } label: {
                         Image(systemName: "xmark.circle.fill")
@@ -593,6 +765,7 @@ struct LibraryView: View {
                         searchText = ""
                         isSelecting = false
                         selectedItemIDs.removeAll()
+                        dismissOverlaySidebarIfNeeded()
                     } label: {
                         Label("首页", systemImage: "house")
                             .padding(.horizontal, 12).frame(maxWidth: .infinity, minHeight: 46, alignment: .leading)
@@ -663,6 +836,7 @@ struct LibraryView: View {
                                 searchText = ""
                                 isSelecting = false
                                 selectedItemIDs.removeAll()
+                                dismissOverlaySidebarIfNeeded()
                             } label: {
                                 HStack(spacing: 10) {
                                     Image(systemName: "number")
@@ -847,6 +1021,7 @@ struct LibraryView: View {
                     expandedFolders.insert(path)
                 }
             }
+            dismissOverlaySidebarIfNeeded()
         }
         .contextMenu {
             if let path {
@@ -895,106 +1070,200 @@ struct LibraryView: View {
     // MARK: - Main Grid / List
 
     private var mainContent: some View {
-        VStack(spacing: 0) {
-            HStack(alignment: .center, spacing: 10) {
-                Button {
-                    withAnimation(.spring(response: 0.36, dampingFraction: 0.86, blendDuration: 0.12)) {
-                        showingSidebar.toggle()
+        let headerTitle = home ? "" : (selectedTag.map { "#\($0)" } ?? selectedFolder?.components(separatedBy: "/").last ?? tab.rawValue)
+        let isMainAtWindowLeading = isOverlaySidebar || !showingSidebar
+        let leadingPad: CGFloat = isMainAtWindowLeading && windowControlsLeading > 0
+            ? max(contentHorizontalPadding, windowControlsLeading + 8)
+            : contentHorizontalPadding
+        let inlineBatchBar = isSelecting && (layoutWidth - leadingPad) >= 560
+        let hideStandaloneSparkles = (layoutWidth - leadingPad) < 305
+        return VStack(spacing: 0) {
+            // Row 1: Notability-style top control bar (clears iPadOS window traffic lights on leading edge)
+            HStack(alignment: .center, spacing: isCompactHeader ? 8 : 10) {
+                if isMainAtWindowLeading {
+                    // Grouped [sidebar + settings] Liquid Glass capsule (Notability narrow/closed-sidebar style)
+                    HStack(spacing: 2) {
+                        Button {
+                            withAnimation(.spring(response: 0.34, dampingFraction: 0.88, blendDuration: 0.10)) {
+                                drawerDragOffset = 0
+                                isDraggingDrawer = false
+                                showingSidebar.toggle()
+                            }
+                        } label: {
+                            Image(systemName: "sidebar.left")
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundStyle(showingSidebar ? Color.markAccent : Color.primary)
+                                .frame(width: 38, height: 38)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(showingSidebar ? "收起侧栏" : "展开侧栏")
+
+                        Button {
+                            showingSettings = true
+                        } label: {
+                            Image(systemName: "gearshape")
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundStyle(.primary)
+                                .frame(width: 38, height: 38)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("全局设置")
                     }
-                } label: {
-                    Image(systemName: "sidebar.left")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(showingSidebar ? Color.markAccent : Color.primary)
-                        .frame(width: 40, height: 40)
-                        .liquidGlass(cornerRadius: 999, interactive: true)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(showingSidebar ? "收起侧栏" : "展开侧栏")
-
-                Text(home ? "" : (selectedTag.map { "#\($0)" } ?? selectedFolder?.components(separatedBy: "/").last ?? tab.rawValue))
-                    .font(.system(size: 32, weight: .bold))
-                    .lineLimit(1)
-
-                Spacer()
-
-                if isSelecting {
-                    batchSelectionBar
+                    .padding(.horizontal, 4)
+                    .liquidGlass(cornerRadius: 999, interactive: false)
                 } else {
-                    if isListMode && !home && !visibleItems.isEmpty {
+                    Button {
+                        withAnimation(.spring(response: 0.34, dampingFraction: 0.88, blendDuration: 0.10)) {
+                            drawerDragOffset = 0
+                            isDraggingDrawer = false
+                            showingSidebar.toggle()
+                        }
+                    } label: {
+                        Image(systemName: "sidebar.left")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(showingSidebar ? Color.markAccent : Color.primary)
+                            .frame(width: 40, height: 40)
+                            .liquidGlass(cornerRadius: 999, interactive: true)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("收起侧栏")
+                }
+
+                Spacer(minLength: 4)
+
+                if inlineBatchBar {
+                    batchSelectionBar
+                } else if !isSelecting {
+                    if isListMode && !home && !visibleItems.isEmpty && !isCompactHeader {
                         Button("选择") {
                             selectedItemIDs.removeAll()
                             isSelecting = true
                         }.buttonStyle(.bordered)
                     }
-                    // Functional Gesture & Feature Guide Button (was dead bell Image!)
-                    Button {
-                        showingTips = true
-                    } label: {
-                        Image(systemName: "sparkles")
-                            .font(.system(size: 16, weight: .semibold))
-                            .frame(width: 40, height: 40)
-                            .liquidGlass(cornerRadius: 999, interactive: true)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("手势与使用技巧")
-                    .popover(isPresented: $showingTips) {
-                        QuickTipsPopover()
-                            .frame(width: 340)
-                    }
 
-                    // Functional Sort / Layout / Batch Select Menu (was dead ellipsis Image!)
-                    Menu {
-                        Section("排序方式") {
-                            ForEach(LibrarySortMode.allCases) { mode in
-                                Button {
-                                    sortMode = mode
-                                } label: {
-                                    if sortMode == mode {
-                                        Label(mode.rawValue, systemImage: "checkmark")
-                                    } else {
-                                        Text(mode.rawValue)
+                    // Grouped [sparkles + ellipsis] Liquid Glass capsule (Notability style)
+                    HStack(spacing: 2) {
+                        if !hideStandaloneSparkles {
+                            Button {
+                                showingTips = true
+                            } label: {
+                                Image(systemName: "sparkles")
+                                    .font(.system(size: 16, weight: .semibold))
+                                    .frame(width: 38, height: 38)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("手势与使用技巧")
+                        }
+
+                        Menu {
+                            Section("排序方式") {
+                                ForEach(LibrarySortMode.allCases) { mode in
+                                    Button {
+                                        sortMode = mode
+                                    } label: {
+                                        if sortMode == mode {
+                                            Label(mode.rawValue, systemImage: "checkmark")
+                                        } else {
+                                            Text(mode.rawValue)
+                                        }
                                     }
                                 }
                             }
-                        }
-                        Section("布局与管理") {
-                            Button {
-                                withAnimation(.easeOut(duration: 0.20)) {
-                                    isHome = false
-                                    isListMode.toggle()
-                                }
-                            } label: {
-                                Label(isListMode ? "切换为网格预览" : "切换为紧凑列表",
-                                      systemImage: isListMode ? "square.grid.2x2" : "list.bullet")
-                            }
-                            if !visibleItems.isEmpty {
+                            Section("布局与管理") {
                                 Button {
-                                    selectedItemIDs.removeAll()
-                                    isSelecting = true
+                                    withAnimation(.easeOut(duration: 0.20)) {
+                                        isHome = false
+                                        isListMode.toggle()
+                                    }
                                 } label: {
-                                    Label("批量选择笔记", systemImage: "checkmark.circle")
+                                    Label(isListMode ? "切换为网格预览" : "切换为紧凑列表",
+                                          systemImage: isListMode ? "square.grid.2x2" : "list.bullet")
+                                }
+                                if !visibleItems.isEmpty {
+                                    Button {
+                                        selectedItemIDs.removeAll()
+                                        isSelecting = true
+                                    } label: {
+                                        Label("批量选择笔记", systemImage: "checkmark.circle")
+                                    }
+                                }
+                                if hideStandaloneSparkles {
+                                    Button {
+                                        showingTips = true
+                                    } label: {
+                                        Label("手势与使用技巧", systemImage: "sparkles")
+                                    }
+                                }
+                                Button {
+                                    showingSettings = true
+                                } label: {
+                                    Label("全局设置与工具栏排序", systemImage: "slider.horizontal.3")
                                 }
                             }
-                            Button {
-                                showingSettings = true
-                            } label: {
-                                Label("全局设置与工具栏排序", systemImage: "slider.horizontal.3")
-                            }
+                        } label: {
+                            Image(systemName: "ellipsis")
+                                .font(.system(size: 16, weight: .semibold))
+                                .frame(width: 38, height: 38)
                         }
-                    } label: {
-                        Image(systemName: "ellipsis")
-                            .font(.system(size: 16, weight: .semibold))
-                            .frame(width: 40, height: 40)
-                            .liquidGlass(cornerRadius: 999, interactive: true)
+                        .accessibilityLabel("排序与视图菜单")
                     }
-                    .accessibilityLabel("排序与视图菜单")
+                    .padding(.horizontal, 4)
+                    .liquidGlass(cornerRadius: 999, interactive: false)
+                    .popover(isPresented: $showingTips) {
+                        QuickTipsPopover()
+                            .frame(width: min(340, max(280, layoutWidth - 32)))
+                    }
 
                     newMenu
                 }
             }
-            .padding(.horizontal, 26)
-            .padding(.top, 20)
-            .padding(.bottom, 14)
+            .padding(.leading, leadingPad)
+            .padding(.trailing, contentHorizontalPadding)
+            .padding(.top, isCompactHeader ? 12 : 16)
+            .padding(.bottom, headerTitle.isEmpty ? (isCompactHeader ? 10 : 14) : 8)
+
+            // Row 2: Dedicated Notability-style bold section title row (never collides with top buttons)
+            if !headerTitle.isEmpty {
+                HStack {
+                    Text(headerTitle)
+                        .font(.system(size: isCompactHeader ? 28 : 32, weight: .bold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.78)
+                    Spacer()
+                }
+                .padding(.horizontal, contentHorizontalPadding)
+                .padding(.bottom, 12)
+            }
+
+            // Narrow-screen dedicated batch selection bar (avoids squeezing header)
+            if isSelecting && !inlineBatchBar {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    batchSelectionBar
+                        .padding(.horizontal, contentHorizontalPadding)
+                }
+                .padding(.bottom, 10)
+            }
+
+            // Inline search bar when searching in narrow/Slide Over overlay mode (sidebar closed)
+            if isOverlaySidebar && !showingSidebar && !searchText.isEmpty {
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                        .foregroundStyle(.secondary)
+                    TextField("搜索标题、PDF、手写、#标签、转写", text: $searchText)
+                        .textFieldStyle(.plain)
+                    Button { searchText = "" } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Color(uiColor: .secondarySystemGroupedBackground),
+                            in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .padding(.horizontal, contentHorizontalPadding)
+                .padding(.bottom, 10)
+            }
 
             if !home && !isHome && selectedFolder == nil && selectedTag == nil && searchText.isEmpty { tabs }
             if let activeTag = selectedTag, searchText.isEmpty {
@@ -1003,22 +1272,31 @@ struct LibraryView: View {
                 globalSearchResultsContent
             } else if home {
                 ScrollView {
-                    VStack(spacing: 20) {
-                        Image("HomeMark").resizable().scaledToFit().frame(width:74,height:80).accessibilityHidden(true)
-                        Text(Date.now.formatted(.dateTime.month().day().weekday(.wide))).font(.title2)
+                    VStack(spacing: isUltraNarrow ? 16 : 20) {
+                        Image("HomeMark").resizable().scaledToFit()
+                            .frame(width: isUltraNarrow ? 60 : 74, height: isUltraNarrow ? 65 : 80)
+                            .accessibilityHidden(true)
+                        Text(Date.now.formatted(.dateTime.month().day().weekday(.wide)))
+                            .font(isUltraNarrow ? .title3.weight(.semibold) : .title2)
                         quickActions
-                        Text("最近的笔记").font(.title3.bold()).frame(maxWidth: .infinity, alignment: .leading).padding(.top, 20)
+                        Text("最近的笔记")
+                            .font(.title3.bold())
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.top, isUltraNarrow ? 12 : 20)
                         ScrollView(.horizontal, showsIndicators: false) {
-                            LazyHStack(alignment: .top, spacing: 20) {
+                            LazyHStack(alignment: .top, spacing: isUltraNarrow ? 14 : 20) {
                                 ForEach(store.items.sorted { $0.modifiedAt > $1.modifiedAt }.prefix(20)) { item in
                                     noteLink(item) {
-                                        DocumentCard(item: item, selectionState: nil).frame(width: 202)
+                                        DocumentCard(item: item, selectionState: nil)
+                                            .frame(width: isUltraNarrow ? 164 : 202)
                                     }
                                 }
-                            }.padding(.vertical, 12)
-                        }.frame(height: store.items.isEmpty ? 0 : 272)
+                            }.padding(.vertical, 10)
+                        }.frame(height: store.items.isEmpty ? 0 : (isUltraNarrow ? 236 : 272))
                         if store.items.isEmpty { Text("新建或导入第一篇笔记").foregroundStyle(.secondary) }
-                    }.padding(26)
+                    }
+                    .padding(.horizontal, contentHorizontalPadding)
+                    .padding(.vertical, isCompactHeader ? 16 : 26)
                 }
             } else if visibleItems.isEmpty && children.isEmpty {
                 emptyState
@@ -1041,22 +1319,22 @@ struct LibraryView: View {
                         ProgressView().controlSize(.small)
                         Text(ocrNote).font(.caption).foregroundStyle(.secondary)
                     }
-                    .padding(.horizontal, 26)
+                    .padding(.horizontal, contentHorizontalPadding)
                 }
 
                 if !visibleItems.isEmpty {
                     VStack(alignment: .leading, spacing: 12) {
                         Text("匹配的笔记本（\(visibleItems.count)）")
                             .font(.headline)
-                            .padding(.horizontal, 26)
-                        LazyVGrid(columns: columns, spacing: 22) {
+                            .padding(.horizontal, contentHorizontalPadding)
+                        LazyVGrid(columns: columns, spacing: isUltraNarrow ? 14 : 22) {
                             ForEach(visibleItems) { item in
                                 noteLink(item) {
                                     DocumentCard(item: item, selectionState: nil)
                                 }
                             }
                         }
-                        .padding(.horizontal, 26)
+                        .padding(.horizontal, contentHorizontalPadding)
                     }
                 }
 
@@ -1064,7 +1342,7 @@ struct LibraryView: View {
                     VStack(alignment: .leading, spacing: 10) {
                         Text("跨笔记本正文 / 手写 / 标签 / 转写匹配（\(hits.count)）")
                             .font(.headline)
-                            .padding(.horizontal, 26)
+                            .padding(.horizontal, contentHorizontalPadding)
 
                         LazyVStack(spacing: 10) {
                             ForEach(hits) { hit in
@@ -1106,7 +1384,7 @@ struct LibraryView: View {
                                 .buttonStyle(.plain)
                             }
                         }
-                        .padding(.horizontal, 26)
+                        .padding(.horizontal, contentHorizontalPadding)
                     }
                 }
 
@@ -1143,7 +1421,9 @@ struct LibraryView: View {
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 60)
             } else {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 195, maximum: 250), spacing: 18)], spacing: 20) {
+                LazyVGrid(columns: isUltraNarrow
+                    ? [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)]
+                    : [GridItem(.adaptive(minimum: 195, maximum: 250), spacing: 18)], spacing: isUltraNarrow ? 14 : 20) {
                     ForEach(refs) { ref in
                         Button {
                             openNew(ref.item, page: ref.pageIndex)
@@ -1182,28 +1462,41 @@ struct LibraryView: View {
                         .buttonStyle(.plain)
                     }
                 }
-                .padding(.horizontal, 26)
+                .padding(.horizontal, contentHorizontalPadding)
                 .padding(.bottom, 30)
             }
         }
     }
 
     private var quickActions: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            let folder = selectedFolder ?? "未分类"
-            HStack(spacing: 10) {
-                Button { openNew(store.createWhiteboard(template: EditorDefaults.template(board:true), folder: folder)) } label: {
-                    Label("白板", systemImage: "rectangle.dashed").frame(maxWidth: .infinity, minHeight: 34)
-                }
-                Button { openNew(store.createNotebook(template: EditorDefaults.template(board:false), folder: folder), record: true) } label: {
-                    Label("录制", systemImage: "mic").frame(maxWidth: .infinity, minHeight: 34)
-                }
-                Button { showingImporter = true } label: { Label("导入", systemImage: "square.and.arrow.down").frame(maxWidth: .infinity, minHeight: 34) }
-                Button { creatingNotebook = true } label: { Label("模板", systemImage: "square.grid.2x2").frame(maxWidth: .infinity, minHeight: 34) }
+        let folder = selectedFolder ?? "未分类"
+        let actionButtons = Group {
+            Button { openNew(store.createWhiteboard(template: EditorDefaults.template(board:true), folder: folder)) } label: {
+                Label("白板", systemImage: "rectangle.dashed").frame(maxWidth: .infinity, minHeight: 34)
             }
-            .buttonStyle(.bordered)
-            .font(.subheadline)
+            Button { openNew(store.createNotebook(template: EditorDefaults.template(board:false), folder: folder), record: true) } label: {
+                Label("录制", systemImage: "mic").frame(maxWidth: .infinity, minHeight: 34)
+            }
+            Button { showingImporter = true } label: {
+                Label("导入", systemImage: "square.and.arrow.down").frame(maxWidth: .infinity, minHeight: 34)
+            }
+            Button { creatingNotebook = true } label: {
+                Label("模板", systemImage: "square.grid.2x2").frame(maxWidth: .infinity, minHeight: 34)
+            }
         }
+        return Group {
+            if isUltraNarrow {
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
+                    actionButtons
+                }
+            } else {
+                HStack(spacing: 10) {
+                    actionButtons
+                }
+            }
+        }
+        .buttonStyle(.bordered)
+        .font(.subheadline)
     }
 
     private var folderLinks: some View {
@@ -1275,13 +1568,13 @@ struct LibraryView: View {
 
     private var gridContent: some View {
         ScrollView {
-            VStack(spacing: 0) { folderLinks }.padding(.horizontal,26)
-            LazyVGrid(columns: columns, spacing: 22) {
+            VStack(spacing: 0) { folderLinks }.padding(.horizontal, contentHorizontalPadding)
+            LazyVGrid(columns: columns, spacing: isUltraNarrow ? 14 : 22) {
                 ForEach(visibleItems) { item in
                     noteLink(item) { DocumentCard(item:item,selectionState:nil) }
                 }
             }
-            .padding(.horizontal, 26)
+            .padding(.horizontal, contentHorizontalPadding)
             .padding(.bottom, 32)
             .sweepSelection(visibleItems.map(\.id),selection:$selectedItemIDs,enabled:isSelecting)
         }
@@ -1344,22 +1637,34 @@ struct LibraryView: View {
                 folderLinks
                 ForEach(visibleItems) { item in
                     noteLink(item) {
-                        HStack(spacing: 16) {
-                            LibraryCover(item: item).frame(width: 84, height: 68)
+                        HStack(spacing: isUltraNarrow ? 12 : 16) {
+                            LibraryCover(item: item)
+                                .frame(width: isUltraNarrow ? 64 : 84, height: isUltraNarrow ? 52 : 68)
                                 .clipShape(RoundedRectangle(cornerRadius: 9))
                                 .shadow(color: .black.opacity(0.10), radius: 6, y: 2)
                             VStack(alignment:.leading,spacing:5) {
-                                Text(item.title).font(.headline).lineLimit(2)
-                                FolderChip(path:item.folder)
+                                Text(item.title)
+                                    .font(isUltraNarrow ? .subheadline.weight(.semibold) : .headline)
+                                    .lineLimit(2)
+                                HStack(spacing: 8) {
+                                    FolderChip(path:item.folder)
+                                    if isUltraNarrow {
+                                        Text(item.modifiedAt.formatted(.dateTime.month().day()))
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
                             }
-                            Spacer()
-                            Text(item.modifiedAt.formatted(.dateTime.year().month().day()))
-                                .font(.subheadline).foregroundStyle(.secondary)
+                            Spacer(minLength: 4)
+                            if !isUltraNarrow {
+                                Text(item.modifiedAt.formatted(.dateTime.year().month().day()))
+                                    .font(.subheadline).foregroundStyle(.secondary)
+                            }
                         }.padding(.vertical,8).frame(maxWidth:.infinity).contentShape(Rectangle())
 
                     }
                 }
-            }.padding(.horizontal,26)
+            }.padding(.horizontal, contentHorizontalPadding)
             .sweepSelection(visibleItems.map(\.id),selection:$selectedItemIDs,enabled:isSelecting,list:true)
         }
     }
@@ -1459,14 +1764,24 @@ struct LibraryView: View {
                 Label("新建文件夹", image: "CreationMenuFolder")
             }
         } label: {
-            Label("新建", systemImage: "plus")
-                .font(.headline)
-                .padding(.horizontal, 18)
-                .padding(.vertical, 10)
-                .background(Color.markButton,
-                            in: Capsule())
-                .foregroundStyle(.white)
-                .shadow(color: .black.opacity(0.16), radius: 8, y: 3)
+            if (layoutWidth - (windowControlsLeading > 0 ? windowControlsLeading : 0)) < 270 {
+                Image(systemName: "plus")
+                    .font(.system(size: 17, weight: .bold))
+                    .frame(width: 38, height: 38)
+                    .background(Color.markButton, in: Circle())
+                    .foregroundStyle(.white)
+                    .shadow(color: .black.opacity(0.16), radius: 8, y: 3)
+                    .accessibilityLabel("新建")
+            } else {
+                Label("新建", systemImage: "plus")
+                    .font(isCompactHeader ? .subheadline.weight(.semibold) : .headline)
+                    .padding(.horizontal, isCompactHeader ? 14 : 18)
+                    .padding(.vertical, isCompactHeader ? 9 : 10)
+                    .background(Color.markButton,
+                                in: Capsule())
+                    .foregroundStyle(.white)
+                    .shadow(color: .black.opacity(0.16), radius: 8, y: 3)
+            }
         }
     }
 
@@ -1491,30 +1806,60 @@ struct LibraryView: View {
             Text("导入 PDF、新建纸张笔记或无限大白板。\n钢笔防抖、荧光笔、形状、套索、录音同步全部本地运行。")
                 .multilineTextAlignment(.center)
                 .foregroundStyle(.secondary)
-            HStack(spacing: 12) {
-                Button { showingImporter = true } label: {
-                    Label("导入 PDF", systemImage: "doc.badge.plus")
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(Color.markAccent)
+            Group {
+                if isUltraNarrow {
+                    VStack(spacing: 10) {
+                        Button { showingImporter = true } label: {
+                            Label("导入 PDF", systemImage: "doc.badge.plus").frame(maxWidth: 220)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(Color.markAccent)
 
-                Button {
-                    _ = store.createNotebook(
-                        template: EditorDefaults.template(board:false),
-                        folder: selectedFolder ?? "未分类")
-                } label: {
-                    Label("新建笔记", systemImage: "square.and.pencil")
-                }
-                .buttonStyle(.bordered)
+                        Button {
+                            _ = store.createNotebook(
+                                template: EditorDefaults.template(board:false),
+                                folder: selectedFolder ?? "未分类")
+                        } label: {
+                            Label("新建笔记", systemImage: "square.and.pencil").frame(maxWidth: 220)
+                        }
+                        .buttonStyle(.bordered)
 
-                Button {
-                    _ = store.createWhiteboard(
-                        template: EditorDefaults.template(board:true),
-                        folder: selectedFolder ?? "未分类")
-                } label: {
-                    Label("无限白板", systemImage: "rectangle.dashed")
+                        Button {
+                            _ = store.createWhiteboard(
+                                template: EditorDefaults.template(board:true),
+                                folder: selectedFolder ?? "未分类")
+                        } label: {
+                            Label("无限白板", systemImage: "rectangle.dashed").frame(maxWidth: 220)
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                } else {
+                    HStack(spacing: 12) {
+                        Button { showingImporter = true } label: {
+                            Label("导入 PDF", systemImage: "doc.badge.plus")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(Color.markAccent)
+
+                        Button {
+                            _ = store.createNotebook(
+                                template: EditorDefaults.template(board:false),
+                                folder: selectedFolder ?? "未分类")
+                        } label: {
+                            Label("新建笔记", systemImage: "square.and.pencil")
+                        }
+                        .buttonStyle(.bordered)
+
+                        Button {
+                            _ = store.createWhiteboard(
+                                template: EditorDefaults.template(board:true),
+                                folder: selectedFolder ?? "未分类")
+                        } label: {
+                            Label("无限白板", systemImage: "rectangle.dashed")
+                        }
+                        .buttonStyle(.bordered)
+                    }
                 }
-                .buttonStyle(.bordered)
             }
             .padding(.top, 6)
             Spacer()

@@ -379,9 +379,16 @@ private struct EditorWorkspaceView: View {
                 GeometryReader { chrome in
                     VStack(spacing: 8) {
                         if focused {
-                            Button { focused = false } label: { Image(systemName:"arrow.down.right.and.arrow.up.left").padding(12).background(.regularMaterial,in:Circle()) }
-                                .accessibilityLabel("退出专注模式")
-                        } else { unifiedTopBar }
+                            let focusLead = chrome.windowControlsLeadingInset > 0 ? max(0, chrome.windowControlsLeadingInset - 4) : 0
+                            HStack {
+                                Button { focused = false } label: { Image(systemName:"arrow.down.right.and.arrow.up.left").padding(12).background(.regularMaterial,in:Circle()) }
+                                    .accessibilityLabel("退出专注模式")
+                                    .padding(.leading, focusLead)
+                                Spacer()
+                            }
+                        } else {
+                            unifiedTopBar(windowControlsLeading: chrome.windowControlsLeadingInset)
+                        }
                         if activeAudio.isRecording || activeAudio.playingURL != nil {
                             floatingAudioBar
                         }
@@ -1055,32 +1062,30 @@ private struct EditorWorkspaceView: View {
 
     // MARK: - Top Navigation Bar & Floating Notability Toolbox
 
-    private var unifiedTopBar: some View {
-        let twoRowLayout = containerWidth < 960
-        let showTitleInCapsule = containerWidth >= 1240
-        let compactExport = containerWidth < 1180
-        return Group {
-            if twoRowLayout {
-                VStack(spacing: 6) {
-                    HStack {
-                        leftNavCapsule(showTitle: true)
-                        Spacer(minLength: 8)
-                        rightNavCapsule(compactExport: true)
-                    }
-                    Color.clear.frame(height: paletteDockEdge == .top ? max(40, paletteSize.height) : 0).allowsHitTesting(false)
-                }
-            } else {
-                ZStack(alignment: .top) {
-                    HStack(alignment: .top, spacing: 8) {
-                        leftNavCapsule(showTitle: showTitleInCapsule)
-                        Spacer(minLength: 0)
-                        rightNavCapsule(compactExport: compactExport)
-                    }
-                    Color.clear.frame(height: paletteDockEdge == .top ? max(40, paletteSize.height) : 0).allowsHitTesting(false)
-                }
-            }
+    private var effectiveToolbarDockEdge: ToolbarDockEdge {
+        let saved = paletteDockEdge
+        if saved == .top && containerWidth < 600 {
+            return .bottom
+        }
+        return saved
+    }
+
+    private func unifiedTopBar(windowControlsLeading: CGFloat) -> some View {
+        let effEdge = effectiveToolbarDockEdge
+        // Clear iPadOS 26 top-leading traffic light pill (outer VStack already has 12pt horizontal padding)
+        let leadingAvoidance: CGFloat = windowControlsLeading > 0 ? max(0, windowControlsLeading - 12 + 8) : 0
+        let availableBarWidth = max(200, containerWidth - leadingAvoidance)
+        let showTitleInCapsule = availableBarWidth >= 560 && (containerWidth >= 1180 || effEdge != .top)
+        let compactExport = availableBarWidth < 1100
+        let ultraCompactRight = availableBarWidth < 430
+        return HStack(alignment: .top, spacing: 8) {
+            leftNavCapsule(showTitle: showTitleInCapsule)
+                .padding(.leading, leadingAvoidance)
+            Spacer(minLength: 0)
+            rightNavCapsule(compactExport: compactExport, ultraCompact: ultraCompactRight)
         }
         .frame(maxWidth: .infinity)
+        .animation(.easeOut(duration: 0.20), value: leadingAvoidance)
         .background(
             GeometryReader { geo in
                 Color.clear
@@ -1180,28 +1185,38 @@ private struct EditorWorkspaceView: View {
         .liquidGlass(cornerRadius: 999, interactive: false)
     }
 
-    private func rightNavCapsule(compactExport: Bool) -> some View {
+    private func rightNavCapsule(compactExport: Bool, ultraCompact: Bool = false) -> some View {
         HStack(spacing: 2) {
-            // 1) Layers (restored!)
-            Button { showingLayers = true } label: {
-                Image(systemName: "square.3.layers.3d")
-                    .frame(width: 34, height: 36)
-            }
-            .accessibilityLabel("图层")
-            .popover(isPresented: $showingLayers) {
-                LayersPanel(viewModel: activeViewModel)
-                    .frame(width: 340, height: 480)
+            // 1) Layers (moves into menu on ultra-compact Slide Over so nav bar stays clean)
+            if !ultraCompact {
+                Button { showingLayers = true } label: {
+                    Image(systemName: "square.3.layers.3d")
+                        .frame(width: 34, height: 36)
+                }
+                .accessibilityLabel("图层")
             }
 
-            // 2) Settings (palm rejection, toolbar opacity, tool order/hide, full brush params)
-            Button { showingGlobalSettings = true } label: {
-                Image(systemName: "slider.horizontal.3")
-                    .frame(width: 34, height: 36)
+            // 2) Settings (moves into menu on ultra-compact Slide Over)
+            if !ultraCompact {
+                Button { showingGlobalSettings = true } label: {
+                    Image(systemName: "slider.horizontal.3")
+                        .frame(width: 34, height: 36)
+                }
+                .accessibilityLabel("偏好与工具栏设置")
             }
-            .accessibilityLabel("偏好与工具栏设置")
 
             // 3) Page / Canvas menu (reorganized into 4 clean logical groups)
             Menu {
+                if ultraCompact {
+                    Section("快捷面板") {
+                        Button { showingLayers = true } label: {
+                            Label("图层管理", systemImage: "square.3.layers.3d")
+                        }
+                        Button { showingSplitPicker = true } label: {
+                            Label(isSplit ? "管理双开笔记" : "双开笔记", systemImage: "rectangle.split.2x1")
+                        }
+                    }
+                }
                 Section("纸张与内容") {
                     Button {
                         templatePickerSingleDefault = false
@@ -1315,19 +1330,17 @@ private struct EditorWorkspaceView: View {
             }
             .accessibilityLabel("页面操作")
 
-            // 4) Dual-note split toggle
-            Button {
-                if isSplit {
+            // 4) Dual-note split toggle (moves into menu on ultra-compact Slide Over)
+            if !ultraCompact {
+                Button {
                     showingSplitPicker = true
-                } else {
-                    showingSplitPicker = true
+                } label: {
+                    Image(systemName: isSplit ? "rectangle.split.2x1.fill" : "rectangle.split.2x1")
+                        .foregroundStyle(isSplit ? Color.markAccent : Color.primary)
+                        .frame(width: 34, height: 36)
                 }
-            } label: {
-                Image(systemName: isSplit ? "rectangle.split.2x1.fill" : "rectangle.split.2x1")
-                    .foregroundStyle(isSplit ? Color.markAccent : Color.primary)
-                    .frame(width: 34, height: 36)
+                .accessibilityLabel("双开笔记")
             }
-            .accessibilityLabel("双开笔记")
 
             // 5) Right sidebar (Pages / Bookmarks / Outline / Layers / Search)
             Button {
@@ -1369,6 +1382,10 @@ private struct EditorWorkspaceView: View {
         .padding(.horizontal, 8)
         .padding(.vertical, 5)
         .liquidGlass(cornerRadius: 999, interactive: false)
+        .popover(isPresented: $showingLayers) {
+            LayersPanel(viewModel: activeViewModel)
+                .frame(width: 340, height: 480)
+        }
     }
 
     // MARK: - Floating Notability Audio Bar (Recording & Note Replay Playback)
@@ -1431,32 +1448,37 @@ private struct EditorWorkspaceView: View {
     }
 
     @AppStorage("palette.dockEdge") private var paletteDockEdgeRaw = ToolbarDockEdge.top.rawValue
-    @State private var paletteSize = CGSize.zero
+    @State private var verticalMainBarHeight: CGFloat = 0
     @State private var paletteDragTranslation = CGSize.zero
     @State private var isDraggingPalette = false
     @State private var hoveredDockEdge: ToolbarDockEdge? = nil
+    @State private var toolbarPageIndex: Int = 0
+    @State private var showingVerticalWidthPopover = false
+    @State private var showingVerticalOpacityPopover = false
+    @State private var showingVerticalFontPopover = false
 
     private var paletteDockEdge: ToolbarDockEdge {
         ToolbarDockEdge(rawValue: paletteDockEdgeRaw) ?? .top
     }
 
-    private func dockedCenter(for edge: ToolbarDockEdge, size: CGSize, in chrome: GeometryProxy, topInset: CGFloat) -> CGPoint {
-        let w = max(size.width, edge.isVertical ? 52 : 320)
-        let h = max(size.height, edge.isVertical ? 320 : 46)
-        let margin: CGFloat = 12
-        let bottomMargin: CGFloat = 16
-        switch edge {
-        case .top:
-            return CGPoint(x: chrome.size.width * 0.5, y: topInset + h * 0.5)
-        case .bottom:
-            return CGPoint(x: chrome.size.width * 0.5, y: chrome.size.height - bottomMargin - h * 0.5)
-        case .left:
-            let midY = max(topInset + h * 0.5 + 8, min(chrome.size.height - bottomMargin - h * 0.5, (topInset + chrome.size.height) * 0.5))
-            return CGPoint(x: margin + w * 0.5, y: midY)
-        case .right:
-            let midY = max(topInset + h * 0.5 + 8, min(chrome.size.height - bottomMargin - h * 0.5, (topInset + chrome.size.height) * 0.5))
-            return CGPoint(x: chrome.size.width - margin - w * 0.5, y: midY)
+    private enum PrimaryBarEntry: Identifiable {
+        case tool(ToolKind)
+        case photo
+        case audio
+        case search
+
+        var id: String {
+            switch self {
+            case .tool(let k): return "tool.\(k.rawValue)"
+            case .photo: return "util.photo"
+            case .audio: return "util.audio"
+            case .search: return "util.search"
+            }
         }
+    }
+
+    private var primaryBarEntries: [PrimaryBarEntry] {
+        settings.visibleOrderedTools.map { .tool($0) } + [.photo, .audio, .search]
     }
 
     private func detectHoveredDockEdge(for point: CGPoint, in chrome: GeometryProxy, topInset: CGFloat) -> ToolbarDockEdge? {
@@ -1475,14 +1497,13 @@ private struct EditorWorkspaceView: View {
 
     @ViewBuilder
     private func dockPreviewOverlay(in chrome: GeometryProxy, topInset: CGFloat) -> some View {
-        let horizW = min(max(320, chrome.size.width - 140), 560)
-        let horizH: CGFloat = 48
-        let vertW: CGFloat = 52
-        let vertH = min(max(260, chrome.size.height - topInset - 120), 440)
+        let horizW = min(max(280, chrome.size.width - 140), 560)
+        let horizH: CGFloat = 46
+        let vertW: CGFloat = 50
+        let vertH = min(max(260, chrome.size.height - topInset - 120), 460)
         let midY = (topInset + chrome.size.height) * 0.5
 
         ZStack {
-            // Frosted page blur during toolbox repositioning (matches Notability)
             Rectangle()
                 .fill(.ultraThinMaterial)
                 .opacity(0.76)
@@ -1490,7 +1511,6 @@ private struct EditorWorkspaceView: View {
                 .ignoresSafeArea()
                 .allowsHitTesting(false)
 
-            // 4-edge horizontal & vertical dock slot previews
             ForEach(ToolbarDockEdge.allCases, id: \.self) { edge in
                 let isTarget = hoveredDockEdge == edge
                 let slotSize = edge.isVertical ? CGSize(width: vertW, height: vertH) : CGSize(width: horizW, height: horizH)
@@ -1524,13 +1544,28 @@ private struct EditorWorkspaceView: View {
 
     private func movablePalette(in chrome: GeometryProxy) -> some View {
         let top = 6 + (hideStatusBar ? max(0, CGFloat(toolbarTopInset) - chrome.safeAreaInsets.top) : 0)
-        let topInset = top + (containerWidth < 960 ? 50 : 0)
-        let edge = paletteDockEdge
-        let baseCenter = dockedCenter(for: edge, size: paletteSize, in: chrome, topInset: topInset)
-        let currentCenter = CGPoint(
-            x: min(chrome.size.width - 28, max(28, baseCenter.x + paletteDragTranslation.width)),
-            y: min(chrome.size.height - 28, max(top + 20, baseCenter.y + paletteDragTranslation.height))
-        )
+        let width = chrome.size.width
+        let trafficLightReserve: CGFloat = chrome.windowControlsLeadingInset > 0 ? max(0, chrome.windowControlsLeadingInset - 4) : 0
+        let isUltraNarrow = (width - trafficLightReserve) < 600
+        let edge: ToolbarDockEdge = (paletteDockEdge == .top && isUltraNarrow) ? .bottom : paletteDockEdge
+        // Top stays single-row on portrait (>= 600pt); side docks leave room below header pills.
+        let verticalSafeTop = top + 54
+        let bottomMargin: CGFloat = 16
+        let sideMargin: CGFloat = 12
+        let sideReserve: CGFloat = (width >= 1180 ? 500 : 420) + trafficLightReserve
+        let maxTopBarWidth = max(210, width - sideReserve)
+        let maxHorizontalBarWidth = edge == .top ? maxTopBarWidth : max(240, width - 28)
+        let maxSecondaryWidth = max(240, width - 28)
+        let maxVerticalHeight = max(240, chrome.size.height - verticalSafeTop - bottomMargin - 12)
+
+        let dockAlignment: Alignment = {
+            switch edge {
+            case .top: return .top
+            case .bottom: return .bottom
+            case .left: return .leading
+            case .right: return .trailing
+            }
+        }()
 
         let dragGesture = DragGesture(minimumDistance: 12, coordinateSpace: .named("editorChrome"))
             .onChanged { value in
@@ -1540,7 +1575,7 @@ private struct EditorWorkspaceView: View {
                     }
                 }
                 paletteDragTranslation = value.translation
-                let nextHover = detectHoveredDockEdge(for: value.location, in: chrome, topInset: topInset)
+                let nextHover = detectHoveredDockEdge(for: value.location, in: chrome, topInset: top)
                 if nextHover != hoveredDockEdge {
                     hoveredDockEdge = nextHover
                     if nextHover != nil {
@@ -1550,8 +1585,8 @@ private struct EditorWorkspaceView: View {
             }
             .onEnded { value in
                 let finalTarget = hoveredDockEdge
-                    ?? detectHoveredDockEdge(for: value.predictedEndLocation, in: chrome, topInset: topInset)
-                    ?? detectHoveredDockEdge(for: value.location, in: chrome, topInset: topInset)
+                    ?? detectHoveredDockEdge(for: value.predictedEndLocation, in: chrome, topInset: top)
+                    ?? detectHoveredDockEdge(for: value.location, in: chrome, topInset: top)
                 withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
                     if let target = finalTarget {
                         paletteDockEdgeRaw = target.rawValue
@@ -1565,25 +1600,30 @@ private struct EditorWorkspaceView: View {
 
         return ZStack {
             if isDraggingPalette {
-                dockPreviewOverlay(in: chrome, topInset: topInset)
+                dockPreviewOverlay(in: chrome, topInset: top)
             }
+            // Anchor strictly to the docked edge via native SwiftUI frame alignment (NOT delayed
+            // GeometryReader .position) so expanding/collapsing Layer 2 causes 0.0 pt jitter on Layer 1!
             Group {
                 if edge.isVertical {
-                    verticalToolPalette(edge: edge, maxHeight: max(220, chrome.size.height - topInset - 36))
+                    verticalToolPalette(edge: edge, maxHeight: maxVerticalHeight)
                 } else {
-                    toolPalette(expandUpward: edge == .bottom)
+                    toolPalette(
+                        expandUpward: edge == .bottom,
+                        maxPrimaryWidth: maxHorizontalBarWidth,
+                        maxSecondaryWidth: maxSecondaryWidth
+                    )
                 }
             }
-            .background(GeometryReader { proxy in
-                Color.clear
-                    .onAppear { paletteSize = proxy.size }
-                    .onChange(of: proxy.size) { paletteSize = $0 }
-            })
             .scaleEffect(isDraggingPalette ? 0.94 : 1.0)
             .shadow(color: isDraggingPalette ? Color.black.opacity(0.22) : .clear, radius: 18, y: 6)
+            .offset(paletteDragTranslation)
             .simultaneousGesture(dragGesture)
-            .position(currentCenter)
-            .animation(.spring(response: 0.34, dampingFraction: 0.84), value: paletteDockEdgeRaw)
+            .padding(.top, edge == .top ? top : (edge.isVertical ? verticalSafeTop : 0))
+            .padding(.bottom, edge == .bottom ? bottomMargin : (edge.isVertical ? bottomMargin : 0))
+            .padding(.leading, edge == .left ? sideMargin : 0)
+            .padding(.trailing, edge == .right ? sideMargin : 0)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: dockAlignment)
             .animation(.easeOut(duration: 0.16), value: isDraggingPalette)
         }
     }
@@ -1592,24 +1632,26 @@ private struct EditorWorkspaceView: View {
         showColorRow && tool.hasSecondaryOptionsRow
     }
 
-    private func verticalToolPalette(edge: ToolbarDockEdge, maxHeight: CGFloat) -> some View {
-        let mainBarContent = VStack(spacing: 5) {
-            ForEach(settings.visibleOrderedTools) { kind in
-                toolButton(kind)
-            }
-            Divider().frame(width: 24)
+    @ViewBuilder
+    private func primaryUtilityButton(_ entry: PrimaryBarEntry, vertical: Bool) -> some View {
+        let w: CGFloat = vertical ? 34 : 32
+        let h: CGFloat = vertical ? 32 : 34
+        switch entry {
+        case .tool(let kind):
+            toolButton(kind)
+        case .photo:
             Button { showingPhotoPicker = true } label: {
                 Image(systemName: "plus.circle")
                     .font(.system(size: 18))
-                    .frame(width: 34, height: 32)
+                    .frame(width: w, height: h)
             }
             .accessibilityLabel("插入相册图片")
-
+        case .audio:
             Button { showingAudio = true } label: {
                 Image(systemName: activeAudio.isRecording ? "record.circle.fill" : "mic")
                     .font(.system(size: 18))
                     .foregroundStyle(activeAudio.isRecording ? Color.red : Color.primary)
-                    .frame(width: 34, height: 32)
+                    .frame(width: w, height: h)
             }
             .accessibilityLabel("录音")
             .popover(isPresented: $showingAudio) {
@@ -1622,7 +1664,7 @@ private struct EditorWorkspaceView: View {
                 }
                 .frame(width: 360, height: 480)
             }
-
+        case .search:
             Button {
                 withAnimation(.easeOut(duration: 0.22)) {
                     if !showingSearch { showingThumbnails = false; showingTranscriptSidebar = false }
@@ -1632,14 +1674,28 @@ private struct EditorWorkspaceView: View {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 17))
                     .foregroundStyle(showingSearch ? Color.markAccent : Color.primary)
-                    .frame(width: 34, height: 32)
+                    .frame(width: w, height: h)
             }
             .accessibilityLabel("搜索手写与文本")
+        }
+    }
+
+    // Unified single-container vertical toolbar (Left expands Right, Right expands Left) —
+    // identical design language to Top/Bottom rotated 90°, with zero Layer-1 jitter!
+    private func verticalToolPalette(edge: ToolbarDockEdge, maxHeight: CGFloat) -> some View {
+        let mainBarContent = VStack(spacing: 5) {
+            ForEach(settings.visibleOrderedTools) { kind in
+                toolButton(kind)
+            }
+            Divider().frame(width: 24)
+            primaryUtilityButton(.photo, vertical: true)
+            primaryUtilityButton(.audio, vertical: true)
+            primaryUtilityButton(.search, vertical: true)
         }
         .padding(.vertical, 8)
         .padding(.horizontal, 6)
 
-        let mainBar = ViewThatFits(in: .vertical) {
+        let mainColumn = ViewThatFits(in: .vertical) {
             mainBarContent
             ScrollView(.vertical, showsIndicators: false) {
                 mainBarContent
@@ -1647,29 +1703,50 @@ private struct EditorWorkspaceView: View {
             .frame(maxHeight: maxHeight)
         }
         .fixedSize(horizontal: true, vertical: false)
-        .liquidGlass(cornerRadius: 24, interactive: false)
-
-        return HStack(alignment: .center, spacing: 8) {
-            if edge == .right && hasVisibleSecondaryOptions {
-                verticalSecondaryPanel(maxHeight: maxHeight)
-                    .transition(.move(edge: .trailing).combined(with: .opacity))
+        .background(
+            GeometryReader { geo in
+                Color.clear
+                    .onAppear { verticalMainBarHeight = geo.size.height }
+                    .onChange(of: geo.size.height) { verticalMainBarHeight = $0 }
             }
-            mainBar
+        )
+
+        let clampedSecondaryHeight = min(maxHeight, verticalMainBarHeight > 60 ? verticalMainBarHeight : maxHeight)
+        let secondaryColumn = ViewThatFits(in: .vertical) {
+            verticalSecondaryStrip
+            ScrollView(.vertical, showsIndicators: false) {
+                verticalSecondaryStrip
+            }
+            .frame(maxHeight: clampedSecondaryHeight)
+        }
+        .frame(maxHeight: clampedSecondaryHeight)
+        .fixedSize(horizontal: true, vertical: false)
+
+        return HStack(alignment: .center, spacing: 0) {
+            if edge == .right && hasVisibleSecondaryOptions {
+                secondaryColumn
+                    .transition(.opacity)
+                Divider()
+                    .frame(height: min(maxHeight - 28, 320))
+                    .padding(.vertical, 10)
+            }
+            mainColumn
             if edge == .left && hasVisibleSecondaryOptions {
-                verticalSecondaryPanel(maxHeight: maxHeight)
-                    .transition(.move(edge: .leading).combined(with: .opacity))
+                Divider()
+                    .frame(height: min(maxHeight - 28, 320))
+                    .padding(.vertical, 10)
+                secondaryColumn
+                    .transition(.opacity)
             }
         }
-        .animation(.easeOut(duration: 0.20), value: tool)
-        .animation(.easeOut(duration: 0.20), value: showColorRow)
+        .liquidGlass(cornerRadius: 22, interactive: false)
     }
 
-    private var verticalColorGrid: some View {
+    private var verticalColorColumn: some View {
         let hexes = settings.swatches
         let activeHex = settings.colorHex(for: tool).uppercased()
         let isCustomColor = !hexes.contains(activeHex)
-        let columns = Array(repeating: GridItem(.fixed(24), spacing: 7), count: 4)
-        return LazyVGrid(columns: columns, spacing: 7) {
+        return VStack(spacing: 7) {
             ForEach(hexes, id: \.self) { hex in
                 let selected = settings.colorHex(for: tool).uppercased() == hex
                 Button {
@@ -1721,179 +1798,389 @@ private struct EditorWorkspaceView: View {
         }
     }
 
-    private func verticalSecondaryPanel(maxHeight: CGFloat) -> some View {
-        let panelBody = VStack(alignment: .center, spacing: 10) {
-            if tool.usesColor {
-                verticalColorGrid
-                Divider()
-                if tool == .laserPointer {
-                    Slider(value: Binding(get: { settings.width(for: .laserPointer) },
-                                          set: { activeViewModel.settings.setWidth($0, for: .laserPointer) }),
-                           in: 1...12, step: 0.2)
-                        .frame(width: 118)
-                        .accessibilityLabel("激光笔粗细")
-                    HStack(spacing: 4) {
-                        ForEach(LaserPointerMode.allCases) { mode in
-                            let selected = settings.laserMode == mode
-                            Button {
-                                activeViewModel.settings.laserMode = mode
-                            } label: {
-                                HStack(spacing: 3) {
-                                    Image(systemName: mode.systemImage)
-                                        .font(.caption2.weight(.semibold))
-                                    Text(mode.title)
-                                        .font(.caption2.weight(.semibold))
-                                }
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 5)
+    private var verticalThicknessDots: some View {
+        let activeSlot = settings.selectedWidthSlot(for: tool)
+        let dotColor: Color = tool == .eraser
+            ? Color.primary.opacity(0.75)
+            : Color.markSample(settings.colorHex(for: tool))
+
+        return VStack(spacing: 8) {
+            ForEach(0..<3, id: \.self) { slot in
+                let isSelected = activeSlot == slot
+                let diameter = settings.dotDiameter(for: tool, slot: slot)
+                Button {
+                    if isSelected {
+                        showingVerticalWidthPopover = true
+                    } else {
+                        activeViewModel.settings.selectWidthSlot(slot, for: tool)
+                    }
+                } label: {
+                    if tool == .pencil {
+                        StrokeRenderer.graphiteSwatch(width: diameter * 0.68, color: dotColor, density: settings.pencilOpacity)
+                            .frame(width: 28, height: 28)
+                            .background(Color.primary.opacity(isSelected ? 0.1 : 0), in: RoundedRectangle(cornerRadius: 9))
+                            .contentShape(Rectangle())
+                    } else {
+                        ZStack {
+                            if isSelected {
+                                Circle()
+                                    .stroke(Color.markAccent, lineWidth: 1.5)
+                                    .frame(width: 24, height: 24)
+                            }
+                            Circle()
+                                .fill(dotColor)
+                                .frame(width: diameter, height: diameter)
+                        }
+                        .frame(width: 25, height: 25)
+                        .contentShape(Circle())
+                    }
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("预设粗细 \(slot + 1)，再次点击微调")
+            }
+        }
+        .popover(isPresented: $showingVerticalWidthPopover) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("\(tool.title)粗细")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Text(String(format: "%.2f pt", settings.width(for: tool)))
+                        .font(.subheadline.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                Group {
+                    if let ticks = tool.widthTicks {
+                        Slider(value: Binding(
+                            get: { Double(ticks.firstIndex(of: settings.width(for: tool)) ?? 0) },
+                            set: { activeViewModel.settings.setWidth(ticks[Int($0.rounded())], for: tool) }
+                        ), in: 0...Double(ticks.count - 1), step: 1)
+                    } else {
+                        Slider(value: Binding(
+                            get: { settings.width(for: tool) },
+                            set: { activeViewModel.settings.setWidth($0, for: tool) }
+                        ), in: tool.widthRange)
+                    }
+                }.tint(Color.markAccent)
+            }
+            .padding(16)
+            .frame(width: 260)
+        }
+    }
+
+    private var verticalFavoritesBar: some View {
+        VStack(spacing: 5) {
+            ForEach(0..<settings.favorites.count, id: \.self) { slot in
+                let favorite = settings.favorites[slot]
+                if let favorite {
+                    let isCurrent = settings.selectedTool == favorite.tool
+                        && settings.colorHex(for: favorite.tool).uppercased() == favorite.colorHex.uppercased()
+                        && abs(settings.width(for: favorite.tool) - favorite.width) < 0.15
+                    Button {
+                        activeViewModel.applyFavorite(slot: slot)
+                    } label: {
+                        ZStack(alignment: .bottomTrailing) {
+                            MarkTool(tool: favorite.tool, hex: favorite.colorHex).frame(width: 20, height: 20)
+                                .frame(width: 28, height: 28)
                                 .background(
-                                    Capsule()
-                                        .fill(selected ? Color.markAccent.opacity(0.18) : Color.secondary.opacity(0.10))
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .fill(isCurrent ? Color.markAccent.opacity(0.15) : Color.secondary.opacity(0.10))
                                 )
                                 .overlay(
-                                    Capsule()
-                                        .strokeBorder(selected ? Color.markAccent : Color.clear, lineWidth: 1.4)
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .strokeBorder(isCurrent ? Color.markAccent : Color.clear, lineWidth: 1.2)
                                 )
-                            }
-                            .buttonStyle(.plain)
+                            Circle()
+                                .fill(Color(hex: favorite.colorHex))
+                                .frame(width: 7, height: 7)
+                                .offset(x: 1, y: 1)
                         }
                     }
-                } else if tool == .text {
-                    fontSizeSlider
-                    HStack(spacing: 8) {
-                        Button { showingBoxDefaults = true } label: {
-                            Image(systemName: "gearshape").frame(width: 32, height: 32)
-                        }
-                        .popover(isPresented: $showingBoxDefaults) {
-                            BoxDefaults(settings: $activeViewModel.settings, paper: nil).frame(width: 360, height: 420)
-                        }
-                        Toggle("粗体", isOn: Binding(
-                            get: { settings.textBold },
-                            set: { activeViewModel.settings.textBold = $0 }
-                        ))
-                        .toggleStyle(.button)
-                        .font(.caption.weight(.semibold))
-                    }
-                } else if tool == .highlighter {
-                    notabilityThicknessDots
-                    notabilityWaveStyleButton
-                    HStack(spacing: 6) {
-                        Slider(value: Binding(get: { settings.highlighterOpacity },
-                                              set: { activeViewModel.settings.highlighterOpacity = $0 }),
-                               in: 0.05...1, step: 0.01)
-                            .frame(width: 84)
-                            .accessibilityLabel("荧光笔不透明度")
-                        Text(settings.highlighterOpacity, format: .percent.precision(.fractionLength(0)))
-                            .font(.caption2.monospacedDigit())
-                            .frame(width: 34)
-                    }
-                } else if tool == .tape {
-                    notabilityThicknessDots
-                    if activeViewModel.currentPageHasTapes {
+                    .buttonStyle(.plain)
+                    .contextMenu {
                         Button {
-                            activeViewModel.revealAllTapes(revealed: !activeViewModel.allCurrentTapesRevealed)
+                            activeViewModel.saveFavorite(slot: slot)
                         } label: {
-                            Label(activeViewModel.allCurrentTapesRevealed ? "全部遮盖" : "全部揭示",
-                                  systemImage: activeViewModel.allCurrentTapesRevealed ? "eye.slash" : "eye")
-                                .font(.caption.weight(.semibold))
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 5)
-                                .background(Color.secondary.opacity(0.12), in: Capsule())
+                            Label("替换为当前笔刷", systemImage: "arrow.triangle.2.circlepath")
                         }
-                        .buttonStyle(.plain)
-                    }
-                } else if tool == .shape {
-                    notabilityThicknessDots
-                    Divider()
-                    let shapeCols = Array(repeating: GridItem(.fixed(32), spacing: 5), count: 4)
-                    LazyVGrid(columns: shapeCols, spacing: 5) {
-                        ForEach(ShapeKind.allCases) { kind in
-                            let selected = settings.shapeKind == kind
-                            Button {
-                                activeViewModel.settings.shapeKind = kind
-                            } label: {
-                                Image(systemName: kind.systemImage)
-                                    .font(.system(size: 14, weight: .semibold))
-                                    .frame(width: 30, height: 28)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                            .fill(selected ? Color.markAccent.opacity(0.16) : Color.secondary.opacity(0.08))
-                                    )
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                            .strokeBorder(selected ? Color.markAccent : Color.clear, lineWidth: 1.3)
-                                    )
-                                    .foregroundStyle(selected ? Color.markAccent : .primary)
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel(kind.title)
-                        }
-                    }
-                    if settings.shapeKind.supportsCornerStyle {
-                        HStack(spacing: 4) {
-                            cornerStyleButton(title: "方角", systemImage: "square", rounded: false)
-                            cornerStyleButton(title: "圆角", systemImage: "app", rounded: true)
+                        Button(role: .destructive) {
+                            activeViewModel.removeFavorite(slot: slot)
+                        } label: {
+                            Label("取消收藏（删除）", systemImage: "trash")
                         }
                     }
                 } else {
-                    notabilityThicknessDots
+                    Button {
+                        activeViewModel.saveFavorite(slot: slot)
+                    } label: {
+                        Image(systemName: "star")
+                            .font(.system(size: 13))
+                            .frame(width: 28, height: 28)
+                            .foregroundStyle(Color.secondary.opacity(0.75))
+                            .background(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .strokeBorder(Color.secondary.opacity(0.22),
+                                                  style: StrokeStyle(lineWidth: 1, dash: [3, 2]))
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    private var verticalSecondaryStrip: some View {
+        VStack(alignment: .center, spacing: 8) {
+            if tool.usesColor {
+                verticalColorColumn
+                Divider().frame(width: 24)
+                if tool == .laserPointer {
+                    Button { showingVerticalWidthPopover = true } label: {
+                        Text(String(format: "%.0f", settings.width(for: .laserPointer)))
+                            .font(.caption.weight(.semibold).monospacedDigit())
+                            .frame(width: 30, height: 26)
+                            .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+                    }
+                    .buttonStyle(.plain)
+                    .popover(isPresented: $showingVerticalWidthPopover) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("激光笔粗细").font(.subheadline.weight(.semibold))
+                            Slider(value: Binding(get: { settings.width(for: .laserPointer) },
+                                                  set: { activeViewModel.settings.setWidth($0, for: .laserPointer) }),
+                                   in: 1...12, step: 0.2)
+                                .tint(Color.markAccent)
+                        }
+                        .padding(16)
+                        .frame(width: 240)
+                    }
+                    ForEach(LaserPointerMode.allCases) { mode in
+                        let selected = settings.laserMode == mode
+                        Button {
+                            activeViewModel.settings.laserMode = mode
+                        } label: {
+                            Image(systemName: mode.systemImage)
+                                .font(.system(size: 14, weight: .semibold))
+                                .frame(width: 30, height: 28)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .fill(selected ? Color.markAccent.opacity(0.18) : Color.secondary.opacity(0.10))
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .strokeBorder(selected ? Color.markAccent : Color.clear, lineWidth: 1.3)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(mode.title)
+                    }
+                } else if tool == .text {
+                    Button { showingVerticalFontPopover = true } label: {
+                        Text("\(Int(settings.width(for: .text)))")
+                            .font(.caption.weight(.semibold).monospacedDigit())
+                            .frame(width: 30, height: 26)
+                            .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+                    }
+                    .buttonStyle(.plain)
+                    .popover(isPresented: $showingVerticalFontPopover) {
+                        fontSizeSlider.padding(16)
+                    }
+                    Button {
+                        activeViewModel.settings.textBold.toggle()
+                    } label: {
+                        Text("B")
+                            .font(.system(size: 14, weight: .bold))
+                            .frame(width: 30, height: 28)
+                            .background(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .fill(settings.textBold ? Color.markAccent.opacity(0.18) : Color.secondary.opacity(0.10))
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .strokeBorder(settings.textBold ? Color.markAccent : Color.clear, lineWidth: 1.3)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("粗体")
+                    Button { showingBoxDefaults = true } label: {
+                        Image(systemName: "gearshape")
+                            .font(.system(size: 15))
+                            .frame(width: 30, height: 28)
+                    }
+                    .popover(isPresented: $showingBoxDefaults) {
+                        BoxDefaults(settings: $activeViewModel.settings, paper: nil).frame(width: 360, height: 420)
+                    }
+                } else if tool == .highlighter {
+                    verticalThicknessDots
+                    Divider().frame(width: 24)
                     notabilityWaveStyleButton
-                    favoritesBar
+                        .scaleEffect(0.84)
+                        .frame(width: 34, height: 22)
+                    Button { showingVerticalOpacityPopover = true } label: {
+                        Text("\(Int((settings.highlighterOpacity * 100).rounded()))%")
+                            .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                            .frame(width: 32, height: 24)
+                            .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 7))
+                    }
+                    .buttonStyle(.plain)
+                    .popover(isPresented: $showingVerticalOpacityPopover) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("荧光笔不透明度").font(.subheadline.weight(.semibold))
+                            HStack {
+                                Slider(value: Binding(get: { settings.highlighterOpacity },
+                                                      set: { activeViewModel.settings.highlighterOpacity = $0 }),
+                                       in: 0.05...1, step: 0.01)
+                                    .tint(Color.markAccent)
+                                Text(settings.highlighterOpacity, format: .percent.precision(.fractionLength(0)))
+                                    .font(.caption.monospacedDigit())
+                                    .frame(width: 38)
+                            }
+                        }
+                        .padding(16)
+                        .frame(width: 240)
+                    }
+                } else if tool == .tape {
+                    verticalThicknessDots
+                    if activeViewModel.currentPageHasTapes {
+                        Divider().frame(width: 24)
+                        Button {
+                            activeViewModel.revealAllTapes(revealed: !activeViewModel.allCurrentTapesRevealed)
+                        } label: {
+                            Image(systemName: activeViewModel.allCurrentTapesRevealed ? "eye.slash" : "eye")
+                                .font(.system(size: 14, weight: .semibold))
+                                .frame(width: 30, height: 28)
+                                .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(activeViewModel.allCurrentTapesRevealed ? "全部遮盖" : "全部揭示")
+                    }
+                } else if tool == .shape {
+                    verticalThicknessDots
+                    Divider().frame(width: 24)
+                    ForEach(ShapeKind.allCases) { kind in
+                        let selected = settings.shapeKind == kind
+                        Button {
+                            activeViewModel.settings.shapeKind = kind
+                        } label: {
+                            Image(systemName: kind.systemImage)
+                                .font(.system(size: 14, weight: .semibold))
+                                .frame(width: 30, height: 26)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .fill(selected ? Color.markAccent.opacity(0.16) : Color.secondary.opacity(0.08))
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .strokeBorder(selected ? Color.markAccent : Color.clear, lineWidth: 1.3)
+                                )
+                                .foregroundStyle(selected ? Color.markAccent : .primary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(kind.title)
+                    }
+                    if settings.shapeKind.supportsCornerStyle {
+                        Divider().frame(width: 24)
+                        Button {
+                            activeViewModel.settings.shapeRoundedCorners.toggle()
+                        } label: {
+                            Image(systemName: settings.shapeRoundedCorners ? "app" : "square")
+                                .font(.system(size: 14, weight: .semibold))
+                                .frame(width: 30, height: 26)
+                                .background(Color.markAccent.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
+                                .foregroundStyle(Color.markAccent)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(settings.shapeRoundedCorners ? "圆角" : "方角")
+                    }
+                } else {
+                    verticalThicknessDots
+                    Divider().frame(width: 24)
+                    notabilityWaveStyleButton
+                        .scaleEffect(0.84)
+                        .frame(width: 34, height: 22)
+                    Divider().frame(width: 24)
+                    verticalFavoritesBar
                 }
             } else if tool == .lasso {
-                Button("选择内容") { showFilters.toggle() }
-                    .font(.caption.weight(.semibold))
-                    .popover(isPresented: $showFilters) {
-                        VStack(spacing: 14) {
-                            ForEach(["手写", "荧光笔", "形状", "图片", "文本框", "胶带"], id: \.self) { kind in
-                                Toggle(kind, isOn: Binding(get: { !activeViewModel.settings.excludedKinds.contains(kind) }, set: { enabled in
-                                    if enabled { activeViewModel.settings.excludedKinds.remove(kind) }
-                                    else { activeViewModel.settings.excludedKinds.insert(kind) }
-                                }))
-                            }
-                        }.toggleStyle(.switch).frame(width: 220).padding(18)
-                    }
-                Picker("套索", selection: Binding(
-                    get: { settings.rectangularLasso },
-                    set: { activeViewModel.settings.rectangularLasso = $0 }
-                )) {
-                    Text("自由").tag(false)
-                    Text("矩形").tag(true)
+                Button { showFilters.toggle() } label: {
+                    Image(systemName: "line.3.horizontal.decrease.circle")
+                        .font(.system(size: 16, weight: .semibold))
+                        .frame(width: 30, height: 28)
                 }
-                .pickerStyle(.segmented)
-                .frame(width: 124)
+                .buttonStyle(.plain)
+                .accessibilityLabel("选择内容")
+                .popover(isPresented: $showFilters) {
+                    VStack(spacing: 14) {
+                        ForEach(["手写", "荧光笔", "形状", "图片", "文本框", "胶带"], id: \.self) { kind in
+                            Toggle(kind, isOn: Binding(get: { !activeViewModel.settings.excludedKinds.contains(kind) }, set: { enabled in
+                                if enabled { activeViewModel.settings.excludedKinds.remove(kind) }
+                                else { activeViewModel.settings.excludedKinds.insert(kind) }
+                            }))
+                        }
+                    }.toggleStyle(.switch).frame(width: 220).padding(18)
+                }
+                Divider().frame(width: 24)
+                Button { activeViewModel.settings.rectangularLasso = false } label: {
+                    Image(systemName: "lasso")
+                        .font(.system(size: 14, weight: .semibold))
+                        .frame(width: 30, height: 28)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(!settings.rectangularLasso ? Color.markAccent.opacity(0.18) : Color.clear)
+                        )
+                        .foregroundStyle(!settings.rectangularLasso ? Color.markAccent : .primary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("自由套索")
+                Button { activeViewModel.settings.rectangularLasso = true } label: {
+                    Image(systemName: "rectangle.dashed")
+                        .font(.system(size: 14, weight: .semibold))
+                        .frame(width: 30, height: 28)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(settings.rectangularLasso ? Color.markAccent.opacity(0.18) : Color.clear)
+                        )
+                        .foregroundStyle(settings.rectangularLasso ? Color.markAccent : .primary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("矩形套索")
             } else if tool == .eraser {
-                Picker("橡皮擦模式", selection: Binding(
-                    get: { settings.eraserMode },
-                    set: { activeViewModel.settings.eraserMode = $0 }
-                )) {
-                    ForEach(EraserMode.allCases) { mode in
-                        Text(mode.title).tag(mode)
+                ForEach(EraserMode.allCases) { mode in
+                    let selected = settings.eraserMode == mode
+                    Button {
+                        activeViewModel.settings.eraserMode = mode
+                    } label: {
+                        Text(mode == .whole ? "整笔" : "精准")
+                            .font(.system(size: 10, weight: .semibold))
+                            .frame(width: 32, height: 24)
+                            .background(
+                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    .fill(selected ? Color.markAccent.opacity(0.18) : Color.secondary.opacity(0.10))
+                            )
+                            .foregroundStyle(selected ? Color.markAccent : .primary)
                     }
+                    .buttonStyle(.plain)
                 }
-                .pickerStyle(.segmented)
-                .frame(width: 120)
-                notabilityThicknessDots
-                Toggle("仅擦荧光笔", isOn: Binding(
-                    get: { settings.eraserHighlighterOnly },
-                    set: { activeViewModel.settings.eraserHighlighterOnly = $0 }
-                ))
-                .toggleStyle(.button)
-                .font(.caption)
+                Divider().frame(width: 24)
+                verticalThicknessDots
+                Divider().frame(width: 24)
+                Button {
+                    activeViewModel.settings.eraserHighlighterOnly.toggle()
+                } label: {
+                    Image(systemName: "highlighter")
+                        .font(.system(size: 14, weight: .semibold))
+                        .frame(width: 30, height: 28)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(settings.eraserHighlighterOnly ? Color.markAccent.opacity(0.18) : Color.secondary.opacity(0.10))
+                        )
+                        .foregroundStyle(settings.eraserHighlighterOnly ? Color.markAccent : .primary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("仅擦荧光笔")
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-
-        return ViewThatFits(in: .vertical) {
-            panelBody
-            ScrollView(.vertical, showsIndicators: false) {
-                panelBody
-            }
-            .frame(maxHeight: maxHeight)
-        }
-        .fixedSize(horizontal: true, vertical: false)
-        .liquidGlass(cornerRadius: 20, interactive: false)
+        .padding(.vertical, 8)
+        .padding(.horizontal, 6)
     }
 
     @ViewBuilder
@@ -2069,65 +2356,82 @@ private struct EditorWorkspaceView: View {
         }
     }
 
-    private func toolPalette(expandUpward: Bool) -> some View {
+    private func toolPalette(expandUpward: Bool, maxPrimaryWidth: CGFloat, maxSecondaryWidth: CGFloat) -> some View {
+        let allEntries = primaryBarEntries
+        let slotStride: CGFloat = 38
+        let fullWidth = CGFloat(allEntries.count) * slotStride + 32
+        let needsPaging = fullWidth > maxPrimaryWidth
+        let perPage = max(4, Int(floor((maxPrimaryWidth - 54) / slotStride)))
+        let pageCount = needsPaging ? max(1, Int(ceil(Double(allEntries.count) / Double(perPage)))) : 1
+        let safePage = min(max(0, toolbarPageIndex), pageCount - 1)
+        let visibleEntries: [PrimaryBarEntry] = {
+            guard needsPaging else { return allEntries }
+            let start = safePage * perPage
+            let end = min(allEntries.count, start + perPage)
+            return Array(allEntries[start..<end])
+        }()
+
         let mainRow = HStack(spacing: 3) {
-            ForEach(settings.visibleOrderedTools) { kind in
-                toolButton(kind)
+            ForEach(Array(visibleEntries.enumerated()), id: \.element.id) { idx, entry in
+                if !needsPaging && idx == settings.visibleOrderedTools.count {
+                    Divider().frame(height: 22)
+                }
+                primaryUtilityButton(entry, vertical: false)
             }
-            Divider().frame(height: 22)
-            Button { showingPhotoPicker = true } label: {
-                Image(systemName: "plus.circle")
-                    .font(.system(size: 18))
-                    .frame(width: 32, height: 34)
-            }
-            .accessibilityLabel("插入相册图片")
 
-            Button { showingAudio = true } label: {
-                Image(systemName: activeAudio.isRecording ? "record.circle.fill" : "mic")
-                    .font(.system(size: 18))
-                    .foregroundStyle(activeAudio.isRecording ? Color.red : Color.primary)
-                    .frame(width: 32, height: 34)
-            }
-            .accessibilityLabel("录音")
-            .popover(isPresented: $showingAudio) {
-                AudioNotesView(audio: activeAudio) {
-                    withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
-                        showingThumbnails = false
-                        showingSearch = false
-                        showingTranscriptSidebar = true
+            if needsPaging {
+                Divider().frame(height: 20)
+                Button {
+                    withAnimation(.easeOut(duration: 0.16)) {
+                        toolbarPageIndex = (safePage + 1) % pageCount
                     }
+                } label: {
+                    Image(systemName: safePage < pageCount - 1 ? "chevron.right" : "chevron.left")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 26, height: 34)
+                        .contentShape(Rectangle())
                 }
-                .frame(width: 360, height: 480)
+                .buttonStyle(.plain)
+                .accessibilityLabel(safePage < pageCount - 1 ? "下一页工具" : "返回首页工具")
             }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 3)
 
-            Button {
-                withAnimation(.easeOut(duration: 0.22)) {
-                    if !showingSearch { showingThumbnails = false; showingTranscriptSidebar = false }
-                    showingSearch.toggle()
-                }
-            } label: {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 17))
-                    .foregroundStyle(showingSearch ? Color.markAccent : Color.primary)
-                    .frame(width: 32, height: 34)
+        let secondaryRow = ViewThatFits(in: .horizontal) {
+            VStack(spacing: 6) {
+                horizontalSecondaryRows
             }
-            .accessibilityLabel("搜索手写与文本")
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                VStack(spacing: 6) {
+                    horizontalSecondaryRows
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+            }
+            .frame(maxWidth: maxSecondaryWidth)
         }
 
-        return VStack(spacing: 7) {
+        return VStack(spacing: 0) {
             if expandUpward && hasVisibleSecondaryOptions {
-                horizontalSecondaryRows
+                secondaryRow
+                    .transition(.opacity)
+                Divider()
+                    .padding(.horizontal, 12)
             }
             mainRow
             if !expandUpward && hasVisibleSecondaryOptions {
-                horizontalSecondaryRows
+                Divider()
+                    .padding(.horizontal, 12)
+                secondaryRow
+                    .transition(.opacity)
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 3)
         .liquidGlass(cornerRadius: 22, interactive: false)
-        .animation(.easeOut(duration: 0.20), value: tool)
-        .animation(.easeOut(duration: 0.20), value: showColorRow)
     }
 
     private func cornerStyleButton(title: String, systemImage: String, rounded: Bool) -> some View {
