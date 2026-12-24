@@ -1882,7 +1882,7 @@ struct LibraryView: View {
             }
             Divider()
             Button { showingImporter = true } label: {
-                Label("导入 PDF（支持多选）", image: "CreationMenuPDF")
+                Label("导入文件（PDF / Markdown / PPT / Word）", image: "CreationMenuPDF")
             }
             Button { showingPhotoImporter = true } label: {
                 Label("从相册导入图片", image: "CreationMenuPhotos")
@@ -1936,16 +1936,16 @@ struct LibraryView: View {
             Image(systemName: "scribble.variable")
                 .font(.system(size: 52))
                 .foregroundStyle(Color.markAccent)
-            Text("把 PDF 与无限白板变成顺滑的纸")
+            Text("把 PDF、Markdown、PPT、Word 与无限白板变成顺滑的纸")
                 .font(.title2.weight(.semibold))
-            Text("导入 PDF、新建纸张笔记或无限大白板。\n钢笔防抖、荧光笔、形状、套索、录音同步全部本地运行。")
+            Text("导入 PDF / Markdown / PPT / Word（自动转 PDF）、新建纸张笔记或无限大白板。\n钢笔防抖、荧光笔、形状、套索、录音同步全部本地运行。")
                 .multilineTextAlignment(.center)
                 .foregroundStyle(.secondary)
             Group {
                 if isUltraNarrow {
                     VStack(spacing: 10) {
                         Button { showingImporter = true } label: {
-                            Label("导入 PDF", systemImage: "doc.badge.plus").frame(maxWidth: 220)
+                            Label("导入文件", systemImage: "doc.badge.plus").frame(maxWidth: 220)
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(Color.markAccent)
@@ -1971,7 +1971,7 @@ struct LibraryView: View {
                 } else {
                     HStack(spacing: 12) {
                         Button { showingImporter = true } label: {
-                            Label("导入 PDF", systemImage: "doc.badge.plus")
+                            Label("导入文件", systemImage: "doc.badge.plus")
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(Color.markAccent)
