@@ -18,39 +18,32 @@ struct PaperStylePreviewCard: View {
 
     var body: some View {
         VStack(spacing: 6) {
-            ZStack {
-                Group {
-                    if let fixedHeight {
-                        PaperTemplateThumbnailView(style: style)
-                            .frame(width: fixedHeight * aspectRatio, height: fixedHeight)
-                    } else {
-                        PaperTemplateThumbnailView(style: style)
-                            .aspectRatio(aspectRatio, contentMode: .fit)
-                    }
-                }
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .strokeBorder(
-                                isSelected ? Color.markAccent : Color.primary.opacity(0.14),
-                                lineWidth: isSelected ? 2.5 : 1
-                            )
-                    )
-                    .shadow(color: .black.opacity(isSelected ? 0.14 : 0.06), radius: isSelected ? 5 : 2, y: 1)
-
-                if isSelected {
-                    VStack {
-                        HStack {
-                            Spacer()
-                            Image(systemName: "checkmark.circle.fill")
-                                .font(.system(size: 18, weight: .bold))
-                                .foregroundStyle(.white, Color.markAccent)
-                                .padding(6)
-                        }
-                        Spacer()
-                    }
+            Group {
+                if let fixedHeight {
+                    PaperTemplateThumbnailView(style: style)
+                        .frame(width: fixedHeight * aspectRatio, height: fixedHeight)
+                } else {
+                    PaperTemplateThumbnailView(style: style)
+                        .aspectRatio(aspectRatio, contentMode: .fit)
                 }
             }
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(alignment: .topTrailing) {
+                if isSelected {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundStyle(.white, Color.markAccent)
+                        .padding(6)
+                }
+            }
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(
+                        isSelected ? Color.markAccent : Color.primary.opacity(0.14),
+                        lineWidth: isSelected ? 2.5 : 1
+                    )
+            )
+            .shadow(color: .black.opacity(isSelected ? 0.14 : 0.06), radius: isSelected ? 5 : 2, y: 1)
 
             Text(title)
                 .font(.caption.weight(isSelected ? .semibold : .medium))

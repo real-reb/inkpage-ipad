@@ -908,13 +908,16 @@ final class BoxEditor: UITextView {
 
     func apply(_ change: (inout [NSAttributedString.Key: Any]) -> Void, paragraph: Bool = false) {
         unmarkText()
-        var range = selectedRange
+        let savedSelection = selectedRange
+        var range = savedSelection
         if paragraph { range = (text as NSString).paragraphRange(for: range) }
         if range.length == 0 {
             var attrs = typingAttributes
             change(&attrs)
+            if textStorage.length == 0, let f = attrs[.font] as? UIFont {
+                super.font = f
+            }
             typingAttributes = attrs
-            if let f = attrs[.font] as? UIFont { font = f }
         } else {
             let old = NSAttributedString(attributedString: textStorage)
             textStorage.beginEditing()
@@ -927,9 +930,13 @@ final class BoxEditor: UITextView {
             var typing = typingAttributes
             change(&typing)
             typingAttributes = typing
-            if let f = typing[.font] as? UIFont { font = f }
+            // Restore exact selection without touching `self.font` (which in UIKit overwrites the entire textStorage!).
+            selectedRange = savedSelection
         }
-        if paper.isRuledPattern { applyRuledLineAlignment() }
+        if paper.isRuledPattern {
+            applyRuledLineAlignment()
+            if savedSelection.length > 0 { selectedRange = savedSelection }
+        }
         refresh?()
     }
 
@@ -1144,8 +1151,8 @@ final class BoxEditor: UITextView {
         unitScale = scale
         applyPaperInsets()
         let scaledTyping = attrs.attributes(scale)
-        if let scaledFont = scaledTyping[.font] as? UIFont {
-            // Keep `self.font` synced to `scaledFont` so UIKit never falls back to unscaled 18pt (6pt at 2.95x zoom)!
+        if textStorage.length == 0, let scaledFont = scaledTyping[.font] as? UIFont {
+            // Only assign `super.font` when empty; on non-empty textStorage UIKit's `font` setter wipes per-run fonts!
             super.font = scaledFont
         }
         if savedSelection.length == 0 { typingAttributes = scaledTyping }

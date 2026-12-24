@@ -3018,7 +3018,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         guard let model = textModel, let id = model.selection?.textIDs.first,
               let text = content.texts.first(where: { $0.id == id }) else { return }
         model.clearSelection()
-        beginText(at: CGPoint(x: text.x, y: text.y), target: id)
+        beginText(at: CGPoint(x: text.x, y: text.y), target: id, selectAll: true)
     }
 
     private var enclosingPDFViewForZoom:PDFView? {
@@ -3063,7 +3063,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         beginText(at:p,box:CGRect(origin:p,size:CGSize(width:180,height:30)))
     }
 
-    private func beginText(at point: CGPoint, target: UUID? = nil, box: CGRect? = nil) {
+    private func beginText(at point: CGPoint, target: UUID? = nil, box: CGRect? = nil, selectAll: Bool = false) {
         guard let model = textModel, inlineText == nil else { return }
         model.textTap(page: pageIndex, point: point, target: target, create: box != nil)
         guard model.showTextEditor else { return }
@@ -3095,8 +3095,12 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         editor.contentInsetAdjustmentBehavior = .never
         if let existing {
             editor.attributedText = StrokeRenderer.styledText(existing)
-            if let f = editor.attributedText.attribute(.font, at: 0, effectiveRange: nil) as? UIFont {
-                editor.font = f
+            if editor.attributedText.length > 0 {
+                editor.typingAttributes = editor.attributedText.attributes(at: 0, effectiveRange: nil)
+            } else {
+                let fallbackFont = StrokeRenderer.annotationFont(size: existing.fontSize, bold: existing.bold, italic: existing.italic == true)
+                editor.font = fallbackFont
+                editor.typingAttributes = [.font: fallbackFont, .foregroundColor: UIColor(hex: existing.colorHex)]
             }
         } else {
             let size = model.settings.width(for: .text)
@@ -3122,7 +3126,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         installTextKeyboardScrollGuard()
         preserveEnclosingScrollOffset(duration: 0.65) {
             editor.becomeFirstResponder()
-            if existing != nil, !textLocked,
+            if selectAll, !textLocked, editor.textStorage.length > 0 {
+                editor.selectedRange = NSRange(location: 0, length: editor.textStorage.length)
+                syncTextFormattingBar()
+            } else if existing != nil, !textLocked,
                let caret = editor.closestPosition(to: editor.convert(viewPoint(fromPage: point), from: self)) {
                 editor.selectedTextRange = editor.textRange(from: caret, to: caret)
             }
@@ -3711,7 +3718,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             if #available(iOS 17.5, *) {
                 hoverAngle += gesture.rollAngle
             }
-            cursor.setAffineTransform(CGAffineTransform(rotationAngle: hoverAngle))
+            cursor.setAffineTransform(CGAffineTransform(rotationAngle: -hoverAngle))
         } else {
             cursor.setAffineTransform(.identity)
         }
@@ -6328,22 +6335,32 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 }
                 return
             }
-            if let last = tapePoints.last,
-               hypot(point.x - CGFloat(last.x), point.y - CGFloat(last.y)) > 3 {
+            let coalesced = event?.coalescedTouches(for: active) ?? [active]
+            var dirtyPoints: [CGPoint] = []
+            if let prev = tapePoints.last {
+                dirtyPoints.append(prev.cgPoint)
+            }
+            for touchSample in coalesced {
+                let samplePt = pagePoint(from: touchSample.location(in: self))
+                guard let last = tapePoints.last,
+                      hypot(samplePt.x - CGFloat(last.x), samplePt.y - CGFloat(last.y)) > 1.5 else { continue }
                 let sample = InkPoint(
-                    x: Double(point.x),
-                    y: Double(point.y),
-                    pressure: active.type == .pencil ? 1.0 : 0.5,
-                    altitude: active.type == .pencil ? Double(active.altitudeAngle) : 1.0,
+                    x: Double(samplePt.x),
+                    y: Double(samplePt.y),
+                    pressure: touchSample.type == .pencil ? 1.0 : 0.5,
+                    altitude: touchSample.type == .pencil ? Double(touchSample.altitudeAngle) : 1.0,
                     azimuth: {
-                        guard active.type == .pencil else { return 0.0 }
-                        var a = Double(active.azimuthAngle(in: self))
-                        if #available(iOS 17.5, *) { a += Double(active.rollAngle) }
+                        guard touchSample.type == .pencil else { return 0.0 }
+                        var a = Double(touchSample.azimuthAngle(in: self))
+                        if #available(iOS 17.5, *) { a += Double(touchSample.rollAngle) }
                         return a
                     }(),
-                    time: max(0, active.timestamp - strokeStartTime)
+                    time: max(0, touchSample.timestamp - strokeStartTime)
                 )
                 tapePoints.append(sample)
+                dirtyPoints.append(samplePt)
+            }
+            if dirtyPoints.count > 1 {
                 if settings.shapeSnapEnabled || !UserDefaults.standard.bool(forKey: "noStraight") {
                     armSnap(at: point)
                 }
@@ -6351,8 +6368,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     surface.isHidden = false
                     requestInkDisplay()
                 } else {
-                    let margin = settings.width(for: .tape) * 0.85 + 14
-                    let rect = InkGeometry.bounds(of: [last.cgPoint, point]).insetBy(dx: -margin, dy: -margin)
+                    let margin = settings.width(for: .tape) * 0.95 + 16
+                    let rect = InkGeometry.bounds(of: dirtyPoints).insetBy(dx: -margin, dy: -margin)
                     requestInkDisplay(viewRect(fromPage: rect))
                 }
             }

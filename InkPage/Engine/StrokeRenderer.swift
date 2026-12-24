@@ -588,7 +588,10 @@ enum StrokeRenderer {
     private final class CachedTapeGeometry {
         let pointCount: Int
         let firstPoint: CGPoint
+        let midPoint: CGPoint
         let lastPoint: CGPoint
+        let firstAzimuth: Double
+        let lastAzimuth: Double
         let width: Double
         let shapeKind: ShapeKind?
         let isFilledShape: Bool?
@@ -602,7 +605,10 @@ enum StrokeRenderer {
              shadowEdgePath: CGPath, highlightEdgePath: CGPath, shadowNormal: CGPoint) {
             self.pointCount = tape.points.count
             self.firstPoint = tape.points.first?.cgPoint ?? .zero
+            self.midPoint = tape.points.isEmpty ? .zero : tape.points[tape.points.count / 2].cgPoint
             self.lastPoint = tape.points.last?.cgPoint ?? .zero
+            self.firstAzimuth = tape.points.first?.azimuth ?? 0
+            self.lastAzimuth = tape.points.last?.azimuth ?? 0
             self.width = tape.width
             self.shapeKind = tape.shapeKind
             self.isFilledShape = tape.isFilledShape
@@ -618,10 +624,13 @@ enum StrokeRenderer {
                   abs(width - tape.width) < 1e-4,
                   shapeKind == tape.shapeKind,
                   isFilledShape == tape.isFilledShape,
-                  let f = tape.points.first?.cgPoint,
-                  let l = tape.points.last?.cgPoint else { return false }
-            return abs(f.x - firstPoint.x) < 1e-4 && abs(f.y - firstPoint.y) < 1e-4
-                && abs(l.x - lastPoint.x) < 1e-4 && abs(l.y - lastPoint.y) < 1e-4
+                  let f = tape.points.first,
+                  let l = tape.points.last else { return false }
+            let m = tape.points[tape.points.count / 2]
+            return abs(f.x - Double(firstPoint.x)) < 1e-4 && abs(f.y - Double(firstPoint.y)) < 1e-4
+                && abs(m.x - Double(midPoint.x)) < 1e-4 && abs(m.y - Double(midPoint.y)) < 1e-4
+                && abs(l.x - Double(lastPoint.x)) < 1e-4 && abs(l.y - Double(lastPoint.y)) < 1e-4
+                && abs(f.azimuth - firstAzimuth) < 1e-3 && abs(l.azimuth - lastAzimuth) < 1e-3
         }
     }
 
@@ -646,34 +655,32 @@ enum StrokeRenderer {
         let width = max(4, CGFloat(tape.width))
         let halfW = width * 0.5
 
-        // Deduplicate micro-clustered samples so tiny start/end jitter never flips tangents or creates corner spikes.
-        let minStep = max(1.6, width * (rawSamples.count > 160 ? 0.16 : 0.09))
-        var samples: [InkPoint] = [rawSamples[0]]
-        samples.reserveCapacity(rawSamples.count)
+        // Deduplicate micro-clustered samples while keeping tight resolution for smooth curves and 90° turns.
+        let minStep = max(1.0, width * (rawSamples.count > 260 ? 0.11 : 0.05))
+        var dedup: [InkPoint] = [rawSamples[0]]
+        dedup.reserveCapacity(rawSamples.count)
         for i in 1..<(rawSamples.count - 1) {
-            let prev = samples[samples.count - 1]
+            let prev = dedup[dedup.count - 1]
             let curr = rawSamples[i]
             if hypot(CGFloat(curr.x - prev.x), CGFloat(curr.y - prev.y)) >= minStep {
-                samples.append(curr)
+                dedup.append(curr)
             }
         }
         let lastRaw = rawSamples[rawSamples.count - 1]
-        if let prev = samples.last,
+        if let prev = dedup.last,
            hypot(CGFloat(lastRaw.x - prev.x), CGFloat(lastRaw.y - prev.y)) >= 0.5 {
-            samples.append(lastRaw)
-        } else if samples.count >= 2 {
-            samples[samples.count - 1] = lastRaw
+            dedup.append(lastRaw)
+        } else if dedup.count >= 2 {
+            dedup[dedup.count - 1] = lastRaw
         } else {
-            samples.append(lastRaw)
+            dedup.append(lastRaw)
         }
 
-        let pts = samples.map(\.cgPoint)
-        let n = pts.count
-        guard n >= 2 else { return nil }
+        guard dedup.count >= 2 else { return nil }
 
         // Snapped straight tape line: crisp capsule-like strip with 35% rounded arc caps on both ends.
-        if tape.shapeKind == .line && n == 2 {
-            let p0 = pts[0], p1 = pts[1]
+        if tape.shapeKind == .line && dedup.count == 2 {
+            let p0 = dedup[0].cgPoint, p1 = dedup[1].cgPoint
             let dx = p1.x - p0.x, dy = p1.y - p0.y
             let segLen = hypot(dx, dy)
             guard segLen > 1e-3 else { return nil }
@@ -696,8 +703,82 @@ enum StrokeRenderer {
             let hPath = CGMutablePath()
             hPath.move(to: CGPoint(x: p0.x - snx * edgeOffset + tx * cornerR, y: p0.y - sny * edgeOffset + ty * cornerR))
             hPath.addLine(to: CGPoint(x: p1.x - snx * edgeOffset - tx * cornerR, y: p1.y - sny * edgeOffset - ty * cornerR))
+            let entry = CachedTapeGeometry(tape: tape, fillPath: path, outlinePath: path,
+                                           shadowEdgePath: sPath, highlightEdgePath: hPath, shadowNormal: shadowNormal)
+            tapeGeometryCache.setObject(entry, forKey: tape.id as NSUUID, cost: 512)
             return (path, path, sPath, hPath, shadowNormal)
         }
+
+        // Chaikin quadratic B-spline corner-cutting (2 passes for normal strokes, 1 pass for ultra-long strokes)
+        // turns every sharp 90° turn into a C¹-smooth rounded bend with zero overshoot, zero faceted polylines,
+        // and circular azimuth interpolation so nib orientation never wraps or snaps across ±π.
+        struct TapeNode {
+            var x: CGFloat
+            var y: CGFloat
+            var az: CGFloat
+        }
+        func lerpAngle(_ a: CGFloat, _ b: CGFloat, _ t: CGFloat) -> CGFloat {
+            var diff = b - a
+            while diff > .pi { diff -= 2 * .pi }
+            while diff < -.pi { diff += 2 * .pi }
+            return a + diff * t
+        }
+        var nodes: [TapeNode] = dedup.map { TapeNode(x: CGFloat($0.x), y: CGFloat($0.y), az: CGFloat($0.azimuth)) }
+        if nodes.count >= 3 {
+            let passes = nodes.count > 220 ? 1 : 2
+            for _ in 0..<passes {
+                var next: [TapeNode] = []
+                next.reserveCapacity(nodes.count * 2)
+                next.append(nodes[0])
+                for i in 0..<(nodes.count - 1) {
+                    let a = nodes[i]
+                    let b = nodes[i + 1]
+                    if i > 0 {
+                        next.append(TapeNode(
+                            x: a.x * 0.75 + b.x * 0.25,
+                            y: a.y * 0.75 + b.y * 0.25,
+                            az: lerpAngle(a.az, b.az, 0.25)
+                        ))
+                    }
+                    if i < nodes.count - 2 {
+                        next.append(TapeNode(
+                            x: a.x * 0.25 + b.x * 0.75,
+                            y: a.y * 0.25 + b.y * 0.75,
+                            az: lerpAngle(a.az, b.az, 0.75)
+                        ))
+                    }
+                }
+                next.append(nodes[nodes.count - 1])
+                nodes = next
+            }
+        }
+        // Adaptive subdivision if any straight span is still long so fast strokes stay silky smooth.
+        let maxSegLen = max(2.6, width * 0.14)
+        if nodes.count < 520 {
+            var dense: [TapeNode] = [nodes[0]]
+            dense.reserveCapacity(min(700, nodes.count + 32))
+            for i in 0..<(nodes.count - 1) {
+                let a = nodes[i], b = nodes[i + 1]
+                let dist = hypot(b.x - a.x, b.y - a.y)
+                if dist > maxSegLen && dense.count < 640 {
+                    let steps = min(8, Int(ceil(dist / maxSegLen)))
+                    for s in 1..<steps {
+                        let t = CGFloat(s) / CGFloat(steps)
+                        dense.append(TapeNode(
+                            x: a.x + (b.x - a.x) * t,
+                            y: a.y + (b.y - a.y) * t,
+                            az: lerpAngle(a.az, b.az, t)
+                        ))
+                    }
+                }
+                dense.append(b)
+            }
+            nodes = dense
+        }
+
+        let pts = nodes.map { CGPoint(x: $0.x, y: $0.y) }
+        let n = pts.count
+        guard n >= 2 else { return nil }
 
         // 1. Compute smoothed unit tangents at every point.
         var tangents = [CGPoint](repeating: CGPoint(x: 1, y: 0), count: n)
@@ -719,8 +800,8 @@ enum StrokeRenderer {
         //    and sweeps a rounded capsule nib (length = width, minor thickness = 20% of width).
         //    Resulting effective width = (width - nibThickness) * |sin(angle)| + nibThickness:
         //    100% perpendicular, smooth physical narrowing on turns, ~20% rounded stroke at 90° (never 0!).
-        let usesPencilAngle = samples.contains { abs($0.azimuth) > 1e-4 || $0.pressure > 0.75 }
-        let nibThickness = max(2.6, width * 0.20)
+        let usesPencilAngle = dedup.contains { abs($0.azimuth) > 1e-4 || $0.pressure > 0.75 }
+        let nibThickness = max(2.8, width * 0.22)
         let nibRadius = nibThickness * 0.5
         let halfSpan = max(0.0, halfW - nibRadius)
         var nibs: [CGPoint] = []
@@ -730,7 +811,7 @@ enum StrokeRenderer {
             let pn = CGPoint(x: -t.y, y: t.x)
             var v: CGPoint
             if usesPencilAngle {
-                let az = CGFloat(samples[i].azimuth)
+                let az = nodes[i].az
                 v = CGPoint(x: -sin(az), y: cos(az))
             } else {
                 v = pn
@@ -739,8 +820,9 @@ enum StrokeRenderer {
                 if v.x * prev.x + v.y * prev.y < 0 {
                     v = CGPoint(x: -v.x, y: -v.y)
                 }
-                let sx = prev.x * 0.55 + v.x * 0.45
-                let sy = prev.y * 0.55 + v.y * 0.45
+                let blend: CGFloat = usesPencilAngle ? 0.35 : 0.20
+                let sx = prev.x * blend + v.x * (1.0 - blend)
+                let sy = prev.y * blend + v.y * (1.0 - blend)
                 let sl = hypot(sx, sy)
                 if sl > 1e-4 {
                     v = CGPoint(x: sx / sl, y: sy / sl)
@@ -798,15 +880,51 @@ enum StrokeRenderer {
             )
         }
 
+        // Exact 2D convex hull of the 4 nib endpoints {A_i, B_i, A_{i+1}, B_{i+1}} + Minkowski offset
+        // by `nibRadius`: mathematically impossible to bowtie, twist, or sprout sharp spikes at 90°/180° turns!
+        func addConvexHullWithOffset(_ path: CGMutablePath, _ p0: CGPoint, _ p1: CGPoint, _ p2: CGPoint, _ p3: CGPoint, r: CGFloat) {
+            var arr = [p0, p1, p2, p3]
+            arr.sort { ($0.x != $1.x) ? ($0.x < $1.x) : ($0.y < $1.y) }
+            func cross(_ o: CGPoint, _ a: CGPoint, _ b: CGPoint) -> CGFloat {
+                (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x)
+            }
+            var lower: [CGPoint] = []
+            for p in arr {
+                while lower.count >= 2 && cross(lower[lower.count - 2], lower[lower.count - 1], p) <= 1e-4 {
+                    lower.removeLast()
+                }
+                lower.append(p)
+            }
+            var upper: [CGPoint] = []
+            for p in arr.reversed() {
+                while upper.count >= 2 && cross(upper[upper.count - 2], upper[upper.count - 1], p) <= 1e-4 {
+                    upper.removeLast()
+                }
+                upper.append(p)
+            }
+            lower.removeLast()
+            upper.removeLast()
+            let hull = lower + upper
+            guard hull.count >= 2 else { return }
+            if hull.count >= 3 {
+                path.move(to: hull[0])
+                for k in 1..<hull.count { path.addLine(to: hull[k]) }
+                path.closeSubpath()
+            }
+            for k in 0..<hull.count {
+                let a = hull[k]
+                let b = hull[(k + 1) % hull.count]
+                addSegmentBar(path, a, b, halfThick: r)
+            }
+        }
+
         let fillPath = CGMutablePath()
         let r = nibRadius
         let d = r * 2.0
         for i in 0..<(n - 1) {
-            addPositiveWindingQuad(fillPath, leftPts[i], leftPts[i + 1], rightPts[i + 1], rightPts[i])
-            addSegmentBar(fillPath, leftPts[i], leftPts[i + 1], halfThick: r)
-            addSegmentBar(fillPath, rightPts[i], rightPts[i + 1], halfThick: r)
+            addConvexHullWithOffset(fillPath, leftPts[i], rightPts[i], leftPts[i + 1], rightPts[i + 1], r: r)
         }
-        // Start & end nib bars + endpoint rounded discs seal the capsule ends & all corners cleanly.
+        // Seal start & end capsule nibs + smooth rounded discs at all smoothed rail nodes.
         addSegmentBar(fillPath, leftPts[0], rightPts[0], halfThick: r)
         addSegmentBar(fillPath, leftPts[n - 1], rightPts[n - 1], halfThick: r)
         for i in 0..<n {
@@ -859,9 +977,10 @@ enum StrokeRenderer {
         return (unifiedPath, unifiedPath, sRail, hRail, shadowNormal)
     }
 
-    /// Draws a single-pass, CTM-aware soft drop shadow + opaque fill using `.winding` rule.
-    /// Zero offscreen transparency layers -> ~100x faster than multi-pass layers while still
-    /// producing ONE unified outer-envelope shadow with zero internal overlap darkening.
+    /// Draws a 100% CTM-flip-invariant, zoom-invariant page-space feathered drop shadow + opaque fill
+    /// using `.winding` rule. Because every pass translates in page coordinates (zero `CGContext.setShadow`
+    /// baseCTM flip mismatch and zero device-pixel blur clamping), live UIView preview, committed Metal
+    /// whiteboard textures, and PDF exports render pixel-identical shadows at every zoom level.
     private static func fillWithSoftShadow(
         path: CGPath,
         fillColor: CGColor,
@@ -870,20 +989,25 @@ enum StrokeRenderer {
         alpha: CGFloat,
         in context: CGContext
     ) {
-        let ctm = context.ctm
-        let scale = max(0.25, hypot(ctm.a, ctm.b))
-        // Clamp device-space blur so 600–800% whiteboard zoom stays fast and crisp.
-        let devBlur = min(10.0, max(1.0, blur * scale))
-        let devOffset = CGSize(
-            width: min(12.0, max(-12.0, offset.width * scale)),
-            height: min(12.0, max(-12.0, offset.height * scale))
-        )
         context.saveGState()
-        context.setShadow(
-            offset: devOffset,
-            blur: devBlur,
-            color: UIColor.black.withAlphaComponent(alpha).cgColor
-        )
+        context.setAllowsAntialiasing(true)
+        context.setShouldAntialias(true)
+
+        let spread = max(0.6, blur * 0.42)
+        let tiers: [(ox: CGFloat, oy: CGFloat, a: CGFloat)] = [
+            (offset.width + spread * 0.70, offset.height + spread * 0.85, alpha * 0.24),
+            (offset.width + spread * 0.30, offset.height + spread * 0.38, alpha * 0.36),
+            (offset.width * 0.72,          offset.height * 0.72,          alpha * 0.48)
+        ]
+        for tier in tiers {
+            context.saveGState()
+            context.translateBy(x: tier.ox, y: tier.oy)
+            context.addPath(path)
+            context.setFillColor(UIColor.black.withAlphaComponent(tier.a).cgColor)
+            context.fillPath(using: .winding)
+            context.restoreGState()
+        }
+
         context.addPath(path)
         context.setFillColor(fillColor)
         context.fillPath(using: .winding)
@@ -1043,11 +1167,13 @@ enum StrokeRenderer {
         // 1. Unified outer-envelope rim drawn UNDER the opaque body inside a tight per-tape rect
         //    so internal overlap seams are hidden and only the true outer silhouette border remains.
         context.saveGState()
-        context.setAlpha(0.24)
+        context.setAllowsAntialiasing(true)
+        context.setShouldAntialias(true)
+        context.setAlpha(0.22)
         context.beginTransparencyLayer(in: tightLayerRect, auxiliaryInfo: nil)
         context.addPath(fillPath)
         context.setStrokeColor(darkerEdge.cgColor)
-        context.setLineWidth(1.6)
+        context.setLineWidth(1.2)
         context.setLineJoin(.round)
         context.setLineCap(.round)
         context.setMiterLimit(2.0)
