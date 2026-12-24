@@ -1777,19 +1777,19 @@ private struct EditorWorkspaceView: View {
             // GeometryReader .position) so expanding/collapsing Layer 2 causes 0.0 pt jitter on Layer 1!
             Group {
                 if edge.isVertical {
-                    verticalToolPalette(edge: edge, maxHeight: maxVerticalHeight)
+                    verticalToolPalette(edge: edge, maxHeight: maxVerticalHeight, dragGesture: dragGesture)
                 } else {
                     toolPalette(
                         expandUpward: edge == .bottom,
                         maxPrimaryWidth: maxHorizontalBarWidth,
-                        maxSecondaryWidth: maxSecondaryWidth
+                        maxSecondaryWidth: maxSecondaryWidth,
+                        dragGesture: dragGesture
                     )
                 }
             }
             .scaleEffect(isDraggingPalette ? 0.94 : 1.0)
             .shadow(color: isDraggingPalette ? Color.black.opacity(0.22) : .clear, radius: 18, y: 6)
             .offset(paletteDragTranslation)
-            .simultaneousGesture(dragGesture)
             .padding(.top, edge == .top ? top : (edge.isVertical ? verticalSafeTop : 0))
             .padding(.bottom, edge == .bottom ? bottomMargin : (edge.isVertical ? bottomMargin : 0))
             .padding(.leading, edge == .left ? sideMargin : 0)
@@ -1853,7 +1853,7 @@ private struct EditorWorkspaceView: View {
 
     // Unified single-container vertical toolbar (Left expands Right, Right expands Left) —
     // identical design language to Top/Bottom rotated 90°, with zero Layer-1 jitter!
-    private func verticalToolPalette(edge: ToolbarDockEdge, maxHeight: CGFloat) -> some View {
+    private func verticalToolPalette(edge: ToolbarDockEdge, maxHeight: CGFloat, dragGesture: some Gesture) -> some View {
         let mainBarContent = VStack(spacing: 5) {
             ForEach(settings.visibleOrderedTools) { kind in
                 toolButton(kind)
@@ -1874,6 +1874,7 @@ private struct EditorWorkspaceView: View {
             .frame(maxHeight: maxHeight)
         }
         .fixedSize(horizontal: true, vertical: false)
+        .simultaneousGesture(dragGesture)
         .background(
             GeometryReader { geo in
                 Color.clear
@@ -2527,7 +2528,7 @@ private struct EditorWorkspaceView: View {
         }
     }
 
-    private func toolPalette(expandUpward: Bool, maxPrimaryWidth: CGFloat, maxSecondaryWidth: CGFloat) -> some View {
+    private func toolPalette(expandUpward: Bool, maxPrimaryWidth: CGFloat, maxSecondaryWidth: CGFloat, dragGesture: some Gesture) -> some View {
         let allEntries = primaryBarEntries
         let slotStride: CGFloat = 38
         let fullWidth = CGFloat(allEntries.count) * slotStride + 32
@@ -2569,6 +2570,7 @@ private struct EditorWorkspaceView: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 3)
+        .simultaneousGesture(dragGesture)
 
         let secondaryRow = ViewThatFits(in: .horizontal) {
             VStack(spacing: 6) {
