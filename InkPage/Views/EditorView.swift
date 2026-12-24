@@ -1469,10 +1469,20 @@ private struct EditorWorkspaceView: View {
                             ratio = 0.5
                         }
                     } label: {
-                        Image(systemName: splitVertical ? "rectangle.split.2x1" : "rectangle.split.1x2")
-                            .foregroundStyle(Color.markAccent)
-                            .frame(width: 34, height: 36)
+                        HStack(spacing: 3) {
+                            Image(systemName: splitVertical ? "arrow.left.and.right" : "arrow.up.and.down")
+                                .font(.system(size: 11, weight: .bold))
+                            Image(systemName: splitVertical ? "rectangle.split.2x1" : "rectangle.split.1x2")
+                                .font(.system(size: 14, weight: .medium))
+                        }
+                        .foregroundStyle(Color.markAccent)
+                        .padding(.horizontal, 8)
+                        .frame(height: 28)
+                        .background(Color.markAccent.opacity(0.12), in: Capsule())
+                        .frame(height: 36)
+                        .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
                     .accessibilityLabel(splitVertical ? "切换为左右分屏" : "切换为上下分屏")
                 }
 

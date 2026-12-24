@@ -726,27 +726,100 @@ struct LibraryView: View {
                     renameFolderTarget = nil
                 }
             }
-            .confirmationDialog("将这份文档和批注移入最近删除？", isPresented: Binding(
-                get: { deleteTarget != nil },
-                set: { if !$0 { deleteTarget = nil } }
-            ), titleVisibility: .visible) {
-                Button("删除", role: .destructive) {
-                    if let deleteTarget { store.delete(deleteTarget) }
-                    deleteTarget = nil
+            .overlay {
+                if deleteTarget != nil || confirmingBatchDelete {
+                    let isBatch = confirmingBatchDelete
+                    let count = isBatch ? max(1, selectedItemIDs.count) : 1
+                    let subtitle: String = {
+                        if !isBatch, let target = deleteTarget {
+                            return "将「\(target.title)」和批注移入「最近删除」，可在设置中恢复。"
+                        }
+                        return "已选中的 \(count) 份笔记和批注将移入「最近删除」，可在设置中恢复。"
+                    }()
+                    ZStack {
+                        Color.black.opacity(0.32)
+                            .ignoresSafeArea()
+                            .onTapGesture {
+                                withAnimation(.easeOut(duration: 0.18)) {
+                                    deleteTarget = nil
+                                    confirmingBatchDelete = false
+                                }
+                            }
+
+                        VStack(alignment: .leading, spacing: 14) {
+                            HStack(spacing: 10) {
+                                Image(systemName: "trash.fill")
+                                    .font(.system(size: 16, weight: .semibold))
+                                    .foregroundStyle(.red)
+                                    .frame(width: 34, height: 34)
+                                    .background(Color.red.opacity(0.12), in: Circle())
+                                Text("删除 \(count) 份笔记？")
+                                    .font(.headline)
+                                    .foregroundStyle(.primary)
+                            }
+
+                            Text(subtitle)
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+
+                            HStack(spacing: 12) {
+                                Button {
+                                    withAnimation(.easeOut(duration: 0.18)) {
+                                        deleteTarget = nil
+                                        confirmingBatchDelete = false
+                                    }
+                                } label: {
+                                    Text("取消")
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(.primary)
+                                        .padding(.horizontal, 18)
+                                        .frame(height: 38)
+                                        .background(Color.secondary.opacity(0.14), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                                }
+                                .buttonStyle(.plain)
+
+                                Spacer(minLength: 8)
+
+                                Button {
+                                    withAnimation(.easeOut(duration: 0.18)) {
+                                        if isBatch {
+                                            let targets = store.items.filter { selectedItemIDs.contains($0.id) }
+                                            for item in targets { store.delete(item) }
+                                            selectedItemIDs.removeAll()
+                                            isSelecting = false
+                                            confirmingBatchDelete = false
+                                        } else if let target = deleteTarget {
+                                            store.delete(target)
+                                            deleteTarget = nil
+                                        }
+                                    }
+                                } label: {
+                                    Text("删除 \(count) 份笔记")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 18)
+                                        .frame(height: 38)
+                                        .background(Color.red, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(.top, 4)
+                        }
+                        .padding(20)
+                        .frame(maxWidth: 360)
+                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+                        )
+                        .shadow(color: .black.opacity(0.22), radius: 24, y: 10)
+                        .padding(.horizontal, 24)
+                    }
+                    .transition(.opacity.combined(with: .scale(scale: 0.96)))
                 }
-                Button("取消", role: .cancel) { deleteTarget = nil }
             }
-            .confirmationDialog("删除已勾选的 \(selectedItemIDs.count) 份笔记？可在设置的「最近删除」中恢复。",
-                                isPresented: $confirmingBatchDelete,
-                                titleVisibility: .visible) {
-                Button("删除 \(selectedItemIDs.count) 份笔记", role: .destructive) {
-                    let targets = store.items.filter { selectedItemIDs.contains($0.id) }
-                    for item in targets { store.delete(item) }
-                    selectedItemIDs.removeAll()
-                    isSelecting = false
-                }
-                Button("取消", role: .cancel) {}
-            }
+            .animation(.easeOut(duration: 0.20), value: deleteTarget != nil || confirmingBatchDelete)
             .confirmationDialog("删除这个主题？里面的笔记会移到未归档。",
                                 isPresented: Binding(
                                     get: { deleteFolderTarget != nil },
