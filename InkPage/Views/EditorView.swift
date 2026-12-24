@@ -280,9 +280,9 @@ private struct EditorWorkspaceView: View {
     @State private var isClosingSplitViaDrag = false
     @State private var reversed = false
 
-    private let minHorizontalSplitPane: CGFloat = 260
-    private let minHorizontalSplitTotal: CGFloat = 560
-    private let minVerticalSplitPane: CGFloat = 190
+    private let minHorizontalSplitPane: CGFloat = 320
+    private let minHorizontalSplitTotal: CGFloat = 680
+    private let minVerticalSplitPane: CGFloat = 240
     private let splitCloseEdgeThreshold: CGFloat = 115
     private var canHorizontalSplit: Bool { containerWidth >= minHorizontalSplitTotal }
     @State private var details = false
@@ -660,7 +660,7 @@ private struct EditorWorkspaceView: View {
         .onChange(of:activeViewModel.focusToken) { _ in focused.toggle() }
         .onChange(of:activeViewModel.switchToken) { _ in
             guard !noSwitcher, isFullScreenWindowState else { return }
-            withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
+            withAnimation(.easeOut(duration: 0.32)) {
                 noteSwitcherSplitMode = false
                 showingNoteSwitcher = true
                 switcherDragOffset = 0
@@ -670,7 +670,7 @@ private struct EditorWorkspaceView: View {
         .onChange(of: showingSplitPicker) { open in
             guard open else { return }
             showingSplitPicker = false
-            withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
+            withAnimation(.easeOut(duration: 0.32)) {
                 if showingNoteSwitcher && noteSwitcherSplitMode {
                     showingNoteSwitcher = false
                 } else {
@@ -948,24 +948,6 @@ private struct EditorWorkspaceView: View {
                 .accessibilityLabel("交换两侧笔记（可拖动分割线调节比例）")
                 .position(x:vertical ? w/2 : cut,y:vertical ? cut : h/2)
 
-                // Live floating hint pill when dragging past minimum width/height
-                if isDraggingSplitDivider && (shrinkingFirst || shrinkingSecond) {
-                    let sideName = vertical
-                        ? (shrinkingFirst ? "上方" : "下方")
-                        : (shrinkingFirst ? "左侧" : "右侧")
-                    Text(closeReady ? "松手丝滑关闭\(sideName)笔记" : "继续拖向边缘关闭 · 松手将回弹")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 7)
-                        .background(closeReady ? Color.red.opacity(0.92) : Color.black.opacity(0.78), in: Capsule())
-                        .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
-                        .position(
-                            x: vertical ? w / 2 : min(max(118, cut + (shrinkingFirst ? 96 : -96)), w - 118),
-                            y: vertical ? min(max(96, cut + (shrinkingFirst ? 44 : -44)), h - 72) : h / 2 - 48
-                        )
-                        .allowsHitTesting(false)
-                }
             }
             .onChange(of: allowHoriz) { canH in
                 if !canH && !splitVertical {
@@ -3705,7 +3687,7 @@ private struct EditorWorkspaceView: View {
     }
 
     private func closeNoteSwitcher() {
-        withAnimation(.spring(response: 0.32, dampingFraction: 0.88)) {
+        withAnimation(.easeOut(duration: 0.32)) {
             showingNoteSwitcher = false
             switcherDragOffset = 0
             isDraggingSwitcher = false
@@ -3815,7 +3797,7 @@ private struct EditorWorkspaceView: View {
                             .onEnded { value in
                                 let shouldOpen = value.translation.width > sidebarWidth * 0.25
                                     || value.predictedEndTranslation.width > sidebarWidth * 0.42
-                                withAnimation(.spring(response: 0.32, dampingFraction: 0.88)) {
+                                withAnimation(.easeOut(duration: 0.32)) {
                                     if shouldOpen { showingNoteSwitcher = true }
                                     switcherDragOffset = 0
                                     isDraggingSwitcher = false
@@ -3861,7 +3843,7 @@ private struct EditorWorkspaceView: View {
                                 guard isDraggingSwitcher, switcherDraggedNote == nil else { return }
                                 let shouldClose = -value.translation.width > sidebarWidth * 0.25
                                     || -value.predictedEndTranslation.width > sidebarWidth * 0.40
-                                withAnimation(.spring(response: 0.32, dampingFraction: 0.88)) {
+                                withAnimation(.easeOut(duration: 0.32)) {
                                     if shouldClose { showingNoteSwitcher = false }
                                     switcherDragOffset = 0
                                     isDraggingSwitcher = false
