@@ -212,38 +212,65 @@ final class InkStream {
         return (finalPath, bands, fullSpine)
     }
 
-    /// Rebuilds the exact ribbon CGPath from a persisted `BakedInkNode` spine without re-running
-    /// pressure/velocity filtering, spline fairing, or taper heuristics.
+    /// Rebuilds the exact capsule-union CGPath from a persisted `BakedInkNode` spine so
+    /// committed note strokes match `MetalLiveInkView` / `MetalWhiteboardView` pixel-for-pixel
+    /// at touchdown, sharp turns, and pen lift without running `BrushMath.ribbonPolygon`.
     static func ribbonPath(from spine: [BakedInkNode]) -> CGPath {
         let path = CGMutablePath()
         guard spine.count >= 2 else {
             if let p = spine.first {
-                let w = max(0.2, p.w)
-                path.addEllipse(in: CGRect(x: p.x - w * 0.5, y: p.y - w * 0.5, width: w, height: w))
+                let r = CGFloat(max(0.1, p.w * 0.5))
+                path.move(to: CGPoint(x: CGFloat(p.x) + r, y: CGFloat(p.y)))
+                path.addArc(center: CGPoint(x: p.x, y: p.y), radius: r,
+                            startAngle: 0, endAngle: .pi * 2, clockwise: false)
+                path.closeSubpath()
             }
             return path
         }
-        let pts = spine.map { InkPoint(x: $0.x, y: $0.y, pressure: 0.5, altitude: .pi / 2, azimuth: 0, time: 0) }
-        let widths = spine.map(\.w)
-        func appendRun(_ first: Int, _ last: Int) {
-            let polygon = BrushMath.ribbonPolygon(points: Array(pts[first...last]),
-                                                   widths: Array(widths[first...last]))
-            guard polygon.count >= 3 else { return }
-            path.addLines(between: polygon)
-            path.closeSubpath()
+        for i in 0..<(spine.count - 1) {
+            appendCapsule(from: spine[i], to: spine[i + 1], into: path)
         }
-        var run = 0
-        for i in 1..<(pts.count - 1) {
-            let u = pts[i].x - pts[i - 1].x, v = pts[i].y - pts[i - 1].y
-            let x = pts[i + 1].x - pts[i].x, y = pts[i + 1].y - pts[i].y
-            let m1 = hypot(u, v), m2 = hypot(x, y)
-            if m1 > 0.08 && m2 > 0.08 && u * x + v * y < 0.25 * m1 * m2 {
-                appendRun(run, i)
-                run = i
-            }
-        }
-        appendRun(run, pts.count - 1)
         return path
+    }
+
+    /// Appends one strictly convex, positive-winding (+1) uneven capsule (exact vector
+    /// equivalent of `sdUnevenCapsuleLive`) so `CGContext.fillPath()` computes a clean union.
+    private static func appendCapsule(from a: BakedInkNode, to b: BakedInkNode, into path: CGMutablePath) {
+        let r1 = max(0.1, a.w * 0.5)
+        let r2 = max(0.1, b.w * 0.5)
+        let dx = b.x - a.x
+        let dy = b.y - a.y
+        let h = hypot(dx, dy)
+
+        // Degenerate segment or one circle completely encloses the other: emit a single circle.
+        if h < 1e-4 || abs(r1 - r2) >= h * 0.999 {
+            let cx = CGFloat(r1 >= r2 ? a.x : b.x)
+            let cy = CGFloat(r1 >= r2 ? a.y : b.y)
+            let r = CGFloat(max(r1, r2))
+            path.move(to: CGPoint(x: cx + r, y: cy))
+            path.addArc(center: CGPoint(x: cx, y: cy), radius: r,
+                        startAngle: 0, endAngle: .pi * 2, clockwise: false)
+            path.closeSubpath()
+            return
+        }
+
+        let theta = atan2(dy, dx)
+        let cosPhi = max(-0.999999, min(0.999999, (r1 - r2) / h))
+        let phi = acos(cosPhi) // (0, pi)
+        let alphaL = theta + phi
+        let alphaR = theta - phi
+
+        let startPt = CGPoint(x: a.x + r1 * cos(alphaL), y: a.y + r1 * sin(alphaL))
+        let endBR = CGPoint(x: b.x + r2 * cos(alphaR), y: b.y + r2 * sin(alphaR))
+
+        // Consistent positive (+1) winding on both arcs so overlapping capsules never cancel out.
+        path.move(to: startPt)
+        path.addArc(center: CGPoint(x: a.x, y: a.y), radius: CGFloat(r1),
+                    startAngle: CGFloat(alphaL), endAngle: CGFloat(alphaR + .pi * 2), clockwise: false)
+        path.addLine(to: endBR)
+        path.addArc(center: CGPoint(x: b.x, y: b.y), radius: CGFloat(r2),
+                    startAngle: CGFloat(alphaR), endAngle: CGFloat(alphaL), clockwise: false)
+        path.closeSubpath()
     }
 
     private static func compressSpine(points: [InkPoint], widths: [Double], baseWidth: Double) -> [BakedInkNode] {
