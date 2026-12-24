@@ -448,14 +448,44 @@ final class DocumentStore: ObservableObject {
     func importRawMarkdown(text: String, title: String, folder: String = "未分类") -> LibraryItem? {
         let lines = text.replacingOccurrences(of: "\r\n", with: "\n")
             .components(separatedBy: "\n")
-        let perPage = 46
-        let pageCount = max(1, (lines.count + perPage - 1) / perPage)
+        // Paginate by estimated visual (wrapped) lines: CJK counts double,
+        // ~64 units fit the 511pt text width at 13pt; 46 visual lines/page.
+        func units(_ s: String) -> Int {
+            s.reduce(0) { $0 + ($1.unicodeScalars.first.map { $0.value > 0x2E7F } == true ? 2 : 1) }
+        }
+        var pages: [[String]] = [[]]
+        var used = 0
+        for line in lines {
+            var rest = line
+            while true {
+                let visual = max(1, (units(rest) + 63) / 64)
+                if used + visual <= 46 {
+                    pages[pages.count - 1].append(rest)
+                    used += visual
+                    break
+                }
+                if used == 0 {
+                    // Single over-long line: split off one page worth.
+                    var head = "", count = 0
+                    for ch in rest {
+                        let w = units(String(ch))
+                        if count + w > 64 * 46 { break }
+                        head.append(ch); count += w
+                    }
+                    pages[pages.count - 1].append(head)
+                    rest = String(rest.dropFirst(head.count))
+                    pages.append([]); used = 0
+                } else {
+                    pages.append([]); used = 0
+                }
+            }
+        }
+        let pageCount = pages.count
         let pageSize = CGSize(width: 595, height: 842)
         var ink = DocumentInkData()
         for page in 0..<pageCount {
-            let chunk = lines[(page * perPage)..<min(lines.count, (page + 1) * perPage)]
             ink.textPages["\(page)"] = [TextAnnotation(
-                text: chunk.joined(separator: "\n"),
+                text: pages[page].joined(separator: "\n"),
                 x: 42, y: 42, width: 511, fontSize: 13)]
         }
         var item = LibraryItem(title: title, pageCount: pageCount,

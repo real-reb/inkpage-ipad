@@ -97,6 +97,7 @@ struct LibraryView: View {
     @State private var showingImporter = false
     @State private var pendingImportRequest: ImportRequest?
     @State private var pendingMarkdownURLs: [URL] = []
+    @State private var pendingMarkdownBases: [String: URL] = [:]
     @State private var convertingMessage: String?
     @State private var showingSidebar = true
     @State private var layoutWidth: CGFloat = 1024
@@ -175,10 +176,25 @@ struct LibraryView: View {
         openQuickItem = true
     }
 
+    private func cleanupStaged(_ urls: [URL]) {
+        for url in urls { try? FileManager.default.removeItem(at: url) }
+        if let dir = urls.first?.deletingLastPathComponent(),
+           (try? FileManager.default.contentsOfDirectory(atPath: dir.path))?.isEmpty == true {
+            try? FileManager.default.removeItem(at: dir)
+        }
+    }
+
+    private func waitForImportIdle() async {
+        while convertingMessage != nil {
+            try? await Task.sleep(nanoseconds: 300_000_000)
+        }
+    }
+
     private func convertOfficeFiles(_ urls: [URL]) {
         let staged = DocumentStore.stageIncomingURLs(urls)
         let folder = selectedFolder ?? "未分类"
         Task { @MainActor in
+            await waitForImportIdle()
             var last: LibraryItem?
             for url in staged {
                 convertingMessage = "正在转换 \(url.lastPathComponent)…"
@@ -194,13 +210,15 @@ struct LibraryView: View {
                 }
             }
             convertingMessage = nil
+            cleanupStaged(staged)
             if let last { openNew(last) }
         }
     }
 
-    private func convertMarkdownFiles(_ urls: [URL], asPDF: Bool) {
+    private func convertMarkdownFiles(_ urls: [URL], bases: [String: URL], asPDF: Bool) {
         let folder = selectedFolder ?? "未分类"
         Task { @MainActor in
+            await waitForImportIdle()
             var last: LibraryItem?
             for url in urls {
                 convertingMessage = "正在导入 \(url.lastPathComponent)…"
@@ -214,11 +232,13 @@ struct LibraryView: View {
                 }
                 let title = url.deletingPathExtension().lastPathComponent
                 if asPDF {
-                    let html = MarkdownHTML.html(
-                        from: text, baseDirectory: url.deletingLastPathComponent())
+                    let base = bases[url.lastPathComponent] ?? url.deletingLastPathComponent()
+                    let baseScoped = base.startAccessingSecurityScopedResource()
+                    let html = MarkdownHTML.html(from: text, baseDirectory: base)
+                    if baseScoped { base.stopAccessingSecurityScopedResource() }
                     let converter = WebPDFConverter()
                     if let data = await converter.pdf(
-                        fromHTML: html, baseDirectory: url.deletingLastPathComponent(),
+                        fromHTML: html, baseDirectory: base,
                         progress: { _ in }),
                        let item = store.importConvertedPDF(data: data, title: title, folder: folder) {
                         last = item
@@ -230,6 +250,7 @@ struct LibraryView: View {
                 }
             }
             convertingMessage = nil
+            cleanupStaged(urls)
             if let last { openNew(last) }
         }
     }
@@ -528,7 +549,6 @@ struct LibraryView: View {
                           allowsMultipleSelection: true) { result in
                 switch result {
                 case .success(let urls):
-                    let exts = urls.map { $0.pathExtension.lowercased() }
                     let markURLs = urls.filter { $0.pathExtension.lowercased() == "mark" }
                     let mdURLs = urls.filter { ["md", "markdown"].contains($0.pathExtension.lowercased()) }
                     let officeURLs = urls.filter {
@@ -538,11 +558,13 @@ struct LibraryView: View {
                         !["mark", "md", "markdown", "ppt", "pptx", "doc", "docx"]
                             .contains($0.pathExtension.lowercased())
                     }
-                    _ = exts
                     if !officeURLs.isEmpty {
                         convertOfficeFiles(officeURLs)
                     }
                     if !mdURLs.isEmpty {
+                        pendingMarkdownBases = Dictionary(
+                            mdURLs.map { ($0.lastPathComponent, $0.deletingLastPathComponent()) },
+                            uniquingKeysWith: { first, _ in first })
                         pendingMarkdownURLs = DocumentStore.stageIncomingURLs(mdURLs)
                     }
                     var lastMark: LibraryItem?
@@ -755,14 +777,19 @@ struct LibraryView: View {
                                     set: { if !$0 { pendingMarkdownURLs = [] } }),
                                 titleVisibility: .visible) {
                 Button("转 PDF 后导入（排版+公式渲染）") {
-                    let urls = pendingMarkdownURLs; pendingMarkdownURLs = []
-                    convertMarkdownFiles(urls, asPDF: true)
+                    let urls = pendingMarkdownURLs; let bases = pendingMarkdownBases
+                    pendingMarkdownURLs = []; pendingMarkdownBases = [:]
+                    convertMarkdownFiles(urls, bases: bases, asPDF: true)
                 }
                 Button("原样导入（保留 Markdown 文本）") {
-                    let urls = pendingMarkdownURLs; pendingMarkdownURLs = []
-                    convertMarkdownFiles(urls, asPDF: false)
+                    let urls = pendingMarkdownURLs; let bases = pendingMarkdownBases
+                    pendingMarkdownURLs = []; pendingMarkdownBases = [:]
+                    convertMarkdownFiles(urls, bases: bases, asPDF: false)
                 }
-                Button("取消", role: .cancel) { pendingMarkdownURLs = [] }
+                Button("取消", role: .cancel) {
+                    cleanupStaged(pendingMarkdownURLs)
+                    pendingMarkdownURLs = []; pendingMarkdownBases = [:]
+                }
             } message: {
                 Text("转 PDF 会渲染标题、表格、代码块与 LaTeX 公式；原样导入保留源码文本，可编辑。")
             }

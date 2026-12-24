@@ -25,7 +25,7 @@ enum MarkdownHTML {
         pre{background:#f6f8fa;border-radius:8px;padding:14px 16px;overflow:hidden;white-space:pre-wrap;word-break:break-all}
         pre code{background:transparent;padding:0;font-size:.85em;line-height:1.55}
         blockquote{border-left:4px solid #d0d7de;color:#57606a;margin:.7em 0;padding:.1em 1em}
-        table{border-collapse:collapse;margin:.8em 0;display:block;overflow:hidden}
+        table{border-collapse:collapse;margin:.8em 0;width:100%;table-layout:auto;word-break:break-word}
         th,td{border:1px solid #d0d7de;padding:6px 13px}
         th{background:#f6f8fa;font-weight:600}
         tr:nth-child(even) td{background:#f6f8fa}
@@ -33,7 +33,7 @@ enum MarkdownHTML {
         li{margin:.25em 0}
         li.task{list-style:none;margin-left:-1.35em}
         hr{border:none;border-top:2px solid #d8dee4;margin:1.4em 0}
-        img{max-width:100%}
+        img{max-width:100%;height:auto}
         .math-block{text-align:center;margin:.8em 0}
         .math-inline{vertical-align:-0.35em}
         del{color:#57606a}
@@ -66,8 +66,8 @@ enum MarkdownHTML {
         format.opaque = false
         let renderer = UIGraphicsImageRenderer(
             size: CGSize(width: size.width + pad * 2, height: size.height + pad * 2), format: format)
-        let image = renderer.image { _ in
-            label.layer.render(in: UIGraphicsGetCurrentContext()!)
+        let image = renderer.image { ctx in
+            label.layer.render(in: ctx.cgContext)
         }
         guard let data = image.pngData() else { return nil }
         let w = Int(size.width + pad * 2), h = Int(size.height + pad * 2)
@@ -88,6 +88,10 @@ enum MarkdownHTML {
         text = replaceRegex(text, pattern: "(?m)^```[^\\n]*\\n([\\s\\S]*?)^```\\s*$") { m in
             stash("<pre><code>\(escape(m[1]))</code></pre>")
         }
+        // Inline code
+        text = replaceRegex(text, pattern: "`([^`\\n]+)`") { m in
+            stash("<code>\(escape(m[1]))</code>")
+        }
         // Block math $$...$$
         text = replaceRegex(text, pattern: "\\$\\$([\\s\\S]+?)\\$\\$") { m in
             let tex = m[1].trimmingCharacters(in: .whitespacesAndNewlines)
@@ -97,16 +101,12 @@ enum MarkdownHTML {
             return stash("<div class=\"math-block\"><code>\(escape(tex))</code></div>")
         }
         // Inline math $...$ (not escaped, single line)
-        text = replaceRegex(text, pattern: "(?<!\\\\)\\$([^$\\n]+?)\\$") { m in
+        text = replaceRegex(text, pattern: "(?<!\\\\)\\$(?!\\s)([^$\\n]+?)(?<!\\s)\\$(?!\\d)") { m in
             let tex = m[1].trimmingCharacters(in: .whitespaces)
             if !tex.isEmpty, let img = mathImage(tex, display: false) {
                 return stash(img)
             }
             return stash("<code>$\(escape(tex))$</code>")
-        }
-        // Inline code
-        text = replaceRegex(text, pattern: "`([^`\\n]+)`") { m in
-            stash("<code>\(escape(m[1]))</code>")
         }
 
         let lines = text.components(separatedBy: "\n")
@@ -223,7 +223,7 @@ enum MarkdownHTML {
                 }
                 para.append(t); i += 1
             }
-            out.append("<p>\(inline(para.joined(separator: "<br>"), baseDirectory: baseDirectory))</p>")
+            out.append("<p>" + para.map { inline($0, baseDirectory: baseDirectory) }.joined(separator: "<br>") + "</p>")
         }
         var result = out.joined(separator: "\n")
         for (idx, html) in placeholders.enumerated() {
@@ -245,7 +245,7 @@ enum MarkdownHTML {
                 let file = baseDirectory.appendingPathComponent(src.removingPercentEncoding ?? src)
                 if let data = try? Data(contentsOf: file), data.count < 8_000_000 {
                     let ext = file.pathExtension.lowercased()
-                    let mime = ext == "png" ? "image/png" : ext == "gif" ? "image/gif" : "image/jpeg"
+                    let mime = ext == "png" ? "image/png" : ext == "gif" ? "image/gif" : ext == "webp" ? "image/webp" : ext == "svg" ? "image/svg+xml" : "image/jpeg"
                     return "<img alt=\"\(alt)\" src=\"data:\(mime);base64,\(data.base64EncodedString())\">"
                 }
             }
@@ -301,11 +301,13 @@ final class WebPDFConverter: NSObject, WKNavigationDelegate {
     private var finished = false
     private var settleDelay: TimeInterval = 0.8
     private var margin: CGFloat = 36
+    private var pageSize = CGSize(width: 595, height: 842)
+    private var renderScheduled = false
 
     func pdf(fromHTML html: String, baseDirectory: URL?,
              progress: @escaping (String) -> Void) async -> Data? {
         progress("正在排版…")
-        settleDelay = 0.8; margin = 36
+        settleDelay = 0.8; margin = 36; pageSize = CGSize(width: 595, height: 842)
         return await load { web in web.loadHTMLString(html, baseURL: baseDirectory) }
     }
 
@@ -313,6 +315,10 @@ final class WebPDFConverter: NSObject, WKNavigationDelegate {
              progress: @escaping (String) -> Void) async -> Data? {
         progress("正在打开文档…")
         settleDelay = 2.0; margin = 18
+        let ext = url.pathExtension.lowercased()
+        pageSize = (ext == "ppt" || ext == "pptx")
+            ? CGSize(width: 842, height: 474)   // 16:9 slides, landscape
+            : CGSize(width: 595, height: 842)
         return await load { web in
             web.loadFileURL(url, allowingReadAccessTo: url.deletingLastPathComponent())
         }
@@ -320,7 +326,7 @@ final class WebPDFConverter: NSObject, WKNavigationDelegate {
 
     private func load(_ start: (WKWebView) -> Void) async -> Data? {
         let config = WKWebViewConfiguration()
-        let web = WKWebView(frame: CGRect(x: 0, y: 0, width: 595, height: 842),
+        let web = WKWebView(frame: CGRect(origin: .zero, size: pageSize),
                             configuration: config)
         web.navigationDelegate = self
         web.isUserInteractionEnabled = false
@@ -333,6 +339,8 @@ final class WebPDFConverter: NSObject, WKNavigationDelegate {
             window.insertSubview(web, at: 0)
         }
         webView = web
+        renderScheduled = false
+        finished = false
         let data: Data? = await withCheckedContinuation { cont in
             continuation = cont
             start(web)
@@ -354,11 +362,17 @@ final class WebPDFConverter: NSObject, WKNavigationDelegate {
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard !renderScheduled else { return }
+        renderScheduled = true
         Task { @MainActor [weak self] in
             guard let self else { return }
             try? await Task.sleep(nanoseconds: UInt64(self.settleDelay * 1_000_000_000))
             self.renderPDF(webView)
         }
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        finish(nil)
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
@@ -371,7 +385,7 @@ final class WebPDFConverter: NSObject, WKNavigationDelegate {
     }
 
     private func renderPDF(_ web: WKWebView) {
-        let pageRect = CGRect(x: 0, y: 0, width: 595, height: 842)
+        let pageRect = CGRect(origin: .zero, size: pageSize)
         let printable = pageRect.insetBy(dx: margin, dy: margin)
         let renderer = UIPrintPageRenderer()
         let formatter = web.viewPrintFormatter()
