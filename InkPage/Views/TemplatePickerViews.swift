@@ -9,13 +9,26 @@ struct PaperStylePreviewCard: View {
     let title: String
     let isSelected: Bool
     var subtitle: String? = nil
+    var fixedHeight: CGFloat? = nil
+
+    private var aspectRatio: CGFloat {
+        let dims = style.pageDimensions
+        return dims.width / max(1, dims.height)
+    }
 
     var body: some View {
         VStack(spacing: 6) {
             ZStack {
-                PaperTemplateThumbnailView(style: style)
-                    .aspectRatio(style.pageDimensions.width / style.pageDimensions.height, contentMode: .fit)
-                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                Group {
+                    if let fixedHeight {
+                        PaperTemplateThumbnailView(style: style)
+                            .frame(width: fixedHeight * aspectRatio, height: fixedHeight)
+                    } else {
+                        PaperTemplateThumbnailView(style: style)
+                            .aspectRatio(aspectRatio, contentMode: .fit)
+                    }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: 10, style: .continuous)
                             .strokeBorder(
@@ -87,6 +100,12 @@ struct PaperTemplateThumbnailView: View {
 // MARK: - In-Note Deep Template Picker Sheet (Single-Page Override + All-Pages + Custom PDF/Image)
 
 struct NoteTemplatePickerSheet: View {
+    private enum PickerSection: String, CaseIterable, Identifiable {
+        case cover = "封面"
+        case paper = "纸张"
+        var id: String { rawValue }
+    }
+
     @ObservedObject private var templateStore = CustomTemplateStore.shared
     @Environment(\.dismiss) private var dismiss
 
@@ -98,11 +117,19 @@ struct NoteTemplatePickerSheet: View {
     let targetPageIndex: Int
     let totalPages: Int
     let initialStyle: PaperStyle
+    let initialCoverStyle: PaperStyle?
     let hasPageOverride: Bool
+    let onApplyCover: ((PaperStyle?) -> Void)?
     let onApply: (_ style: PaperStyle, _ applyToAllPages: Bool) -> Void
     let onClearOverride: (() -> Void)?
 
+    @State private var activeSection: PickerSection
     @State private var draftStyle: PaperStyle
+    @State private var coverEnabled: Bool
+    @State private var selectedCoverStyle: CoverStyle
+    @State private var selectedCoverColorHex: String
+    @State private var customCoverColor: Color
+    @State private var coverTouched = false
     @State private var applyToAllPages: Bool
     @State private var customColor: Color = .white
     @State private var showingFileImporter = false
@@ -115,11 +142,13 @@ struct NoteTemplatePickerSheet: View {
         targetPageIndex: Int,
         totalPages: Int,
         initialStyle: PaperStyle,
+        initialCoverStyle: PaperStyle? = nil,
         hasPageOverride: Bool,
         defaultSinglePage: Bool = false,
         creating: Bool = false,
         allowsResizing: Bool = true,
         onResize: ((PaperStyle, Bool) -> Void)? = nil,
+        onApplyCover: ((PaperStyle?) -> Void)? = nil,
         onApply: @escaping (_ style: PaperStyle, _ applyToAllPages: Bool) -> Void,
         onClearOverride: (() -> Void)? = nil
     ) {
@@ -130,12 +159,48 @@ struct NoteTemplatePickerSheet: View {
         self.targetPageIndex = targetPageIndex
         self.totalPages = totalPages
         self.initialStyle = initialStyle
+        self.initialCoverStyle = initialCoverStyle
         self.hasPageOverride = hasPageOverride
+        self.onApplyCover = onApplyCover
         self.onApply = onApply
         self.onClearOverride = onClearOverride
-        _draftStyle = State(initialValue: initialStyle)
+
+        var paperDraft = initialStyle
+        let resolvedCover = initialCoverStyle?.coverStyle ?? initialStyle.coverStyle
+        let resolvedCoverHex = initialCoverStyle?.coverColorHex ?? initialStyle.coverColorHex ?? resolvedCover?.defaultColorHex ?? CoverStyle.bright.defaultColorHex
+        if paperDraft.coverStyle != nil {
+            paperDraft.coverStyle = nil
+            paperDraft.coverColorHex = nil
+        }
+        _draftStyle = State(initialValue: paperDraft)
+        _activeSection = State(initialValue: (!isWhiteboard && initialStyle.coverStyle != nil) ? .cover : .paper)
+        _coverEnabled = State(initialValue: initialStyle.cover == true || resolvedCover != nil)
+        _selectedCoverStyle = State(initialValue: resolvedCover ?? .bright)
+        _selectedCoverColorHex = State(initialValue: resolvedCoverHex)
+        _customCoverColor = State(initialValue: Color(hex: resolvedCoverHex))
         _applyToAllPages = State(initialValue: isWhiteboard ? true : !defaultSinglePage)
-        _customColor = State(initialValue: Color(hex: initialStyle.backgroundHex))
+        _customColor = State(initialValue: Color(hex: paperDraft.backgroundHex))
+    }
+
+    private var coverPreviewStyle: PaperStyle {
+        PaperStyle(
+            template: .none,
+            backgroundHex: selectedCoverColorHex,
+            lineSpacing: draftStyle.lineSpacing,
+            sheetSize: draftStyle.sheetSize,
+            landscape: draftStyle.landscape,
+            cover: true,
+            coverStyle: selectedCoverStyle,
+            coverColorHex: selectedCoverColorHex
+        )
+    }
+
+    private var mergedDraftStyle: PaperStyle {
+        var merged = draftStyle
+        merged.cover = coverEnabled
+        merged.coverStyle = coverEnabled ? selectedCoverStyle : nil
+        merged.coverColorHex = coverEnabled ? selectedCoverColorHex : nil
+        return merged
     }
 
     private var showCustomSection: Bool { !isWhiteboard }
@@ -183,9 +248,7 @@ struct NoteTemplatePickerSheet: View {
     private var paperControls: some View {
         VStack(alignment: .leading, spacing: 12) {
             if !isWhiteboard && allowsResizing {
-                if creating || onResize == nil {
-                    Toggle("封面", isOn: Binding(get: { draftStyle.cover == true }, set: { draftStyle.cover = $0 }))
-                }
+
                 HStack {
                     Text("纸张尺寸")
                     Spacer()
@@ -290,14 +353,22 @@ struct NoteTemplatePickerSheet: View {
 
     }
 
+    private var galleryCardHeight: CGFloat { 122 }
+    private var galleryColumnMinWidth: CGFloat {
+        let dims = draftStyle.pageDimensions
+        let ratio = dims.width / max(1, dims.height)
+        return max(92, ceil(galleryCardHeight * ratio))
+    }
+
     private var gallery: some View {
         let templates = isWhiteboard ? PageTemplate.whiteboardCases : PageTemplate.builtInCases
+        let colMin = galleryColumnMinWidth
         return VStack(alignment: .leading, spacing: 18) {
             ForEach(TemplateCategory.allCases) { category in
                 let items = templates.filter { $0.category == category && $0 != .lined }
                 if !items.isEmpty {
                     Text(category.rawValue).font(.headline)
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 91), spacing: 16)], spacing: 16) {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: colMin), spacing: 16)], spacing: 16) {
                         ForEach(items) { template in
                             tile(template, title: template.title)
                         }
@@ -323,7 +394,7 @@ struct NoteTemplatePickerSheet: View {
         let selected = preview == draftStyle && (template != .lined || spacing != nil || ![20.0, 36.0].contains(preview.lineSpacing))
         return Button { draftStyle = preview } label: {
             VStack {
-                PaperStylePreviewCard(style: preview, title: title, isSelected: selected)
+                PaperStylePreviewCard(style: preview, title: title, isSelected: selected, fixedHeight: galleryCardHeight)
                 HStack(spacing: 5) {
                     ForEach(["#FBF6E8", "#FFFFFF", "#1E1F22"], id: \.self) { hex in
                         Circle().fill(Color(hex: hex)).frame(width: 10, height: 10)
@@ -334,10 +405,234 @@ struct NoteTemplatePickerSheet: View {
         }.buttonStyle(.plain)
     }
 
+    private var coverSample: some View {
+        VStack(spacing: 10) {
+            Text("封面")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+            ZStack {
+                if coverEnabled {
+                    PaperTemplateThumbnailView(style: coverPreviewStyle)
+                        .aspectRatio(draftStyle.pageDimensions.width / draftStyle.pageDimensions.height, contentMode: .fit)
+                        .frame(maxWidth: 192, maxHeight: 232)
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
+                        )
+                        .shadow(color: .black.opacity(0.14), radius: 8, y: 2)
+                } else {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Color(uiColor: .tertiarySystemGroupedBackground))
+                        .aspectRatio(draftStyle.pageDimensions.width / draftStyle.pageDimensions.height, contentMode: .fit)
+                        .frame(maxWidth: 192, maxHeight: 232)
+                        .overlay(
+                            VStack(spacing: 6) {
+                                Image(systemName: "book.closed")
+                                    .font(.title2)
+                                    .foregroundStyle(.secondary)
+                                Text("无封面")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(Color.secondary.opacity(0.28), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+                        )
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 236)
+            VStack(spacing: 4) {
+                Text(coverEnabled ? selectedCoverStyle.title : "未启用封面")
+                    .font(.headline)
+                    .lineLimit(1)
+                Text("\(draftStyle.sheetSize ?? "A4") · \(draftStyle.landscape == true ? "横向" : "纵向")")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            Capsule().fill(Color.markAccent).frame(width: 64, height: 3)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+
+    private var coverControls: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Toggle("启用封面页", isOn: Binding(
+                get: { coverEnabled },
+                set: {
+                    coverEnabled = $0
+                    coverTouched = true
+                }
+            ))
+            .font(.subheadline.weight(.semibold))
+
+            if allowsResizing {
+                Divider()
+                HStack {
+                    Text("尺寸")
+                    Spacer()
+                    Menu {
+                        ForEach(PaperStyle.sizes, id: \.self) { name in
+                            Button(name) {
+                                draftStyle.sheetSize = name
+                                sizeChanged = true
+                            }
+                        }
+                    } label: {
+                        Label(draftStyle.sheetSize ?? "A4", systemImage: "chevron.up.chevron.down")
+                    }
+                }
+                Picker("方向", selection: Binding(get: { draftStyle.landscape == true }, set: { draftStyle.landscape = $0; sizeChanged = true })) {
+                    Text("纵向").tag(false)
+                    Text("横向").tag(true)
+                }.pickerStyle(.segmented)
+            }
+
+            Divider()
+            HStack {
+                Text("封面颜色")
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                ColorPicker("自定义封面色", selection: $customCoverColor, supportsOpacity: false)
+                    .labelsHidden()
+                    .onChange(of: customCoverColor) { newColor in
+                        selectedCoverColorHex = UIColor(newColor).hexString
+                        coverEnabled = true
+                        coverTouched = true
+                    }
+            }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 12) {
+                    ForEach(selectedCoverStyle.paletteHexes, id: \.self) { hex in
+                        let active = coverEnabled && selectedCoverColorHex.caseInsensitiveCompare(hex) == .orderedSame
+                        Button {
+                            selectedCoverColorHex = hex
+                            customCoverColor = Color(hex: hex)
+                            coverEnabled = true
+                            coverTouched = true
+                        } label: {
+                            Circle()
+                                .fill(Color(hex: hex))
+                                .frame(width: 28, height: 28)
+                                .overlay(
+                                    Circle().strokeBorder(
+                                        active ? Color.markAccent : Color.primary.opacity(0.22),
+                                        lineWidth: active ? 2.5 : 1
+                                    )
+                                )
+                                .shadow(color: .black.opacity(0.08), radius: 2, y: 1)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+
+    private var coverGallery: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            ForEach(CoverCategory.allCases) { category in
+                let items = CoverStyle.allCases.filter { $0.category == category }
+                if !items.isEmpty {
+                    Text(category.rawValue).font(.headline)
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: galleryColumnMinWidth), spacing: 16)], spacing: 16) {
+                        ForEach(items) { cover in
+                            let previewHex = (cover == selectedCoverStyle) ? selectedCoverColorHex : cover.defaultColorHex
+                            let preview = PaperStyle(
+                                template: .none,
+                                backgroundHex: previewHex,
+                                sheetSize: draftStyle.sheetSize,
+                                landscape: draftStyle.landscape,
+                                cover: true,
+                                coverStyle: cover,
+                                coverColorHex: previewHex
+                            )
+                            let isSelected = coverEnabled && selectedCoverStyle == cover
+                            VStack(spacing: 6) {
+                                Button {
+                                    selectedCoverStyle = cover
+                                    if !cover.paletteHexes.contains(where: { $0.caseInsensitiveCompare(selectedCoverColorHex) == .orderedSame }) {
+                                        selectedCoverColorHex = cover.defaultColorHex
+                                        customCoverColor = Color(hex: cover.defaultColorHex)
+                                    }
+                                    coverEnabled = true
+                                    coverTouched = true
+                                } label: {
+                                    PaperStylePreviewCard(style: preview, title: cover.title, isSelected: isSelected, fixedHeight: galleryCardHeight)
+                                }
+                                .buttonStyle(.plain)
+
+                                HStack(spacing: 5) {
+                                    ForEach(cover.paletteHexes.prefix(4), id: \.self) { hex in
+                                        Button {
+                                            selectedCoverStyle = cover
+                                            selectedCoverColorHex = hex
+                                            customCoverColor = Color(hex: hex)
+                                            coverEnabled = true
+                                            coverTouched = true
+                                        } label: {
+                                            Circle()
+                                                .fill(Color(hex: hex))
+                                                .frame(width: 11, height: 11)
+                                                .overlay(
+                                                    Circle().stroke(
+                                                        (isSelected && selectedCoverColorHex.caseInsensitiveCompare(hex) == .orderedSame)
+                                                            ? Color.markAccent
+                                                            : Color.secondary.opacity(0.25),
+                                                        lineWidth: 1
+                                                    )
+                                                )
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .padding()
+        .background(Color(uiColor: .secondarySystemGroupedBackground))
+    }
+
+
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
+                    if !isWhiteboard && activeSection == .cover {
+                        ViewThatFits(in: .horizontal) {
+                            HStack(alignment: .center, spacing: 20) {
+                                coverSample
+                                    .frame(width: 236)
+                                coverControls
+                                    .frame(minWidth: 310, idealWidth: 390, maxWidth: 440)
+                                    .layoutPriority(1)
+                            }
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: 700)
+                            .frame(maxWidth: .infinity, alignment: .center)
+
+                            VStack(spacing: 14) {
+                                coverSample
+                                    .frame(maxWidth: 260)
+                                coverControls
+                                    .frame(maxWidth: 460)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .center)
+                        }
+                        .padding(.horizontal)
+                        Divider()
+                        Text("封面模板").font(.title2.bold()).padding(.horizontal)
+                        coverGallery
+                    } else {
                     // 1) Scope selector (GoodNotes / Notability style: This Page vs All Pages)
                     if !isWhiteboard && totalPages > 1 {
                         VStack(alignment: .leading, spacing: 8) {
@@ -419,13 +714,15 @@ struct NoteTemplatePickerSheet: View {
                                     .padding(14)
                                     .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
                             } else {
-                                LazyVGrid(columns: [GridItem(.adaptive(minimum: 108, maximum: 140), spacing: 14)], spacing: 16) {
+                                LazyVGrid(columns: [GridItem(.adaptive(minimum: max(108, galleryColumnMinWidth)), spacing: 14)], spacing: 16) {
                                     ForEach(templateStore.items) { custom in
                                         let style = PaperStyle(
                                             template: .custom,
                                             backgroundHex: draftStyle.backgroundHex,
                                             lineSpacing: draftStyle.lineSpacing,
-                                            customTemplateID: custom.id
+                                            customTemplateID: custom.id,
+                                            sheetSize: draftStyle.sheetSize,
+                                            landscape: draftStyle.landscape
                                         )
                                         let selected = draftStyle.template == .custom && draftStyle.customTemplateID == custom.id
                                         Button {
@@ -436,7 +733,8 @@ struct NoteTemplatePickerSheet: View {
                                                 style: style,
                                                 title: custom.name,
                                                 isSelected: selected,
-                                                subtitle: custom.isPDF ? "PDF 矢量" : "图片"
+                                                subtitle: custom.isPDF ? "PDF 矢量" : "图片",
+                                                fixedHeight: galleryCardHeight
                                             )
                                         }
                                         .buttonStyle(.plain)
@@ -458,9 +756,11 @@ struct NoteTemplatePickerSheet: View {
                         .padding(.horizontal)
                     }
 
+                    }
+
                     // 6) Save as Default convenience action
                     Button {
-                        CustomTemplateStore.saveDefaultPaperStyle(draftStyle, board: isWhiteboard)
+                        CustomTemplateStore.saveDefaultPaperStyle(mergedDraftStyle, board: isWhiteboard)
                         savedDefaultFeedback = true
                     } label: {
                         HStack {
@@ -487,12 +787,29 @@ struct NoteTemplatePickerSheet: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { dismiss() }
                 }
+                if !isWhiteboard {
+                    ToolbarItem(placement: .principal) {
+                        Picker("模板分区", selection: $activeSection) {
+                            ForEach(PickerSection.allCases) { sec in
+                                Text(sec.rawValue).tag(sec)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .frame(width: 156)
+                    }
+                }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(creating ? "创建" : "应用") {
-                        if sizeChanged, let onResize {
-                            onResize(draftStyle, applyToAllPages)
-                        } else {
-                            onApply(draftStyle, applyToAllPages)
+                        let finalStyle = mergedDraftStyle
+                        if let onApplyCover, (coverTouched || activeSection == .cover) {
+                            onApplyCover(coverEnabled ? coverPreviewStyle : nil)
+                        }
+                        if creating || onApplyCover == nil || activeSection == .paper || sizeChanged {
+                            if sizeChanged, let onResize {
+                                onResize(finalStyle, applyToAllPages)
+                            } else {
+                                onApply(finalStyle, applyToAllPages)
+                            }
                         }
                         dismiss()
                     }

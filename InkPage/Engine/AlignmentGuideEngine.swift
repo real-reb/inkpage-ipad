@@ -433,10 +433,11 @@ enum AlignmentGuideEngine {
     // MARK: - Rotation Angle Snapping (0° / 45° / 90° / 135° / 180°)
 
     static func snapRotation(_ radians: CGFloat) -> AngleSnapResult {
+        guard radians.isFinite else { return AngleSnapResult(radians: 0, snappedDegrees: nil) }
         guard isEnabled else { return AngleSnapResult(radians: radians, snappedDegrees: nil) }
-        var deg = radians * 180.0 / .pi
-        while deg > 180 { deg -= 360 }
-        while deg <= -180 { deg += 360 }
+        var deg = (radians * 180.0 / .pi).truncatingRemainder(dividingBy: 360.0)
+        if deg > 180 { deg -= 360 }
+        if deg <= -180 { deg += 360 }
         let targets: [CGFloat] = [-180, -135, -90, -45, 0, 45, 90, 135, 180]
         for t in targets {
             if abs(deg - t) <= 4.0 {
@@ -475,10 +476,10 @@ enum AlignmentGuideEngine {
         return (snapped, nil)
     }
 
-    /// Smooth horizontal/vertical magnetic snapping for straight lines detected by
-    /// shape-recognition brushes (pen, fountain pen, aero pen, pencil, highlighter, tape, etc.).
-    /// Uses a smoothstep magnetic pull-in zone so approaching horizontal/vertical feels
-    /// silky-smooth, plus hysteresis once locked so adjusting length never jitters.
+    /// Crisp horizontal/vertical hard snapping (< 3 deg) for straight lines detected by
+    /// shape-recognition brushes. Keeps the dragged endpoint strictly tracking the pen tip
+    /// everywhere outside the < 3 deg snap zone, and uses orthogonal projection when snapped
+    /// so the endpoint stays as close as possible to the Pencil tip.
     static func snapDetectedLineEndpoint(
         from start: CGPoint,
         to end: CGPoint,
@@ -495,58 +496,38 @@ enum AlignmentGuideEngine {
         let degPerRad: CGFloat = 180.0 / .pi
 
         func signedAngleDelta(_ a: CGFloat, _ target: CGFloat) -> CGFloat {
-            var d = a - target
-            while d > .pi { d -= 2.0 * .pi }
-            while d < -.pi { d += 2.0 * .pi }
+            var d = (a - target).truncatingRemainder(dividingBy: 2.0 * .pi)
+            if d > .pi { d -= 2.0 * .pi }
+            if d < -.pi { d += 2.0 * .pi }
             return d
         }
 
-        // 1. Hysteresis hold while already locked to horizontal or vertical (<= 8.0 deg)
+        // Small release hysteresis (3.5 deg) once locked prevents boundary flicker without feeling sticky.
         if let axis = lockedAxis {
             let candidates: [CGFloat] = axis == .horizontal ? [0, .pi, -.pi] : [halfPi, -halfPi]
             let bestTarget = candidates.min(by: { abs(signedAngleDelta(angle, $0)) < abs(signedAngleDelta(angle, $1)) }) ?? 0
             let diffDeg = abs(signedAngleDelta(angle, bestTarget)) * degPerRad
-            if diffDeg <= 8.0 {
+            if diffDeg <= 3.5 {
+                // Orthogonal projection keeps the endpoint as close as possible to the pen tip.
                 let snapped = axis == .horizontal
-                    ? CGPoint(x: start.x + (dx >= 0 ? dist : -dist), y: start.y)
-                    : CGPoint(x: start.x, y: start.y + (dy >= 0 ? dist : -dist))
+                    ? CGPoint(x: end.x, y: start.y)
+                    : CGPoint(x: start.x, y: end.y)
                 let guide = GuideLine(orientation: axis, style: .centerDashed, start: start, end: snapped)
                 return (snapped, axis, guide)
             }
         }
 
-        // 2. Nearest orthogonal axis (0, 90, 180, -90 deg)
         let nearestAxisIndex = Int(round(angle / halfPi))
         let nearestAxisAngle = CGFloat(nearestAxisIndex) * halfPi
-        let signedDiff = signedAngleDelta(angle, nearestAxisAngle)
-        let diffDeg = abs(signedDiff) * degPerRad
+        let diffDeg = abs(signedAngleDelta(angle, nearestAxisAngle)) * degPerRad
+        guard diffDeg < 3.0 else { return (end, nil, nil) }
+
         let isHorizontal = (nearestAxisIndex % 2 == 0)
         let axis: GuideLine.Orientation = isHorizontal ? .horizontal : .vertical
-
-        let lockThreshold: CGFloat = initialHold ? 6.5 : 5.5
-        let magnetOuter: CGFloat = initialHold ? 6.5 : 11.0
-
-        // 3. Exact horizontal / vertical lock inside threshold
-        if diffDeg <= lockThreshold {
-            let snapped = isHorizontal
-                ? CGPoint(x: start.x + (dx >= 0 ? dist : -dist), y: start.y)
-                : CGPoint(x: start.x, y: start.y + (dy >= 0 ? dist : -dist))
-            let guide = GuideLine(orientation: axis, style: .centerDashed, start: start, end: snapped)
-            return (snapped, axis, guide)
-        }
-
-        // 4. Smoothstep magnetic pull-in zone (5.5..11.0 deg) for silky transition without jump
-        if !initialHold && diffDeg < magnetOuter {
-            let u = (diffDeg - lockThreshold) / (magnetOuter - lockThreshold)
-            let smooth = u * u * (3.0 - 2.0 * u)
-            let blendedAngle = nearestAxisAngle + signedDiff * smooth
-            let pulled = CGPoint(
-                x: start.x + dist * cos(blendedAngle),
-                y: start.y + dist * sin(blendedAngle)
-            )
-            return (pulled, nil, nil)
-        }
-
-        return (end, nil, nil)
+        let snapped = isHorizontal
+            ? CGPoint(x: end.x, y: start.y)
+            : CGPoint(x: start.x, y: end.y)
+        let guide = GuideLine(orientation: axis, style: .centerDashed, start: start, end: snapped)
+        return (snapped, axis, guide)
     }
 }

@@ -1405,7 +1405,7 @@ struct LibraryView: View {
             Label("版本历史", systemImage: "clock.arrow.circlepath")
         }
         Button { exportItem = item } label: {
-            Label("导出为", systemImage: "square.and.arrow.up")
+            Label("导出为…", systemImage: "square.and.arrow.up.on.square")
         }
         Button {
             DispatchQueue.global(qos: .userInitiated).async {
@@ -1420,7 +1420,7 @@ struct LibraryView: View {
                 }
             }
         } label: {
-            Label("快速导出", systemImage: "doc.richtext")
+            Label("快速导出", systemImage: "square.and.arrow.up")
         }
         Button(role: .destructive) {
             deleteTarget = item

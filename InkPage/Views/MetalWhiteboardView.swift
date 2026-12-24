@@ -860,7 +860,7 @@ final class MetalWhiteboardView: UIView {
             if kind > 0 {
                 let darkBg = scene.night || scene.paperStyle.isDarkBackground
                 let lineRGBA: SIMD4<Float> = darkBg
-                    ? SIMD4<Float>(1.0, 1.0, 1.0, 0.22)
+                    ? SIMD4<Float>(1.0, 1.0, 1.0, kind == 3 ? 0.46 : 0.34)
                     : SIMD4<Float>(0.56, 0.69, 0.88, 0.56)
                 var tu = TemplateUniforms(
                     invTransform: SIMD4<Float>(1.0 / tx, 1.0 / ty, tz, tw),

@@ -281,6 +281,13 @@ private struct EditorWorkspaceView: View {
     @State private var showingWidthFinePopover = false
     @State private var preparingDiagnostics = false
     @State private var quickExporting = false
+    @State private var isEditingInlineTitle = false
+    @State private var inlineTitleDraft = ""
+    @FocusState private var inlineTitleFocused: Bool
+    @State private var showingPageJumpPopover = false
+    @State private var pageJumpInput = ""
+    @FocusState private var pageJumpFocused: Bool
+    @State private var keyboardMinY: CGFloat = .greatestFiniteMagnitude
 
     private func quickPDF() {
         let model = activeViewModel
@@ -383,6 +390,8 @@ private struct EditorWorkspaceView: View {
                         }
                         Spacer()
                         if !activeViewModel.item.isWhiteboard {
+                            let chromeBottom = chrome.frame(in: .global).maxY
+                            let kbOverlap = keyboardMinY.isFinite ? max(0, chromeBottom - keyboardMinY + 12) : 0
                             HStack {
                                 if paletteDockEdge == .right {
                                     pageIndicator
@@ -392,7 +401,17 @@ private struct EditorWorkspaceView: View {
                                     pageIndicator
                                 }
                             }
+                            .padding(.bottom, showingPageJumpPopover ? kbOverlap : 0)
                             .animation(.spring(response: 0.34, dampingFraction: 0.84), value: paletteDockEdgeRaw)
+                            .animation(.easeOut(duration: 0.22), value: kbOverlap)
+                            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
+                                if let rect = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect {
+                                    keyboardMinY = rect.minY
+                                }
+                            }
+                            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
+                                keyboardMinY = .greatestFiniteMagnitude
+                            }
                         }
                     }
                     .padding(.horizontal, 12)
@@ -683,11 +702,19 @@ private struct EditorWorkspaceView: View {
                 targetPageIndex: targetPage,
                 totalPages: activeViewModel.pageCount,
                 initialStyle: activeViewModel.paperStyleForPicker(targetPage),
+                initialCoverStyle: activeViewModel.ink.pagePaperStyles["0"]?.coverStyle != nil ? activeViewModel.ink.pagePaperStyles["0"] : nil,
                 hasPageOverride: activeViewModel.ink.pagePaperStyles[String(targetPage)] != nil,
                 defaultSinglePage: templatePickerSingleDefault,
                 allowsResizing: activeViewModel.item.isNotebook,
                 onResize: { style, applyAll in
                     activeViewModel.resizePaper(style, forPage: applyAll ? nil : targetPage)
+                },
+                onApplyCover: { coverStyle in
+                    if let coverStyle {
+                        activeViewModel.setPaperStyle(coverStyle, forPage: 0)
+                    } else if activeViewModel.ink.pagePaperStyles["0"]?.coverStyle != nil {
+                        activeViewModel.clearPaperStyleOverride(for: 0)
+                    }
                 },
                 onApply: { style, applyAll in
                     activeViewModel.setPaperStyle(style, forPage: applyAll ? nil : targetPage)
@@ -823,71 +850,66 @@ private struct EditorWorkspaceView: View {
     // MARK: - Native PDF Text Floating Action Bars (Screenshots 1 & 2, Notability + Adobe Acrobat style)
 
     private func pdfTextSelectionActionBar(_ pdfSel: ActivePDFTextSelection) -> some View {
-        HStack(spacing: 2) {
+        HStack(spacing: 0) {
             Button {
                 activeViewModel.addPDFMarkup(page: pdfSel.pageIndex, kind: .highlight, rects: pdfSel.lineRects, text: pdfSel.text)
             } label: {
-                HStack(spacing: 5) {
-                    Circle()
-                        .fill(Color(hex: settings.colorHex(for: .highlighter)).opacity(max(0.45, settings.highlighterOpacity)))
-                        .frame(width: 12, height: 12)
-                    Text("添加高亮").lineLimit(1).fixedSize()
-                }
+                Image(systemName: "highlighter")
+                    .foregroundStyle(Color(hex: settings.colorHex(for: .highlighter)))
+                    .frame(width: 42, height: 44)
             }
-            .buttonStyle(SelectionActionStyle(width:92))
-
-            Divider().frame(height: 18)
+            .accessibilityLabel("添加高亮")
 
             Button {
                 activeViewModel.addPDFMarkup(page: pdfSel.pageIndex, kind: .underline, rects: pdfSel.lineRects, text: pdfSel.text)
             } label: {
-                Text("下划线")
+                Image(systemName: "underline")
+                    .frame(width: 42, height: 44)
             }
-            .buttonStyle(SelectionActionStyle())
-
-            Divider().frame(height: 18)
+            .accessibilityLabel("下划线")
 
             Button {
                 activeViewModel.addPDFMarkup(page: pdfSel.pageIndex, kind: .strikethrough, rects: pdfSel.lineRects, text: pdfSel.text)
             } label: {
-                Text("删除线")
+                Image(systemName: "strikethrough")
+                    .frame(width: 42, height: 44)
             }
-            .buttonStyle(SelectionActionStyle())
+            .accessibilityLabel("删除线")
 
-            Divider().frame(height: 18)
+            Divider().frame(height: 18).padding(.horizontal, 2)
 
             Button {
                 UIPasteboard.general.string = pdfSel.text
                 activeViewModel.clearPDFTextOverlays()
             } label: {
-                Text("拷贝")
+                Image(systemName: "doc.on.doc")
+                    .frame(width: 42, height: 44)
             }
-            .buttonStyle(SelectionActionStyle())
-
-            Divider().frame(height: 18)
+            .accessibilityLabel("拷贝")
 
             Button {
                 let term = pdfSel.text
                 activeViewModel.clearPDFTextOverlays()
                 lookupTerm = term
             } label: {
-                Text("查询")
+                Image(systemName: "magnifyingglass")
+                    .frame(width: 42, height: 44)
             }
-            .buttonStyle(SelectionActionStyle())
-
-            Divider().frame(height: 18)
+            .accessibilityLabel("查询")
 
             Button {
                 let txt = pdfSel.text
                 activeViewModel.clearPDFTextOverlays()
                 translateShareText = txt
             } label: {
-                Text("翻译")
+                Image(systemName: "character.book.closed")
+                    .frame(width: 42, height: 44)
             }
-            .buttonStyle(SelectionActionStyle())
+            .accessibilityLabel("翻译")
         }
+        .buttonStyle(SelectionIconStyle())
         .foregroundStyle(Color.primary)
-        .padding(.horizontal, 8)
+        .padding(.horizontal, 6)
         .frame(height: 44)
         .liquidGlass(cornerRadius: 22, interactive: true, opacity:min(1,settings.glassOpacity+0.20))
     }
@@ -1068,6 +1090,29 @@ private struct EditorWorkspaceView: View {
         )
     }
 
+    private func commitInlineTitle() {
+        let trimmed = inlineTitleDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty && trimmed != activeViewModel.item.title {
+            store.rename(activeViewModel.item, to: trimmed)
+            activeViewModel.item.title = trimmed
+        }
+        isEditingInlineTitle = false
+        inlineTitleFocused = false
+    }
+
+    private func commitPageJump() {
+        let maxPage = max(1, activeViewModel.pageCount)
+        let digits = pageJumpInput.filter(\.isNumber)
+        guard let entered = Int(digits) else {
+            showingPageJumpPopover = false
+            return
+        }
+        let clamped = min(max(1, entered), maxPage)
+        activeViewModel.goToPage(clamped - 1)
+        showingPageJumpPopover = false
+        pageJumpFocused = false
+    }
+
     private func leftNavCapsule(showTitle: Bool) -> some View {
         HStack(spacing: 4) {
             Button { dismiss() } label: {
@@ -1078,10 +1123,42 @@ private struct EditorWorkspaceView: View {
             .accessibilityLabel("返回")
 
             if showTitle {
-                Text(activeViewModel.item.title)
-                    .font(.subheadline.weight(.semibold))
-                    .lineLimit(1)
-                    .frame(maxWidth: 90, alignment: .leading)
+                if isEditingInlineTitle {
+                    TextField("笔记标题", text: $inlineTitleDraft)
+                        .font(.subheadline.weight(.semibold))
+                        .textFieldStyle(.plain)
+                        .focused($inlineTitleFocused)
+                        .submitLabel(.done)
+                        .frame(minWidth: 92, maxWidth: 168, alignment: .leading)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .onSubmit { commitInlineTitle() }
+                        .onChange(of: inlineTitleFocused) { focused in
+                            if !focused && isEditingInlineTitle {
+                                commitInlineTitle()
+                            }
+                        }
+                } else {
+                    Button {
+                        inlineTitleDraft = activeViewModel.item.title
+                        isEditingInlineTitle = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                            inlineTitleFocused = true
+                        }
+                    } label: {
+                        Text(activeViewModel.item.title)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                            .frame(maxWidth: 120, alignment: .leading)
+                            .padding(.horizontal, 4)
+                            .frame(height: 36)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("重命名笔记标题")
+                }
             }
 
             Button { activeViewModel.undo() } label: {
@@ -2362,13 +2439,73 @@ private struct EditorWorkspaceView: View {
     // MARK: - Page Indicator & Lasso Action Bar
 
     private var pageIndicator: some View {
-        VStack(spacing: 6) {
+        let maxPage = max(1, activeViewModel.pageCount)
+        return VStack(spacing: 6) {
             Button { activeViewModel.goToPage(activeViewModel.currentPage - 1) } label: {
                 Image(systemName: "chevron.up")
             }
             .disabled(activeViewModel.currentPage <= 0)
-            Text("\(activeViewModel.currentPage + 1)")
-                .font(.subheadline.monospacedDigit().weight(.semibold))
+            Button {
+                pageJumpInput = "\(activeViewModel.currentPage + 1)"
+                showingPageJumpPopover = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                    pageJumpFocused = true
+                }
+            } label: {
+                Text("\(activeViewModel.currentPage + 1)")
+                    .font(.subheadline.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .frame(minWidth: 26, minHeight: 24)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("输入页码跳转")
+            .popover(isPresented: $showingPageJumpPopover, arrowEdge: .bottom) {
+                let parsed = Int(pageJumpInput)
+                let isOutOfRange = parsed != nil && (parsed! < 1 || parsed! > maxPage)
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("跳转到页码")
+                        .font(.subheadline.weight(.semibold))
+                    HStack(spacing: 8) {
+                        TextField("1 - \(maxPage)", text: $pageJumpInput)
+                            .keyboardType(.numberPad)
+                            .focused($pageJumpFocused)
+                            .font(.body.monospacedDigit())
+                            .multilineTextAlignment(.center)
+                            .frame(width: 82)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .strokeBorder(isOutOfRange ? Color.red : Color.primary.opacity(0.16), lineWidth: 1)
+                            )
+                            .onChange(of: pageJumpInput) { value in
+                                let filtered = value.filter(\.isNumber)
+                                if let num = Int(filtered), num > maxPage {
+                                    pageJumpInput = "\(maxPage)"
+                                } else if filtered != value {
+                                    pageJumpInput = filtered
+                                }
+                            }
+                            .onSubmit { commitPageJump() }
+                        Text("/ \(maxPage)")
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                        Button("跳转") {
+                            commitPageJump()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(Color.markAccent)
+                        .disabled(parsed == nil || parsed! < 1 || parsed! > maxPage)
+                    }
+                    Text("有效范围：1 - \(maxPage) 页")
+                        .font(.caption2)
+                        .foregroundStyle(isOutOfRange ? .red : .secondary)
+                }
+                .padding(14)
+                .presentationCompactAdaptation(.popover)
+            }
             Rectangle()
                 .fill(Color.secondary.opacity(0.4))
                 .frame(width: 16, height: 1)
@@ -2395,11 +2532,21 @@ private struct EditorWorkspaceView: View {
     }
 
     @ViewBuilder private var editButtons: some View {
-        Button("复制") { activeViewModel.duplicateSelection() }
-        Button("剪切") { activeViewModel.copyInk(cut: true) }
-        Button("拷贝") { activeViewModel.copyInk() }
-        Button("粘贴") { activeViewModel.pasteInk() }
-        Button("删除") { activeViewModel.deleteSelection() }
+        Button { activeViewModel.duplicateSelection() } label: {
+            Image(systemName: "plus.square.on.square").frame(width: 42, height: 44)
+        }.accessibilityLabel("复制")
+        Button { activeViewModel.copyInk(cut: true) } label: {
+            Image(systemName: "scissors").frame(width: 42, height: 44)
+        }.accessibilityLabel("剪切")
+        Button { activeViewModel.copyInk() } label: {
+            Image(systemName: "doc.on.doc").frame(width: 42, height: 44)
+        }.accessibilityLabel("拷贝")
+        Button { activeViewModel.pasteInk() } label: {
+            Image(systemName: "doc.on.clipboard").frame(width: 42, height: 44)
+        }.accessibilityLabel("粘贴")
+        Button { activeViewModel.deleteSelection() } label: {
+            Image(systemName: "trash").foregroundStyle(.red).frame(width: 42, height: 44)
+        }.accessibilityLabel("删除")
     }
 
     private var imageSelected: Bool {
@@ -2414,23 +2561,33 @@ private struct EditorWorkspaceView: View {
 
     @ViewBuilder private var stepButtons: some View {
         Button { activeViewModel.reorderSelection(.up) } label: {
-            Image(systemName: "arrow.up").frame(width: 44,height: 44).contentShape(Rectangle())
+            Image(systemName: "square.3.layers.3d.top.filled").frame(width: 42, height: 44).contentShape(Rectangle())
         }.accessibilityLabel("上移一层")
         Button { activeViewModel.reorderSelection(.down) } label: {
-            Image(systemName: "arrow.down").frame(width: 44,height: 44).contentShape(Rectangle())
+            Image(systemName: "square.3.layers.3d.bottom.filled").frame(width: 42, height: 44).contentShape(Rectangle())
         }.accessibilityLabel("下移一层")
     }
 
     @ViewBuilder private var layerTargets: some View {
-        Button(imageSelected ? "置于本层顶层" : "置于本层顶层") { activeViewModel.reorderSelection(.front) }
-        Button(imageSelected ? "置于本层底层" : "置于本层底层") { activeViewModel.reorderSelection(.back) }
-        Menu("移到图层") {
-            Button("新建上层并移入") { activeViewModel.moveSelectedObjects() }
+        Button { activeViewModel.reorderSelection(.front) } label: {
+            Label("置于本层顶层", systemImage: "square.3.layers.3d.top.filled")
+        }
+        Button { activeViewModel.reorderSelection(.back) } label: {
+            Label("置于本层底层", systemImage: "square.3.layers.3d.bottom.filled")
+        }
+        Menu {
+            Button { activeViewModel.moveSelectedObjects() } label: {
+                Label("新建上层并移入", systemImage: "rectangle.stack.badge.plus")
+            }
             Divider()
             ForEach(Array(activeViewModel.ink.layers.reversed())) { layer in
-                Button(layer.name) { activeViewModel.moveSelectedObjects(to: layer) }
-                    .disabled(!layer.visible || layer.locked)
+                Button { activeViewModel.moveSelectedObjects(to: layer) } label: {
+                    Label(layer.name, systemImage: "square.2.layers.3d")
+                }
+                .disabled(!layer.visible || layer.locked)
             }
+        } label: {
+            Label("移到图层", systemImage: "square.2.layers.3d")
         }
     }
 
@@ -2438,14 +2595,18 @@ private struct EditorWorkspaceView: View {
         if let actions = activeViewModel.selection?.regionActions {
             HStack(spacing: 0) {
                 ForEach(actions, id: \.self) { action in
-                    Button(action.rawValue) {
+                    Button {
                         switch action {
                         case .copy: activeViewModel.copyInk()
                         case .paste: activeViewModel.pasteInk()
                         }
+                    } label: {
+                        Image(systemName: action == .copy ? "doc.on.doc" : "doc.on.clipboard")
+                            .frame(width: 42, height: 44)
                     }
+                    .accessibilityLabel(action.rawValue)
                 }
-            }.buttonStyle(SelectionActionStyle())
+            }.buttonStyle(SelectionIconStyle())
                 .foregroundStyle(.primary).padding(.horizontal, 6)
                 .liquidGlass(cornerRadius: 999, interactive: false)
         } else if singleText {
@@ -2506,12 +2667,20 @@ private struct EditorWorkspaceView: View {
                     }
                     .disabled(activeViewModel.isConvertingImageToInk)
                     if isCropped {
-                        Button("还原原图") { activeViewModel.resetSelectedImageCrop() }
+                        Button { activeViewModel.resetSelectedImageCrop() } label: {
+                            Label("还原原图", systemImage: "arrow.uturn.backward")
+                        }
                     }
                     Divider()
-                    Button("适合页面") { activeViewModel.editSelectedImage(.fit) }
-                    Button("水平翻转") { activeViewModel.editSelectedImage(.flipX) }
-                    Button("垂直翻转") { activeViewModel.editSelectedImage(.flipY) }
+                    Button { activeViewModel.editSelectedImage(.fit) } label: {
+                        Label("适合页面", systemImage: "arrow.up.left.and.arrow.down.right")
+                    }
+                    Button { activeViewModel.editSelectedImage(.flipX) } label: {
+                        Label("水平翻转", systemImage: "arrow.left.and.right.righttriangle.left.righttriangle.right")
+                    }
+                    Button { activeViewModel.editSelectedImage(.flipY) } label: {
+                        Label("垂直翻转", systemImage: "arrow.up.and.down.righttriangle.up.righttriangle.down")
+                    }
                     Divider()
                     layerTargets
                 } label: {
@@ -2523,8 +2692,10 @@ private struct EditorWorkspaceView: View {
 
     private var lassoBar: some View {
         HStack(spacing: 0) {
-            Button("样式") { showingLassoColorPopover.toggle() }
-            .buttonStyle(SelectionActionStyle())
+            Button { showingLassoColorPopover.toggle() } label: {
+                Image(systemName: "paintpalette").frame(width: 42, height: 44)
+            }
+            .accessibilityLabel("样式")
             .popover(isPresented: $showingLassoColorPopover, arrowEdge: .top) {
                 VStack(spacing: 12) {
                     // Horizontal row of pure color circles (no hex codes)
@@ -2591,7 +2762,7 @@ private struct EditorWorkspaceView: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
             }
-            HStack(spacing: 0) { editButtons }.buttonStyle(SelectionActionStyle())
+            HStack(spacing: 0) { editButtons }
             stepButtons
             if activeViewModel.selectedAlignableCount >= 2 {
                 Menu {
@@ -2621,9 +2792,8 @@ private struct EditorWorkspaceView: View {
                         }
                     }
                 } label: {
-                    Text("对齐")
-                        .font(.system(size: 15))
-                        .frame(width: 50, height: 44)
+                    Image(systemName: "align.horizontal.left")
+                        .frame(width: 42, height: 44)
                         .contentShape(Rectangle())
                 }
                 .menuStyle(.button)
@@ -2631,17 +2801,30 @@ private struct EditorWorkspaceView: View {
                 .accessibilityLabel("对齐与分布")
             }
             if activeViewModel.selection?.strokeIDs.isEmpty == false {
-                Button("转换") { activeViewModel.isSelectionToolbarVisible = false; convertWriting() }.buttonStyle(SelectionActionStyle())
+                Button { activeViewModel.isSelectionToolbarVisible = false; convertWriting() } label: {
+                    Image(systemName: "textformat.abc").frame(width: 42, height: 44)
+                }
+                .accessibilityLabel("转换")
             }
             Menu {
                 layerTargets
-                Button("放大") { activeViewModel.scaleSelection(factor: 1.18) }
-                Button("缩小") { activeViewModel.scaleSelection(factor: 0.85) }
-                Button("组合") { activeViewModel.groupSelection(true) }
-                Button("取消组合") { activeViewModel.groupSelection(false) }
+                Divider()
+                Button { activeViewModel.scaleSelection(factor: 1.18) } label: {
+                    Label("放大", systemImage: "plus.magnifyingglass")
+                }
+                Button { activeViewModel.scaleSelection(factor: 0.85) } label: {
+                    Label("缩小", systemImage: "minus.magnifyingglass")
+                }
+                Divider()
+                Button { activeViewModel.groupSelection(true) } label: {
+                    Label("组合", systemImage: "rectangle.3.group")
+                }
+                Button { activeViewModel.groupSelection(false) } label: {
+                    Label("取消组合", systemImage: "square.dashed")
+                }
             } label: {
-                Image(systemName: "chevron.right").frame(width: 44,height: 44).contentShape(Rectangle())
-            }.menuStyle(.button).buttonStyle(.plain).accessibilityLabel("更多选区操作")
+                Image(systemName: "ellipsis.circle").frame(width: 42, height: 44).contentShape(Rectangle())
+            }.menuStyle(.button).buttonStyle(.plain).accessibilityLabel("更多")
         }
         .buttonStyle(SelectionIconStyle())
         .foregroundStyle(.primary)
@@ -3566,6 +3749,7 @@ struct EditorSettingsSheet: View {
     @AppStorage("audioTapToListen") private var audioTapToListen = true
     @State private var pane = Pane.editor
     @State private var detailNavigationPath = NavigationPath()
+    @State private var paneResetToken = UUID()
     @State private var backupExportPayload: ExportActivityPayload?
     @State private var showingBackupRestoreImporter = false
     @State private var backupAlertTitle: String?
@@ -3625,6 +3809,7 @@ struct EditorSettingsSheet: View {
         }
         .onChange(of: pane) { _ in
             detailNavigationPath = NavigationPath()
+            paneResetToken = UUID()
         }
     }
 
@@ -3635,7 +3820,11 @@ struct EditorSettingsSheet: View {
                 ScrollView {
                 VStack(spacing: 6) {
                     ForEach(Pane.allCases, id: \.self) { entry in
-                        Button { pane = entry } label: {
+                        Button {
+                            pane = entry
+                            detailNavigationPath = NavigationPath()
+                            paneResetToken = UUID()
+                        } label: {
                             HStack(spacing: wide ? 14 : 6) {
                                 if geometry.size.width >= 500 { Image(systemName: entry.icon).frame(width:24) }
                                 Text(entry.rawValue).font(.system(size:wide ? 18 : 15)).fixedSize(horizontal:false,vertical:true)
@@ -3656,6 +3845,8 @@ struct EditorSettingsSheet: View {
                     VStack(alignment:.leading,spacing:10) {
                         Button {
                             pane = .subscription
+                            detailNavigationPath = NavigationPath()
+                            paneResetToken = UUID()
                         } label: {
                             HStack(spacing: 8) {
                                 Image("PlusBadge")
@@ -3790,6 +3981,7 @@ struct EditorSettingsSheet: View {
                 }
             }
                 }
+                .id("\(pane.rawValue)-\(paneResetToken.uuidString)")
             }
             .background(Color(uiColor:.systemGroupedBackground))
         }

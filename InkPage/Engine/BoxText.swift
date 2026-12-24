@@ -657,12 +657,18 @@ struct BoxPaper: Codable, Equatable {
         pattern == "横线" || pattern == "方格" || pattern == "点阵"
     }
 
+    static let baseContentInsets = UIEdgeInsets(top: 2, left: 6, bottom: 2, right: 6)
+
+    var isDarkBackground: Bool {
+        UIColor.isDarkHex(color)
+    }
+
     var contentInsets: UIEdgeInsets {
-        guard hasVisibleDecoration else { return .zero }
+        guard hasVisibleDecoration else { return Self.baseContentInsets }
         if effectiveBorderStyle == "强调线" {
-            return UIEdgeInsets(top: 4, left: 12, bottom: 6, right: 8)
+            return UIEdgeInsets(top: 4, left: 13, bottom: 6, right: 8)
         }
-        return UIEdgeInsets(top: 4, left: 8, bottom: 6, right: 8)
+        return UIEdgeInsets(top: 4, left: 9, bottom: 6, right: 8)
     }
 
     static var current: BoxPaper {
@@ -695,10 +701,17 @@ struct BoxPaper: Codable, Equatable {
             context.translateBy(x: rect.minX, y: rect.minY)
             let step = max(1, spacing * scale)
             let topPad = contentInsets.top * scale
-            context.setStrokeColor(UIColor.systemBlue.withAlphaComponent(0.24).cgColor)
+            let darkFill = isDarkBackground
+            let patternLineColor = darkFill
+                ? UIColor.white.withAlphaComponent(0.36)
+                : UIColor.systemBlue.withAlphaComponent(0.24)
+            let patternDotColor = darkFill
+                ? UIColor.white.withAlphaComponent(0.50)
+                : UIColor.systemBlue.withAlphaComponent(0.36)
+            context.setStrokeColor(patternLineColor.cgColor)
             context.setLineWidth(0.55 * scale)
             if pattern == "点阵" {
-                context.setFillColor(UIColor.systemBlue.withAlphaComponent(0.36).cgColor)
+                context.setFillColor(patternDotColor.cgColor)
                 for y in stride(from: topPad + step, to: rect.height, by: step) {
                     for x in stride(from: step, to: rect.width, by: step) {
                         context.fillEllipse(in: CGRect(x: x - scale, y: y - scale, width: 2 * scale, height: 2 * scale))

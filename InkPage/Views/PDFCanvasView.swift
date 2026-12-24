@@ -650,7 +650,7 @@ struct PDFCanvasView: UIViewRepresentable {
                         if shouldScaleLasso, let scaleEvent, viewModel.selection?.pageIndex == index {
                             canvas.applyScaleToLasso(factor: scaleEvent.factor, center: scaleEvent.center)
                         }
-                        if clearSelection || viewModel.settings.selectedTool != .lasso {
+                        if clearSelection || viewModel.selection == nil || viewModel.selection?.pageIndex != index {
                             canvas.clearSelection()
                         }
                     }

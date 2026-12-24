@@ -704,7 +704,16 @@ final class DocumentStore: ObservableObject {
             try data.write(to: pdfURL(for: item), options: .atomic)
             var ink = DocumentInkData(template: style.template, paperStyle: style)
             if count == 2 {
-                ink.pagePaperStyles["0"] = PaperStyle(template: .none, backgroundHex: "#314E73")
+                let cStyle = style.coverStyle ?? .bright
+                let cHex = style.coverColorHex ?? cStyle.defaultColorHex
+                ink.pagePaperStyles["0"] = PaperStyle(
+                    template: .none,
+                    backgroundHex: cHex,
+                    sheetSize: style.sheetSize,
+                    landscape: style.landscape,
+                    coverStyle: cStyle,
+                    coverColorHex: cHex
+                )
             }
             try saveInk(ink, for: item)
         } catch {

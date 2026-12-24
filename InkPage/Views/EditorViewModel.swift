@@ -1145,12 +1145,33 @@ final class EditorViewModel: ObservableObject {
         scheduleSave()
     }
 
+    private var editableLayerIDSet: Set<UUID> {
+        Set(ink.layers.filter { $0.visible && !$0.locked }.map(\.id))
+    }
+
     func updateShapePoints(page: Int, strokeID: UUID, newPoints: [InkPoint]) {
         let finishTrace = traceMutation()
         defer { finishTrace() }
+        let editableLayers = editableLayerIDSet
         mutateContent(page: page) { content in
             guard let idx = content.strokes.firstIndex(where: { $0.id == strokeID }) else { return }
+            let oldBox = InkGeometry.bounds(of: content.strokes[idx].points.map(\.cgPoint))
+            let baseSel = LassoSelection(pageIndex: page, strokeIDs: [strokeID], bounds: oldBox)
+            let companions = content.overlaidCompanions(for: baseSel, editableLayerIDs: editableLayers)
+
             content.strokes[idx].points = newPoints
+            content.strokes[idx].shapeRotation = nil
+
+            let newBox = InkGeometry.bounds(of: newPoints.map(\.cgPoint))
+            if !companions.isEmpty, oldBox.width > 1, oldBox.height > 1, newBox.width > 1, newBox.height > 1 {
+                let sx = newBox.width / oldBox.width
+                let sy = newBox.height / oldBox.height
+                let affine = CGAffineTransform(translationX: newBox.minX, y: newBox.minY)
+                    .scaledBy(x: sx, y: sy)
+                    .translatedBy(x: -oldBox.minX, y: -oldBox.minY)
+                let avgScale = Double(sqrt(max(0.01, abs(sx * sy))))
+                content.transformAll(by: affine, scale: avgScale, angle: 0, selection: companions)
+            }
             if var sel = selection, sel.pageIndex == page, sel.strokeIDs.contains(strokeID) {
                 sel.bounds = InkGeometry.strokeBounds(content.strokes[idx])
                 selection = sel
@@ -1161,25 +1182,30 @@ final class EditorViewModel: ObservableObject {
     func moveSelection(page: Int, selection moved: LassoSelection, dx: Double, dy: Double) {
         let finishTrace = traceMutation()
         defer { finishTrace() }
+        let editableLayers = editableLayerIDSet
         mutateContent(page: page) { content in
+            let effective = content.selectionWithOverlaidContent(for: moved, editableLayerIDs: editableLayers)
             content.strokes = content.strokes.map { stroke in
-                guard moved.strokeIDs.contains(stroke.id) else { return stroke }
+                guard effective.strokeIDs.contains(stroke.id) else { return stroke }
                 var copy = stroke
                 copy.points = stroke.points.map {
                     var point = $0; point.x += dx; point.y += dy; return point
                 }
+                if let spine = stroke.bakedSpine {
+                    copy.bakedSpine = spine.map { BakedInkNode(x: $0.x + dx, y: $0.y + dy, w: $0.w) }
+                }
                 return copy
             }
             content.texts = content.texts.map { text in
-                guard moved.textIDs.contains(text.id) else { return text }
+                guard effective.textIDs.contains(text.id) else { return text }
                 var copy = text; copy.x += dx; copy.y += dy; return copy
             }
             content.images = content.images.map { image in
-                guard moved.imageIDs.contains(image.id) else { return image }
+                guard effective.imageIDs.contains(image.id) else { return image }
                 var copy = image; copy.x += dx; copy.y += dy; return copy
             }
             content.tapes = content.tapes.map { tape in
-                guard moved.tapeIDs.contains(tape.id) else { return tape }
+                guard effective.tapeIDs.contains(tape.id) else { return tape }
                 var copy = tape
                 copy.points = tape.points.map {
                     var point = $0; point.x += dx; point.y += dy; return point
@@ -1210,13 +1236,17 @@ final class EditorViewModel: ObservableObject {
 
         var src = ink.content(for: sourcePage)
         var dst = ink.content(for: targetPage)
+        let effectiveMoved = src.selectionWithOverlaidContent(for: moved, editableLayerIDs: editableLayerIDSet)
 
         var movedStrokes: [InkStroke] = []
         src.strokes.removeAll { stroke in
-            guard moved.strokeIDs.contains(stroke.id) else { return false }
+            guard effectiveMoved.strokeIDs.contains(stroke.id) else { return false }
             var copy = stroke
             copy.points = stroke.points.map {
                 var p = $0; p.x += dx; p.y += dy; return p
+            }
+            if let spine = stroke.bakedSpine {
+                copy.bakedSpine = spine.map { BakedInkNode(x: $0.x + dx, y: $0.y + dy, w: $0.w) }
             }
             movedStrokes.append(copy)
             return true
@@ -1225,7 +1255,7 @@ final class EditorViewModel: ObservableObject {
 
         var movedTexts: [TextAnnotation] = []
         src.texts.removeAll { text in
-            guard moved.textIDs.contains(text.id) else { return false }
+            guard effectiveMoved.textIDs.contains(text.id) else { return false }
             var copy = text
             copy.x += dx
             copy.y += dy
@@ -1236,7 +1266,7 @@ final class EditorViewModel: ObservableObject {
 
         var movedImages: [ImageAnnotation] = []
         src.images.removeAll { image in
-            guard moved.imageIDs.contains(image.id) else { return false }
+            guard effectiveMoved.imageIDs.contains(image.id) else { return false }
             var copy = image
             copy.x += dx
             copy.y += dy
@@ -1247,7 +1277,7 @@ final class EditorViewModel: ObservableObject {
 
         var movedTapes: [TapeAnnotation] = []
         src.tapes.removeAll { tape in
-            guard moved.tapeIDs.contains(tape.id) else { return false }
+            guard effectiveMoved.tapeIDs.contains(tape.id) else { return false }
             var copy = tape
             copy.points = tape.points.map {
                 var p = $0; p.x += dx; p.y += dy; return p
@@ -1397,6 +1427,9 @@ final class EditorViewModel: ObservableObject {
                 var copy = stroke
                 copy.points = stroke.points.map {
                     var pt = $0; pt.x += Double(d.x); pt.y += Double(d.y); return pt
+                }
+                if let spine = stroke.bakedSpine {
+                    copy.bakedSpine = spine.map { BakedInkNode(x: $0.x + Double(d.x), y: $0.y + Double(d.y), w: $0.w) }
                 }
                 newUnion = newUnion.union(InkGeometry.strokeBounds(copy))
                 return copy
@@ -1722,8 +1755,10 @@ final class EditorViewModel: ObservableObject {
     func transformSelection(_ sel: LassoSelection, by transform: CGAffineTransform, scale: Double, angle: Double) {
         let finishTrace = traceMutation()
         defer { finishTrace() }
+        let editableLayers = editableLayerIDSet
         mutateContent(page: sel.pageIndex) { content in
-            content.transformAll(by: transform, scale: scale, angle: angle, selection: sel)
+            let effective = content.selectionWithOverlaidContent(for: sel, editableLayerIDs: editableLayers)
+            content.transformAll(by: transform, scale: scale, angle: angle, selection: effective)
         }
         selection = sel
     }
@@ -1830,9 +1865,11 @@ final class EditorViewModel: ObservableObject {
         func scaled(_ value: Double, center: Double) -> Double {
             center + (value - center) * factor
         }
+        let editableLayers = editableLayerIDSet
         mutateContent(page: currentSelection.pageIndex) { content in
+            let effective = content.selectionWithOverlaidContent(for: currentSelection, editableLayerIDs: editableLayers)
             content.strokes = content.strokes.map { stroke in
-                guard currentSelection.strokeIDs.contains(stroke.id) else { return stroke }
+                guard effective.strokeIDs.contains(stroke.id) else { return stroke }
                 var copy = stroke
                 copy.baseWidth = stroke.baseWidth * factor
                 copy.points = stroke.points.map {
@@ -1841,10 +1878,15 @@ final class EditorViewModel: ObservableObject {
                     point.y = scaled(point.y, center: centerY)
                     return point
                 }
+                if let spine = stroke.bakedSpine {
+                    copy.bakedSpine = spine.map {
+                        BakedInkNode(x: scaled($0.x, center: centerX), y: scaled($0.y, center: centerY), w: $0.w * factor)
+                    }
+                }
                 return copy
             }
             content.texts = content.texts.map { text in
-                guard currentSelection.textIDs.contains(text.id) else { return text }
+                guard effective.textIDs.contains(text.id) else { return text }
                 var copy = text
                 copy.x = scaled(text.x, center: centerX)
                 copy.y = scaled(text.y, center: centerY)
@@ -1854,7 +1896,7 @@ final class EditorViewModel: ObservableObject {
                 return copy
             }
             content.images = content.images.map { image in
-                guard currentSelection.imageIDs.contains(image.id) else { return image }
+                guard effective.imageIDs.contains(image.id) else { return image }
                 var copy = image
                 copy.x = scaled(image.x, center: centerX)
                 copy.y = scaled(image.y, center: centerY)
@@ -1863,7 +1905,7 @@ final class EditorViewModel: ObservableObject {
                 return copy
             }
             content.tapes = content.tapes.map { tape in
-                guard currentSelection.tapeIDs.contains(tape.id) else { return tape }
+                guard effective.tapeIDs.contains(tape.id) else { return tape }
                 var copy = tape
                 copy.width = tape.width * factor
                 copy.points = tape.points.map {
@@ -2226,7 +2268,9 @@ final class EditorViewModel: ObservableObject {
         let images = ink.images(for: page)
         guard let index = images.firstIndex(where: { $0.id == id }),
               ink.isEditable(layerID: images[index].layerID) else { return }
-        var image = images[index]
+        let oldImage = images[index]
+        var image = oldImage
+        var fitFactor: Double = 1.0
         switch action {
         case .flipX: image.mirroredX = !(image.mirroredX ?? false)
         case .flipY: image.mirroredY = !(image.mirroredY ?? false)
@@ -2234,6 +2278,7 @@ final class EditorViewModel: ObservableObject {
             let area = item.isWhiteboard ? whiteboardViewportRect : CGRect(origin: .zero, size: pageSize(page))
             guard !area.isEmpty, image.width > 0, image.height > 0 else { return }
             let factor = min(area.width/image.width, area.height/image.height) * 0.94
+            fitFactor = factor
             image.width *= factor
             image.height *= factor
             image.rotation = nil
@@ -2241,12 +2286,33 @@ final class EditorViewModel: ObservableObject {
             image.y = area.midY - image.height/2
         case .front, .back: break
         }
+        let editableLayers = editableLayerIDSet
         mutateContent(page: page) { content in
+            let companions = content.overlaidCompanions(for: selection, editableLayerIDs: editableLayers)
             content.images.remove(at: index)
             switch action {
             case .front: content.images.append(image)
             case .back: content.images.insert(image, at: 0)
             default: content.images.insert(image, at: index)
+            }
+            if !companions.isEmpty {
+                switch action {
+                case .flipX:
+                    let flip = PageContent.imageFlipTransform(for: oldImage, horizontal: true)
+                    content.transformAll(by: flip, scale: 1.0, angle: 0, selection: companions)
+                case .flipY:
+                    let flip = PageContent.imageFlipTransform(for: oldImage, horizontal: false)
+                    content.transformAll(by: flip, scale: 1.0, angle: 0, selection: companions)
+                case .fit:
+                    let oldRot = oldImage.rotation ?? 0
+                    let oldToWorld = CGAffineTransform(translationX: oldImage.x, y: oldImage.y).rotated(by: oldRot)
+                    let newToWorld = CGAffineTransform(translationX: image.x, y: image.y)
+                        .scaledBy(x: fitFactor, y: fitFactor)
+                    let fitTransform = oldToWorld.inverted().concatenating(newToWorld)
+                    content.transformAll(by: fitTransform, scale: fitFactor, angle: -oldRot, selection: companions)
+                case .front, .back:
+                    break
+                }
             }
         }
         selectObjects(in: PageContent(images: [image]), page: page, showTools: false)

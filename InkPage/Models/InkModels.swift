@@ -264,6 +264,79 @@ struct PaperColorPreset: Identifiable, Equatable {
     ]
 }
 
+enum CoverCategory: String, CaseIterable, Identifiable {
+    case simple = "简单"
+    case colorful = "彩色"
+    case geometric = "几何"
+    var id: String { rawValue }
+}
+
+enum CoverStyle: String, Codable, CaseIterable, Identifiable {
+    // 简单
+    case bright
+    case journey
+    case minimal
+    case stripe
+    case plain
+    // 彩色
+    case sandFlow
+    case waveRibbon
+    case watercolor
+    // 几何
+    case gridGeo
+    case polkaDots
+    case wavyLines
+    case zigzag
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .bright: return "亮色"
+        case .journey: return "旅程"
+        case .minimal: return "简约"
+        case .stripe: return "实线"
+        case .plain: return "素色"
+        case .sandFlow: return "粉金流沙"
+        case .waveRibbon: return "流云"
+        case .watercolor: return "桃花流水"
+        case .gridGeo: return "棋盘格"
+        case .polkaDots: return "斑斑点点"
+        case .wavyLines: return "波浪"
+        case .zigzag: return "锯齿线条"
+        }
+    }
+
+    var category: CoverCategory {
+        switch self {
+        case .bright, .journey, .minimal, .stripe, .plain: return .simple
+        case .sandFlow, .waveRibbon, .watercolor: return .colorful
+        case .gridGeo, .polkaDots, .wavyLines, .zigzag: return .geometric
+        }
+    }
+
+    var paletteHexes: [String] {
+        switch self {
+        case .bright: return ["#4CD3F2", "#3B82F6", "#F472B6", "#6B21A8", "#DC2626"]
+        case .journey: return ["#13233A", "#1E3A5F", "#2D4A3E", "#4A2545", "#1F2937"]
+        case .minimal: return ["#B29F8A", "#2C2C2E", "#5B7C99", "#D9A79C", "#7D917E"]
+        case .stripe: return ["#EAB308", "#2563EB", "#EF4444", "#10B981", "#8B5CF6"]
+        case .plain: return ["#F3F4F6", "#FBF6E8", "#E0F2FE", "#FCE7F3", "#27272A"]
+        case .sandFlow: return ["#E5E8C3", "#F5D0C5", "#CBE4DE", "#DDD6FE"]
+        case .waveRibbon: return ["#1B2A4A", "#3D2C5E", "#1F4E5F", "#5C2A2A"]
+        case .watercolor: return ["#DCE8F5", "#F9E2E7", "#E2F1E7", "#EDE9FE"]
+        case .gridGeo: return ["#C8A28F", "#3B82F6", "#1C1C1E", "#6B7280"]
+        case .polkaDots: return ["#1C1C1E", "#2563EB", "#92400E", "#0D9488"]
+        case .wavyLines: return ["#B08968", "#3B82F6", "#1C1C1E", "#6366F1"]
+        case .zigzag: return ["#C7B99E", "#3B82F6", "#1C1C1E", "#64748B"]
+        }
+    }
+
+    var defaultColorHex: String {
+        paletteHexes.first ?? "#4CD3F2"
+    }
+}
+
 /// Complete customizable paper template styling (Noteful + GoodNotes style).
 struct PaperStyle: Codable, Equatable {
     var template: PageTemplate = .none
@@ -275,6 +348,8 @@ struct PaperStyle: Codable, Equatable {
     var sheetSize: String? = nil
     var landscape: Bool? = nil
     var cover: Bool? = nil
+    var coverStyle: CoverStyle? = nil
+    var coverColorHex: String? = nil
     static let sizes = ["A3", "A4", "A5", "A6", "B5", "Letter", "Legal", "3:4", "9:16", "1:1"]
     var pageDimensions: CGSize {
         let portrait: CGSize
@@ -302,12 +377,7 @@ struct PaperStyle: Codable, Equatable {
     }
 
     var isDarkBackground: Bool {
-        let hex = backgroundHex.trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
-        guard hex.count == 6, let v = UInt64(hex, radix: 16) else { return false }
-        let r = Double((v >> 16) & 0xFF) / 255.0
-        let g = Double((v >> 8) & 0xFF) / 255.0
-        let b = Double(v & 0xFF) / 255.0
-        return (0.299 * r + 0.587 * g + 0.114 * b) < 0.42
+        UIColor.isDarkHex(backgroundHex)
     }
 }
 
@@ -416,6 +486,12 @@ enum PencilGradePreset: String, CaseIterable, Identifiable {
     }
 }
 
+struct BakedInkNode: Codable, Equatable {
+    var x: Double
+    var y: Double
+    var w: Double
+}
+
 struct InkStroke: Codable, Identifiable, Equatable {
     var stackRank: Int? = nil
     var groupID: UUID? = nil
@@ -454,6 +530,9 @@ struct InkStroke: Codable, Identifiable, Equatable {
     var flowInkDensity: Double? = nil
     var flowTiltShade: Double? = nil
     var flowFeatherGrain: Double? = nil
+    /// Persisted final ribbon spine (x, y, width) frozen at lift so cache eviction,
+    /// app relaunch, zoom, and PDF export reproduce the exact lifted stroke geometry.
+    var bakedSpine: [BakedInkNode]? = nil
 }
 
 struct TextAnnotation: Codable, Identifiable, Equatable {
@@ -1292,6 +1371,17 @@ extension UIColor {
         getRed(&r, green: &g, blue: &b, alpha: &a)
         return String(format: "#%02X%02X%02X",
                       Int(round(r * 255)), Int(round(g * 255)), Int(round(b * 255)))
+    }
+
+    static func isDarkHex(_ hex: String?) -> Bool {
+        guard let raw = hex?.trimmingCharacters(in: CharacterSet.alphanumerics.inverted),
+              raw.count == 6 || raw.count == 8,
+              let v = UInt64(raw, radix: 16) else { return false }
+        let shift: UInt64 = raw.count == 8 ? 8 : 0
+        let r = Double((v >> (16 + shift)) & 0xFF) / 255.0
+        let g = Double((v >> (8 + shift)) & 0xFF) / 255.0
+        let b = Double((v >> shift) & 0xFF) / 255.0
+        return (0.299 * r + 0.587 * g + 0.114 * b) < 0.52
     }
 }
 

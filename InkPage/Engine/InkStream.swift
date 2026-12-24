@@ -9,7 +9,7 @@ final class InkStream {
         var length = 0.0
         var nibDamper = FlowBezierNibDamper(defaultDegrees: 35.0)
     }
-    private var prefix: [(CGRect, CGPath, [CGPath])] = []
+    private var prefix: [(CGRect, CGPath, [CGPath], [BakedInkNode])] = []
     private(set) var deposits: [CGPath] = []
 
     // Accumulate overlapping graphite passes as the nib presses into the paper.
@@ -136,23 +136,177 @@ final class InkStream {
         while real.count > cursor + strideSize + 16 {
             let end = cursor + strideSize
             var grain = [CGPath]()
+            var chunkSpine = [BakedInkNode]()
             let segment = Self.build(stroke, from: cursor, to: end, predictions: [],
-                                     finished: false, state: &state, grain: &grain)
-            prefix.append((segment.boundingBoxOfPath, segment, grain))
+                                     finished: false, state: &state, grain: &grain, spineOut: &chunkSpine)
+            prefix.append((segment.boundingBoxOfPath, segment, grain, chunkSpine))
             cursor = end
         }
-        for (box, segment, grain) in prefix where box.intersects(clip) {
+        for (box, segment, grain, _) in prefix where box.intersects(clip) {
             merge(grain)
             result.addPath(segment)
         }
         var grain = [CGPath]()
+        var unusedSpine = [BakedInkNode]()
         var scratch = state
         let end = real.count + predictions.count - 1
         result.addPath(Self.build(stroke, from: cursor, to: end, predictions: predictions,
-                                  finished: finished, state: &scratch, grain: &grain))
+                                  finished: finished, state: &scratch, grain: &grain, spineOut: &unusedSpine))
         merge(grain)
         deposits = bands
         return result
+    }
+
+    /// Freezes the exact committed geometry from this live stream (reusing its frozen prefix & damper state)
+    /// and returns a compact persisted spine so cache eviction, app relaunch, zoom, and export never drift.
+    func bake(_ stroke: InkStroke) -> (path: CGPath, deposits: [CGPath], spine: [BakedInkNode]) {
+        let real = stroke.points
+        let result = CGMutablePath()
+        deposits = []
+        let bandCount = stroke.inkVersion == 4 ? 5 : (stroke.tool == .inkFeather && stroke.inkVersion != 6 ? 4 : 0)
+        let bands = (0..<bandCount).map { _ in CGMutablePath() }
+        func merge(_ paths: [CGPath]) {
+            for (band, path) in zip(bands, paths) where !path.isEmpty { band.addPath(path) }
+        }
+        guard real.count > 1 else { return (result, [], []) }
+        while real.count > cursor + strideSize + 16 {
+            let end = cursor + strideSize
+            var grain = [CGPath]()
+            var chunkSpine = [BakedInkNode]()
+            let segment = Self.build(stroke, from: cursor, to: end, predictions: [],
+                                     finished: false, state: &state, grain: &grain, spineOut: &chunkSpine)
+            prefix.append((segment.boundingBoxOfPath, segment, grain, chunkSpine))
+            cursor = end
+        }
+        var fullSpine = [BakedInkNode]()
+        for (_, segment, grain, chunkSpine) in prefix {
+            merge(grain)
+            result.addPath(segment)
+            if !chunkSpine.isEmpty {
+                if let last = fullSpine.last, let first = chunkSpine.first,
+                   hypot(last.x - first.x, last.y - first.y) < 0.01 {
+                    fullSpine.append(contentsOf: chunkSpine.dropFirst())
+                } else {
+                    fullSpine.append(contentsOf: chunkSpine)
+                }
+            }
+        }
+        var grain = [CGPath]()
+        var tailSpine = [BakedInkNode]()
+        var scratch = state
+        let end = real.count - 1
+        // Always use finished: false so lifted geometry matches the last live frame identically.
+        result.addPath(Self.build(stroke, from: cursor, to: end, predictions: [],
+                                  finished: false, state: &scratch, grain: &grain, spineOut: &tailSpine))
+        merge(grain)
+        if !tailSpine.isEmpty {
+            if let last = fullSpine.last, let first = tailSpine.first,
+               hypot(last.x - first.x, last.y - first.y) < 0.01 {
+                fullSpine.append(contentsOf: tailSpine.dropFirst())
+            } else {
+                fullSpine.append(contentsOf: tailSpine)
+            }
+        }
+        deposits = bands
+        let finalPath = fullSpine.count >= 2 ? Self.ribbonPath(from: fullSpine) : result
+        return (finalPath, bands, fullSpine)
+    }
+
+    /// Rebuilds the exact ribbon CGPath from a persisted `BakedInkNode` spine without re-running
+    /// pressure/velocity filtering, spline fairing, or taper heuristics.
+    static func ribbonPath(from spine: [BakedInkNode]) -> CGPath {
+        let path = CGMutablePath()
+        guard spine.count >= 2 else {
+            if let p = spine.first {
+                let w = max(0.2, p.w)
+                path.addEllipse(in: CGRect(x: p.x - w * 0.5, y: p.y - w * 0.5, width: w, height: w))
+            }
+            return path
+        }
+        let pts = spine.map { InkPoint(x: $0.x, y: $0.y, pressure: 0.5, altitude: .pi / 2, azimuth: 0, time: 0) }
+        let widths = spine.map(\.w)
+        func appendRun(_ first: Int, _ last: Int) {
+            let polygon = BrushMath.ribbonPolygon(points: Array(pts[first...last]),
+                                                   widths: Array(widths[first...last]))
+            guard polygon.count >= 3 else { return }
+            path.addLines(between: polygon)
+            path.closeSubpath()
+        }
+        var run = 0
+        for i in 1..<(pts.count - 1) {
+            let u = pts[i].x - pts[i - 1].x, v = pts[i].y - pts[i - 1].y
+            let x = pts[i + 1].x - pts[i].x, y = pts[i + 1].y - pts[i].y
+            let m1 = hypot(u, v), m2 = hypot(x, y)
+            if m1 > 0.08 && m2 > 0.08 && u * x + v * y < 0.25 * m1 * m2 {
+                appendRun(run, i)
+                run = i
+            }
+        }
+        appendRun(run, pts.count - 1)
+        return path
+    }
+
+    private static func compressSpine(points: [InkPoint], widths: [Double], baseWidth: Double) -> [BakedInkNode] {
+        let n = min(points.count, widths.count)
+        guard n > 0 else { return [] }
+        func quantize(_ v: Double) -> Double { (v * 200.0).rounded() / 200.0 }
+        if n <= 2 {
+            return (0..<n).map { BakedInkNode(x: quantize(points[$0].x), y: quantize(points[$0].y), w: quantize(widths[$0])) }
+        }
+        let posTol = 0.025
+        let widthTol = max(0.015, baseWidth * 0.008)
+        var keep = [Bool](repeating: false, count: n)
+        keep[0] = true
+        keep[n - 1] = true
+        // Always keep sharp direction reversals so ribbonPolygon splits match identically.
+        for i in 1..<(n - 1) {
+            let u = points[i].x - points[i - 1].x, v = points[i].y - points[i - 1].y
+            let x = points[i + 1].x - points[i].x, y = points[i + 1].y - points[i].y
+            let m1 = hypot(u, v), m2 = hypot(x, y)
+            if m1 > 0.08 && m2 > 0.08 && u * x + v * y < 0.25 * m1 * m2 {
+                keep[i] = true
+            }
+        }
+        // Iterative Douglas-Peucker in (x, y, width) space.
+        var stack: [(Int, Int)] = [(0, n - 1)]
+        while let (lo, hi) = stack.popLast() {
+            if hi - lo <= 1 { continue }
+            let ax = points[lo].x, ay = points[lo].y, aw = widths[lo]
+            let bx = points[hi].x, by = points[hi].y, bw = widths[hi]
+            let dx = bx - ax, dy = by - ay
+            let segLenSq = dx * dx + dy * dy
+            var maxRatio = 0.0
+            var splitIdx = -1
+            for i in (lo + 1)..<hi {
+                let t: Double
+                if segLenSq > 1e-8 {
+                    t = BrushMath.clamp(((points[i].x - ax) * dx + (points[i].y - ay) * dy) / segLenSq, 0, 1)
+                } else {
+                    t = Double(i - lo) / Double(hi - lo)
+                }
+                let px = ax + dx * t
+                let py = ay + dy * t
+                let pw = aw + (bw - aw) * t
+                let posErr = hypot(points[i].x - px, points[i].y - py) / posTol
+                let wErr = abs(widths[i] - pw) / widthTol
+                let err = max(posErr, wErr)
+                if err > maxRatio {
+                    maxRatio = err
+                    splitIdx = i
+                }
+            }
+            if maxRatio > 1.0, splitIdx > lo, splitIdx < hi {
+                keep[splitIdx] = true
+                stack.append((lo, splitIdx))
+                stack.append((splitIdx, hi))
+            }
+        }
+        var out = [BakedInkNode]()
+        out.reserveCapacity(n / 3 + 2)
+        for i in 0..<n where keep[i] {
+            out.append(BakedInkNode(x: quantize(points[i].x), y: quantize(points[i].y), w: quantize(widths[i])))
+        }
+        return out
     }
 
     // A separate stream owns the GPU prefix. Keep mutable taper and predictions
@@ -161,18 +315,20 @@ final class InkStream {
     func mesh(_ stroke: InkStroke, predictions: [InkPoint], finished: Bool = false,
               append: @escaping MeshSink, tail: @escaping MeshSink) {
         var unused = [CGPath]()
+        var unusedSpine = [BakedInkNode]()
         while stroke.points.count > cursor + strideSize + 16 {
             _ = Self.build(stroke,from:cursor,to:cursor+strideSize,predictions:[],finished:false,
-                           state:&state,grain:&unused,sink:append)
+                           state:&state,grain:&unused,spineOut:&unusedSpine,sink:append)
             cursor += strideSize
         }
         var copy = state
         _ = Self.build(stroke,from:cursor,to:stroke.points.count+predictions.count-1,
-                       predictions:predictions,finished:finished,state:&copy,grain:&unused,sink:tail)
+                       predictions:predictions,finished:finished,state:&copy,grain:&unused,spineOut:&unusedSpine,sink:tail)
     }
 
     private static func build(_ stroke: InkStroke, from start: Int, to end: Int,
                               predictions: [InkPoint], finished: Bool, state: inout State, grain: inout [CGPath],
+                              spineOut: inout [BakedInkNode],
                               sink: MeshSink? = nil) -> CGPath {
         let real = stroke.points
         let faired = (stroke.tool != .shape && stroke.shapeKind == nil && real.count >= 4)
@@ -300,7 +456,8 @@ final class InkStream {
         let rounded = stroke.inkVersion == 3
         let taperAmount = rounded ? min(0.32, amount * 0.38) : amount
         let live = rounded ? 0.90 : 0.85 * motion
-        let strength = lift ? short * taperAmount * (finished ? 1 : live) : 0
+        // Keep live and lifted taper strictly identical so lifting never pinches the stroke tail.
+        let strength = lift ? short * taperAmount * live : 0
         let flowTaperParam = stroke.flowTaper ?? (stroke.tool == .aeroPen ? 0.34 : (stroke.tool == .inkFeather ? 0.55 : sharp))
         let tangentSpan = profiled ? max(0.8, stroke.baseWidth * 1.15) : max(1.2, stroke.baseWidth * 1.15)
         let cornerProbe = max(1.0, stroke.baseWidth * 2.0)
@@ -409,9 +566,10 @@ final class InkStream {
                     // initial nib contact never retroactively shrinks into a thin dot after lifting.
                     let entry = 1 - BrushMath.smoothstep(0, max(0.8, stroke.baseWidth * (1.0 + edge * 0.6)), lengths[i])
                     entryFactor = entry
-                    w *= 1 - entry * (0.04 * taperStrength + 0.08 * edge)
+                    // Never retroactively pinch the initial touchdown contact; what you write is what stays on lift.
                     let distFromEnd = state.length - lengths[i]
-                    if endChunk && taper > 0.08 && distFromEnd < taper && taperStrength > 0.01 {
+                    let touchdownGuard = max(1.0, stroke.baseWidth * 1.15)
+                    if endChunk && lengths[i] > touchdownGuard && taper > 0.08 && distFromEnd < taper && taperStrength > 0.01 {
                         let u = BrushMath.clamp(distFromEnd / taper, 0, 1) // 1 at taper start -> 0 at tip
                         let tip = 1 - u
                         // Gentle Notability-style rounded finish (~14-24% cut at default taper=0.25; never a sharp needle!).
@@ -431,16 +589,12 @@ final class InkStream {
                 continue
             }
             if isFlowBezier {
-                let light = 1 - BrushMath.smoothstep(0.03, 0.35, p.pressure)
-                let entry = 1 - BrushMath.smoothstep(0, max(1, stroke.baseWidth * 1.4), lengths[i])
-                if stroke.tool != .highlighter {
-                    w *= 1 - 0.06 * flowTaperParam * light * entry
-                }
                 if lift && taper > 0.1 {
                     let distFromEnd = state.length - lengths[i]
-                    if distFromEnd < taper {
+                    let touchdownGuard = max(1.0, stroke.baseWidth * 1.15)
+                    if lengths[i] > touchdownGuard && distFromEnd < taper {
                         let fracRemaining = distFromEnd / taper
-                        let liveFactor = finished ? 1.0 : 0.96
+                        let liveFactor = 1.0
                         let mult = FlowBezier.smartTaperMultiplier(
                             fractionRemaining: fracRemaining,
                             liftSpeed: speed,
@@ -455,8 +609,10 @@ final class InkStream {
                 let light = 1 - BrushMath.smoothstep(0.03, 0.35, p.pressure)
                 let entry = 1 - BrushMath.smoothstep(0, max(1,stroke.baseWidth*1.5), lengths[i])
                 w *= 1 - 0.10 * sharp * light * entry
-                if taper > 0.1 {
-                    let profile = 1 - BrushMath.smoothstep(0, taper, state.length-lengths[i])
+                let distFromEnd = state.length - lengths[i]
+                let touchdownGuard = max(1.0, stroke.baseWidth * 1.15)
+                if endChunk && lengths[i] > touchdownGuard && taper > 0.1 && distFromEnd < taper {
+                    let profile = 1 - BrushMath.smoothstep(0, taper, distFromEnd)
                     w *= 1 - strength * profile
                 }
             }
@@ -470,24 +626,7 @@ final class InkStream {
             grain = featherDeposits(stroke, points: points, widths: widths)
         }
         if let sink { sink(points,widths); return path }
-        // A reversal swaps the ribbon edges. Join two round caps in one fill.
-        func appendRun(_ first: Int, _ last: Int) {
-            let polygon = BrushMath.ribbonPolygon(points: Array(points[first...last]),
-                                                   widths: Array(widths[first...last]))
-            path.addLines(between: polygon)
-            path.closeSubpath()
-        }
-        var run = 0
-        for i in 1..<(points.count-1) {
-            let u = points[i].x-points[i-1].x, v = points[i].y-points[i-1].y
-            let x = points[i+1].x-points[i].x, y = points[i+1].y-points[i].y
-            let m1 = hypot(u, v), m2 = hypot(x, y)
-            if m1 > 0.08 && m2 > 0.08 && u*x + v*y < 0.25 * m1 * m2 {
-                appendRun(run,i)
-                run = i
-            }
-        }
-        appendRun(run, points.count-1)
-        return path
+        spineOut = compressSpine(points: points, widths: widths, baseWidth: stroke.baseWidth)
+        return Self.ribbonPath(from: spineOut)
     }
 }
