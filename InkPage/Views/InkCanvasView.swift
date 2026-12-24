@@ -4257,6 +4257,34 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         return super.gestureRecognizerShouldBegin(gestureRecognizer)
     }
 
+    private func handlePDFLinkTap(at pagePt: CGPoint, model: EditorViewModel) -> Bool {
+        guard !isInfiniteWhiteboard, let pdfPage, let pdfPt = pdfCoord(fromPage: pagePt) else { return false }
+        for ann in pdfPage.annotations.reversed() {
+            let isLink = (ann.type == "Link")
+                || (ann.action is PDFActionGoTo)
+                || (ann.action is PDFActionURL)
+                || (ann.destination != nil)
+                || (ann.url != nil)
+            guard isLink, ann.bounds.insetBy(dx: -2, dy: -2).contains(pdfPt) else { continue }
+            if let dest = (ann.action as? PDFActionGoTo)?.destination ?? ann.destination,
+               let targetPage = dest.page,
+               let doc = pdfPage.document ?? model.document {
+                let targetIdx = doc.index(for: targetPage)
+                if targetIdx != NSNotFound, targetIdx >= 0, targetIdx < doc.pageCount {
+                    alignHaptic.selectionChanged()
+                    model.goToPage(targetIdx)
+                    return true
+                }
+            }
+            if let url = (ann.action as? PDFActionURL)?.url ?? ann.url {
+                alignHaptic.selectionChanged()
+                UIApplication.shared.open(url)
+                return true
+            }
+        }
+        return false
+    }
+
     @objc private func handleTap(_ gesture: UITapGestureRecognizer) {
         guard inlineText == nil, let model = textModel else { return }
         resolveTap(at: gesture.location(in: self), pencil: gesture === readingTap, model: model)
@@ -4358,6 +4386,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         if !pdfSelectedLineRects.isEmpty || model.activePDFTextSelection != nil {
             clearPDFSelectionOverlay()
             model.activePDFTextSelection = nil
+            return
+        }
+        // Handle native PDF hyperlinks (especially same-document GoTo links & external URLs) on finger tap or Hand-tool Pencil tap.
+        if (!pencil || settingsProvider().selectedTool == .hand), handlePDFLinkTap(at: point, model: model) {
             return
         }
         guard CACurrentMediaTime() - dismissedTextAt > 0.32 else { return }

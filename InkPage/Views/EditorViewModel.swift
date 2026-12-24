@@ -326,7 +326,14 @@ final class EditorViewModel: ObservableObject {
         }
         let loadedDocument = store.loadDocument(for: item)
         self.document = loadedDocument
-        self.ink = store.loadInk(for: item)
+        var loadedInk = store.loadInk(for: item)
+        if !item.isWhiteboard, loadedInk.outline.isEmpty, let loadedDocument {
+            let pdfOutline = DocumentStore.extractOutline(from: loadedDocument)
+            if !pdfOutline.isEmpty {
+                loadedInk.outline = pdfOutline
+            }
+        }
+        self.ink = loadedInk
         let initialCount = item.isWhiteboard ? 1 : (loadedDocument?.pageCount ?? item.pageCount)
         self.pageCount = initialCount
         self.pageIDs = (0..<max(1, initialCount)).map { _ in UUID() }

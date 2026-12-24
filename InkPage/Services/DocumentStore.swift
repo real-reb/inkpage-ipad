@@ -483,7 +483,9 @@ final class DocumentStore: ObservableObject {
                 try fileManager.removeItem(at: destination)
             }
             try fileManager.copyItem(at: url, to: destination)
-            try saveInk(DocumentInkData(), for: item)
+            var ink = DocumentInkData()
+            ink.outline = Self.extractOutline(from: document)
+            try saveInk(ink, for: item)
         } catch {
             errorMessage = "导入失败：\(error.localizedDescription)"
             return nil
@@ -505,7 +507,9 @@ final class DocumentStore: ObservableObject {
         do {
             try fileManager.createDirectory(at: folderURL(for: item), withIntermediateDirectories: true)
             try data.write(to: pdfURL(for: item), options: .atomic)
-            try saveInk(DocumentInkData(), for: item)
+            var ink = DocumentInkData()
+            ink.outline = Self.extractOutline(from: document)
+            try saveInk(ink, for: item)
         } catch {
             errorMessage = "导入失败：\(error.localizedDescription)"
             return nil
@@ -632,7 +636,10 @@ final class DocumentStore: ObservableObject {
                     out.insert(copy, at: i)
                 }
             }
-            return out.pageCount > 0 ? out : nil
+            guard out.pageCount > 0 else { return nil }
+            Self.preserveLinkAnnotations(from: source, into: out, indices: indices, marginInsets: nil)
+            Self.rebuildPDFOutline(from: source, into: out, indices: indices, marginInsets: nil)
+            return out
         }
 
         // Apply layout margin (with optional subtle template lines in margin space) while keeping vector PDF quality!
@@ -668,7 +675,166 @@ final class DocumentStore: ObservableObject {
             pdfCtx.endPage()
         }
         pdfCtx.closePDF()
-        return PDFDocument(data: data as Data)
+        guard let outDoc = PDFDocument(data: data as Data) else { return nil }
+        Self.preserveLinkAnnotations(from: source, into: outDoc, indices: indices, marginInsets: ins)
+        Self.rebuildPDFOutline(from: source, into: outDoc, indices: indices, marginInsets: ins)
+        return outDoc
+    }
+
+    /// Recursively extracts native PDF TOC/outline entries into InkPage's hierarchical `OutlineItem` list.
+    static func extractOutline(
+        from document: PDFDocument,
+        pageMapping: [Int: Int]? = nil,
+        pageOffset: Int = 0
+    ) -> [OutlineItem] {
+        guard let root = document.outlineRoot else { return [] }
+        var items: [OutlineItem] = []
+        func walk(_ node: PDFOutline, level: Int) {
+            for idx in 0..<node.numberOfChildren {
+                guard let child = node.child(at: idx) else { continue }
+                let label = child.label?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let destPage = child.destination?.page ?? (child.action as? PDFActionGoTo)?.destination.page
+                if !label.isEmpty, let destPage {
+                    let srcIdx = document.index(for: destPage)
+                    if srcIdx != NSNotFound, srcIdx >= 0 {
+                        let mapped = pageMapping?[srcIdx] ?? (pageMapping == nil ? srcIdx : nil)
+                        if let mapped {
+                            items.append(OutlineItem(page: mapped + pageOffset, title: label, level: min(level, 5)))
+                        }
+                    }
+                }
+                walk(child, level: level + 1)
+            }
+        }
+        walk(root, level: 0)
+        return items
+    }
+
+    /// Preserves internal (`PDFActionGoTo` / `destination`) and external (`PDFActionURL` / `url`) hyperlink
+    /// annotations when subsetting pages or adding layout margins to an imported PDF.
+    private static func preserveLinkAnnotations(
+        from source: PDFDocument,
+        into target: PDFDocument,
+        indices: [Int],
+        marginInsets: UIEdgeInsets?
+    ) {
+        var oldToNew: [Int: Int] = [:]
+        for (newIdx, oldIdx) in indices.enumerated() {
+            if oldToNew[oldIdx] == nil { oldToNew[oldIdx] = newIdx }
+        }
+
+        func mapPoint(_ pt: CGPoint, oldPageIdx: Int) -> CGPoint {
+            guard let ins = marginInsets, let srcPage = source.page(at: oldPageIdx) else { return pt }
+            let crop = srcPage.bounds(for: .cropBox)
+            return CGPoint(x: pt.x - crop.minX + ins.left, y: pt.y - crop.minY + ins.bottom)
+        }
+
+        for (newIdx, oldIdx) in indices.enumerated() {
+            guard let srcPage = source.page(at: oldIdx),
+                  let dstPage = target.page(at: newIdx) else { continue }
+
+            if marginInsets == nil {
+                // Pages were copied directly: remap internal link destinations from source pages -> target pages.
+                for ann in dstPage.annotations {
+                    let goToDest = (ann.action as? PDFActionGoTo)?.destination ?? ann.destination
+                    if let dest = goToDest, let origDestPage = dest.page {
+                        let targetOldIdx = source.index(for: origDestPage)
+                        if targetOldIdx != NSNotFound,
+                           let targetNewIdx = oldToNew[targetOldIdx],
+                           let newTargetPage = target.page(at: targetNewIdx) {
+                            let newDest = PDFDestination(page: newTargetPage, at: dest.point)
+                            newDest.zoom = dest.zoom
+                            ann.destination = newDest
+                            ann.action = PDFActionGoTo(destination: newDest)
+                        }
+                    }
+                }
+            } else {
+                // Pages were redrawn with CGContext (stripping annotations): clone & translate every link annotation.
+                let ins = marginInsets!
+                let srcCrop = srcPage.bounds(for: .cropBox)
+                for ann in srcPage.annotations {
+                    let isLink = (ann.type == "Link")
+                        || (ann.action is PDFActionGoTo)
+                        || (ann.action is PDFActionURL)
+                        || (ann.destination != nil)
+                        || (ann.url != nil)
+                    guard isLink else { continue }
+
+                    let mappedBounds = ann.bounds.offsetBy(dx: ins.left - srcCrop.minX, dy: ins.bottom - srcCrop.minY)
+                    let newAnn = PDFAnnotation(bounds: mappedBounds, forType: .link, withProperties: nil)
+                    newAnn.color = .clear
+                    let border = PDFBorder()
+                    border.lineWidth = 0
+                    newAnn.border = border
+
+                    if let dest = (ann.action as? PDFActionGoTo)?.destination ?? ann.destination,
+                       let origDestPage = dest.page {
+                        let targetOldIdx = source.index(for: origDestPage)
+                        if targetOldIdx != NSNotFound,
+                           let targetNewIdx = oldToNew[targetOldIdx],
+                           let newTargetPage = target.page(at: targetNewIdx) {
+                            let mappedPt = mapPoint(dest.point, oldPageIdx: targetOldIdx)
+                            let newDest = PDFDestination(page: newTargetPage, at: mappedPt)
+                            newDest.zoom = dest.zoom
+                            newAnn.destination = newDest
+                            newAnn.action = PDFActionGoTo(destination: newDest)
+                            dstPage.addAnnotation(newAnn)
+                        }
+                    } else if let url = (ann.action as? PDFActionURL)?.url ?? ann.url {
+                        newAnn.url = url
+                        newAnn.action = PDFActionURL(url: url)
+                        dstPage.addAnnotation(newAnn)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Rebuilds the native `PDFOutline` tree onto a subsetted or margin-padded PDF so outlines survive on disk.
+    private static func rebuildPDFOutline(
+        from source: PDFDocument,
+        into target: PDFDocument,
+        indices: [Int],
+        marginInsets: UIEdgeInsets?
+    ) {
+        guard let srcRoot = source.outlineRoot, srcRoot.numberOfChildren > 0 else { return }
+        var oldToNew: [Int: Int] = [:]
+        for (newIdx, oldIdx) in indices.enumerated() {
+            if oldToNew[oldIdx] == nil { oldToNew[oldIdx] = newIdx }
+        }
+        let dstRoot = PDFOutline()
+        func cloneChildren(from srcNode: PDFOutline, into dstNode: PDFOutline) {
+            for i in 0..<srcNode.numberOfChildren {
+                guard let child = srcNode.child(at: i) else { continue }
+                let newChild = PDFOutline()
+                newChild.label = child.label
+                if let dest = child.destination ?? (child.action as? PDFActionGoTo)?.destination,
+                   let origPage = dest.page {
+                    let oldIdx = source.index(for: origPage)
+                    if oldIdx != NSNotFound,
+                       let newIdx = oldToNew[oldIdx],
+                       let newPage = target.page(at: newIdx) {
+                        var pt = dest.point
+                        if let ins = marginInsets {
+                            let crop = origPage.bounds(for: .cropBox)
+                            pt = CGPoint(x: pt.x - crop.minX + ins.left, y: pt.y - crop.minY + ins.bottom)
+                        }
+                        let newDest = PDFDestination(page: newPage, at: pt)
+                        newDest.zoom = dest.zoom
+                        newChild.destination = newDest
+                    }
+                }
+                cloneChildren(from: child, into: newChild)
+                if newChild.destination != nil || newChild.numberOfChildren > 0 {
+                    dstNode.insertChild(newChild, at: dstNode.numberOfChildren)
+                }
+            }
+        }
+        cloneChildren(from: srcRoot, into: dstRoot)
+        if dstRoot.numberOfChildren > 0 {
+            target.outlineRoot = dstRoot
+        }
     }
 
     @discardableResult
@@ -712,7 +878,9 @@ final class DocumentStore: ObservableObject {
             } else {
                 return nil
             }
-            try saveInk(DocumentInkData(), for: item)
+            var ink = DocumentInkData()
+            ink.outline = Self.extractOutline(from: document)
+            try saveInk(ink, for: item)
         } catch {
             DispatchQueue.main.async { self.errorMessage = "导入失败：\(error.localizedDescription)" }
             return nil
@@ -754,12 +922,36 @@ final class DocumentStore: ObservableObject {
                 destDoc.insert(copy, at: insertIndex + offset)
             }
         }
+        // Remap internal link annotations on the newly inserted pages so same-file hyperlinks stay intact.
+        for offset in 0..<insertCount {
+            guard let insertedPage = destDoc.page(at: insertIndex + offset) else { continue }
+            for ann in insertedPage.annotations {
+                let goToDest = (ann.action as? PDFActionGoTo)?.destination ?? ann.destination
+                if let dest = goToDest, let origPage = dest.page {
+                    let srcTargetIdx = srcDoc.index(for: origPage)
+                    if srcTargetIdx != NSNotFound,
+                       let newTargetPage = destDoc.page(at: insertIndex + srcTargetIdx) {
+                        let newDest = PDFDestination(page: newTargetPage, at: dest.point)
+                        newDest.zoom = dest.zoom
+                        ann.destination = newDest
+                        ann.action = PDFActionGoTo(destination: newDest)
+                    }
+                }
+            }
+        }
         guard write(destDoc, for: target) else { return 0 }
 
-        if position == .beginning {
+        let appendedOutline = Self.extractOutline(from: srcDoc, pageOffset: insertIndex)
+        if position == .beginning || !appendedOutline.isEmpty {
             var ink = loadInk(for: target)
-            for _ in 0..<insertCount {
-                ink.insertPage(at: 0)
+            if position == .beginning {
+                for _ in 0..<insertCount {
+                    ink.insertPage(at: 0)
+                }
+            }
+            if !appendedOutline.isEmpty {
+                ink.outline.append(contentsOf: appendedOutline)
+                ink.outline.sort { $0.page < $1.page }
             }
             try? saveInk(ink, for: target)
         }
