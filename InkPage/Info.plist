@@ -52,6 +52,8 @@
 	<string>Markable 将导出的笔记图片保存到系统相册。</string>
 	<key>NSCameraUsageDescription</key>
 	<string>Markable 使用相机扫描纸质文档导入为笔记。</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Markable 使用语音识别将录音转写为文字。</string>
 	<key>UIFileSharingEnabled</key>
 	<true/>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
