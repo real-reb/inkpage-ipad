@@ -5386,7 +5386,7 @@ struct EditorSettingsSheet: View {
     @State private var backupAlertTitle: String?
     @State private var backupAlertMessage: String?
     @State private var exportingAppDiagnostics = false
-    @State private var diagCounts: (crashes: Int, hitches: Int, metrics: Int, actions: Int, peakMemoryMB: Double) = InkDiagnostics.shared.summaryCounts()
+    @State private var diagCounts: (crashes: Int, hitches: Int, metrics: Int, actions: Int, peakMemoryMB: Double) = (0, 0, 0, 0, 0)
 
     var body: some View {
         Group {

@@ -1379,7 +1379,7 @@ struct LibraryView: View {
                 }
                 .padding(18)
                 .frame(width: 288)
-                .presentationCompactAdaptation(.popover)
+                .popoverCompactAdaptationIfAvailable()
             }
         }
     }
@@ -2645,5 +2645,16 @@ private struct LiquidGlassCircleButtonStyle: ButtonStyle {
             }
             .scaleEffect(configuration.isPressed ? 0.92 : 1.0)
             .animation(.spring(response: 0.22, dampingFraction: 0.72), value: configuration.isPressed)
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func popoverCompactAdaptationIfAvailable() -> some View {
+        if #available(iOS 16.4, *) {
+            self.presentationCompactAdaptation(.popover)
+        } else {
+            self
+        }
     }
 }

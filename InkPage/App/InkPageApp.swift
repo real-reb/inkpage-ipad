@@ -39,7 +39,7 @@ struct InkPageApp: App {
             + InkStream.chunkRevision + PageMetrics.revision
         UserDefaults.standard.set(calibration, forKey: "calibrationRevision")
         AuthorInfo.touch()
-        InkDiagnostics.shared.installCrashAndHitchMonitors()
+        Task { @MainActor in InkDiagnostics.shared.installCrashAndHitchMonitors() }
         let defaults = UserDefaults.standard
         if defaults.object(forKey: ToolSettings.sharedKey) == nil {
             for key in ["noFocus"] where defaults.object(forKey: key) == nil {

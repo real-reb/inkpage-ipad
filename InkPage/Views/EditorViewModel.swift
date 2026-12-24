@@ -1,5 +1,6 @@
 import Foundation
 import PDFKit
+import QuartzCore
 import Vision
 import SwiftUI
 

@@ -3,6 +3,52 @@ import Foundation
 import MetricKit
 import UIKit
 
+/// Nonisolated thread-safe storage and file URLs for `InkDiagnostics` so signal handlers,
+/// MetricKit callbacks, `NSSetUncaughtExceptionHandler`, and detached export tasks can safely
+/// access paths and locks without crossing `@MainActor` isolation.
+private enum InkDiagStorage {
+    static let actionRingCapacity = 800
+    static let ioLock = NSLock()
+    static let isoFormatter: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+
+    static let diagnosticsDirectory: URL = {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let dir = base.appendingPathComponent("InkPageDiagnostics", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }()
+
+    static var sessionMarkerURL: URL { diagnosticsDirectory.appendingPathComponent("session_state.json") }
+    static var crashesURL: URL { diagnosticsDirectory.appendingPathComponent("crashes.json") }
+    static var hitchesURL: URL { diagnosticsDirectory.appendingPathComponent("hitches.json") }
+    static var metricsURL: URL { diagnosticsDirectory.appendingPathComponent("performance_metrics.json") }
+    static var signalFileURL: URL { diagnosticsDirectory.appendingPathComponent("last_signal.txt") }
+    static var metricKitURL: URL { diagnosticsDirectory.appendingPathComponent("metrickit_diagnostics.json") }
+
+    /// Pre-allocated C path buffer used strictly inside async-signal-safe POSIX signal handler.
+    static var signalPathCString: UnsafeMutablePointer<CChar>? = nil
+    static var latestActionSnapshot: String = "app_launch"
+    static var peakMemoryFootprintMB: Double = 0.0
+
+    static func nowISO() -> String {
+        isoFormatter.string(from: Date())
+    }
+
+    static var appVersion: String {
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
+    }
+
+    static var appBuild: String {
+        Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
+    }
+}
+
+
 /// Persistent & session diagnostics: frame timings, main-thread hitches, crashes/unclean exits,
 /// MetricKit payloads, memory footprint/peak, load timings, environment snapshots, and
 /// 800-event ring-buffered user-operation breadcrumbs. No note content, ink, or source PDFs.
@@ -99,35 +145,7 @@ final class InkDiagnostics: NSObject, MXMetricManagerSubscriber {
         var recentHitches: [HitchRecord]
     }
 
-    // MARK: - Thread-Safe File Paths & Low-Level Signal Buffer
-
-    private static let actionRingCapacity = 800
-    private static let ioLock = NSLock()
-    private static let isoFormatter: ISO8601DateFormatter = {
-        let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return f
-    }()
-
-    private static let diagnosticsDirectory: URL = {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? FileManager.default.temporaryDirectory
-        let dir = base.appendingPathComponent("InkPageDiagnostics", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir
-    }()
-
-    private static var sessionMarkerURL: URL { diagnosticsDirectory.appendingPathComponent("session_state.json") }
-    private static var crashesURL: URL { diagnosticsDirectory.appendingPathComponent("crashes.json") }
-    private static var hitchesURL: URL { diagnosticsDirectory.appendingPathComponent("hitches.json") }
-    private static var metricsURL: URL { diagnosticsDirectory.appendingPathComponent("performance_metrics.json") }
-    private static var signalFileURL: URL { diagnosticsDirectory.appendingPathComponent("last_signal.txt") }
-    private static var metricKitURL: URL { diagnosticsDirectory.appendingPathComponent("metrickit_diagnostics.json") }
-
-    /// Pre-allocated C path buffer used strictly inside async-signal-safe POSIX signal handler.
-    nonisolated(unsafe) private static var signalPathCString: UnsafeMutablePointer<CChar>? = nil
-    nonisolated(unsafe) private static var latestActionSnapshot: String = "app_launch"
-    nonisolated(unsafe) private static var peakMemoryFootprintMB: Double = 0.0
+    // MARK: - Session State (Nonisolated paths & locks live in InkDiagStorage)
 
     // MARK: - Session State
 
@@ -174,19 +192,19 @@ final class InkDiagnostics: NSObject, MXMetricManagerSubscriber {
         guard kerr == KERN_SUCCESS else { return 0 }
         let mb = Double(info.phys_footprint) / (1024.0 * 1024.0)
         let rounded = (mb * 10.0).rounded() / 10.0
-        ioLock.lock()
-        if rounded > peakMemoryFootprintMB {
-            peakMemoryFootprintMB = rounded
+        InkDiagStorage.ioLock.lock()
+        if rounded > InkDiagStorage.peakMemoryFootprintMB {
+            InkDiagStorage.peakMemoryFootprintMB = rounded
         }
-        ioLock.unlock()
+        InkDiagStorage.ioLock.unlock()
         return rounded
     }
 
     nonisolated static func peakMemoryMB() -> Double {
         _ = currentMemoryFootprintMB()
-        ioLock.lock()
-        defer { ioLock.unlock() }
-        return peakMemoryFootprintMB
+        InkDiagStorage.ioLock.lock()
+        defer { InkDiagStorage.ioLock.unlock() }
+        return InkDiagStorage.peakMemoryFootprintMB
     }
 
     func updateEnvironment(screen: String? = nil, fileType: String? = nil, operationState: String? = nil) {
@@ -212,14 +230,14 @@ final class InkDiagnostics: NSObject, MXMetricManagerSubscriber {
     func installCrashAndHitchMonitors() {
         guard !monitorsInstalled else { return }
         monitorsInstalled = true
-        sessionStartedAt = Self.nowISO()
+        sessionStartedAt = InkDiagStorage.nowISO()
 
         // 1. Ingest any unclean exit / POSIX signal crash from the previous session first.
         ingestPreviousSessionCrashIfNeeded()
 
         // 2. Prepare async-signal-safe path and install exception + signal handlers.
-        let pathStr = Self.signalFileURL.path
-        Self.signalPathCString = strdup(pathStr)
+        let pathStr = InkDiagStorage.signalFileURL.path
+        InkDiagStorage.signalPathCString = strdup(pathStr)
 
         NSSetUncaughtExceptionHandler { exception in
             InkDiagnostics.persistUncaughtException(
@@ -232,19 +250,19 @@ final class InkDiagnostics: NSObject, MXMetricManagerSubscriber {
         let signals: [Int32] = [SIGABRT, SIGILL, SIGSEGV, SIGFPE, SIGBUS, SIGTRAP]
         for sig in signals {
             signal(sig) { signo in
-                if let cPath = InkDiagnostics.signalPathCString {
-                    let fd = open(cPath, O_WRONLY | O_CREAT | O_TRUNC, S_IRUSR | S_IWUSR)
+                if let cPath = InkDiagStorage.signalPathCString {
+                    let fd = Darwin.creat(cPath, mode_t(S_IRUSR | S_IWUSR))
                     if fd >= 0 {
                         var buf: [CChar] = [83, 73, 71, 61, 48, 48, 10] // "SIG=00\n"
                         let absSig = signo < 0 ? 0 : Int(signo)
                         buf[4] = CChar(48 + (absSig / 10) % 10)
                         buf[5] = CChar(48 + (absSig % 10))
-                        _ = write(fd, &buf, buf.count)
-                        close(fd)
+                        _ = Darwin.write(fd, &buf, buf.count)
+                        Darwin.close(fd)
                     }
                 }
-                signal(signo, SIG_DFL)
-                raise(signo)
+                Darwin.signal(signo, SIG_DFL)
+                Darwin.raise(signo)
             }
         }
 
@@ -252,7 +270,7 @@ final class InkDiagnostics: NSObject, MXMetricManagerSubscriber {
         MXMetricManager.shared.add(self)
 
         // 4. Write active session marker & start lightweight main-thread hitch watchdog.
-        recordAction("app_launch", detail: "v\(Self.appVersion) (\(Self.appBuild))", flushImmediately: true)
+        recordAction("app_launch", detail: "v\(InkDiagStorage.appVersion) (\(InkDiagStorage.appBuild))", flushImmediately: true)
         startMainThreadWatchdog()
     }
 
@@ -270,20 +288,20 @@ final class InkDiagnostics: NSObject, MXMetricManagerSubscriber {
     func recordAction(_ action: String, detail: String = "", flushImmediately: Bool = false) {
         let env = currentEnvironment()
         let crumb = ActionBreadcrumb(
-            timestamp: Self.nowISO(),
+            timestamp: InkDiagStorage.nowISO(),
             uptimeMS: Int(ProcessInfo.processInfo.systemUptime * 1000),
             action: action,
             detail: detail,
             environment: env
         )
-        if actions.count >= Self.actionRingCapacity {
+        if actions.count >= InkDiagStorage.actionRingCapacity {
             actions.removeFirst(100)
         }
         actions.append(crumb)
         let summary = detail.isEmpty ? action : "\(action) (\(detail))"
-        Self.ioLock.lock()
-        Self.latestActionSnapshot = summary
-        Self.ioLock.unlock()
+        InkDiagStorage.ioLock.lock()
+        InkDiagStorage.latestActionSnapshot = summary
+        InkDiagStorage.ioLock.unlock()
         record("action \(summary) mem=\(env.memoryMB)MB")
         if flushImmediately || actions.count % 5 == 0 {
             persistSessionMarker(cleanExit: !isAppForeground)
@@ -293,7 +311,7 @@ final class InkDiagnostics: NSObject, MXMetricManagerSubscriber {
     func recordPerformanceMetric(_ metric: String, durationMS: Int, detail: String = "") {
         let env = currentEnvironment()
         let entry = PerformanceMetric(
-            timestamp: Self.nowISO(),
+            timestamp: InkDiagStorage.nowISO(),
             uptimeMS: Int(ProcessInfo.processInfo.systemUptime * 1000),
             metric: metric,
             durationMS: durationMS,
@@ -311,12 +329,12 @@ final class InkDiagnostics: NSObject, MXMetricManagerSubscriber {
         if kind != "main_thread_stall", now - lastHitchRecordTime < 0.25 { return }
         lastHitchRecordTime = now
         let lastAct: String = {
-            Self.ioLock.lock()
-            defer { Self.ioLock.unlock() }
-            return Self.latestActionSnapshot
+            InkDiagStorage.ioLock.lock()
+            defer { InkDiagStorage.ioLock.unlock() }
+            return InkDiagStorage.latestActionSnapshot
         }()
         let entry = HitchRecord(
-            timestamp: Self.nowISO(),
+            timestamp: InkDiagStorage.nowISO(),
             uptimeMS: Int(ProcessInfo.processInfo.systemUptime * 1000),
             kind: kind,
             durationMS: durationMS,
@@ -338,23 +356,19 @@ final class InkDiagnostics: NSObject, MXMetricManagerSubscriber {
             _ = Self.currentMemoryFootprintMB()
             let sem = DispatchSemaphore(value: 0)
             let pingStart = CACurrentMediaTime()
-            var activeNow = false
             DispatchQueue.main.async {
-                activeNow = self.isAppForeground
                 sem.signal()
             }
             if sem.wait(timeout: .now() + 0.25) == .timedOut {
                 let finished = sem.wait(timeout: .now() + 4.0) == .success
                 let elapsedMS = Int((CACurrentMediaTime() - pingStart) * 1000)
                 let detail = finished ? "main_thread_recovered" : "main_thread_blocked_over_4s"
-                DispatchQueue.main.async {
-                    guard self.isAppForeground else { return }
+                Task { @MainActor [weak self] in
+                    guard let self, self.isAppForeground else { return }
                     self.record("hitch main_thread_stall duration_ms=\(elapsedMS) \(detail)")
                     self.recordHitch(kind: "main_thread_stall", durationMS: elapsedMS, detail: detail)
                     self.persistSessionMarker(cleanExit: false)
                 }
-            } else {
-                _ = activeNow
             }
         }
         timer.resume()
@@ -365,10 +379,10 @@ final class InkDiagnostics: NSObject, MXMetricManagerSubscriber {
 
     nonisolated func didReceive(_ payloads: [MXDiagnosticPayload]) {
         guard !payloads.isEmpty else { return }
-        Self.ioLock.lock()
-        defer { Self.ioLock.unlock() }
+        InkDiagStorage.ioLock.lock()
+        defer { InkDiagStorage.ioLock.unlock() }
         var existing: [String] = []
-        if let data = try? Data(contentsOf: Self.metricKitURL),
+        if let data = try? Data(contentsOf: InkDiagStorage.metricKitURL),
            let decoded = try? JSONDecoder().decode([String].self, from: data) {
             existing = decoded
         }
@@ -381,25 +395,25 @@ final class InkDiagnostics: NSObject, MXMetricManagerSubscriber {
             existing.removeFirst(existing.count - 20)
         }
         if let data = try? JSONEncoder().encode(existing) {
-            try? data.write(to: Self.metricKitURL, options: .atomic)
+            try? data.write(to: InkDiagStorage.metricKitURL, options: .atomic)
         }
     }
 
     // MARK: - Crash Ingestion & Persistence
 
     private func ingestPreviousSessionCrashIfNeeded() {
-        Self.ioLock.lock()
-        defer { Self.ioLock.unlock() }
+        InkDiagStorage.ioLock.lock()
+        defer { InkDiagStorage.ioLock.unlock() }
 
         var signalInfo: String? = nil
-        if let sigData = try? Data(contentsOf: Self.signalFileURL),
+        if let sigData = try? Data(contentsOf: InkDiagStorage.signalFileURL),
            let sigText = String(data: sigData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
            !sigText.isEmpty {
             signalInfo = sigText
-            try? FileManager.default.removeItem(at: Self.signalFileURL)
+            try? FileManager.default.removeItem(at: InkDiagStorage.signalFileURL)
         }
 
-        if let markerData = try? Data(contentsOf: Self.sessionMarkerURL),
+        if let markerData = try? Data(contentsOf: InkDiagStorage.sessionMarkerURL),
            let prev = try? JSONDecoder().decode(SessionMarker.self, from: markerData) {
             if !prev.cleanExit || signalInfo != nil {
                 var crashes = Self.loadCrashesLocked()
@@ -434,16 +448,16 @@ final class InkDiagnostics: NSObject, MXMetricManagerSubscriber {
     }
 
     nonisolated private static func persistUncaughtException(name: String, reason: String, stack: [String]) {
-        ioLock.lock()
-        defer { ioLock.unlock() }
+        InkDiagStorage.ioLock.lock()
+        defer { InkDiagStorage.ioLock.unlock() }
         var recentActions: [ActionBreadcrumb] = []
         var recentHitches: [HitchRecord] = []
         var env: EnvironmentSnapshot? = nil
         var sid = UUID().uuidString
-        var ver = appVersion
-        var build = appBuild
+        var ver = InkDiagStorage.appVersion
+        var build = InkDiagStorage.appBuild
         var osVer = ProcessInfo.processInfo.operatingSystemVersionString
-        if let data = try? Data(contentsOf: sessionMarkerURL),
+        if let data = try? Data(contentsOf: InkDiagStorage.sessionMarkerURL),
            let marker = try? JSONDecoder().decode(SessionMarker.self, from: data) {
             recentActions = Array(marker.recentActions.suffix(50))
             recentHitches = Array(marker.recentHitches.suffix(25))
@@ -457,7 +471,7 @@ final class InkDiagnostics: NSObject, MXMetricManagerSubscriber {
         crashes.removeAll { $0.id == sid }
         crashes.append(CrashRecord(
             id: sid,
-            timestamp: nowISO(),
+            timestamp: InkDiagStorage.nowISO(),
             appVersion: ver,
             appBuild: build,
             osVersion: osVer,
@@ -475,99 +489,88 @@ final class InkDiagnostics: NSObject, MXMetricManagerSubscriber {
     private func persistSessionMarker(cleanExit: Bool) {
         let marker = SessionMarker(
             sessionID: sessionID,
-            startedAt: sessionStartedAt.isEmpty ? Self.nowISO() : sessionStartedAt,
-            appVersion: Self.appVersion,
-            appBuild: Self.appBuild,
+            startedAt: sessionStartedAt.isEmpty ? InkDiagStorage.nowISO() : sessionStartedAt,
+            appVersion: InkDiagStorage.appVersion,
+            appBuild: InkDiagStorage.appBuild,
             osVersion: UIDevice.current.systemVersion,
             cleanExit: cleanExit,
-            lastUpdatedAt: Self.nowISO(),
+            lastUpdatedAt: InkDiagStorage.nowISO(),
             environment: currentEnvironment(),
             recentActions: Array(actions.suffix(60)),
             recentHitches: Array(sessionHitches.suffix(25))
         )
-        Self.ioLock.lock()
-        defer { Self.ioLock.unlock() }
+        InkDiagStorage.ioLock.lock()
+        defer { InkDiagStorage.ioLock.unlock() }
         if let data = try? JSONEncoder().encode(marker) {
-            try? data.write(to: Self.sessionMarkerURL, options: .atomic)
+            try? data.write(to: InkDiagStorage.sessionMarkerURL, options: .atomic)
         }
     }
 
     nonisolated private static func loadCrashesLocked() -> [CrashRecord] {
-        guard let data = try? Data(contentsOf: crashesURL),
+        guard let data = try? Data(contentsOf: InkDiagStorage.crashesURL),
               let decoded = try? JSONDecoder().decode([CrashRecord].self, from: data) else { return [] }
         return decoded
     }
 
     nonisolated private static func saveCrashesLocked(_ crashes: [CrashRecord]) {
         if let data = try? JSONEncoder().encode(crashes) {
-            try? data.write(to: crashesURL, options: .atomic)
+            try? data.write(to: InkDiagStorage.crashesURL, options: .atomic)
         }
     }
 
     nonisolated private static func loadHitchesLocked() -> [HitchRecord] {
-        guard let data = try? Data(contentsOf: hitchesURL),
+        guard let data = try? Data(contentsOf: InkDiagStorage.hitchesURL),
               let decoded = try? JSONDecoder().decode([HitchRecord].self, from: data) else { return [] }
         return decoded
     }
 
     nonisolated private static func appendPersistentHitch(_ hitch: HitchRecord) {
-        ioLock.lock()
-        defer { ioLock.unlock() }
+        InkDiagStorage.ioLock.lock()
+        defer { InkDiagStorage.ioLock.unlock() }
         var all = loadHitchesLocked()
         all.append(hitch)
         if all.count > 250 { all.removeFirst(all.count - 250) }
         if let data = try? JSONEncoder().encode(all) {
-            try? data.write(to: hitchesURL, options: .atomic)
+            try? data.write(to: InkDiagStorage.hitchesURL, options: .atomic)
         }
     }
 
     nonisolated private static func loadMetricsLocked() -> [PerformanceMetric] {
-        guard let data = try? Data(contentsOf: metricsURL),
+        guard let data = try? Data(contentsOf: InkDiagStorage.metricsURL),
               let decoded = try? JSONDecoder().decode([PerformanceMetric].self, from: data) else { return [] }
         return decoded
     }
 
     nonisolated private static func appendPersistentMetric(_ metric: PerformanceMetric) {
-        ioLock.lock()
-        defer { ioLock.unlock() }
+        InkDiagStorage.ioLock.lock()
+        defer { InkDiagStorage.ioLock.unlock() }
         var all = loadMetricsLocked()
         all.append(metric)
         if all.count > 300 { all.removeFirst(all.count - 300) }
         if let data = try? JSONEncoder().encode(all) {
-            try? data.write(to: metricsURL, options: .atomic)
+            try? data.write(to: InkDiagStorage.metricsURL, options: .atomic)
         }
     }
 
-    nonisolated private static func nowISO() -> String {
-        isoFormatter.string(from: Date())
-    }
-
-    nonisolated private static var appVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
-    }
-
-    nonisolated private static var appBuild: String {
-        Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
-    }
 
     // MARK: - Public Summary & Structured ZIP Export for Settings -> 关于应用
 
     func summaryCounts() -> (crashes: Int, hitches: Int, metrics: Int, actions: Int, peakMemoryMB: Double) {
-        Self.ioLock.lock()
+        InkDiagStorage.ioLock.lock()
         let c = Self.loadCrashesLocked().count
         let h = Self.loadHitchesLocked().count
         let m = Self.loadMetricsLocked().count
-        Self.ioLock.unlock()
+        InkDiagStorage.ioLock.unlock()
         return (c, h, m, actions.count, Self.peakMemoryMB())
     }
 
     func clearPersistentRecords() {
-        Self.ioLock.lock()
-        try? FileManager.default.removeItem(at: Self.crashesURL)
-        try? FileManager.default.removeItem(at: Self.hitchesURL)
-        try? FileManager.default.removeItem(at: Self.metricsURL)
-        try? FileManager.default.removeItem(at: Self.metricKitURL)
-        Self.ioLock.unlock()
+        InkDiagStorage.ioLock.lock()
+        try? FileManager.default.removeItem(at: InkDiagStorage.crashesURL)
+        try? FileManager.default.removeItem(at: InkDiagStorage.hitchesURL)
+        try? FileManager.default.removeItem(at: InkDiagStorage.metricsURL)
+        try? FileManager.default.removeItem(at: InkDiagStorage.metricKitURL)
+        InkDiagStorage.ioLock.unlock()
         sessionHitches.removeAll(keepingCapacity: true)
         rows.removeAll(keepingCapacity: true)
         persistSessionMarker(cleanExit: !isAppForeground)
@@ -586,30 +589,30 @@ final class InkDiagnostics: NSObject, MXMetricManagerSubscriber {
         let thermal = ProcessInfo.processInfo.thermalState.rawValue
         let curMem = Self.currentMemoryFootprintMB()
         let peakMem = Self.peakMemoryMB()
-        let ver = Self.appVersion
-        let build = Self.appBuild
+        let ver = InkDiagStorage.appVersion
+        let build = InkDiagStorage.appBuild
 
         return try await Task.detached(priority: .userInitiated) {
-            Self.ioLock.lock()
+            InkDiagStorage.ioLock.lock()
             let crashes = Self.loadCrashesLocked()
             let hitches = Self.loadHitchesLocked()
             let metrics = Self.loadMetricsLocked()
-            let metricKitData = try? Data(contentsOf: Self.metricKitURL)
-            Self.ioLock.unlock()
+            let metricKitData = try? Data(contentsOf: InkDiagStorage.metricKitURL)
+            InkDiagStorage.ioLock.unlock()
 
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
 
             var summaryLines: [String] = [
                 "Markable / InkPage 诊断报告",
-                "生成时间: \(Self.nowISO())",
+                "生成时间: \(InkDiagStorage.nowISO())",
                 "应用版本: \(ver) (Build \(build))",
                 "设备环境: \(deviceModel) · \(osVersion) · \(screenRes) @ \(maxHz)Hz",
                 "内存占用: 当前 \(curMem) MB · 本次会话峰值 \(peakMem) MB",
                 "崩溃/异常退出记录: \(crashes.count) 条",
                 "卡顿/掉帧记录: \(hitches.count) 条",
                 "性能指标采样: \(metrics.count) 条",
-                "操作轨迹（环形缓冲上限 \(Self.actionRingCapacity)）: \(currentActions.count) 条",
+                "操作轨迹（环形缓冲上限 \(InkDiagStorage.actionRingCapacity)）: \(currentActions.count) 条",
                 ""
             ]
 
@@ -673,7 +676,7 @@ final class InkDiagnostics: NSObject, MXMetricManagerSubscriber {
             let fileList = ["manifest.json"] + entries.map(\.fileName)
             let manifest = Manifest(
                 formatVersion: 2,
-                generatedAt: Self.nowISO(),
+                generatedAt: InkDiagStorage.nowISO(),
                 appName: "Markable (InkPage)",
                 appVersion: ver,
                 appBuild: build,
@@ -689,7 +692,7 @@ final class InkDiagnostics: NSObject, MXMetricManagerSubscriber {
                 hitchCount: hitches.count,
                 performanceMetricCount: metrics.count,
                 actionCount: currentActions.count,
-                actionRingCapacity: Self.actionRingCapacity,
+                actionRingCapacity: InkDiagStorage.actionRingCapacity,
                 privacyNotice: "No note body text, handwriting strokes, or source PDF files are included.",
                 files: fileList
             )
