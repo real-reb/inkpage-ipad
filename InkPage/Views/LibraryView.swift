@@ -157,7 +157,7 @@ struct LibraryView: View {
 
     private func dismissOverlaySidebarIfNeeded() {
         guard isOverlaySidebar, showingSidebar else { return }
-        withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
+        withAnimation(.easeOut(duration: 0.32)) {
             showingSidebar = false
             drawerDragOffset = 0
             isDraggingDrawer = false
@@ -395,7 +395,7 @@ struct LibraryView: View {
                                     .onEnded { value in
                                         let shouldOpen = value.translation.width > drawerWidth * 0.28
                                             || value.predictedEndTranslation.width > drawerWidth * 0.45
-                                        withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
+                                        withAnimation(.easeOut(duration: 0.32)) {
                                             if shouldOpen { showingSidebar = true }
                                             drawerDragOffset = 0
                                             isDraggingDrawer = false
@@ -438,7 +438,7 @@ struct LibraryView: View {
                                         guard isDraggingDrawer else { return }
                                         let shouldClose = -value.translation.width > drawerWidth * 0.26
                                             || -value.predictedEndTranslation.width > drawerWidth * 0.42
-                                        withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
+                                        withAnimation(.easeOut(duration: 0.32)) {
                                             if shouldClose { showingSidebar = false }
                                             drawerDragOffset = 0
                                             isDraggingDrawer = false
@@ -467,7 +467,7 @@ struct LibraryView: View {
                 }
             }
             .clipped()
-            .animation(isDraggingDrawer ? nil : .spring(response: 0.34, dampingFraction: 0.88, blendDuration: 0.10), value: showingSidebar)
+            .animation(isDraggingDrawer ? nil : .easeOut(duration: 0.32), value: showingSidebar)
             .onAppear {
                 layoutWidth = width
                 windowControlsLeading = geo.windowControlsLeadingInset
@@ -487,7 +487,7 @@ struct LibraryView: View {
                 if wasOverlay != nowOverlay {
                     drawerDragOffset = 0
                     isDraggingDrawer = false
-                    withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
+                    withAnimation(.easeOut(duration: 0.32)) {
                         showingSidebar = !nowOverlay
                     }
                 }
@@ -1219,7 +1219,7 @@ struct LibraryView: View {
                     // Grouped [sidebar + settings] Liquid Glass capsule (Notability narrow/closed-sidebar style)
                     HStack(spacing: 2) {
                         Button {
-                            withAnimation(.spring(response: 0.34, dampingFraction: 0.88, blendDuration: 0.10)) {
+                            withAnimation(.easeOut(duration: 0.32)) {
                                 drawerDragOffset = 0
                                 isDraggingDrawer = false
                                 showingSidebar.toggle()
@@ -1248,7 +1248,7 @@ struct LibraryView: View {
                     .liquidGlass(cornerRadius: 999, interactive: false)
                 } else {
                     Button {
-                        withAnimation(.spring(response: 0.34, dampingFraction: 0.88, blendDuration: 0.10)) {
+                        withAnimation(.easeOut(duration: 0.32)) {
                             drawerDragOffset = 0
                             isDraggingDrawer = false
                             showingSidebar.toggle()

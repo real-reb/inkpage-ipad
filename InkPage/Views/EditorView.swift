@@ -4939,6 +4939,7 @@ struct EditorSettingsSheet: View {
     @AppStorage("snapToGrid") private var snapToGrid = false
     @AppStorage("audioTapToListen") private var audioTapToListen = true
     @State private var pane = Pane.editor
+    @State private var narrowDetail: Pane?
     @State private var detailNavigationPath = NavigationPath()
     @State private var paneResetToken = UUID()
     @State private var backupExportPayload: ExportActivityPayload?
@@ -5008,6 +5009,7 @@ struct EditorSettingsSheet: View {
         GeometryReader { geometry in
             HStack(spacing: geometry.size.width >= 700 ? 20 : 6) {
                 let wide = geometry.size.width >= 700
+                if wide || narrowDetail == nil {
                 ScrollView {
                 VStack(spacing: 6) {
                     ForEach(Pane.allCases, id: \.self) { entry in
@@ -5015,9 +5017,12 @@ struct EditorSettingsSheet: View {
                             pane = entry
                             detailNavigationPath = NavigationPath()
                             paneResetToken = UUID()
+                            if !wide {
+                                withAnimation(.easeOut(duration: 0.28)) { narrowDetail = entry }
+                            }
                         } label: {
                             HStack(spacing: wide ? 14 : 6) {
-                                if geometry.size.width >= 500 { Image(systemName: entry.icon).frame(width:24) }
+                                if wide || geometry.size.width >= 360 { Image(systemName: entry.icon).frame(width:24) }
                                 Text(entry.rawValue).font(.system(size:wide ? 18 : 15)).fixedSize(horizontal:false,vertical:true)
                             }
                             .fontWeight(pane == entry ? .bold : .regular)
@@ -5038,6 +5043,9 @@ struct EditorSettingsSheet: View {
                             pane = .subscription
                             detailNavigationPath = NavigationPath()
                             paneResetToken = UUID()
+                            if !wide {
+                                withAnimation(.easeOut(duration: 0.28)) { narrowDetail = .subscription }
+                            }
                         } label: {
                             HStack(spacing: 8) {
                                 Image("PlusBadge")
@@ -5065,7 +5073,10 @@ struct EditorSettingsSheet: View {
                             .fixedSize(horizontal:false,vertical:true)
                     }.padding(wide ? 16 : 6).background(Color(uiColor:.systemGroupedBackground))
                 }
-                .frame(width:min(320, geometry.size.width * 0.34))
+                .frame(width: wide ? min(320, geometry.size.width * 0.34) : geometry.size.width)
+                .transition(.move(edge: .leading).combined(with: .opacity))
+                }
+                if wide || narrowDetail != nil {
                 NavigationStack(path: $detailNavigationPath) {
                 Form {
                     switch pane {
@@ -5167,13 +5178,29 @@ struct EditorSettingsSheet: View {
             .navigationTitle(pane.rawValue)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                if narrowDetail != nil {
+                    ToolbarItem(placement: .navigationBarLeading) {
+                        Button {
+                            withAnimation(.easeOut(duration: 0.28)) { narrowDetail = nil }
+                        } label: {
+                            HStack(spacing: 2) {
+                                Image(systemName: "chevron.left")
+                                Text("设置")
+                            }
+                        }
+                        .accessibilityLabel("返回设置菜单")
+                    }
+                }
                 ToolbarItem(placement: .confirmationAction) {
                     Button { dismiss() } label: { Image(systemName: "xmark") }.accessibilityLabel("关闭设置")
                 }
             }
                 }
                 .id("\(pane.rawValue)-\(paneResetToken.uuidString)")
+                .transition(.move(edge: .trailing).combined(with: .opacity))
+                }
             }
+            .animation(.easeOut(duration: 0.28), value: narrowDetail)
             .background(Color(uiColor:.systemGroupedBackground))
         }
     }
