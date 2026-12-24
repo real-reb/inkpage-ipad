@@ -1246,7 +1246,7 @@ final class DocumentStore: ObservableObject {
                 )
             }
             let url = fileManager.temporaryDirectory
-                .appendingPathComponent("\(safeTitle)-白板导出.pdf")
+                .appendingPathComponent("\(safeTitle).pdf")
             do { try data.write(to: url, options: .atomic); return [url] }
             catch { errorMessage = "导出失败：\(error.localizedDescription)"; return [] }
         }
@@ -1304,7 +1304,7 @@ final class DocumentStore: ObservableObject {
             }
         }
         let url = fileManager.temporaryDirectory
-            .appendingPathComponent("\(safeTitle)-导出.pdf")
+            .appendingPathComponent("\(safeTitle).pdf")
         do { try data.write(to: url, options: .atomic); return [url] }
         catch { errorMessage = "导出失败：\(error.localizedDescription)"; return [] }
     }
