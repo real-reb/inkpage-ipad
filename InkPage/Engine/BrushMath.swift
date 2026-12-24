@@ -1068,6 +1068,14 @@ enum InkGeometry {
                       width: x1 - x0 + 2 * half, height: y1 - y0 + 2 * half)
     }
 
+    /// Tape bounds matching the renderer's culling convention:
+    /// point bounds expanded by the full tape width on every side.
+    static func tapeBounds(_ tape: TapeAnnotation) -> CGRect {
+        guard !tape.points.isEmpty else { return .null }
+        return bounds(of: tape.points.map(\.cgPoint))
+            .insetBy(dx: -tape.width, dy: -tape.width)
+    }
+
     /// Exact geometric perimeter points for a shape dragged from `start` to `end`.
     /// Supports both sharp corners (`roundedCorners == false`) and smooth circular-arc
     /// rounded corners (`roundedCorners == true`) for rectangles and triangles.

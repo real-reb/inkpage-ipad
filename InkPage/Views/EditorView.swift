@@ -2504,7 +2504,7 @@ private struct EditorWorkspaceView: View {
                         .foregroundStyle(isOutOfRange ? .red : .secondary)
                 }
                 .padding(14)
-                .presentationCompactAdaptation(.popover)
+                .modifier(CompactPopoverAdaptation())
             }
             Rectangle()
                 .fill(Color.secondary.opacity(0.4))
@@ -5648,5 +5648,16 @@ private struct TemplatePreferences:View {
             Picker("笔记",selection:$note) { ForEach(PageTemplate.allCases) { Text($0.title).tag($0) } }
             Picker("白板",selection:$board) { ForEach(PageTemplate.allCases) { Text($0.title).tag($0) } }
         }.navigationTitle("默认模板")
+    }
+}
+
+/// `presentationCompactAdaptation` requires iOS 16.4; deployment target is 16.0.
+private struct CompactPopoverAdaptation: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 16.4, *) {
+            content.presentationCompactAdaptation(.popover)
+        } else {
+            content
+        }
     }
 }
