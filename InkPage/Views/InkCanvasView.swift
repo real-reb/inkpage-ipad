@@ -6315,6 +6315,19 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
         let visible = selection != nil && !isDrawingLasso && lassoPolygon.count > 1
+        // Cross-page selection chrome (frame/knobs/rotation) must not be clipped
+        // by this page's bounds when most of the object sits on the neighbour page.
+        if visible, !isInfiniteWhiteboard {
+            let outOfPage = lassoPolygon.contains {
+                $0.y < 0 || $0.y > Double(pageSize.height)
+                    || $0.x < 0 || $0.x > Double(pageSize.width)
+            }
+            if outOfPage {
+                clipsToBounds = false
+                layer.masksToBounds = false
+                setCrossPageElevation(true)
+            }
+        }
         let hasSelectedContent = !(selection?.isEmpty ?? true)
         selectionFrame.isHidden = true
         selectionFrame.path = nil
@@ -9639,7 +9652,7 @@ extension InkCanvasView {
 @MainActor
 final class CanvasShortcuts:NSObject,UIGestureRecognizerDelegate {
     private weak var model:EditorViewModel?
-    private(set) weak var edgePanRecognizer: UIScreenEdgePanGestureRecognizer?
+    nonisolated(unsafe) private(set) weak var edgePanRecognizer: UIScreenEdgePanGestureRecognizer?
     private var edgeFiredForCurrentGesture = false
 
     func install(on view:UIView,model:EditorViewModel?) {

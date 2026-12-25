@@ -490,11 +490,7 @@ private struct EditorWorkspaceView: View {
 
                 // Full-screen edge-to-edge Note Switcher layer (truly ignores safe area so neither
                 // the dimmed scrim nor the sidebar ever leaves a white strip behind the status bar!)
-                GeometryReader { fullGeo in
-                    noteSwitcherLayer(in: fullGeo)
-                }
-                .ignoresSafeArea()
-                .coordinateSpace(name: "editorSwitcher")
+                switcherOverlay
                 if activeViewModel.selection != nil && activeViewModel.isSelectionToolbarVisible {
                     GeometryReader { geo in
                         SelectionAnchor(model: activeViewModel) { frame in
@@ -4121,6 +4117,14 @@ private struct EditorWorkspaceView: View {
             guard let list = buckets[key], !list.isEmpty else { return nil }
             return (folder: key, notes: list)
         }
+    }
+
+    private var switcherOverlay: some View {
+        GeometryReader { (fullGeo: GeometryProxy) in
+            noteSwitcherLayer(in: fullGeo)
+        }
+        .ignoresSafeArea()
+        .coordinateSpace(name: "editorSwitcher")
     }
 
     @ViewBuilder

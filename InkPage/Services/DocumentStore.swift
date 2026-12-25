@@ -1495,6 +1495,40 @@ final class DocumentStore: ObservableObject {
     }
 
     /// Renders one page (PDF + template + ink/content) to an image.
+    /// Draws neighbour-page content that crosses the seam onto `index`
+    /// (objects owned by the page above protruding down, and objects owned
+    /// by the page below protruding up), clipped to this page's rect so
+    /// each exported page shows its own part of a cross-page object.
+    /// Caller must have the context already scaled to page points.
+    private func drawCrossPageOverflowForExport(
+        ink: DocumentInkData, document: PDFDocument, index: Int,
+        pageSize: CGSize, context cg: CGContext
+    ) {
+        let pageRect = CGRect(origin: .zero, size: pageSize)
+        func drawNeighbour(_ neighbour: Int, dy: CGFloat) {
+            let content = ink.content(for: neighbour)
+            guard !content.isEmpty else { return }
+            cg.saveGState()
+            cg.clip(to: pageRect)
+            cg.translateBy(x: 0, y: dy)
+            StrokeRenderer.drawPage(
+                template: .none,
+                content: content,
+                layers: ink.layers,
+                in: CGRect(x: 0, y: -dy, width: pageSize.width, height: pageSize.height),
+                context: cg,
+                paperStyle: PaperStyle(template: .none)
+            )
+            cg.restoreGState()
+        }
+        if index > 0, let prev = document.page(at: index - 1) {
+            drawNeighbour(index - 1, dy: -prev.bounds(for: .cropBox).height)
+        }
+        if index + 1 < document.pageCount {
+            drawNeighbour(index + 1, dy: pageSize.height)
+        }
+    }
+
     func renderPageImage(item: LibraryItem, ink: DocumentInkData,
                          page index: Int, scale: CGFloat,
                          includeBackground: Bool = true) -> UIImage? {
@@ -1533,6 +1567,9 @@ final class DocumentStore: ObservableObject {
                 context: cg,
                 paperStyle: includeBackground ? ink.effectivePaperStyle(for: index) : PaperStyle(template: .none)
             )
+            drawCrossPageOverflowForExport(
+                ink: ink, document: document, index: index,
+                pageSize: bounds.size, context: cg)
             cg.restoreGState()
         }
     }
@@ -1747,6 +1784,11 @@ final class DocumentStore: ObservableObject {
                     context: cg,
                     paperStyle: options.includeBackground ? filtered.effectivePaperStyle(for: index) : PaperStyle(template: .none)
                 )
+                if options.includeNotes {
+                    drawCrossPageOverflowForExport(
+                        ink: filtered, document: document, index: index,
+                        pageSize: bounds.size, context: cg)
+                }
             }
         }
         let url = fileManager.temporaryDirectory
