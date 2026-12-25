@@ -777,8 +777,7 @@ final class MetalLaserView: UIView {
             clear()
             return
         }
-        let activePipeline = isPencilStroke ? (Self.pencilPipeline ?? pipeline) : pipeline
-        encoder.setRenderPipelineState(activePipeline)
+        encoder.setRenderPipelineState(pipeline)
         encoder.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
 

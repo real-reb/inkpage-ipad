@@ -1140,18 +1140,22 @@ enum InkGeometry {
     /// Generates a smooth quadratic Bézier curve passing exactly through `start`, `mid` (at t = 0.5), and `end`.
     static func curvePoints(from start: CGPoint, through mid: CGPoint, to end: CGPoint, steps: Int = 36) -> [CGPoint] {
         let count = max(8, steps % 2 == 0 ? steps : steps + 1)
-        let ctrl = CGPoint(
-            x: 2.0 * mid.x - 0.5 * (start.x + end.x),
-            y: 2.0 * mid.y - 0.5 * (start.y + end.y)
-        )
-        return (0...count).map { i in
-            let t = CGFloat(i) / CGFloat(count)
-            let u = 1.0 - t
-            return CGPoint(
-                x: u * u * start.x + 2.0 * u * t * ctrl.x + t * t * end.x,
-                y: u * u * start.y + 2.0 * u * t * ctrl.y + t * t * end.y
-            )
+        let cx: CGFloat = 2.0 * mid.x - 0.5 * (start.x + end.x)
+        let cy: CGFloat = 2.0 * mid.y - 0.5 * (start.y + end.y)
+        let invCount: CGFloat = 1.0 / CGFloat(count)
+        var result: [CGPoint] = []
+        result.reserveCapacity(count + 1)
+        for i in 0...count {
+            let t: CGFloat = CGFloat(i) * invCount
+            let u: CGFloat = 1.0 - t
+            let w0: CGFloat = u * u
+            let w1: CGFloat = 2.0 * u * t
+            let w2: CGFloat = t * t
+            let px: CGFloat = w0 * start.x + w1 * cx + w2 * end.x
+            let py: CGFloat = w0 * start.y + w1 * cy + w2 * end.y
+            result.append(CGPoint(x: px, y: py))
         }
+        return result
     }
 
     /// Generates exact circular-arc rounded corners for any convex polygon (rectangle, triangle…).
@@ -1298,11 +1302,13 @@ enum InkGeometry {
                 var sumWRx: CGFloat = 0
                 var sumWRy: CGFloat = 0
                 for i in 1..<(points.count - 1) {
-                    let t = cum[i] / totalL
-                    let u = 1.0 - t
-                    let w = 2.0 * u * t
-                    let rx = points[i].x - u * u * first.x - t * t * last.x
-                    let ry = points[i].y - u * u * first.y - t * t * last.y
+                    let t: CGFloat = cum[i] / totalL
+                    let u: CGFloat = 1.0 - t
+                    let w: CGFloat = 2.0 * u * t
+                    let w0: CGFloat = u * u
+                    let w2: CGFloat = t * t
+                    let rx: CGFloat = points[i].x - w0 * first.x - w2 * last.x
+                    let ry: CGFloat = points[i].y - w0 * first.y - w2 * last.y
                     sumW2 += w * w
                     sumWRx += w * rx
                     sumWRy += w * ry
@@ -1316,11 +1322,14 @@ enum InkGeometry {
                     var errSqSum: CGFloat = 0
                     var maxErr: CGFloat = 0
                     for i in 0..<points.count {
-                        let t = cum[i] / totalL
-                        let u = 1.0 - t
-                        let bx = u * u * first.x + 2.0 * u * t * ctrl.x + t * t * last.x
-                        let by = u * u * first.y + 2.0 * u * t * ctrl.y + t * t * last.y
-                        let e = hypot(points[i].x - bx, points[i].y - by)
+                        let t: CGFloat = cum[i] / totalL
+                        let u: CGFloat = 1.0 - t
+                        let w0: CGFloat = u * u
+                        let w1: CGFloat = 2.0 * u * t
+                        let w2: CGFloat = t * t
+                        let bx: CGFloat = w0 * first.x + w1 * ctrl.x + w2 * last.x
+                        let by: CGFloat = w0 * first.y + w1 * ctrl.y + w2 * last.y
+                        let e: CGFloat = hypot(points[i].x - bx, points[i].y - by)
                         errSqSum += e * e
                         if e > maxErr { maxErr = e }
                     }
