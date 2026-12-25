@@ -771,8 +771,22 @@ struct PDFCanvasView: UIViewRepresentable {
                     }
                 }
             }
+            canvas.onCrossPageNeighbors = { [weak self] sourceCanvas in
+                guard let self, self.pdfView?.displayDirection != .horizontal else { return [] }
+                let idx = sourceCanvas.pageIndex
+                return [idx - 1, idx + 1].compactMap { self.canvases[$0] }.filter { $0.window != nil }
+            }
+            canvas.onHoverErasePreviewChanged = { [weak self] strokeIDs, tapeIDs in
+                guard let self else { return }
+                for (_, otherCanvas) in self.canvases where otherCanvas.window != nil {
+                    otherCanvas.setExternalHoveredErasePreview(strokes: strokeIDs, tapes: tapeIDs)
+                }
+            }
             canvas.onCrossPageErasePoint = { [weak self] targetPage, targetPoint, settings in
-                guard let self, let targetCanvas = self.canvases[targetPage] else { return }
+                guard let self, !self.forwardingCrossPageErase,
+                      let targetCanvas = self.canvases[targetPage] else { return }
+                self.forwardingCrossPageErase = true
+                defer { self.forwardingCrossPageErase = false }
                 self.externalErasedPages.insert(targetPage)
                 targetCanvas.applyExternalEraser(at: targetPoint, settings: settings)
             }
@@ -981,6 +995,7 @@ struct PDFCanvasView: UIViewRepresentable {
         private var gestureState: [Bool] = []
         private var lastAppliedLayout: (Bool, Bool)?
         private var externalErasedPages = Set<Int>()
+        private var forwardingCrossPageErase = false
         private let pullHint = UILabel()
         private let ring = CAShapeLayer()
         private var armedEdge = 0

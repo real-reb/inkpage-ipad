@@ -41,7 +41,15 @@ final class MetalLiveInkView: UIView {
         return (device, queue, pipeline)
     }()
 
+    private struct PencilDustLiveCursor {
+        var processedPoints = 0
+        var next = 0.0
+        var index = 0
+        var step = 0.0
+    }
+
     private var stream = InkStream()
+    private var pencilCursor = PencilDustLiveCursor()
     private var committedBuffer: MTLBuffer?
     private var count = 0
     private var tail = [InkGPUVertex]()
@@ -61,13 +69,156 @@ final class MetalLiveInkView: UIView {
 
     func clear() {
         stopScheduling()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
         isHidden = true
+        // Release stale CAMetalLayer front-drawable contents immediately so the next touchdown
+        // NEVER flashes 1 VSync of the previous stroke!
+        metal.contents = nil
+        CATransaction.commit()
         hasPresented = false
         isPencilStroke = false
         committedBuffer = nil
         count = 0
         stream = InkStream()
+        pencilCursor = PencilDustLiveCursor()
         tail.removeAll(keepingCapacity: true)
+    }
+
+    /// 64-tile (8x8 x 128x128 = 1024x1024 r8Unorm, 1 MB) GPU sprite atlas baked directly from
+    /// `StrokeRenderer.dustPaths(level: 3)` (the exact Build-86 / GoodNotes organic bitten graphite granules
+    /// whose particle size scales 1:1 with brush width `r = width * 0.64`).
+    static let sharedPencilDustAtlas: (texture: MTLTexture, sampler: MTLSamplerState)? = {
+        guard let (device, _, _) = sharedResources else { return nil }
+        let tileSide = 128
+        let grid = 8
+        let atlasSide = tileSide * grid
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r8Unorm, width: atlasSide, height: atlasSide, mipmapped: false)
+        desc.usage = [.shaderRead]
+        desc.storageMode = .shared
+        guard let tex = device.makeTexture(descriptor: desc) else { return nil }
+
+        let paths = StrokeRenderer.dustPaths(level: 3)
+        let graySpace = CGColorSpaceCreateDeviceGray()
+        var tileBuf = [UInt8](repeating: 0, count: tileSide * tileSide)
+        for key in 0..<min(64, paths.count) {
+            for idx in tileBuf.indices { tileBuf[idx] = 0 }
+            tileBuf.withUnsafeMutableBytes { raw in
+                guard let base = raw.baseAddress,
+                      let ctx = CGContext(data: base, width: tileSide, height: tileSide,
+                                          bitsPerComponent: 8, bytesPerRow: tileSide,
+                                          space: graySpace, bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return }
+                ctx.setAllowsAntialiasing(true)
+                ctx.setShouldAntialias(true)
+                let d = CGFloat(tileSide)
+                // Match UIKit top-left orientation of `DustAtlas.image(_:)` drawn in `CGRect(x: p.x-r, y: p.y-r, width: 2*r, height: 2*r)`.
+                ctx.translateBy(x: 0, y: d)
+                ctx.scaleBy(x: 1, y: -1)
+                ctx.translateBy(x: d * 0.5, y: d * 0.5)
+                ctx.scaleBy(x: d / 1.28, y: d / 1.28)
+                ctx.setFillColor(gray: 1.0, alpha: 1.0)
+                ctx.addPath(paths[key])
+                ctx.fillPath()
+            }
+            let col = key % grid
+            let row = key / grid
+            tex.replace(region: MTLRegionMake2D(col * tileSide, row * tileSide, tileSide, tileSide),
+                        mipmapLevel: 0, withBytes: tileBuf, bytesPerRow: tileSide)
+        }
+
+        let sDesc = MTLSamplerDescriptor()
+        sDesc.minFilter = .linear
+        sDesc.magFilter = .linear
+        sDesc.mipFilter = .notMipmapped
+        sDesc.sAddressMode = .clampToEdge
+        sDesc.tAddressMode = .clampToEdge
+        guard let sampler = device.makeSamplerState(descriptor: sDesc) else { return nil }
+        return (tex, sampler)
+    }()
+
+    /// Computes exact per-stamp key & alpha identical to `StrokeRenderer.drawDust`, and appends a degenerate-separated
+    /// triangle-strip quad of half-size `r = width * 0.64` (graphite granule size scales proportionally with brush width!).
+    private static func emitPencilDustStamp(_ p: InkPoint, index: Int, stroke: InkStroke, into out: inout [InkGPUVertex], endTimes: inout [Float]?) {
+        let soft = stroke.inkVersion == 9 || stroke.inkVersion == 11
+        let f = BrushMath.pencilPressureFactor(for: stroke, pressure: p.pressure)
+        let band = soft ? min(4, Int(f * 5)) : min(7, Int(f * 8))
+        let width = BrushMath.width(for: stroke, point: p, direction: 0, velocity: 0)
+        var hash = UInt32(truncatingIfNeeded: index) &+ (stroke.graphiteSeed ?? 0)
+        hash = (hash ^ (hash >> 16)) &* 0x7feb352d
+        hash = (hash ^ (hash >> 15)) &* 0x846ca68b
+        let key = min(63, max(0, band * 8 + Int(hash >> 29)))
+
+        let baseAlpha: Double
+        let isGoodNotesPencil = stroke.inkVersion == 11
+        if stroke.pencilOpacity != nil || !BrushMath.pencilHasPressure(stroke) {
+            let density = BrushMath.clamp(stroke.pencilOpacity ?? 1.0, 0.2, 1.0)
+            if !BrushMath.pencilHasPressure(stroke) {
+                baseAlpha = (isGoodNotesPencil ? 0.72 : (soft ? 0.56 : 0.68)) * density
+            } else if isGoodNotesPencil {
+                baseAlpha = (0.22 + 0.64 * f) * density
+            } else {
+                baseAlpha = (soft ? (0.10 + 0.52 * f) : (0.13 + 0.77 * f)) * density
+            }
+        } else if isGoodNotesPencil {
+            baseAlpha = 0.22 + 0.64 * f
+        } else {
+            baseAlpha = soft ? (0.12 + 0.48 * f) : (0.13 + 0.77 * f)
+        }
+
+        let r = Float(width * 0.64)
+        let cx = Float(p.x), cy = Float(p.y)
+        let col = Float(key % 8)
+        let row = Float(key / 8)
+        let u0 = (col * 128.0 + 0.5) / 1024.0
+        let u1 = ((col + 1.0) * 128.0 - 0.5) / 1024.0
+        let v0 = (row * 128.0 + 0.5) / 1024.0
+        let v1 = ((row + 1.0) * 128.0 - 0.5) / 1024.0
+        let sh = SIMD4<Float>(0, r, r, Float(baseAlpha))
+
+        let tl = InkGPUVertex(xyuv: SIMD4<Float>(cx - r, cy - r, u0, v0), shape: sh)
+        let bl = InkGPUVertex(xyuv: SIMD4<Float>(cx - r, cy + r, u0, v1), shape: sh)
+        let tr = InkGPUVertex(xyuv: SIMD4<Float>(cx + r, cy - r, u1, v0), shape: sh)
+        let br = InkGPUVertex(xyuv: SIMD4<Float>(cx + r, cy + r, u1, v1), shape: sh)
+        out.append(tl)
+        out.append(tl)
+        out.append(bl)
+        out.append(tr)
+        out.append(br)
+        out.append(br)
+        endTimes?.append(Float(p.time))
+    }
+
+    /// Walks a complete finished `InkStroke` and builds brush-scaled `drawDust` GPU stamp quads (for `MetalWhiteboardView`).
+    static func appendAllPencilDustStamps(for stroke: InkStroke, into out: inout [InkGPUVertex], times: inout [Float]) {
+        guard let first = stroke.points.first else { return }
+        let level = stroke.inkVersion == 11 ? 3 : (stroke.inkVersion == 8 ? StrokeRenderer.dustTier(for: stroke.baseWidth) : 0)
+        let step = max(0.04, stroke.baseWidth * (level == 3 ? 0.17 : (level == 0 ? 0.25 : 0.22)))
+        var optTimes: [Float]? = times
+        emitPencilDustStamp(first, index: 0, stroke: stroke, into: &out, endTimes: &optTimes)
+        var next = step
+        var idx = 1
+        for i in 1..<stroke.points.count {
+            let a = stroke.points[i - 1], b = stroke.points[i]
+            let dx = b.x - a.x, dy = b.y - a.y
+            let length = hypot(dx, dy)
+            guard length > 0, length.isFinite else { continue }
+            while next <= length {
+                let t = next / length
+                let sample = InkPoint(
+                    x: a.x + dx * t,
+                    y: a.y + dy * t,
+                    pressure: a.pressure + (b.pressure - a.pressure) * t,
+                    altitude: a.altitude + (b.altitude - a.altitude) * t,
+                    azimuth: a.azimuth + (b.azimuth - a.azimuth) * t,
+                    time: a.time + (b.time - a.time) * t
+                )
+                emitPencilDustStamp(sample, index: idx, stroke: stroke, into: &out, endTimes: &optTimes)
+                next += step
+                idx += 1
+            }
+            next -= length
+        }
+        if let updated = optTimes { times = updated }
     }
 
     /// Deterministic paper-grain seed offset shared identically by MetalLiveInkView & MetalWhiteboardView.
@@ -189,12 +340,13 @@ final class MetalLiveInkView: UIView {
         if metal.drawableSize != size { metal.drawableSize = size }
 
         let rgba = Self.resolvedRGBA(for: stroke, layerOpacity: layerOpacity)
-        alpha = rgba.a
-        uniforms.color = SIMD4<Float>(rgba.r, rgba.g, rgba.b, 1.0)
         isPencilStroke = (stroke.tool == .pencil)
+        // Pencil per-stamp alpha already incorporates `pencilOpacity` (matching `StrokeRenderer.drawDust` 1:1);
+        // apply only `layerOpacity` on the view so density is never squared!
+        alpha = isPencilStroke ? layerOpacity : rgba.a
+        uniforms.color = SIMD4<Float>(rgba.r, rgba.g, rgba.b, 1.0)
         if stroke.tool == .pencil {
-            let seedOff = Self.pencilSeedOffset(for: stroke)
-            uniforms.style = SIMD4<Float>(seedOff.x, seedOff.y, 1.0, 0)
+            uniforms.style = SIMD4<Float>(0, 0, 1.0, 0)
         } else if stroke.tool == .inkFeather {
             let grain = BrushMath.clamp(stroke.flowFeatherGrain ?? (stroke.inkVersion == 6 ? 0.44 : 0.35), 0, 1)
             uniforms.style = SIMD4<Float>(Float(grain), 0, 0, 0)
@@ -214,12 +366,73 @@ final class MetalLiveInkView: UIView {
         let padding = Double(2.25 / max(clampedDensity * min(sx, sy), 0.01))
         var added = [InkGPUVertex]()
         tail.removeAll(keepingCapacity: true)
-        let pencilRef: InkStroke? = isPencilStroke ? stroke : nil
-        stream.mesh(stroke, predictions: predictions, append: { points, widths in
-            Self.appendCapsules(points, widths, padding: padding, strokeForPencilWeight: pencilRef, into: &added)
-        }, tail: { points, widths in
-            Self.appendCapsules(points, widths, padding: padding, strokeForPencilWeight: pencilRef, into: &self.tail)
-        })
+        if isPencilStroke {
+            let level = stroke.inkVersion == 11 ? 3 : (stroke.inkVersion == 8 ? StrokeRenderer.dustTier(for: stroke.baseWidth) : 0)
+            let step = max(0.04, stroke.baseWidth * (level == 3 ? 0.17 : (level == 0 ? 0.25 : 0.22)))
+            if pencilCursor.processedPoints == 0 || abs(pencilCursor.step - step) > 1e-6 || stroke.points.count < pencilCursor.processedPoints {
+                pencilCursor = PencilDustLiveCursor(processedPoints: 0, next: step, index: 1, step: step)
+                count = 0
+            }
+            var noTimes: [Float]? = nil
+            if pencilCursor.processedPoints == 0, let first = stroke.points.first {
+                Self.emitPencilDustStamp(first, index: 0, stroke: stroke, into: &added, endTimes: &noTimes)
+                pencilCursor.processedPoints = 1
+            }
+            while pencilCursor.processedPoints < stroke.points.count {
+                let i = pencilCursor.processedPoints
+                let a = stroke.points[i - 1], b = stroke.points[i]
+                let dx = b.x - a.x, dy = b.y - a.y
+                let length = hypot(dx, dy)
+                if length > 0 && length.isFinite {
+                    while pencilCursor.next <= length {
+                        let t = pencilCursor.next / length
+                        let sample = InkPoint(
+                            x: a.x + dx * t, y: a.y + dy * t,
+                            pressure: a.pressure + (b.pressure - a.pressure) * t,
+                            altitude: a.altitude + (b.altitude - a.altitude) * t,
+                            azimuth: a.azimuth + (b.azimuth - a.azimuth) * t,
+                            time: a.time + (b.time - a.time) * t
+                        )
+                        Self.emitPencilDustStamp(sample, index: pencilCursor.index, stroke: stroke, into: &added, endTimes: &noTimes)
+                        pencilCursor.next += step
+                        pencilCursor.index += 1
+                    }
+                    pencilCursor.next -= length
+                }
+                pencilCursor.processedPoints += 1
+            }
+            if !predictions.isEmpty, var prev = stroke.points.last {
+                var predNext = pencilCursor.next
+                var predIdx = pencilCursor.index
+                for b in predictions {
+                    let dx = b.x - prev.x, dy = b.y - prev.y
+                    let length = hypot(dx, dy)
+                    if length > 0 && length.isFinite {
+                        while predNext <= length {
+                            let t = predNext / length
+                            let sample = InkPoint(
+                                x: prev.x + dx * t, y: prev.y + dy * t,
+                                pressure: prev.pressure + (b.pressure - prev.pressure) * t,
+                                altitude: prev.altitude + (b.altitude - prev.altitude) * t,
+                                azimuth: prev.azimuth + (b.azimuth - prev.azimuth) * t,
+                                time: prev.time + (b.time - prev.time) * t
+                            )
+                            Self.emitPencilDustStamp(sample, index: predIdx, stroke: stroke, into: &tail, endTimes: &noTimes)
+                            predNext += step
+                            predIdx += 1
+                        }
+                        predNext -= length
+                    }
+                    prev = b
+                }
+            }
+        } else {
+            stream.mesh(stroke, predictions: predictions, append: { points, widths in
+                Self.appendCapsules(points, widths, padding: padding, strokeForPencilWeight: nil, into: &added)
+            }, tail: { points, widths in
+                Self.appendCapsules(points, widths, padding: padding, strokeForPencilWeight: nil, into: &self.tail)
+            })
+        }
         if !added.isEmpty {
             let bytes = count * MemoryLayout<InkGPUVertex>.stride
             let needed = bytes + added.count * MemoryLayout<InkGPUVertex>.stride
@@ -295,6 +508,10 @@ final class MetalLiveInkView: UIView {
         }
         let activePipeline = isPencilStroke ? (Self.pencilPipeline ?? pipeline) : pipeline
         encoder.setRenderPipelineState(activePipeline)
+        if isPencilStroke, let atlas = Self.sharedPencilDustAtlas {
+            encoder.setFragmentTexture(atlas.texture, index: 0)
+            encoder.setFragmentSamplerState(atlas.sampler, index: 0)
+        }
         encoder.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
         if let committedBuffer, count > 0 {
@@ -391,27 +608,13 @@ static inline float livePencilNoise(float2 p) {
     float d = livePencilHash21(i + float2(1.0f, 1.0f));
     return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
 }
-fragment float4 pencilFragment(Raster in [[stage_in]], constant Uniforms &u [[buffer(1)]]) {
-    float d = sdUnevenCapsuleLive(in.uv, in.shape.x, in.shape.y, in.shape.z);
-    float radius = max(max(in.shape.y, in.shape.z), 0.35f);
-    float fw = max(length(float2(dfdx(d), dfdy(d))), 0.00001f);
-    float edgeMask = smoothstep(max(0.85f * fw, radius * 0.18f), -max(0.85f * fw, radius * 0.30f), d);
-    if (edgeMask <= 0.002f) { discard_fragment(); }
-    float2 sp = in.page + u.style.xy;
-    // GoodNotes-calibrated multi-scale dry graphite stipple: crisp micro-speckles over cold-press paper pores.
-    float microSpeckle = livePencilHash21(floor(sp * 5.5f));
-    float midGrain = livePencilHash21(floor(sp * 2.75f + float2(17.3f, 9.1f)));
-    float paperTooth = livePencilNoise(sp * 1.45f);
-    float tooth = 0.44f * microSpeckle + 0.30f * midGrain + 0.26f * paperTooth;
-    float pressAlpha = in.shape.w > 0.001f ? in.shape.w : 0.56f;
-    float pressNorm = clamp((pressAlpha - 0.10f) / 0.68f, 0.0f, 1.0f);
-    float core = clamp(-d / radius, 0.0f, 1.0f);
-    float centerThresh = mix(0.50f, 0.30f, pressNorm);
-    float edgeThresh = mix(0.76f, 0.60f, pressNorm);
-    float threshold = mix(edgeThresh, centerThresh, pow(core, 0.65f));
-    float deposit = smoothstep(threshold - 0.08f, threshold + 0.10f, tooth);
-    float a = edgeMask * deposit * clamp(0.45f + 0.55f * pressAlpha, 0.14f, 0.86f) * (0.62f + 0.38f * core) * u.style.z;
-    if (a <= 0.004f) { discard_fragment(); }
+fragment float4 pencilDustFragment(Raster in [[stage_in]],
+                                   constant Uniforms &u [[buffer(1)]],
+                                   texture2d<float> dustTex [[texture(0)]],
+                                   sampler s [[sampler(0)]]) {
+    float mask = dustTex.sample(s, in.uv).r;
+    float a = mask * in.shape.w * u.style.z;
+    if (a <= 0.002f) { discard_fragment(); }
     return float4(u.color.rgb * a, a);
 }
 fragment float4 laserFragment(Raster in [[stage_in]], constant Uniforms &u [[buffer(1)]]) {
@@ -442,22 +645,22 @@ fragment float4 laserFragment(Raster in [[stage_in]], constant Uniforms &u [[buf
 """
 
     static let pencilPipeline: MTLRenderPipelineState? = {
-        guard let (device, _, _) = sharedResources else { return nil }
-        var library = device.makeDefaultLibrary()
-        if library?.makeFunction(name: "pencilFragment") == nil {
-            library = try? device.makeLibrary(source: source, options: nil)
-        }
+        guard let (device, _, _) = sharedResources,
+              let library = try? device.makeLibrary(source: source, options: nil) else { return nil }
         let d = MTLRenderPipelineDescriptor()
-        d.vertexFunction = library?.makeFunction(name: "inkVertex")
-        d.fragmentFunction = library?.makeFunction(name: "pencilFragment")
+        d.vertexFunction = library.makeFunction(name: "inkVertex")
+        d.fragmentFunction = library.makeFunction(name: "pencilDustFragment")
         guard d.vertexFunction != nil, d.fragmentFunction != nil else { return nil }
         let target = d.colorAttachments[0]!
         target.pixelFormat = .bgra8Unorm
+        // Premultiplied alpha blending matches `StrokeRenderer.drawDust` overlapping organic graphite stamps 1:1!
         target.isBlendingEnabled = true
-        target.rgbBlendOperation = .max
-        target.alphaBlendOperation = .max
-        target.destinationRGBBlendFactor = .one
-        target.destinationAlphaBlendFactor = .one
+        target.rgbBlendOperation = .add
+        target.alphaBlendOperation = .add
+        target.sourceRGBBlendFactor = .one
+        target.sourceAlphaBlendFactor = .one
+        target.destinationRGBBlendFactor = .oneMinusSourceAlpha
+        target.destinationAlphaBlendFactor = .oneMinusSourceAlpha
         return try? device.makeRenderPipelineState(descriptor: d)
     }()
 

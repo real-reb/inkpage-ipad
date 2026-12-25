@@ -178,12 +178,12 @@ final class MetalWhiteboardView: UIView {
         let puAtt = pencilUnionDesc.colorAttachments[0]!
         puAtt.pixelFormat = .bgra8Unorm
         puAtt.isBlendingEnabled = true
-        puAtt.rgbBlendOperation = .max
-        puAtt.alphaBlendOperation = .max
+        puAtt.rgbBlendOperation = .add
+        puAtt.alphaBlendOperation = .add
         puAtt.sourceRGBBlendFactor = .one
         puAtt.sourceAlphaBlendFactor = .one
-        puAtt.destinationRGBBlendFactor = .one
-        puAtt.destinationAlphaBlendFactor = .one
+        puAtt.destinationRGBBlendFactor = .oneMinusSourceAlpha
+        puAtt.destinationAlphaBlendFactor = .oneMinusSourceAlpha
 
         let samplerDesc = MTLSamplerDescriptor()
         samplerDesc.minFilter = .linear
@@ -475,8 +475,9 @@ final class MetalWhiteboardView: UIView {
         let padding = max(1.25, min(2.4, stroke.baseWidth * 0.35))
         var times = [Float]()
         let isPencil = (stroke.tool == .pencil)
-        let pencilRef: InkStroke? = isPencil ? stroke : nil
-        if let spine = stroke.bakedSpine, spine.count >= 2, !isPencil {
+        if isPencil {
+            MetalLiveInkView.appendAllPencilDustStamps(for: stroke, into: &vertices, times: &times)
+        } else if let spine = stroke.bakedSpine, spine.count >= 2 {
             let totalDur = max(0.01, (stroke.points.last?.time ?? 0) - (stroke.points.first?.time ?? 0))
             let denom = max(1, spine.count - 1)
             let rawPts = spine.enumerated().map { idx, node in
@@ -490,8 +491,8 @@ final class MetalWhiteboardView: UIView {
         } else {
             let stream = InkStream()
             let collect: InkStream.MeshSink = { rawPts, rawW in
-                let (pts, widths) = Self.simplifyCapsules(rawPts, rawW, baseWidth: stroke.baseWidth, isPencil: isPencil)
-                MetalLiveInkView.appendCapsules(pts, widths, padding: padding, strokeForPencilWeight: pencilRef, into: &vertices)
+                let (pts, widths) = Self.simplifyCapsules(rawPts, rawW, baseWidth: stroke.baseWidth, isPencil: false)
+                MetalLiveInkView.appendCapsules(pts, widths, padding: padding, strokeForPencilWeight: nil, into: &vertices)
                 for point in pts.dropFirst(pts.count == 1 ? 0 : 1) { times.append(Float(point.time)) }
             }
             stream.mesh(stroke, predictions: [], finished: true, append: collect, tail: collect)
@@ -840,7 +841,7 @@ final class MetalWhiteboardView: UIView {
             scheduleRedraw()
             return
         }
-        let waitTimeout: DispatchTime = handoff ? (.now() + .milliseconds(4)) : .now()
+        let waitTimeout: DispatchTime = handoff ? (.now() + .milliseconds(16)) : .now()
         guard frameSemaphore.wait(timeout: waitTimeout) == .success else {
             scheduleRedraw()
             return
@@ -911,26 +912,30 @@ final class MetalWhiteboardView: UIView {
                 let progressive = cursor != nil && !mesh.isTranslucent && normalOpacity >= 0.995
                 if progressive { effOpacity = normalOpacity * 0.2 }
                 let rgba = fastRGBA(for: rawStroke, night: scene.night, layerOpacity: effOpacity)
-                // Route pencil strokes AND translucent/dimmed strokes through unionScratch (.max blend)
-                // so overlapping pencil capsule joints match live MetalLiveInkView 1:1 with zero dark-mode grain shift!
                 let isPencil = (rawStroke.tool == .pencil)
-                let wantsUnion = isPencil || mesh.isTranslucent || rgba.a < 0.995
+                // Pencil stamp vertices already bake `pencilOpacity` per stamp (matching `StrokeRenderer.drawDust` 1:1):
+                // normal pencil strokes draw directly into mainPass with premultiplied alpha (0 scratch passes!),
+                // and only dimmed/reduced-layer pencil strokes composite through a transparency scratch slot.
+                let pencilLayerAlpha = Float(effOpacity)
+                let drawAlpha = isPencil ? pencilLayerAlpha : Float(rgba.a)
+                let wantsUnion = isPencil ? (pencilLayerAlpha < 0.995) : (mesh.isTranslucent || rgba.a < 0.995)
                 if wantsUnion && unionJobs.count < maxScratchSlots {
-                    if let lastCmd = commands.last,
+                    if !isPencil,
+                       let lastCmd = commands.last,
                        case .unionScratch(let slot, let existingAlpha) = lastCmd,
-                       abs(existingAlpha - Float(rgba.a)) < 0.005,
+                       abs(existingAlpha - drawAlpha) < 0.005,
                        slot == unionJobs.count - 1,
-                       unionJobs[slot].isPencil == isPencil,
+                       !unionJobs[slot].isPencil,
                        unionJobs[slot].colorHex == rawStroke.colorHex {
                         unionJobs[slot].items.append((mesh, rgba.r, rgba.g, rgba.b))
                     } else {
                         let slot = unionJobs.count
                         unionJobs.append(UnionPassJob(slot: slot, colorHex: rawStroke.colorHex, isPencil: isPencil,
                                                       items: [(mesh, rgba.r, rgba.g, rgba.b)]))
-                        commands.append(.unionScratch(slot: slot, alpha: Float(rgba.a)))
+                        commands.append(.unionScratch(slot: slot, alpha: drawAlpha))
                     }
                 } else {
-                    commands.append(.directStroke(mesh: mesh, count: mesh.vertexCount, r: rgba.r, g: rgba.g, b: rgba.b, alpha: Float(rgba.a), isPencil: isPencil))
+                    commands.append(.directStroke(mesh: mesh, count: mesh.vertexCount, r: rgba.r, g: rgba.g, b: rgba.b, alpha: drawAlpha, isPencil: isPencil))
                 }
                 if progressive, let cursor, cursor > 0 {
                     let count = mesh.prefixCount(at: cursor)
@@ -1033,7 +1038,7 @@ final class MetalWhiteboardView: UIView {
         }
 
         // Acquire CAMetalDrawable as late as possible (after all CPU scene prep) to minimize hold time.
-        if metal.presentsWithTransaction != handoff { metal.presentsWithTransaction = handoff }
+        // NEVER toggle `presentsWithTransaction` dynamically while drawables are in flight (prevents swapchain drop/flicker!).
         let drawableStart = CACurrentMediaTime()
         guard let drawable = metal.nextDrawable() else {
             frameSemaphore.signal()
@@ -1047,7 +1052,8 @@ final class MetalWhiteboardView: UIView {
             return
         }
 
-        // Pre-pass: render union-blended highlighter & graphite pencil groups into private scratch textures!
+        // Pre-pass: render union-blended highlighter & dimmed pencil groups into private scratch textures!
+        let pencilAtlas = MetalLiveInkView.sharedPencilDustAtlas
         for job in unionJobs {
             guard let tex = scratchTexture(at: job.slot, size: targetSize, device: res.device) else { continue }
             let pass = MTLRenderPassDescriptor()
@@ -1057,9 +1063,13 @@ final class MetalWhiteboardView: UIView {
             pass.colorAttachments[0].storeAction = .store
             guard let enc = command.makeRenderCommandEncoder(descriptor: pass) else { continue }
             enc.setRenderPipelineState(job.isPencil ? res.pencilUnionPipeline : res.strokeUnionPipeline)
+            if job.isPencil, let pencilAtlas {
+                enc.setFragmentTexture(pencilAtlas.texture, index: 0)
+                enc.setFragmentSamplerState(pencilAtlas.sampler, index: 0)
+            }
             for item in job.items {
                 let styleVec = job.isPencil
-                    ? SIMD4<Float>(item.mesh.seedOffset.x, item.mesh.seedOffset.y, 1.0, 0)
+                    ? SIMD4<Float>(0, 0, 1.0, 0)
                     : SIMD4<Float>(item.mesh.grain, 1.0, 0, 0)
                 var u = StrokeUniforms(
                     transform: worldTransform,
@@ -1144,13 +1154,17 @@ final class MetalWhiteboardView: UIView {
                 let targetTag = isPencil ? 3 : 1
                 if activePipelineTag != targetTag {
                     encoder.setRenderPipelineState(isPencil ? res.pencilPipeline : res.strokeAlphaPipeline)
+                    if isPencil, let pencilAtlas {
+                        encoder.setFragmentTexture(pencilAtlas.texture, index: 0)
+                        encoder.setFragmentSamplerState(pencilAtlas.sampler, index: 0)
+                    }
                     activePipelineTag = targetTag
                 }
                 var u = StrokeUniforms(
                     transform: worldTransform,
                     color: SIMD4<Float>(r, g, b, 1.0),
                     style: isPencil
-                        ? SIMD4<Float>(mesh.seedOffset.x, mesh.seedOffset.y, alpha, 0)
+                        ? SIMD4<Float>(0, 0, alpha, 0)
                         : SIMD4<Float>(mesh.grain, alpha, Float(zoom), 0)
                 )
                 encoder.setVertexBuffer(mesh.buffer, offset: 0, index: 0)
@@ -1220,19 +1234,19 @@ final class MetalWhiteboardView: UIView {
         let sem = frameSemaphore
         let callbacks = pendingPresentedCallbacks
         pendingPresentedCallbacks.removeAll(keepingCapacity: true)
-        command.addCompletedHandler { _ in sem.signal() }
-        if handoff {
-            command.commit()
-            command.waitUntilScheduled()
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            drawable.present()
-            callbacks.forEach { $0() }
-            CATransaction.commit()
-        } else {
-            command.present(drawable)
-            command.commit()
+        command.addCompletedHandler { _ in
+            sem.signal()
+            if !callbacks.isEmpty {
+                DispatchQueue.main.async {
+                    CATransaction.begin()
+                    CATransaction.setDisableActions(true)
+                    callbacks.forEach { $0() }
+                    CATransaction.commit()
+                }
+            }
         }
+        command.present(drawable)
+        command.commit()
         lastSubmitTime = drawStart
 
         let drawEnd = CACurrentMediaTime()
@@ -1395,28 +1409,15 @@ static inline float wbValueNoise(float2 p) {
     return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
 }
 
-// Hardware-accelerated GoodNotes-calibrated graphite pencil fragment shader
-// (byte-for-byte identical to MetalLiveInkView.pencilFragment so live and committed strokes match 1:1).
-fragment float4 wbPencilFragment(InkRaster in [[stage_in]], constant StrokeUniforms &u [[buffer(1)]]) {
-    float d = sdUnevenCapsuleWB(in.uv, in.shape.x, in.shape.y, in.shape.z);
-    float radius = max(max(in.shape.y, in.shape.z), 0.35f);
-    float fw = max(length(float2(dfdx(d), dfdy(d))), 0.00001f);
-    float edgeMask = smoothstep(max(0.85f * fw, radius * 0.18f), -max(0.85f * fw, radius * 0.30f), d);
-    if (edgeMask <= 0.002f) { discard_fragment(); }
-    float2 sp = in.page + u.style.xy;
-    float microSpeckle = wbHash21(floor(sp * 5.5f));
-    float midGrain = wbHash21(floor(sp * 2.75f + float2(17.3f, 9.1f)));
-    float paperTooth = wbValueNoise(sp * 1.45f);
-    float tooth = 0.44f * microSpeckle + 0.30f * midGrain + 0.26f * paperTooth;
-    float pressAlpha = in.shape.w > 0.001f ? in.shape.w : 0.56f;
-    float pressNorm = clamp((pressAlpha - 0.10f) / 0.68f, 0.0f, 1.0f);
-    float core = clamp(-d / radius, 0.0f, 1.0f);
-    float centerThresh = mix(0.50f, 0.30f, pressNorm);
-    float edgeThresh = mix(0.76f, 0.60f, pressNorm);
-    float threshold = mix(edgeThresh, centerThresh, pow(core, 0.65f));
-    float deposit = smoothstep(threshold - 0.08f, threshold + 0.10f, tooth);
-    float finalA = edgeMask * deposit * clamp(0.45f + 0.55f * pressAlpha, 0.14f, 0.86f) * (0.62f + 0.38f * core) * u.style.z;
-    if (finalA <= 0.004f) { discard_fragment(); }
+// Hardware-accelerated Build-86 / GoodNotes organic bitten-granule graphite pencil shader
+// (samples the 64-tile `StrokeRenderer.dustPaths(3)` atlas with brush-proportional stamp quads).
+fragment float4 wbPencilFragment(InkRaster in [[stage_in]],
+                                 constant StrokeUniforms &u [[buffer(1)]],
+                                 texture2d<float> dustTex [[texture(0)]],
+                                 sampler s [[sampler(0)]]) {
+    float mask = dustTex.sample(s, in.uv).r;
+    float finalA = mask * in.shape.w * u.style.z;
+    if (finalA <= 0.002f) { discard_fragment(); }
     return float4(u.color.rgb * finalA, finalA);
 }
 

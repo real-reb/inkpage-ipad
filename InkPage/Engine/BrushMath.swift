@@ -184,13 +184,13 @@ enum BrushMath {
                 let widthFactor: Double
                 if pencilHasPressure(stroke) {
                     let f = pencilPressureFactor(for: stroke, pressure: point.pressure)
-                    widthFactor = 0.62 + 0.76 * f
+                    widthFactor = 0.68 + 0.72 * f
                 } else {
                     widthFactor = 1.0
                 }
-                return stroke.baseWidth * widthFactor * (1 + 0.80 * tilt)
+                return stroke.baseWidth * widthFactor * (1 + 0.6 * tilt)
             }
-            return stroke.baseWidth * (0.68 + 0.72 * normalizedPressure(point.pressure)) * (1 + 0.80 * tilt)
+            return stroke.baseWidth * (0.72 + 0.68 * normalizedPressure(point.pressure)) * (1 + 0.6 * tilt)
         case .highlighter:
             if stroke.inkVersion == 10 && stroke.lineStyle == .variable {
                 return penWidth(stroke, pressure: point.pressure, speed: velocity,

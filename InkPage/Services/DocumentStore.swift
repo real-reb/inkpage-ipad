@@ -1691,7 +1691,18 @@ final class DocumentStore: ObservableObject {
         if !options.includeNotes {
             filtered.pages = [:]; filtered.textPages = [:]; filtered.imagePages = [:]; filtered.markupPages = [:]
         }
-        if !options.includeTape { filtered.tapePages = [:] }
+        if !options.includeTape {
+            filtered.tapePages = [:]
+        } else {
+            // Exported PDFs/PNGs with tape enabled always default to opaque covering state (`revealed = false`).
+            for (k, tapes) in filtered.tapePages {
+                filtered.tapePages[k] = tapes.map {
+                    var copy = $0
+                    copy.revealed = false
+                    return copy
+                }
+            }
+        }
         if !options.includeBackground { filtered.template = .none }
 
         let safeTitle = item.title.replacingOccurrences(of: "/", with: "-")
@@ -1784,7 +1795,7 @@ final class DocumentStore: ObservableObject {
                     context: cg,
                     paperStyle: options.includeBackground ? filtered.effectivePaperStyle(for: index) : PaperStyle(template: .none)
                 )
-                if options.includeNotes {
+                if options.includeNotes || options.includeTape {
                     drawCrossPageOverflowForExport(
                         ink: filtered, document: document, index: index,
                         pageSize: bounds.size, context: cg)

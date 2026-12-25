@@ -1359,100 +1359,12 @@ enum StrokeRenderer {
         }
     }
 
-    /// Renders a batch of contiguous unrevealed tapes with a true outer union envelope shadow:
-    /// Pass 1 draws all drop shadows, Pass 2 fills all opaque tape bodies (erasing every interior overlap shadow),
-    /// Pass 3 draws unified page-anchored diagonal sheen stripes across the union silhouette.
+    /// Renders a sequence of tapes in painter's order: each individual tape stroke maintains its own
+    /// unified outer envelope (`fillPath`) with zero self-overlap shadow, while newer tape strokes
+    /// naturally cast their soft paper drop shadow over older tape strokes underneath.
     static func drawTapeGroup(_ tapes: [TapeAnnotation], context: CGContext) {
-        guard !tapes.isEmpty else { return }
-        if tapes.count == 1 {
-            drawTape(tapes[0], context: context)
-            return
-        }
-        let clipBox = context.boundingBoxOfClipPath
-        struct PreparedTape {
-            let tape: TapeAnnotation
-            let fillPath: CGPath
-            let bounds: CGRect
-            let width: CGFloat
-            let color: CGColor
-            let shadowOffset: CGSize
-            let shadowBlur: CGFloat
-            let shadowAlpha: CGFloat
-        }
-        var prepared: [PreparedTape] = []
-        prepared.reserveCapacity(tapes.count)
         for tape in tapes {
-            guard !tape.revealed else {
-                drawTape(tape, context: context)
-                continue
-            }
-            guard let geom = buildTapeRibbonGeometry(tape, cacheGeometry: true) else { continue }
-            let fillPath = geom.fillPath
-            let stripBounds = fillPath.boundingBoxOfPath
-            if !clipBox.isNull && !clipBox.isEmpty && !stripBounds.insetBy(dx: -12, dy: -12).intersects(clipBox) {
-                continue
-            }
-            let width = max(4, CGFloat(tape.width))
-            let base = UIColor(hex: tape.colorHex)
-            let shadowDist = min(3.4, max(0.9, width * 0.065))
-            let shadowBlur = min(3.6, max(1.2, width * 0.082))
-            let shadowOffset = CGSize(
-                width: geom.shadowNormal.x * shadowDist + 0.35,
-                height: geom.shadowNormal.y * shadowDist + 0.45
-            )
-            let shadowAlpha = min(0.20, max(0.11, 0.10 + width * 0.0024))
-            prepared.append(PreparedTape(
-                tape: tape,
-                fillPath: fillPath,
-                bounds: stripBounds,
-                width: width,
-                color: base.withAlphaComponent(1.0).cgColor,
-                shadowOffset: shadowOffset,
-                shadowBlur: shadowBlur,
-                shadowAlpha: shadowAlpha
-            ))
-        }
-        guard !prepared.isEmpty else { return }
-
-        // Pass 1: Union outer shadow tiers for all tapes in the group (identical tiers to live `fillWithSoftShadow`!).
-        context.saveGState()
-        context.setAllowsAntialiasing(true)
-        context.setShouldAntialias(true)
-        for item in prepared {
-            for tier in tapeShadowTiers(offset: item.shadowOffset, blur: item.shadowBlur, alpha: item.shadowAlpha) {
-                context.saveGState()
-                context.translateBy(x: tier.ox, y: tier.oy)
-                context.setFillColor(UIColor.black.withAlphaComponent(tier.a).cgColor)
-                context.addPath(item.fillPath)
-                context.fillPath(using: .winding)
-                context.restoreGState()
-            }
-        }
-        context.restoreGState()
-
-        // Pass 2: Opaque matte bodies (completely masks every interior overlap shadow -> clean outer envelope).
-        context.saveGState()
-        context.setAllowsAntialiasing(true)
-        context.setShouldAntialias(true)
-        for item in prepared {
-            context.setFillColor(item.color)
-            context.addPath(item.fillPath)
-            context.fillPath(using: .winding)
-        }
-        context.restoreGState()
-
-        // Pass 3: Tape-anchored 45° diagonal sheen clipped to each tape body (invariant to move/pan/zoom).
-        for item in prepared {
-            let stripeBounds = (!clipBox.isNull && !clipBox.isEmpty)
-                ? item.bounds.intersection(clipBox.insetBy(dx: -8, dy: -8))
-                : item.bounds
-            if !stripeBounds.isNull && !stripeBounds.isEmpty {
-                context.saveGState()
-                context.addPath(item.fillPath)
-                context.clip(using: .winding)
-                drawTapeStripes(in: stripeBounds, origin: item.tape.points.first?.cgPoint ?? item.bounds.origin, width: item.width, context: context)
-                context.restoreGState()
-            }
+            drawTape(tape, context: context)
         }
     }
 
@@ -1465,6 +1377,14 @@ enum StrokeRenderer {
 
     private static func tier(_ width: Double) -> Int {
         width >= 6 ? 2 : (width >= 3 ? 1 : 0)
+    }
+
+    static func dustTier(for baseWidth: Double) -> Int {
+        tier(baseWidth)
+    }
+
+    static func dustPaths(level: Int = 3) -> [CGPath] {
+        particles(level)
     }
 
     private static func particles(_ level: Int) -> [CGPath] {
@@ -1679,7 +1599,8 @@ enum StrokeRenderer {
         let level = stroke.inkVersion == 11 ? 3 : (stroke.inkVersion == 8 ? tier(stroke.baseWidth) : 0)
         let dust = particles(level)
         let footprint = stroke.baseWidth * pixelScale * 2.88
-        let side = footprint <= 16 ? 16 : (footprint <= 32 ? 32 : (footprint <= 64 ? 64 : (footprint <= 128 ? 128 : (footprint <= 256 ? 256 : 512))))
+        // Minimum 64x64 sprite resolution preserves crisp individual graphite granules & paper pores even during zoomed-out lasso drags!
+        let side = footprint <= 64 ? 64 : (footprint <= 128 ? 128 : (footprint <= 256 ? 256 : 512))
         let sprites = (context.width > 0 || stream != nil || preferSprites)
             ? atlas(stroke.colorHex,ink:ink.cgColor,level:level,side:side) : nil
         if sprites != nil { context.interpolationQuality = .medium }
@@ -1695,20 +1616,17 @@ enum StrokeRenderer {
             let key = band * 8 + Int(hash >> 29)
             let baseAlpha: Double
             let isGoodNotesPencil = stroke.inkVersion == 11
-            let tilt = (stroke.tiltShading ?? true)
-                ? BrushMath.clamp(1.0 - p.altitude / (Double.pi / 2), 0, 1) : 0
-            let tiltAir = 1.0 - 0.24 * tilt
             if stroke.pencilOpacity != nil || !BrushMath.pencilHasPressure(stroke) {
                 let density = BrushMath.clamp(stroke.pencilOpacity ?? 1.0, 0.2, 1.0)
                 if !BrushMath.pencilHasPressure(stroke) {
-                    baseAlpha = (isGoodNotesPencil ? 0.56 : (soft ? 0.56 : 0.68)) * density * tiltAir
+                    baseAlpha = (isGoodNotesPencil ? 0.72 : (soft ? 0.56 : 0.68)) * density
                 } else if isGoodNotesPencil {
-                    baseAlpha = (0.11 + 0.54 * pow(f, 1.22)) * density * tiltAir
+                    baseAlpha = (0.22 + 0.64 * f) * density
                 } else {
                     baseAlpha = (soft ? (0.10 + 0.52 * f) : (0.13 + 0.77 * f)) * density
                 }
             } else if isGoodNotesPencil {
-                baseAlpha = (0.11 + 0.54 * pow(f, 1.22)) * tiltAir
+                baseAlpha = 0.22 + 0.64 * f
             } else {
                 baseAlpha = soft ? (0.12 + 0.48 * f) : (0.13 + 0.77 * f)
             }
@@ -1726,7 +1644,7 @@ enum StrokeRenderer {
             context.restoreGState()
         }
         stamp(first,0)
-        let step = max(0.04,stroke.baseWidth * (level == 3 ? 0.22 : (level == 0 ? 0.25 : 0.22)))
+        let step = max(0.04,stroke.baseWidth * (level == 3 ? 0.17 : (level == 0 ? 0.25 : 0.22)))
         var next = step
         var idx = 1
         if let stream, stream.step != step {
@@ -2233,31 +2151,65 @@ enum StrokeRenderer {
             context.strokePath()
 
         case .lined, .grid:
-            let startY = isPagedOrigin
-                ? rect.minY + spacing
-                : floor(rect.minY / spacing) * spacing
-            let endY = rect.maxY
-            let inset: CGFloat = !infiniteBoard && style.template == .lined
-                ? rect.width * (UserDefaults.standard.bool(forKey: "narrowMargins") ? 0.025 : 0.06) : 0
-            var y = startY
-            while y <= endY {
-                context.move(to: CGPoint(x: rect.minX + inset, y: y))
-                context.addLine(to: CGPoint(x: rect.maxX - inset, y: y))
-                y += spacing
-            }
-            context.strokePath()
-            if style.template == .grid {
-                let startX = isPagedOrigin
-                    ? rect.minX + spacing
-                    : floor(rect.minX / spacing) * spacing
-                let endX = rect.maxX
-                var x = startX
-                while x <= endX {
-                    context.move(to: CGPoint(x: x, y: rect.minY))
-                    context.addLine(to: CGPoint(x: x, y: rect.maxY))
-                    x += spacing
+            let narrow = UserDefaults.standard.bool(forKey: "narrowMargins")
+            if !infiniteBoard && isPagedOrigin {
+                if style.template == .lined {
+                    // Balanced stationery header & footer margins (Notability / GoodNotes / Rhodia A4 standard):
+                    // generous header space above line 1 for title/date and clean bottom margin above page seam.
+                    let topMargin = narrow ? max(38, round(rect.height * 0.048)) : max(58, round(rect.height * 0.072))
+                    let bottomMargin = narrow ? max(28, round(rect.height * 0.036)) : max(42, round(rect.height * 0.050))
+                    let inset = rect.width * (narrow ? 0.028 : 0.058)
+                    var y = rect.minY + topMargin
+                    let maxY = rect.maxY - bottomMargin + 0.5
+                    while y <= maxY {
+                        context.move(to: CGPoint(x: rect.minX + inset, y: y))
+                        context.addLine(to: CGPoint(x: rect.maxX - inset, y: y))
+                        y += spacing
+                    }
+                    context.strokePath()
+                } else {
+                    // Symmetrically centered bounded squared-grid lattice with equal top/bottom & left/right margins.
+                    let vMin = narrow ? max(22, rect.height * 0.028) : max(36, rect.height * 0.045)
+                    let hMin = narrow ? max(16, rect.width * 0.028) : max(28, rect.width * 0.048)
+                    let cols = max(1, Int(floor(max(spacing, rect.width - 2 * hMin) / spacing)))
+                    let rows = max(1, Int(floor(max(spacing, rect.height - 2 * vMin) / spacing)))
+                    let gridW = CGFloat(cols) * spacing
+                    let gridH = CGFloat(rows) * spacing
+                    let startX = rect.minX + (rect.width - gridW) * 0.5
+                    let endX = startX + gridW
+                    let startY = rect.minY + (rect.height - gridH) * 0.5
+                    let endY = startY + gridH
+                    for r in 0...rows {
+                        let y = startY + CGFloat(r) * spacing
+                        context.move(to: CGPoint(x: startX, y: y))
+                        context.addLine(to: CGPoint(x: endX, y: y))
+                    }
+                    for c in 0...cols {
+                        let x = startX + CGFloat(c) * spacing
+                        context.move(to: CGPoint(x: x, y: startY))
+                        context.addLine(to: CGPoint(x: x, y: endY))
+                    }
+                    context.strokePath()
+                }
+            } else {
+                let startY = floor(rect.minY / spacing) * spacing
+                let endY = rect.maxY
+                var y = startY
+                while y <= endY {
+                    context.move(to: CGPoint(x: rect.minX, y: y))
+                    context.addLine(to: CGPoint(x: rect.maxX, y: y))
+                    y += spacing
                 }
                 context.strokePath()
+                if style.template == .grid {
+                    var x = floor(rect.minX / spacing) * spacing
+                    while x <= rect.maxX {
+                        context.move(to: CGPoint(x: x, y: rect.minY))
+                        context.addLine(to: CGPoint(x: x, y: rect.maxY))
+                        x += spacing
+                    }
+                    context.strokePath()
+                }
             }
 
         case .dotted:
@@ -2293,14 +2245,28 @@ enum StrokeRenderer {
                 }
             }
             context.setFillColor(dotColor.cgColor)
-            let startY = isPagedOrigin
-                ? rect.minY + spacing * 0.5
-                : floor(rect.minY / spacing) * spacing
-            let endY = rect.maxY
-            let startX = isPagedOrigin
-                ? rect.minX + spacing * 0.5
-                : floor(rect.minX / spacing) * spacing
-            let endX = rect.maxX
+            let startX: CGFloat
+            let endX: CGFloat
+            let startY: CGFloat
+            let endY: CGFloat
+            if !infiniteBoard && isPagedOrigin {
+                let narrow = UserDefaults.standard.bool(forKey: "narrowMargins")
+                let vMin = narrow ? max(22, rect.height * 0.028) : max(36, rect.height * 0.045)
+                let hMin = narrow ? max(16, rect.width * 0.028) : max(28, rect.width * 0.048)
+                let cols = max(1, Int(floor(max(spacing, rect.width - 2 * hMin) / spacing)))
+                let rows = max(1, Int(floor(max(spacing, rect.height - 2 * vMin) / spacing)))
+                let gridW = CGFloat(cols) * spacing
+                let gridH = CGFloat(rows) * spacing
+                startX = rect.minX + (rect.width - gridW) * 0.5
+                endX = startX + gridW + 0.5
+                startY = rect.minY + (rect.height - gridH) * 0.5
+                endY = startY + gridH + 0.5
+            } else {
+                startY = floor(rect.minY / spacing) * spacing
+                endY = rect.maxY
+                startX = floor(rect.minX / spacing) * spacing
+                endX = rect.maxX
+            }
             var y = startY
             var dotCount = 0
             while y <= endY && dotCount < 25000 {
