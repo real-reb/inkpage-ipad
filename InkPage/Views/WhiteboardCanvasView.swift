@@ -232,6 +232,7 @@ struct WhiteboardCanvasView: UIViewRepresentable {
             let tap = UITapGestureRecognizer(target: self, action: #selector(handleActivateTap(_:)))
             tap.cancelsTouchesInView = false
             tap.delaysTouchesBegan = false
+            tap.delaysTouchesEnded = false
             tap.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
             tap.delegate = self
             canvas.addGestureRecognizer(tap)
@@ -240,6 +241,7 @@ struct WhiteboardCanvasView: UIViewRepresentable {
             twoFingerUndo.numberOfTouchesRequired = 2
             twoFingerUndo.cancelsTouchesInView = false
             twoFingerUndo.delaysTouchesBegan = false
+            twoFingerUndo.delaysTouchesEnded = false
             twoFingerUndo.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
             twoFingerUndo.delegate = self
             canvas.addGestureRecognizer(twoFingerUndo)
@@ -248,6 +250,7 @@ struct WhiteboardCanvasView: UIViewRepresentable {
             threeFingerRedo.numberOfTouchesRequired = 3
             threeFingerRedo.cancelsTouchesInView = false
             threeFingerRedo.delaysTouchesBegan = false
+            threeFingerRedo.delaysTouchesEnded = false
             threeFingerRedo.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
             threeFingerRedo.delegate = self
             canvas.addGestureRecognizer(threeFingerRedo)
@@ -485,8 +488,7 @@ struct WhiteboardCanvasView: UIViewRepresentable {
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
             guard gestureRecognizer === panGesture, let canvas else { return true }
             if touch.view is UIControl { return false }
-            let point = canvas.pagePoint(from: touch.location(in: canvas))
-            return !canvas.hitTestsActiveSelection(point)
+            return !canvas.hitsActiveSelectionChrome(atViewPoint: touch.location(in: canvas))
         }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,

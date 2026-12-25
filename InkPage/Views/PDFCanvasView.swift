@@ -1,6 +1,87 @@
 import PDFKit
 import SwiftUI
 import UIKit
+import UIKit.UIGestureRecognizerSubclass
+
+/// Lightweight gesture gate that yields `UIScrollView.panGestureRecognizer` (via `require(toFail:)`)
+/// ONLY when a single-finger touch lands on an active selection chrome, shape vertex, or PDF text handle.
+/// Never toggles `panGestureRecognizer.isEnabled` inside `hitTest(_:with:)`, preventing UIKit touch lockout.
+final class SelectionDragGuardRecognizer: UIGestureRecognizer {
+    var shouldClaimTouch: ((UITouch, UIEvent) -> (claim: Bool, reason: String))?
+    private var trackedTouch: UITouch?
+    private var startPoint: CGPoint = .zero
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesBegan(touches, with: event)
+        let activeCount = event.allTouches?.filter { $0.phase != .ended && $0.phase != .cancelled }.count ?? touches.count
+        if activeCount > 1 {
+            if state == .possible {
+                InkDiagnostics.shared.record("sel_guard fail_multitouch active=\(activeCount)")
+                state = .failed
+            } else if state == .began || state == .changed {
+                state = .cancelled
+            }
+            return
+        }
+        guard trackedTouch == nil, let touch = touches.first else { return }
+        guard touch.type == .direct else {
+            state = .failed
+            return
+        }
+        if let decision = shouldClaimTouch?(touch, event), decision.claim {
+            trackedTouch = touch
+            startPoint = touch.location(in: view)
+            InkDiagnostics.shared.record("sel_guard claim \(decision.reason)")
+        } else {
+            state = .failed
+        }
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesMoved(touches, with: event)
+        let activeCount = event.allTouches?.filter { $0.phase != .ended && $0.phase != .cancelled }.count ?? touches.count
+        if activeCount > 1 {
+            InkDiagnostics.shared.record("sel_guard multitouch_yield active=\(activeCount)")
+            state = (state == .began || state == .changed) ? .cancelled : .failed
+            return
+        }
+        guard let tracked = trackedTouch, touches.contains(tracked) else { return }
+        let pt = tracked.location(in: view)
+        let dist = hypot(pt.x - startPoint.x, pt.y - startPoint.y)
+        if state == .possible {
+            if dist >= 2.5 {
+                state = .began
+                InkDiagnostics.shared.record("sel_guard began dist=\(String(format: "%.1f", dist))")
+            }
+        } else if state == .began || state == .changed {
+            state = .changed
+        }
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesEnded(touches, with: event)
+        guard let tracked = trackedTouch, touches.contains(tracked) else { return }
+        if state == .began || state == .changed {
+            state = .ended
+            InkDiagnostics.shared.record("sel_guard ended")
+        } else {
+            state = .failed
+            InkDiagnostics.shared.record("sel_guard tap_fail")
+        }
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesCancelled(touches, with: event)
+        state = (state == .began || state == .changed) ? .cancelled : .failed
+        InkDiagnostics.shared.record("sel_guard cancelled")
+    }
+
+    override func reset() {
+        trackedTouch = nil
+        startPoint = .zero
+        super.reset()
+    }
+}
 
 /// PDFView subclass that forwards hit-tests to active text-box / selection chrome
 /// even when dragged partially outside a PDF page's bounds. Once deselected,
@@ -12,36 +93,14 @@ final class InkPDFView: PDFView {
         updateWritingInset?()
     }
     var canvasesProvider: (() -> [InkCanvasView])?
-    var onSelectionHitTest: ((Bool) -> Void)?
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
         if let canvases = canvasesProvider?() {
-            let isSingleTouch = (event?.allTouches?.count ?? 0) <= 1
             for canvas in canvases where canvas.window != nil {
                 let p = convert(point, to: canvas)
                 if let hit = canvas.hitTestOutOfBoundsChrome(p, with: event) {
-                    if event?.type == .touches {
-                        let hitsCanvas = (hit is InkCanvasView)
-                        onSelectionHitTest?(isSingleTouch && hitsCanvas && canvas.hitsActiveSelectionChrome(atViewPoint: p))
-                    }
                     return hit
                 }
             }
-            let target = super.hitTest(point, with: event)
-            if event?.type == .touches {
-                let isCanvasTarget = (target is InkCanvasView)
-                var hitActiveSelection = false
-                if isSingleTouch && isCanvasTarget {
-                    for canvas in canvases where canvas.window != nil {
-                        let p = convert(point, to: canvas)
-                        if canvas.hitsActiveSelectionChrome(atViewPoint: p) {
-                            hitActiveSelection = true
-                            break
-                        }
-                    }
-                }
-                onSelectionHitTest?(hitActiveSelection)
-            }
-            return target
         }
         return super.hitTest(point, with: event)
     }
@@ -80,9 +139,31 @@ struct PDFCanvasView: UIViewRepresentable {
         pdfView.canvasesProvider = { [weak coord = context.coordinator] in
             coord?.activeCanvases ?? []
         }
-        pdfView.onSelectionHitTest = { [weak coord = context.coordinator] hits in
-            coord?.handleSelectionHitTest(hits)
+        let selGuard = SelectionDragGuardRecognizer()
+        selGuard.cancelsTouchesInView = false
+        selGuard.delaysTouchesBegan = false
+        selGuard.delaysTouchesEnded = false
+        selGuard.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        selGuard.delegate = context.coordinator
+        selGuard.shouldClaimTouch = { [weak coord = context.coordinator, weak pdfView] touch, _ in
+            guard let coord, let pdfView else { return (false, "nil") }
+            if touch.view is UIControl { return (false, "control") }
+            for canvas in coord.activeCanvases where canvas.window != nil {
+                let pt = touch.location(in: canvas)
+                if canvas.hitsPDFSelectionHandle(atViewPoint: pt) {
+                    return (true, "pdf_handle p\(canvas.pageIndex)")
+                }
+                if canvas.hitsActiveSelectionChrome(atViewPoint: pt) {
+                    let sel = canvas.selection
+                    let desc = "p\(canvas.pageIndex) imgs=\(sel?.imageIDs.count ?? 0) str=\(sel?.strokeIDs.count ?? 0) txt=\(sel?.textIDs.count ?? 0) inBounds=\(canvas.bounds.contains(pt))"
+                    return (true, desc)
+                }
+            }
+            _ = pdfView
+            return (false, "outside")
         }
+        pdfView.addGestureRecognizer(selGuard)
+        context.coordinator.selectionDragGuard = selGuard
         pdfView.pageOverlayViewProvider = context.coordinator
         pdfView.autoScales = true
         context.coordinator.applyDisplayLayout(to: pdfView, singlePage: effectiveSinglePage, narrowMargins: narrowMargins)
@@ -111,6 +192,7 @@ struct PDFCanvasView: UIViewRepresentable {
         )
         tapActivate.cancelsTouchesInView = false
         tapActivate.delaysTouchesBegan = false
+        tapActivate.delaysTouchesEnded = false
         tapActivate.allowedTouchTypes = [
             NSNumber(value: UITouch.TouchType.direct.rawValue),
             NSNumber(value: UITouch.TouchType.pencil.rawValue)
@@ -127,6 +209,7 @@ struct PDFCanvasView: UIViewRepresentable {
         twoFingerUndo.numberOfTapsRequired = 1
         twoFingerUndo.cancelsTouchesInView = false
         twoFingerUndo.delaysTouchesBegan = false
+        twoFingerUndo.delaysTouchesEnded = false
         twoFingerUndo.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
         twoFingerUndo.delegate = context.coordinator
         pdfView.addGestureRecognizer(twoFingerUndo)
@@ -140,6 +223,7 @@ struct PDFCanvasView: UIViewRepresentable {
         threeFingerRedo.numberOfTapsRequired = 1
         threeFingerRedo.cancelsTouchesInView = false
         threeFingerRedo.delaysTouchesBegan = false
+        threeFingerRedo.delaysTouchesEnded = false
         threeFingerRedo.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
         threeFingerRedo.delegate = context.coordinator
         pdfView.addGestureRecognizer(threeFingerRedo)
@@ -281,6 +365,7 @@ struct PDFCanvasView: UIViewRepresentable {
         weak var viewModel: EditorViewModel?
         var onActivate: (() -> Void)?
         weak var pdfView: PDFView?
+        weak var selectionDragGuard: SelectionDragGuardRecognizer?
         weak var activationTapRecognizer: UITapGestureRecognizer?
         weak var twoFingerUndoRecognizer: UITapGestureRecognizer?
         weak var threeFingerRedoRecognizer: UITapGestureRecognizer?
@@ -350,7 +435,12 @@ struct PDFCanvasView: UIViewRepresentable {
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
                                shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
-            true
+            if gestureRecognizer === selectionDragGuard || otherGestureRecognizer === selectionDragGuard {
+                if gestureRecognizer === configuredScroll?.panGestureRecognizer || otherGestureRecognizer === configuredScroll?.panGestureRecognizer {
+                    return false
+                }
+            }
+            return true
         }
 
         func captureBaselineScaleIfNeeded(_ pdfView: PDFView) {
@@ -513,7 +603,19 @@ struct PDFCanvasView: UIViewRepresentable {
             }
             let retina = view.window?.screen.scale ?? UIScreen.main.scale
             let zoomScale = max(1.0, view.scaleFactor)
-            _ = canvas.applyPreloadedPDFInkIfAvailable(noteID: viewModel.item.id, revision: rev, scale: zoomScale * retina)
+            let isSeamless = view.displayDirection != .horizontal
+            let gap = view.pageBreakMargins.top + view.pageBreakMargins.bottom
+            canvas.bottomSeamBridgeHeight = (isSeamless && index < document.pageCount - 1) ? gap : 0
+            syncCrossPageOverflow()
+            let pageH = canvas.pageSize.height
+            let hasBottomCrossing = canvas.bottomSeamBridgeHeight > 0.1 && pageH > 1 && (
+                canvas.content.images.contains { StrokeRenderer.rotatedBounds(CGRect(x: $0.x, y: $0.y, width: $0.width, height: $0.height), $0.rotation).maxY > pageH - 2.0 }
+                || canvas.content.texts.contains { StrokeRenderer.actualTextRect($0).maxY > pageH - 2.0 }
+                || canvas.content.strokes.contains { InkGeometry.strokeBounds($0).maxY > pageH - 2.0 }
+            )
+            if canvas.crossPageOverflow.isEmpty && !hasBottomCrossing {
+                _ = canvas.applyPreloadedPDFInkIfAvailable(noteID: viewModel.item.id, revision: rev, scale: zoomScale * retina)
+            }
             canvas.setZoomRenderScale(zoomScale)
             preloadAdjacentPages(around: index)
             canvas.replayAudio = viewModel.replayAudio
@@ -558,19 +660,17 @@ struct PDFCanvasView: UIViewRepresentable {
                 viewModel?.revealSelectionToolbar()
             }
             canvas.onSelectionDragActiveChanged = { [weak self] dragging in
-                self?.isDraggingLassoSelection = dragging
-                if let pdfView = self?.pdfView {
-                    self?.configureGestures(pdfView)
+                guard let self else { return }
+                let changed = (self.isDraggingLassoSelection != dragging)
+                self.isDraggingLassoSelection = dragging
+                if changed {
+                    self.syncCrossPageOverflow()
                 }
-                self?.syncCrossPageOverflow()
             }
             canvas.onSelectionMoved = { [weak self, weak viewModel] page, selection, dx, dy in
                 viewModel?.moveSelection(page: page, selection: selection, dx: dx, dy: dy)
                 if let self {
                     self.isDraggingLassoSelection = false
-                    if let pdfView = self.pdfView {
-                        self.configureGestures(pdfView)
-                    }
                     self.syncCrossPageOverflow()
                 }
             }
@@ -600,9 +700,6 @@ struct PDFCanvasView: UIViewRepresentable {
                 }
                 CATransaction.commit()
                 self.isDraggingLassoSelection = false
-                if let pdfView = self.pdfView {
-                    self.configureGestures(pdfView)
-                }
                 self.syncCrossPageOverflow()
                 viewModel.revealSelectionToolbar()
             }
@@ -761,32 +858,22 @@ struct PDFCanvasView: UIViewRepresentable {
             }
         }
 
-        /// Immediately locks/unlocks PDFView's scroll pan recognizer BEFORE `touchesBegan` when a touch lands
-        /// on an already-selected image, shape, or lasso selection (even when the floating toolbar is hidden).
-        func handleSelectionHitTest(_ hitsActiveSelection: Bool) {
-            if hitsActiveSelection {
-                if !isDraggingLassoSelection {
-                    isDraggingLassoSelection = true
-                    if let pdfView { configureGestures(pdfView) }
-                }
-            } else if isDraggingLassoSelection && !canvases.values.contains(where: { $0.hasActiveTouch }) {
-                isDraggingLassoSelection = false
-                if let pdfView { configureGestures(pdfView) }
-            }
-        }
-
-        /// Computes seamless cross-page overflow slices for images & shapes straddling the boundary
+        /// Computes seamless cross-page overflow slices for images, shapes & text boxes straddling the boundary
         /// between adjacent PDF pages so media objects are never clipped in half at page seams.
         func syncCrossPageOverflow() {
             guard let viewModel, let pdfView else { return }
             let isSeamlessVertical = pdfView.displayDirection != .horizontal
             guard isSeamlessVertical, let doc = pdfView.document else {
-                for canvas in canvases.values { canvas.setCrossPageOverflow([]) }
+                for canvas in canvases.values {
+                    canvas.bottomSeamBridgeHeight = 0
+                    canvas.setCrossPageOverflow([])
+                }
                 return
             }
             let pageCount = doc.pageCount
-            let draggedSel: LassoSelection? = isDraggingLassoSelection ? viewModel.selection : nil
+            let pageGap = pdfView.pageBreakMargins.top + pdfView.pageBreakMargins.bottom
             for (index, canvas) in canvases {
+                canvas.bottomSeamBridgeHeight = (index < pageCount - 1) ? pageGap : 0
                 guard let curPage = doc.page(at: index) else {
                     canvas.setCrossPageOverflow([])
                     continue
@@ -797,33 +884,61 @@ struct PDFCanvasView: UIViewRepresentable {
                     guard let nPage = doc.page(at: neighbor) else { continue }
                     let nSize = nPage.bounds(for: .cropBox).size
                     let nContent = viewModel.ink.content(for: neighbor)
-                    guard !nContent.images.isEmpty || !nContent.strokes.isEmpty else { continue }
+                    guard !nContent.images.isEmpty || !nContent.strokes.isEmpty || !nContent.texts.isEmpty else { continue }
                     let isAbove = (neighbor == index - 1)
-                    let pageGap = pdfView.pageBreakMargins.top + pdfView.pageBreakMargins.bottom
-                    let offset = CGPoint(
-                        x: (curSize.width - nSize.width) * 0.5,
-                        y: isAbove ? -(nSize.height + pageGap) : (curSize.height + pageGap)
-                    )
-                    let exclImg = (draggedSel?.pageIndex == neighbor) ? draggedSel!.imageIDs : []
-                    let exclStr = (draggedSel?.pageIndex == neighbor) ? draggedSel!.strokeIDs : []
+                    // Use exact live PDFView layout transform when both canvases are mounted so overflow aligns to 0.0px!
+                    let offset: CGPoint = {
+                        if let nCanvas = canvases[neighbor],
+                           nCanvas.window != nil, canvas.window != nil,
+                           !nCanvas.bounds.isEmpty, !canvas.bounds.isEmpty {
+                            let originInCurView = canvas.convert(CGPoint.zero, from: nCanvas)
+                            let originInCurPage = canvas.pagePoint(from: originInCurView)
+                            if originInCurPage.x.isFinite && originInCurPage.y.isFinite {
+                                return originInCurPage
+                            }
+                        }
+                        return CGPoint(
+                            x: (curSize.width - nSize.width) * 0.5,
+                            y: isAbove ? -(nSize.height + pageGap) : (curSize.height + pageGap)
+                        )
+                    }()
+                    // Only hide the dragged object from neighbor overflow while `dragLayer` is actively painting it!
+                    let activeDragSel: LassoSelection? = {
+                        guard let sel = viewModel.selection, sel.pageIndex == neighbor,
+                              canvases[neighbor]?.isActivelyDraggingSelection == true else { return nil }
+                        return sel
+                    }()
+                    let exclImg = activeDragSel?.imageIDs ?? []
+                    let exclStr = activeDragSel?.strokeIDs ?? []
+                    let exclTxt = activeDragSel?.textIDs ?? []
                     let overflowImages = nContent.images.filter { img in
                         guard !exclImg.contains(img.id) else { return false }
                         let r = StrokeRenderer.rotatedBounds(CGRect(x: img.x, y: img.y, width: img.width, height: img.height), img.rotation)
-                        return isAbove ? (r.maxY > nSize.height + 0.5) : (r.minY < -0.5)
+                        return isAbove ? (r.maxY > nSize.height + 0.25) : (r.minY < -0.25)
                     }
                     let overflowShapes = nContent.strokes.filter { s in
                         guard !exclStr.contains(s.id), (s.tool == .shape || s.shapeKind != nil) else { return false }
                         let r = InkGeometry.strokeBounds(s)
-                        return isAbove ? (r.maxY > nSize.height + 0.5) : (r.minY < -0.5)
+                        return isAbove ? (r.maxY > nSize.height + 0.25) : (r.minY < -0.25)
                     }
-                    if !overflowImages.isEmpty || !overflowShapes.isEmpty {
+                    let overflowTexts = nContent.texts.filter { t in
+                        guard !exclTxt.contains(t.id) else { return false }
+                        let r = StrokeRenderer.actualTextRect(t)
+                        return isAbove ? (r.maxY > nSize.height + 0.25) : (r.minY < -0.25)
+                    }
+                    if !overflowImages.isEmpty || !overflowShapes.isEmpty || !overflowTexts.isEmpty {
                         slices.append(InkCanvasView.CrossPageOverflowSlice(
                             sourcePage: neighbor,
                             offset: offset,
                             images: overflowImages,
-                            shapes: overflowShapes
+                            shapes: overflowShapes,
+                            texts: overflowTexts
                         ))
                     }
+                }
+                if canvas.crossPageOverflow != slices {
+                    let summary = slices.map { "src=p\($0.sourcePage) off=(\(Int($0.offset.x)),\(Int($0.offset.y))) img=\($0.images.count) shp=\($0.shapes.count) txt=\($0.texts.count)" }.joined(separator: ";")
+                    InkDiagnostics.shared.record("overflow_sync p\(index) gap=\(String(format: "%.1f", pageGap)) [\(summary)]")
                 }
                 canvas.setCrossPageOverflow(slices)
             }
@@ -875,17 +990,17 @@ struct PDFCanvasView: UIViewRepresentable {
                                                         bottom: narrowMargins ? 6 : 14,
                                                         right: narrowMargins ? 2 : 18)
             } else {
-                // Seamless vertical continuous scroll with a subtle 4pt gap between pages so page boundaries
-                // are clearly readable while cross-page ink stays collinear across the seam.
+                // Seamless vertical continuous scroll with a subtle 2.0pt (Option C) gap between pages
+                // sitting on the bottom layer so objects and ink flow continuously across the seam.
                 if pdfView.isUsingPageViewController {
                     pdfView.usePageViewController(false, withViewOptions: nil)
                 }
                 pdfView.displayMode = .singlePageContinuous
                 pdfView.displayDirection = .vertical
                 pdfView.pageShadowsEnabled = false
-                pdfView.pageBreakMargins = UIEdgeInsets(top: 2,
+                pdfView.pageBreakMargins = UIEdgeInsets(top: 1,
                                                         left: narrowMargins ? 0 : 28,
-                                                        bottom: 2,
+                                                        bottom: 1,
                                                         right: narrowMargins ? 0 : 28)
             }
             for (_, canvas) in canvases {
@@ -1018,7 +1133,7 @@ struct PDFCanvasView: UIViewRepresentable {
             let palmBlocking = drawingMode && settings.palmRejection && InkCanvasView.isPencilRecentlyActive
 
             let scroll = Self.findScrollView(in: pdfView)
-            let state = [drawingMode, settings.fingerDrawing, settings.palmRejection, palmBlocking, isDraggingLassoSelection, UserDefaults.standard.bool(forKey:"noPinch")]
+            let state = [drawingMode, settings.fingerDrawing, settings.palmRejection, palmBlocking, UserDefaults.standard.bool(forKey:"noPinch")]
             guard force || scroll !== configuredScroll || state != gestureState else { return }
             let gestureModeChanged = gestureState.first != drawingMode || configuredScroll !== scroll || gestureState.dropFirst(2).first != settings.palmRejection
             if configuredScroll !== scroll {
@@ -1027,6 +1142,9 @@ struct PDFCanvasView: UIViewRepresentable {
                 scroll?.alwaysBounceHorizontal = isHorizontal
                 configuredScroll?.panGestureRecognizer.removeTarget(self,action: #selector(updateGlide(_:)))
                 scroll?.panGestureRecognizer.addTarget(self,action: #selector(updateGlide(_:)))
+                if let guardRec = selectionDragGuard, let scroll {
+                    scroll.panGestureRecognizer.require(toFail: guardRec)
+                }
                 viewportObservation = scroll?.observe(\.bounds, options: [.new]) { [weak self] scrollView, _ in
                     guard let self else { return }
                     let isScrolling = scrollView.isDragging || scrollView.isDecelerating
@@ -1059,8 +1177,8 @@ struct PDFCanvasView: UIViewRepresentable {
             gestureState = state
             if let scrollView = scroll {
                 scrollView.delaysContentTouches = false
-                scrollView.canCancelContentTouches = !(drawingMode && settings.fingerDrawing) && !isDraggingLassoSelection
-                if (drawingMode && settings.fingerDrawing) || palmBlocking || isDraggingLassoSelection {
+                scrollView.canCancelContentTouches = !(drawingMode && settings.fingerDrawing)
+                if (drawingMode && settings.fingerDrawing) || palmBlocking {
                     scrollView.panGestureRecognizer.isEnabled = false
                 } else {
                     scrollView.panGestureRecognizer.isEnabled = true
@@ -1072,7 +1190,7 @@ struct PDFCanvasView: UIViewRepresentable {
                 }
             }
 
-            if !force && !settings.fingerDrawing && !isDraggingLassoSelection && !gestureModeChanged { return }
+            if !force && !settings.fingerDrawing && !gestureModeChanged { return }
             Self.restrictGesturesRecursively(
                 in: pdfView,
                 directOnly: directOnly,

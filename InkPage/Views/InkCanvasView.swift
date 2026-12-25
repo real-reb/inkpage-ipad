@@ -610,12 +610,26 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private var crossPageLaserCanvases: [Int: InkCanvasView] = [:]
     private var fadingCrossPageLaserCanvases: [Int: InkCanvasView] = [:]
 
-    /// Media objects (images & shapes) owned by an adjacent PDF page that protrude across the seam onto this page.
+    /// Media objects (images, shapes & text boxes) owned by an adjacent PDF page that protrude across the seam onto this page.
     struct CrossPageOverflowSlice: Equatable {
         let sourcePage: Int
         let offset: CGPoint
         let images: [ImageAnnotation]
         let shapes: [InkStroke]
+        let texts: [TextAnnotation]
+    }
+    /// Height (in page points) of the bottom seamless page gap bridged by seam-crossing objects/ink.
+    /// Keeps the seam strictly on the bottom layer so images, shapes, text boxes & strokes are never cut by the seam.
+    var bottomSeamBridgeHeight: CGFloat = 0 {
+        didSet {
+            if abs(bottomSeamBridgeHeight - oldValue) > 0.05 {
+                invalidateCache()
+            }
+        }
+    }
+    /// True only while this canvas is actively painting a live drag layer (used to avoid prematurely hiding overflow on tap).
+    var isActivelyDraggingSelection: Bool {
+        cacheExcludingSelection && !dragLayer.isHidden
     }
     private(set) var crossPageOverflow: [CrossPageOverflowSlice] = []
     func setCrossPageOverflow(_ slices: [CrossPageOverflowSlice]) {
@@ -638,9 +652,13 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             return fallbackLayer
         }
         for slice in slices {
+            let nightSlice = NightPaper.page(
+                PageContent(strokes: slice.shapes, texts: slice.texts, images: slice.images, tapes: []),
+                night
+            )
             context.saveGState()
             context.translateBy(x: slice.offset.x, y: slice.offset.y)
-            for img in slice.images {
+            for img in nightSlice.images {
                 let lyr = layerFor(img.layerID)
                 guard lyr.visible else { continue }
                 context.saveGState()
@@ -648,12 +666,20 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 StrokeRenderer.drawImage(img, context: context)
                 context.restoreGState()
             }
-            for shape in slice.shapes {
+            for shape in nightSlice.strokes {
                 let lyr = layerFor(shape.layerID)
                 guard lyr.visible else { continue }
                 context.saveGState()
                 context.setAlpha(CGFloat(lyr.opacity))
-                StrokeRenderer.draw(NightPaper.stroke(shape, night), context: context, includeGrain: false, preferSprites: true)
+                StrokeRenderer.draw(shape, context: context, includeGrain: false, preferSprites: true)
+                context.restoreGState()
+            }
+            for text in nightSlice.texts {
+                let lyr = layerFor(text.layerID)
+                guard lyr.visible else { continue }
+                context.saveGState()
+                context.setAlpha(CGFloat(lyr.opacity))
+                StrokeRenderer.drawText(text, context: context)
                 context.restoreGState()
             }
             context.restoreGState()
@@ -727,9 +753,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private var gpuInk: MetalLiveInkView?
     private var metalBoard: MetalWhiteboardView?
     private let staticInkLayer = CALayer()
+    private let seamBridgeLayer = CALayer()
     private let eraserCursorLayer = CAShapeLayer()
     private static let pdfRenderQueue = DispatchQueue(label: "com.lou.inkpage.pdfInk", qos: .userInitiated, attributes: .concurrent)
     private let pageRenderQueue = DispatchQueue(label: "com.lou.inkpage.pageInk", qos: .userInitiated)
+    private let dragPrewarmQueue = DispatchQueue(label: "com.lou.inkpage.dragPrewarm", qos: .userInitiated)
     private let pdfRenderGenLock = NSLock()
     private var latestPDFRenderGeneration = 0
 
@@ -1110,7 +1138,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             }
         }
 
-        if content.isEmpty && template == .none && paperStyle.isDefaultWhiteBackground {
+        if content.isEmpty && crossPageOverflow.isEmpty && template == .none && paperStyle.isDefaultWhiteBackground {
             pdfAsyncRenderInFlight = false
             awaitingAsyncPDFCommit = false
             clearDeferredDragPreview()
@@ -1119,6 +1147,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             staticInkLayer.contents = nil
             staticInkLayer.isHidden = true
             staticInkReady = false
+            seamBridgeLayer.contents = nil
+            seamBridgeLayer.isHidden = true
             CATransaction.commit()
             pendingInk = []
             if usingGPU && livePoints.isEmpty {
@@ -1158,6 +1188,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let dimTapes = hoveredWholeEraseTapeIDs
         let dimMarkups = hoveredWholeEraseMarkupIDs
         let overflowSlices = crossPageOverflow
+        let bridgeH = bottomSeamBridgeHeight
+        let pgSize = pageSize
+        let viewBoundsW = bounds.width
+        let viewBoundsH = bounds.height
         pageRenderQueue.async { [weak self] in
             guard let self, self.isPDFRenderGenerationCurrent(gen) else { return }
             let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
@@ -1206,6 +1240,54 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             UIGraphicsPopContext()
             guard self.isPDFRenderGenerationCurrent(gen) else { return }
             let cgImage = ctx.makeImage()
+
+            // Render a tiny transparent bridge strip across the 2.0pt seamless page gap ONLY when
+            // images, shapes, text boxes, tapes, or strokes cross the bottom edge so the gap stays on the bottom layer.
+            var bridgeImage: CGImage?
+            if bridgeH > 0.1, pgSize.width > 1, pgSize.height > 1 {
+                let thresholdY = pgSize.height - 2.0
+                let seamImages = visible.images.filter {
+                    StrokeRenderer.rotatedBounds(CGRect(x: $0.x, y: $0.y, width: $0.width, height: $0.height), $0.rotation).maxY > thresholdY
+                }
+                let seamTexts = visible.texts.filter { StrokeRenderer.actualTextRect($0).maxY > thresholdY }
+                let seamStrokes = visible.strokes.filter { InkGeometry.strokeBounds($0).maxY > thresholdY }
+                let seamTapes = visible.tapes.filter { InkGeometry.bounds(of: $0.points.map(\.cgPoint)).maxY > thresholdY - $0.width }
+                if !seamImages.isEmpty || !seamTexts.isEmpty || !seamStrokes.isEmpty || !seamTapes.isEmpty {
+                    let stripPageY = pgSize.height - 0.5
+                    let stripPageH = bridgeH + 1.0
+                    let bW = max(1, min(4096, Int(ceil(viewBoundsW * effectiveScaleX))))
+                    let bH = max(2, min(256, Int(ceil(stripPageH * sy * effectiveScaleY))))
+                    let bScaleX = CGFloat(bW) / max(pgSize.width, 0.0001)
+                    let bScaleY = CGFloat(bH) / max(stripPageH, 0.0001)
+                    if let bCtx = CGContext(data: nil, width: bW, height: bH, bitsPerComponent: 8,
+                                            bytesPerRow: bW * 4, space: space, bitmapInfo: bitmapInfo) {
+                        bCtx.setAllowsAntialiasing(true)
+                        bCtx.setShouldAntialias(true)
+                        bCtx.clear(CGRect(x: 0, y: 0, width: bW, height: bH))
+                        bCtx.translateBy(x: 0, y: CGFloat(bH))
+                        bCtx.scaleBy(x: bScaleX, y: -bScaleY)
+                        bCtx.translateBy(x: 0, y: -stripPageY)
+                        let seamContent = PageContent(strokes: seamStrokes, texts: seamTexts, images: seamImages, tapes: seamTapes)
+                        let stripRect = CGRect(x: 0, y: stripPageY, width: pgSize.width, height: stripPageH)
+                        UIGraphicsPushContext(bCtx)
+                        StrokeRenderer.drawPage(
+                            template: .none,
+                            content: NightPaper.page(seamContent, isNight),
+                            layers: lyr,
+                            in: stripRect,
+                            cullRect: stripRect.insetBy(dx: -40, dy: -40),
+                            context: bCtx,
+                            includeGrain: false,
+                            infiniteBoard: false,
+                            paperStyle: PaperStyle(template: .none),
+                            nightPaper: isNight,
+                            preferSprites: true
+                        )
+                        UIGraphicsPopContext()
+                        bridgeImage = bCtx.makeImage()
+                    }
+                }
+            }
             guard self.isPDFRenderGenerationCurrent(gen) else { return }
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.pdfRenderGeneration == gen, !self.isInfiniteWhiteboard else { return }
@@ -1241,6 +1323,19 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 self.staticInkLayer.contentsScale = effectiveScaleX
                 self.staticInkLayer.isHidden = self.isErasing || self.replayFrame != nil
                 self.staticInkReady = true
+                if let bridgeImage, bridgeH > 0.1 {
+                    self.clipsToBounds = false
+                    if let parent = self.superview, !(parent is UIScrollView) {
+                        parent.clipsToBounds = false
+                    }
+                    self.seamBridgeLayer.contents = bridgeImage
+                    self.seamBridgeLayer.frame = CGRect(x: 0, y: viewBoundsH - 0.5 * sy, width: viewBoundsW, height: (bridgeH + 1.0) * sy)
+                    self.seamBridgeLayer.contentsScale = effectiveScaleX
+                    self.seamBridgeLayer.isHidden = self.isErasing || self.replayFrame != nil
+                } else {
+                    self.seamBridgeLayer.contents = nil
+                    self.seamBridgeLayer.isHidden = true
+                }
                 self.cachedImage = nil
                 self.pendingInk.removeAll { includedPending.contains($0.0.id) }
                 if !includedPendingTapeIDs.isEmpty {
@@ -1262,8 +1357,18 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     self.gpuInk?.clear()
                     self.usingGPU = false
                 }
-                self.requestInkDisplay()
-                self.surface.layer.displayIfNeeded()
+                let hasSurfaceOverlay = !self.pendingInk.isEmpty || !self.livePoints.isEmpty
+                    || self.snapPreview != nil || self.handoffCPUStroke != nil
+                    || !self.tapePoints.isEmpty || self.tapeSnapPreview != nil
+                    || !self.pendingTapes.isEmpty || !self.spilloverStrokes.isEmpty
+                    || self.spilloverTape != nil || !self.searchHighlightRects.isEmpty
+                    || self.isErasing || self.replayFrame != nil || self.directViewportDraw
+                if hasSurfaceOverlay {
+                    self.requestInkDisplay()
+                    self.surface.layer.displayIfNeeded()
+                } else if self.surface.layer.contents != nil {
+                    self.surface.layer.contents = nil
+                }
                 CATransaction.commit()
             }
         }
@@ -1281,7 +1386,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         if let editor = inlineText {
             repositionTextChromeDuringNavigation(editor)
         }
-        guard !isErasing, (!content.isEmpty || template != .none || !paperStyle.isDefaultWhiteBackground), !pdfAsyncRenderInFlight else { return }
+        guard !isErasing, (!content.isEmpty || !crossPageOverflow.isEmpty || template != .none || !paperStyle.isDefaultWhiteBackground), !pdfAsyncRenderInFlight else { return }
         let visible = convert(window.bounds, from: window).intersection(bounds)
         guard !visible.isEmpty else { return }
         let required = visible.insetBy(dx: -18 / factor, dy: -18 / factor).intersection(bounds)
@@ -1440,9 +1545,12 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let hold = UILongPressGestureRecognizer(target:self,action:#selector(holdText(_:)))
         hold.allowedTouchTypes = [NSNumber(value:UITouch.TouchType.direct.rawValue)]
         hold.cancelsTouchesInView = false
+        hold.delaysTouchesBegan = false
+        hold.delaysTouchesEnded = false
         addGestureRecognizer(hold)
         let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
         tap.cancelsTouchesInView = false
+        tap.delaysTouchesBegan = false
         tap.delaysTouchesEnded = false
         // Pencil object taps are gated by the active tool in readingPencilTap.
         tap.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
@@ -1466,6 +1574,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         staticInkLayer.masksToBounds = true
         staticInkLayer.isHidden = true
         layer.insertSublayer(staticInkLayer, below: surface.layer)
+        seamBridgeLayer.actions = noActions
+        seamBridgeLayer.masksToBounds = true
+        seamBridgeLayer.isHidden = true
+        seamBridgeLayer.zPosition = 2
+        layer.insertSublayer(seamBridgeLayer, above: staticInkLayer)
         seamHairlineLayer.isHidden = true
         seamHairlineLayer.zPosition = -10
         layer.insertSublayer(seamHairlineLayer, below: staticInkLayer)
@@ -1778,6 +1891,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
         pdfTextSelectionHandlesLayer.path = handlePath
         pdfTextSelectionHandlesLayer.fillColor = selectionTint.cgColor
+    }
+
+    func hitsPDFSelectionHandle(atViewPoint viewPt: CGPoint) -> Bool {
+        hitPDFSelectionHandle(at: viewPt) != nil
     }
 
     private func hitPDFSelectionHandle(at viewPt: CGPoint) -> Int? {
@@ -2323,6 +2440,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let tap = UITapGestureRecognizer(target: self, action: #selector(readingPencilTap(_:)))
         tap.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.pencil.rawValue)]
         tap.cancelsTouchesInView = false
+        tap.delaysTouchesBegan = false
         tap.delaysTouchesEnded = false
         return tap
     }()
@@ -4269,6 +4387,26 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         isPendingOutsideLasso = false
         moveOffset = .zero
         updateOutline()
+        // Reuse the handed-off dragLayer CGImage immediately so a second drag on this page starts in <0.1ms!
+        if !moved.isEmpty, let cg = dragLayer.contents, CFGetTypeID(cg as CFTypeRef) == CGImage.typeID {
+            let area = moved.bounds.insetBy(dx: -48, dy: -48)
+            if area.width > 1, area.height > 1 {
+                let snapScale = selectionDragScale(for: area)
+                let scaleKey = Int((snapScale * 100).rounded())
+                let effective = effectiveSelection(for: moved)
+                cachedDragSnapshot = CachedDragSnapshot(
+                    strokeIDs: effective.strokeIDs,
+                    textIDs: effective.textIDs,
+                    imageIDs: effective.imageIDs,
+                    tapeIDs: effective.tapeIDs,
+                    night: night,
+                    layers: layers,
+                    scaleKey: scaleKey,
+                    areaSize: area.size,
+                    image: cg as! CGImage
+                )
+            }
+        }
         var prewarmSel = effectiveSelection(for: moved)
         prewarmSel.bounds = moved.bounds
         prewarmSelectionDragCaches(for: prewarmSel)
@@ -4464,6 +4602,34 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             model.selectionCanvas = self
             model.selectObjects(in: content, page: pageIndex, id: shape.id, group: shape.groupID)
             return
+        }
+        // Also allow tapping the protruding portion of a cross-page image, text box, or shape rendered on this page!
+        for slice in crossPageOverflow {
+            let np = CGPoint(x: point.x - slice.offset.x, y: point.y - slice.offset.y)
+            let neighborContent = model.ink.content(for: slice.sourcePage)
+            if let text = slice.texts.last(where: {
+                isEditable($0.layerID) && StrokeRenderer.actualTextRect($0).insetBy(dx: -8, dy: -6).contains(np)
+            }) {
+                model.selectObjects(in: neighborContent, page: slice.sourcePage, id: text.id, group: text.groupID)
+                model.revealSelectionToolbar()
+                return
+            }
+            if let image = slice.images.last(where: {
+                guard isEditable($0.layerID) else { return false }
+                let local = CGPoint(x: np.x - $0.x, y: np.y - $0.y)
+                    .applying(CGAffineTransform(rotationAngle: -($0.rotation ?? 0)))
+                return CGRect(x: 0, y: 0, width: $0.width, height: $0.height).contains(local)
+            }) {
+                model.selectObjects(in: neighborContent, page: slice.sourcePage, id: image.id, group: image.groupID)
+                return
+            }
+            if let shape = slice.shapes.last(where: {
+                guard isEditable($0.layerID) else { return false }
+                return BrushMath.strokeHit($0, center: np, radius: shapeHitRadius)
+            }) {
+                model.selectObjects(in: neighborContent, page: slice.sourcePage, id: shape.id, group: shape.groupID)
+                return
+            }
         }
         if model.selection != nil || selection != nil {
             model.clearSelection()
@@ -4991,6 +5157,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     nightPaper: night,
                     preferSprites: true
                 )
+                if !isInfiniteWhiteboard && !crossPageOverflow.isEmpty {
+                    drawCrossPageOverflow(crossPageOverflow, layers: layers, night: night, context: context)
+                }
             }
             context.restoreGState()
         } else {
@@ -5761,7 +5930,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                           size: CGSize(width: surfaceArea.width / max(sx, 0.0001),
                                        height: surfaceArea.height / max(sy, 0.0001)))
 
-        pageRenderQueue.async { [weak self] in
+        let overflowSlices = crossPageOverflow
+        dragPrewarmQueue.async { [weak self] in
             guard let self else { return }
             let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
             guard let space = CGColorSpace(name: CGColorSpace.sRGB) else { return }
@@ -5827,6 +5997,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                         nightPaper: isNight,
                         preferSprites: true
                     )
+                    if !overflowSlices.isEmpty {
+                        self.drawCrossPageOverflow(overflowSlices, layers: lyr, night: isNight, context: ctx)
+                    }
                     UIGraphicsPopContext()
                     builtBackdrop = ctx.makeImage()
                 }
@@ -5918,11 +6091,15 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let snapScale = selectionDragScale(for: area)
         let scaleKey = Int((snapScale * 100).rounded())
 
+        let dragStartTime = CACurrentMediaTime()
         let previewCGImage: CGImage?
+        let snapHit: Bool
         if let cached = cachedDragSnapshot,
            cached.matches(selected, night: night, layers: layers, scaleKey: scaleKey, areaSize: area.size) {
             previewCGImage = cached.image
+            snapHit = true
         } else {
+            snapHit = false
             let format = UIGraphicsImageRendererFormat()
             format.scale = snapScale
             format.preferredRange = .standard
@@ -5972,6 +6149,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         dragLayer.frame = viewRect(fromPage: area)
         dragLayer.contents = previewCGImage
         CATransaction.commit()
+        let elapsedMS = (CACurrentMediaTime() - dragStartTime) * 1000
+        let touchKind = activeTouch?.type == .pencil ? "pencil" : "finger"
+        InkDiagnostics.shared.record("sel_drag_begin p\(pageIndex) by=\(touchKind) img=\(selected.imageIDs.count) shp=\(selected.strokeIDs.count) txt=\(selected.textIDs.count) snapHit=\(snapHit) bgHit=\(matchedBackdrop != nil) ms=\(String(format: "%.1f", elapsedMS)) box=(\(Int(selected.bounds.minX)),\(Int(selected.bounds.minY)),\(Int(selected.bounds.width))x\(Int(selected.bounds.height)))")
         return matchedBackdrop != nil
     }
 
@@ -6064,7 +6244,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             if let viewportIndex { visible.strokes = viewportIndex.visible(in:clip.insetBy(dx:-80,dy:-80)) }
         }
         let pStyle = paperStyle
-        return { [offsetX,offsetY,scaleX,scaleY,pStyle,layers,isInfiniteWhiteboard,night] in
+        let overflowSlices = crossPageOverflow
+        return { [weak self, offsetX,offsetY,scaleX,scaleY,pStyle,layers,isInfiniteWhiteboard,night,overflowSlices] in
             renderer.image { rendererContext in
                 let context = rendererContext.cgContext
                 context.translateBy(x: -area.minX, y: -area.minY)
@@ -6085,6 +6266,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     paperStyle: pStyle,
                     nightPaper: night
                 )
+                if !isInfiniteWhiteboard && !overflowSlices.isEmpty {
+                    self?.drawCrossPageOverflow(overflowSlices, layers: layers, night: night, context: context)
+                }
             }
         }
     }
@@ -6444,8 +6628,16 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             return
         }
         let settings = settingsProvider()
-        if let active = activeTouch, active.phase == .ended || active.phase == .cancelled {
-            touchesCancelled([active], with: nil)
+        if let active = activeTouch {
+            if active.phase == .ended || active.phase == .cancelled || active.window == nil {
+                InkDiagnostics.shared.record("sel_drag_cancel p\(pageIndex) reason=stale_touch")
+                touchesCancelled([active], with: nil)
+            } else if active.type == .direct && lockedTool == .lasso && isMovingSelection && !cacheExcludingSelection
+                        && touches.contains(where: { $0 !== active && $0.type == .direct }) {
+                InkDiagnostics.shared.record("sel_drag_cancel p\(pageIndex) reason=multitouch_pinch")
+                touchesCancelled([active], with: nil)
+                return
+            }
         }
         guard activeTouch == nil else { return }
 
@@ -6497,6 +6689,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 if settings.selectedTool != .lasso && hitTestsActiveSelection(pt) {
                     activeTouch = touch
                     lockedTool = .lasso
+                    InkDiagnostics.shared.start(screen: window?.screen ?? .main)
+                    InkDiagnostics.shared.sampled(touch.timestamp)
+                    recordPencilStartIfNeeded(touch)
+                    onTouchActiveChanged?(true)
                     let viewLoc = touch.location(in: self)
                     lassoTouchStartView = viewLoc
                     lassoMaxViewTravel = 0
@@ -6511,7 +6707,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     isDrawingLasso = false
                     moveStart = pt
                     moveOffset = .zero
-                    onSelectionDragActiveChanged?(true)
+                    InkDiagnostics.shared.record("sel_touch_began p\(pageIndex) tool=\(settings.selectedTool.rawValue) by=\(touch.type == .pencil ? "pencil" : "finger") handle=\(handle.map { "\($0)" } ?? "move") pt=(\(Int(pt.x)),\(Int(pt.y)))")
                     updateOutline()
                     return
                 }
@@ -6617,7 +6813,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 isDrawingLasso = false
                 moveStart = point
                 moveOffset = .zero
-                onSelectionDragActiveChanged?(true)
+                InkDiagnostics.shared.record("sel_touch_began p\(pageIndex) tool=lasso by=\(touch.type == .pencil ? "pencil" : "finger") handle=\(handle.map { "\($0)" } ?? "move") pt=(\(Int(point.x)),\(Int(point.y)))")
 
             } else if selection != nil {
                 // Defer clearing until we know whether this outside touch is a tap-to-cancel or a new lasso drag.
@@ -7287,6 +7483,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                             let wasRectangular = rectangleOutline
                             let handoffContents = dragLayer.contents
                             let handoffFrame: CGRect? = handoffContents != nil ? convert(dragLayer.frame, to: cross.canvas) : nil
+                            InkDiagnostics.shared.record("sel_drag_end p\(pageIndex)->p\(cross.pageIndex) dx=\(Int(crossDX)) dy=\(Int(crossDY)) travel=\(Int(lassoMaxViewTravel)) img=\(currentSelection.imageIDs.count) shp=\(currentSelection.strokeIDs.count) txt=\(currentSelection.textIDs.count)")
                             onCrossPageSelectionMoved(pageIndex, cross.pageIndex, currentSelection, crossDX, crossDY, translatedPolygon, wasRectangular, handoffContents, handoffFrame)
                             setCrossPageElevation(false)
                         } else {
@@ -7298,6 +7495,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                             }
                             let effective = activeDragEffectiveSelection ?? effectiveSelection(for: currentSelection)
                             applyLocalSelectionTranslation(effective, dx: dx, dy: dy)
+                            InkDiagnostics.shared.record("sel_drag_end p\(pageIndex) dx=\(Int(dx)) dy=\(Int(dy)) travel=\(Int(lassoMaxViewTravel)) box=(\(Int(movedBounds.minX)),\(Int(movedBounds.minY)),\(Int(movedBounds.width))x\(Int(movedBounds.height)))")
                             onSelectionMoved?(pageIndex, currentSelection, dx, dy)
                             if let rev = textModel?.pageRevision(for: pageIndex) {
                                 appliedContentRevision = rev
@@ -7544,6 +7742,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard let active = activeTouch, touches.contains(active) else { return }
+        if lockedTool == .lasso && isMovingSelection {
+            InkDiagnostics.shared.record("sel_drag_cancel p\(pageIndex) reason=touchesCancelled travel=\(Int(lassoMaxViewTravel))")
+        }
         if isErasing {
             if let eraseGrid, eraseGrid.changed { content.strokes = eraseGrid.finalStrokes() }
             onEraseEnded?(pageIndex, content)
