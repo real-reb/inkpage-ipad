@@ -4192,7 +4192,7 @@ private struct EditorWorkspaceView: View {
 
             // 3. Lazily mounted, then persistent Left Slide-In Note Switcher spanning full physical screen height
             if switcherMounted || showingNoteSwitcher || isDraggingSwitcher || switcherDragOffset > 0.5 {
-            noteSwitcherSidebar(width: sidebarWidth)
+            noteSwitcherSidebar(width: sidebarWidth, chrome: fullGeo)
                 .frame(width: sidebarWidth, height: size.height)
                 .opacity(rawProgress <= 0.001 ? 0 : (isDraggingCard && activeZone != nil ? 0.22 : 1.0))
                 .offset(x: -sidebarWidth * (1 - rawProgress))
@@ -4323,7 +4323,7 @@ private struct EditorWorkspaceView: View {
             .position(x: rect.midX, y: rect.midY)
     }
 
-    private func noteSwitcherSidebar(width: CGFloat) -> some View {
+    private func noteSwitcherSidebar(width: CGFloat, chrome: GeometryProxy) -> some View {
         let effectiveTop: CGFloat = hideStatusBar ? 0 : max(switcherSafeTop, CGFloat(toolbarTopInset), 24)
         let bottomInset = switcherSafeBottom
         let topPad: CGFloat = hideStatusBar ? 14 : (effectiveTop + 6)
