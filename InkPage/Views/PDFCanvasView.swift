@@ -693,22 +693,27 @@ struct PDFCanvasView: UIViewRepresentable {
                 )
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
-                if let dstCanvas = self.canvases[targetPage] {
-                    if let handoffContents, let handoffFrame {
-                        dstCanvas.installCrossPageDragHandoff(contents: handoffContents, frame: handoffFrame)
-                    }
-                    dstCanvas.appliedContentRevision = viewModel.pageRevision(for: targetPage)
-                    dstCanvas.content = viewModel.ink.content(for: targetPage)
-                    dstCanvas.adoptExternalSelection(updated, polygon: polygon, rectangular: rectangular)
-                }
                 if let srcCanvas = self.canvases[sourcePage] {
                     srcCanvas.appliedContentRevision = viewModel.pageRevision(for: sourcePage)
                     srcCanvas.content = viewModel.ink.content(for: sourcePage)
                     srcCanvas.clearSelection(notify: false)
                 }
-                CATransaction.commit()
+                if let dstCanvas = self.canvases[targetPage] {
+                    dstCanvas.appliedContentRevision = viewModel.pageRevision(for: targetPage)
+                    dstCanvas.content = viewModel.ink.content(for: targetPage)
+                }
                 self.isDraggingLassoSelection = false
+                // Sync overflow BEFORE installing the destination handoff & starting final renders
+                // so neither page ever renders a frame with stale/missing cross-page overflow!
                 self.syncCrossPageOverflow()
+                if let dstCanvas = self.canvases[targetPage] {
+                    if let handoffContents, let handoffFrame {
+                        dstCanvas.installCrossPageDragHandoff(contents: handoffContents, frame: handoffFrame)
+                    }
+                    dstCanvas.adoptExternalSelection(updated, polygon: polygon, rectangular: rectangular)
+                    dstCanvas.refresh()
+                }
+                CATransaction.commit()
                 viewModel.revealSelectionToolbar()
             }
             canvas.onTapeFinished = { [weak self, weak viewModel] page, tape in

@@ -959,11 +959,23 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         cancelActiveDragPreview()
     }
 
+    private var needsPersistentCrossPageElevation: Bool {
+        guard !isInfiniteWhiteboard else { return false }
+        if inlineText != nil { return true }
+        if selection != nil && !isDrawingLasso && lassoPolygon.count > 1 {
+            return lassoPolygon.contains {
+                $0.y < 0 || $0.y > Double(pageSize.height)
+                    || $0.x < 0 || $0.x > Double(pageSize.width)
+            }
+        }
+        return false
+    }
+
     private func cancelActiveDragPreview() {
         selectionCommitState = .none
         pendingDragReveal = false
         pendingShapePreviewReveal = false
-        setCrossPageElevation(false)
+        setCrossPageElevation(needsPersistentCrossPageElevation)
         let hadDeferredShape = deferShapePreviewClear
         deferShapePreviewClear = false
         guard dragLayer.contents != nil || !dragLayer.isHidden || hadDeferredShape || shapePreviewLayer.isHidden else { return }
@@ -1482,7 +1494,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 }
                 if case .awaitingRender(let targetGen) = self.selectionCommitState, gen >= targetGen {
                     self.selectionCommitState = .none
-                    self.setCrossPageElevation(false)
+                    self.setCrossPageElevation(self.needsPersistentCrossPageElevation)
                     if self.deferShapePreviewClear {
                         self.deferShapePreviewClear = false
                         self.shapePreviewLayer.path = nil
@@ -2908,13 +2920,23 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private func setCrossPageElevation(_ elevated: Bool) {
         let z: CGFloat = elevated ? 20 : 0
         layer.zPosition = z
+        if elevated {
+            clipsToBounds = false
+            layer.masksToBounds = false
+        }
         guard !isInfiniteWhiteboard else { return }
         if let parent = superview, !(parent is UIScrollView) {
             parent.layer.zPosition = z
-            if elevated { parent.clipsToBounds = false }
+            if elevated {
+                parent.clipsToBounds = false
+                parent.layer.masksToBounds = false
+            }
             if let grand = parent.superview, !(grand is UIScrollView) {
                 grand.layer.zPosition = z
-                if elevated { grand.clipsToBounds = false }
+                if elevated {
+                    grand.clipsToBounds = false
+                    grand.layer.masksToBounds = false
+                }
             }
         }
     }
@@ -4662,7 +4684,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         textOpenTool = nil
         removeTextBarDismissWatcher()
         removeTextKeyboardScrollGuard()
-        if !isInfiniteWhiteboard { setCrossPageElevation(false) }
+        if !isInfiniteWhiteboard { setCrossPageElevation(needsPersistentCrossPageElevation) }
         invalidateCache()
         onTextEditingStateChanged?()
         surface.layer.displayIfNeeded()
@@ -5109,6 +5131,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     func installCrossPageDragHandoff(contents: Any, frame: CGRect) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+        setCrossPageElevation(true)
         dragLayer.removeAllAnimations()
         dragLayer.setAffineTransform(.identity)
         dragLayer.contents = contents
@@ -5192,6 +5215,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 part.setAffineTransform(.identity)
             }
             updateOutline()
+            setCrossPageElevation(needsPersistentCrossPageElevation)
             if cacheExcludingSelection {
                 cacheExcludingSelection = false
                 invalidateCache()
@@ -6579,18 +6603,12 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
         let visible = selection != nil && !isDrawingLasso && lassoPolygon.count > 1
-        // Cross-page selection chrome (frame/knobs/rotation) must not be clipped
-        // by this page's bounds when most of the object sits on the neighbour page.
-        if visible, !isInfiniteWhiteboard {
-            let outOfPage = lassoPolygon.contains {
-                $0.y < 0 || $0.y > Double(pageSize.height)
-                    || $0.x < 0 || $0.x > Double(pageSize.width)
-            }
-            if outOfPage {
-                clipsToBounds = false
-                layer.masksToBounds = false
-                setCrossPageElevation(true)
-            }
+        // Keep cross-page selection chrome (frame/knobs/rotation) elevated & unclipped whenever
+        // any corner extends beyond this page's bounds; drop back to zPosition 0 once back inside.
+        if !isInfiniteWhiteboard && !isDrawingLasso && !isMovingSelection && !cacheExcludingSelection {
+            setCrossPageElevation(needsPersistentCrossPageElevation)
+        } else if visible, !isInfiniteWhiteboard, needsPersistentCrossPageElevation {
+            setCrossPageElevation(true)
         }
         let hasSelectedContent = !(selection?.isEmpty ?? true)
         selectionFrame.isHidden = true
@@ -8458,10 +8476,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                             }
                             let wasRectangular = rectangleOutline
                             let handoffContents = dragLayer.contents
-                            let handoffFrame: CGRect? = handoffContents != nil ? convert(dragLayer.frame, to: cross.canvas) : nil
+                            let movedSnapshotAreaView = viewRect(fromPage: movedBounds.insetBy(dx: -48, dy: -48))
+                            let handoffFrame: CGRect? = handoffContents != nil ? convert(movedSnapshotAreaView, to: cross.canvas) : nil
                             InkDiagnostics.shared.record("sel_drag_end p\(pageIndex)->p\(cross.pageIndex) dx=\(Int(crossDX)) dy=\(Int(crossDY)) travel=\(Int(lassoMaxViewTravel)) img=\(currentSelection.imageIDs.count) shp=\(currentSelection.strokeIDs.count) txt=\(currentSelection.textIDs.count)")
                             onCrossPageSelectionMoved(pageIndex, cross.pageIndex, currentSelection, crossDX, crossDY, translatedPolygon, wasRectangular, handoffContents, handoffFrame)
-                            setCrossPageElevation(false)
+                            setCrossPageElevation(needsPersistentCrossPageElevation)
                         } else {
                             lassoPolygon = lassoPolygon.map { CGPoint(x: $0.x + dx, y: $0.y + dy) }
                             currentSelection.bounds = movedBounds
