@@ -735,10 +735,11 @@ final class MetalWhiteboardView: UIView {
             return hit
         }
 
-        // If we already have a prior uncropped GPU texture for this same object (e.g., translated tape or resized
-        // image/shape/text), immediately reuse it at the NEW `rect` and refresh asynchronously so
-        // drag/resize commits NEVER hitch the main thread or flicker back to an old position!
-        if let stale = objectCache[id], stale.night == night, (!night || stale.nightGray == curNightGray), !stale.isCropped, !isCropped {
+        // During pan/zoom or once frame sync budget is spent, reuse a prior uncropped texture while refreshing async.
+        // On non-navigating commit frames (e.g., drag-end, shape vertex edit, resize, rotate), rasterize synchronously
+        // so the very first committed frame never flashes 1 frame of stale pre-edit geometry!
+        if (isNavigating || !allowSync),
+           let stale = objectCache[id], stale.night == night, (!night || stale.nightGray == curNightGray), !stale.isCropped, !isCropped {
             stale.lastUsedFrame = frameCounter
             enqueueAsyncRaster(item: item, id: id, fp: fp, rect: rasterRect, isCropped: false, scale: targetScale, night: night, device: device)
             return stale

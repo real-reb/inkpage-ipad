@@ -286,8 +286,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             if content != oldValue {
                 contentRevision &+= 1
                 if !applyingLocalSelectionTranslation {
-                    invalidateSelectionDragCaches()
+                    invalidateSelectionDragCaches(keepExcludedBackdrop: keepExcludedBackdropOnNextContentSet)
                 }
+                keepExcludedBackdropOnNextContentSet = false
                 if !isErasing && !appendingInk { invalidateCache() }
             } else if case .awaitingContentChange = selectionCommitState, !isErasing && !appendingInk {
                 selectionCommitState = .awaitingCurrentRender
@@ -387,6 +388,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     var onSelectionDragActiveChanged: ((Bool) -> Void)?
     var onSelectionMoved: ((Int, LassoSelection, Double, Double) -> Void)?
     var onCrossPageSelectionMoved: ((Int, Int, LassoSelection, Double, Double, [CGPoint], Bool, Any?, CGRect?) -> Void)?
+    var onTextEditingStateChanged: (() -> Void)?
+    var onCrossPageTextTap: ((Int, CGPoint, UUID) -> Void)?
 
     var onTapeFinished: ((Int, TapeAnnotation) -> Void)?
     var onCrossPageTapesFinished: (([(Int, TapeAnnotation)]) -> Void)?
@@ -642,9 +645,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             }
         }
     }
-    /// True only while this canvas is actively painting a live drag layer (used to avoid prematurely hiding overflow on tap).
+    /// True while this canvas is actively painting a live drag layer or editing a shape vertex (used to hide neighbor overflow).
     var isActivelyDraggingSelection: Bool {
-        cacheExcludingSelection && !dragLayer.isHidden
+        cacheExcludingSelection && (!dragLayer.isHidden || pendingDragReveal || activeShapeVertexIndex != nil)
     }
     private(set) var crossPageOverflow: [CrossPageOverflowSlice] = []
     func setCrossPageOverflow(_ slices: [CrossPageOverflowSlice]) {
@@ -876,6 +879,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private var cachedExcludedBackdrop: CachedExcludedBackdrop?
     private var selectionPrewarmToken = 0
     private var applyingLocalSelectionTranslation = false
+    private var keepExcludedBackdropOnNextContentSet = false
+    private var pendingDragReveal = false
+    private var pendingShapePreviewReveal = false
 
     private func invalidateSelectionDragCaches(keepExcludedBackdrop: Bool = false) {
         selectionPrewarmToken &+= 1
@@ -926,15 +932,18 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
     private func cancelActiveDragPreview() {
         selectionCommitState = .none
+        pendingDragReveal = false
+        pendingShapePreviewReveal = false
         setCrossPageElevation(false)
         let hadDeferredShape = deferShapePreviewClear
         deferShapePreviewClear = false
-        guard dragLayer.contents != nil || !dragLayer.isHidden || hadDeferredShape else { return }
+        guard dragLayer.contents != nil || !dragLayer.isHidden || hadDeferredShape || shapePreviewLayer.isHidden else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         if hadDeferredShape {
             shapePreviewLayer.path = nil
         }
+        shapePreviewLayer.isHidden = false
         dragLayer.removeAllAnimations()
         dragLayer.isHidden = true
         dragLayer.contents = nil
@@ -1432,12 +1441,21 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 if !includedPendingTapeIDs.isEmpty {
                     self.pendingTapes.removeAll { includedPendingTapeIDs.contains($0.id) }
                 }
+                if self.pendingDragReveal && self.cacheExcludingSelection && (self.isMovingSelection || self.activeShapeVertexIndex != nil) {
+                    self.pendingDragReveal = false
+                    self.dragLayer.isHidden = false
+                }
+                if self.pendingShapePreviewReveal && self.cacheExcludingSelection && self.activeShapeVertexIndex != nil {
+                    self.pendingShapePreviewReveal = false
+                    self.shapePreviewLayer.isHidden = false
+                }
                 if case .awaitingRender(let targetGen) = self.selectionCommitState, gen >= targetGen {
                     self.selectionCommitState = .none
                     self.setCrossPageElevation(false)
                     if self.deferShapePreviewClear {
                         self.deferShapePreviewClear = false
                         self.shapePreviewLayer.path = nil
+                        self.shapePreviewLayer.isHidden = false
                     }
                     self.dragLayer.removeAllAnimations()
                     self.dragLayer.isHidden = true
@@ -3997,6 +4015,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         beginText(at:p,box:CGRect(origin:p,size:CGSize(width:180,height:30)))
     }
 
+    func openTextForEditing(at pagePoint: CGPoint, target: UUID) {
+        beginText(at: pagePoint, target: target)
+    }
+
     private func beginText(at point: CGPoint, target: UUID? = nil, box: CGRect? = nil, selectAll: Bool = false) {
         guard let model = textModel, inlineText == nil else { return }
         model.textTap(page: pageIndex, point: point, target: target, create: box != nil)
@@ -4052,9 +4074,13 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         inlineText = editor
         addSubview(editor)
         installTextTools(editor)
+        if !isInfiniteWhiteboard { setCrossPageElevation(true) }
         positionText(editor)
         installTextBarDismissWatcher()
-        if existing != nil { invalidateCache() }
+        if existing != nil {
+            invalidateCache()
+            onTextEditingStateChanged?()
+        }
         textBoxIsNewlyCreated = (existing == nil)
         textBoxLastKeyboardHeight = 0
         installTextKeyboardScrollGuard()
@@ -4491,7 +4517,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         textOpenTool = nil
         removeTextBarDismissWatcher()
         removeTextKeyboardScrollGuard()
+        if !isInfiniteWhiteboard { setCrossPageElevation(false) }
         invalidateCache()
+        onTextEditingStateChanged?()
         surface.layer.displayIfNeeded()
         textView.removeFromSuperview()
         editorControls.forEach { $0.removeFromSuperview() }
@@ -5184,8 +5212,15 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             if let text = slice.texts.last(where: {
                 isEditable($0.layerID) && StrokeRenderer.actualTextRect($0).insetBy(dx: -8, dy: -6).contains(np)
             }) {
-                model.selectObjects(in: neighborContent, page: slice.sourcePage, id: text.id, group: text.groupID)
-                model.revealSelectionToolbar()
+                if text.groupID != nil || (pencil && settingsProvider().selectedTool == .lasso) {
+                    model.selectObjects(in: neighborContent, page: slice.sourcePage, id: text.id, group: text.groupID)
+                    model.revealSelectionToolbar()
+                } else {
+                    model.clearSelection()
+                    if !UserDefaults.standard.bool(forKey: "box.noTap") {
+                        onCrossPageTextTap?(slice.sourcePage, np, text.id)
+                    }
+                }
                 return
             }
             if let image = slice.images.last(where: {
@@ -6513,7 +6548,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let surfaceArea = surface.bounds
         let surfaceScale = surface.contentScaleFactor
         let canPrewarmBackdrop = !isInfiniteWhiteboard && !isErasing && replayFrame == nil && !directViewportDraw
-            && pendingInk.isEmpty && !surfaceArea.isEmpty && surfaceScale > 0.1
+            && !surfaceArea.isEmpty && surfaceScale > 0.1
         let needBackdrop = canPrewarmBackdrop
             && !(cachedExcludedBackdrop?.matches(selected, night: night, layers: layers, paperStyle: paperStyle, area: surfaceArea, scale: surfaceScale) ?? false)
 
@@ -6586,6 +6621,22 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     UIGraphicsPopContext()
                     builtSnapshot = ctx.makeImage()
                 }
+                if let snap = builtSnapshot {
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.selectionPrewarmToken == token else { return }
+                        self.cachedDragSnapshot = CachedDragSnapshot(
+                            strokeIDs: selected.strokeIDs,
+                            textIDs: selected.textIDs,
+                            imageIDs: selected.imageIDs,
+                            tapeIDs: selected.tapeIDs,
+                            night: isNight,
+                            layers: lyr,
+                            scaleKey: scaleKey,
+                            areaSize: area.size,
+                            image: snap
+                        )
+                    }
+                }
             }
 
             var builtBackdrop: CGImage?
@@ -6626,22 +6677,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 }
             }
 
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.selectionPrewarmToken == token else { return }
-                if let builtSnapshot {
-                    self.cachedDragSnapshot = CachedDragSnapshot(
-                        strokeIDs: selected.strokeIDs,
-                        textIDs: selected.textIDs,
-                        imageIDs: selected.imageIDs,
-                        tapeIDs: selected.tapeIDs,
-                        night: isNight,
-                        layers: lyr,
-                        scaleKey: scaleKey,
-                        areaSize: area.size,
-                        image: builtSnapshot
-                    )
-                }
-                if let builtBackdrop {
+            if let builtBackdrop {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.selectionPrewarmToken == token else { return }
                     self.cachedExcludedBackdrop = CachedExcludedBackdrop(
                         strokeIDs: selected.strokeIDs,
                         textIDs: selected.textIDs,
@@ -6700,8 +6738,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
 
     @discardableResult
-    private func beginDrag(_ selected: LassoSelection) -> Bool {
+    private func beginDrag(_ selected: LassoSelection, deferRevealIfNoBackdrop: Bool = true) -> Bool {
         selectionCommitState = .none
+        pendingDragReveal = false
         textModel?.isSelectionToolbarVisible = false
         alignmentCandidates = collectAlignmentCandidates(excludingSelection: selected)
         lastSnapKeyX = nil
@@ -6765,7 +6804,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             cachedImage = nil
         }
         setCrossPageElevation(true)
-        dragLayer.isHidden = false
+        let shouldDeferReveal = deferRevealIfNoBackdrop && matchedBackdrop == nil
+            && (usesMetalWhiteboard || (!isInfiniteWhiteboard && window != nil && !isErasing && replayFrame == nil && !directViewportDraw))
+        pendingDragReveal = shouldDeferReveal
+        dragLayer.isHidden = shouldDeferReveal
         dragLayer.setAffineTransform(.identity)
         dragLayer.frame = viewRect(fromPage: area)
         dragLayer.contents = previewCGImage
@@ -7402,21 +7444,72 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     cacheExcludingSelection = true
                     onSelectionDragActiveChanged?(true)
                     if usesMetalWhiteboard {
-                        // Atomic GPU handoff: hide the committed Metal shape and display `shapePreviewLayer`
-                        // in the exact same CoreAnimation transaction so drag-begin has ZERO flicker!
-                        let initialSnapshot = shape
+                        // Atomic GPU handoff: hide the committed Metal shape and reveal `shapePreviewLayer`
+                        // in the exact same CoreAnimation transaction so drag-begin has ZERO ghost/flicker!
+                        pendingShapePreviewReveal = true
+                        CATransaction.begin()
+                        CATransaction.setDisableActions(true)
+                        shapePreviewLayer.isHidden = true
+                        CATransaction.commit()
+                        renderShapePreviewLayer(stroke: shape)
                         renderMetalWhiteboard { [weak self] in
-                            guard let self, self.activeShapeVertexIndex != nil,
-                                  self.editingShapePoints == initialSnapshot.points else { return }
-                            self.renderShapePreviewLayer(stroke: initialSnapshot)
+                            guard let self, self.activeShapeVertexIndex != nil else { return }
+                            CATransaction.begin()
+                            CATransaction.setDisableActions(true)
+                            if self.pendingShapePreviewReveal {
+                                self.pendingShapePreviewReveal = false
+                                self.shapePreviewLayer.isHidden = false
+                            }
+                            if self.pendingDragReveal {
+                                self.pendingDragReveal = false
+                                self.dragLayer.isHidden = false
+                            }
+                            CATransaction.commit()
                         }
                     } else {
-                        renderShapePreviewLayer(stroke: shape)
-                        invalidateCache()
+                        let matchedBackdrop: CachedExcludedBackdrop? = {
+                            guard let eff = activeDragEffectiveSelection,
+                                  !isInfiniteWhiteboard, window != nil, !isErasing,
+                                  replayFrame == nil, !directViewportDraw, pendingInk.isEmpty,
+                                  cachedExcludedBackdrop?.matches(eff, night: night, layers: layers, paperStyle: paperStyle, area: surface.bounds, scale: surface.contentScaleFactor) == true
+                            else { return nil }
+                            return cachedExcludedBackdrop
+                        }()
+                        if let backdrop = matchedBackdrop {
+                            CATransaction.begin()
+                            CATransaction.setDisableActions(true)
+                            bumpPDFRenderGeneration()
+                            pdfAsyncRenderInFlight = false
+                            awaitingAsyncPDFCommit = false
+                            staticInkLayer.contents = backdrop.image
+                            staticInkLayer.frame = backdrop.area
+                            staticInkLayer.contentsScale = backdrop.scale
+                            staticInkLayer.isHidden = isErasing || replayFrame != nil
+                            staticInkReady = true
+                            cachedImage = nil
+                            pendingShapePreviewReveal = false
+                            shapePreviewLayer.isHidden = false
+                            CATransaction.commit()
+                            renderShapePreviewLayer(stroke: shape)
+                        } else {
+                            let willAsync = window != nil && !isErasing && replayFrame == nil && !directViewportDraw
+                            pendingShapePreviewReveal = willAsync
+                            CATransaction.begin()
+                            CATransaction.setDisableActions(true)
+                            shapePreviewLayer.isHidden = willAsync
+                            CATransaction.commit()
+                            renderShapePreviewLayer(stroke: shape)
+                            invalidateCache()
+                        }
                     }
                     return
                 }
                 if settings.selectedTool != .lasso && hitTestsActiveSelection(pt) {
+                    if let sel = selection, !sel.isEmpty {
+                        var eff = effectiveSelection(for: sel)
+                        eff.bounds = sel.bounds
+                        prewarmSelectionDragCaches(for: eff)
+                    }
                     activeTouch = touch
                     lockedTool = .lasso
                     InkDiagnostics.shared.start(screen: window?.screen ?? .main)
@@ -7545,6 +7638,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             lassoTouchStartView = viewLoc
             lassoMaxViewTravel = 0
             if hitTestsActiveSelection(point) {
+                if let sel = selection, !sel.isEmpty {
+                    var eff = effectiveSelection(for: sel)
+                    eff.bounds = sel.bounds
+                    prewarmSelectionDragCaches(for: eff)
+                }
                 handle = controlHit(point)
                 let box = InkGeometry.bounds(of: lassoPolygon)
                 transformCenter = CGPoint(x: box.midX, y: box.midY)
@@ -7747,7 +7845,25 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     cacheExcludingSelection = true
                     onSelectionDragActiveChanged?(true)
                     if !appliedBackdrop {
-                        invalidateCache()
+                        if usesMetalWhiteboard {
+                            renderMetalWhiteboard { [weak self] in
+                                guard let self, self.pendingDragReveal, self.cacheExcludingSelection, self.isMovingSelection else { return }
+                                self.pendingDragReveal = false
+                                CATransaction.begin()
+                                CATransaction.setDisableActions(true)
+                                self.dragLayer.isHidden = false
+                                CATransaction.commit()
+                            }
+                        } else {
+                            invalidateCache()
+                            if pendingDragReveal && !pdfAsyncRenderInFlight {
+                                pendingDragReveal = false
+                                CATransaction.begin()
+                                CATransaction.setDisableActions(true)
+                                dragLayer.isHidden = false
+                                CATransaction.commit()
+                            }
+                        }
                     }
                 }
                 if handle != nil { previewTransform(at: point); return }
@@ -8088,10 +8204,16 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 let committedPoints = editingShapePoints
                 editingShapePoints = []
                 activeDragEffectiveSelection = nil
+                keepExcludedBackdropOnNextContentSet = true
                 content = updatedContent
                 textModel?.updateShapePoints(page: pageIndex, strokeID: base.id, newPoints: committedPoints)
                 if let rev = textModel?.pageRevision(for: pageIndex) {
                     appliedContentRevision = rev
+                }
+                if let sel = selection, !sel.isEmpty {
+                    var prewarmSel = effectiveSelection(for: sel)
+                    prewarmSel.bounds = sel.bounds
+                    prewarmSelectionDragCaches(for: prewarmSel)
                 }
                 onSelectionDragActiveChanged?(false)
                 updateOutline()
@@ -8503,6 +8625,14 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         shapeCurrent = nil
         if !deferShapePreviewClear {
             renderShapePreviewLayer(stroke: nil)
+        }
+        pendingDragReveal = false
+        pendingShapePreviewReveal = false
+        if shapePreviewLayer.isHidden {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            shapePreviewLayer.isHidden = false
+            CATransaction.commit()
         }
         clearAlignmentGuides()
         alignmentCandidates = []

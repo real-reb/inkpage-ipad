@@ -669,6 +669,12 @@ struct PDFCanvasView: UIViewRepresentable {
                     self.syncCrossPageOverflow()
                 }
             }
+            canvas.onTextEditingStateChanged = { [weak self] in
+                self?.syncCrossPageOverflow()
+            }
+            canvas.onCrossPageTextTap = { [weak self] sourcePage, pt, textID in
+                self?.canvases[sourcePage]?.openTextForEditing(at: pt, target: textID)
+            }
             canvas.onSelectionMoved = { [weak self, weak viewModel] page, selection, dx, dy in
                 viewModel?.moveSelection(page: page, selection: selection, dx: dx, dy: dy)
                 if let self {
@@ -932,6 +938,8 @@ struct PDFCanvasView: UIViewRepresentable {
                     let exclStr = activeDragSel?.strokeIDs ?? []
                     let exclTxt = activeDragSel?.textIDs ?? []
                     let exclTape = activeDragSel?.tapeIDs ?? []
+                    let editingTextID: UUID? = (viewModel.showTextEditor && viewModel.editingTextPage == neighbor)
+                        ? viewModel.editingText?.id : nil
                     let overflowImages = nContent.images.filter { img in
                         guard !exclImg.contains(img.id) else { return false }
                         let r = StrokeRenderer.rotatedBounds(CGRect(x: img.x, y: img.y, width: img.width, height: img.height), img.rotation)
@@ -945,7 +953,7 @@ struct PDFCanvasView: UIViewRepresentable {
                         return isAbove ? (r.maxY > nSize.height + 0.1) : (r.minY < -0.1)
                     }
                     let overflowTexts = nContent.texts.filter { t in
-                        guard !exclTxt.contains(t.id) else { return false }
+                        guard !exclTxt.contains(t.id), t.id != editingTextID else { return false }
                         let r = StrokeRenderer.actualTextRect(t)
                         return isAbove ? (r.maxY > nSize.height + 0.1) : (r.minY < -0.1)
                     }
