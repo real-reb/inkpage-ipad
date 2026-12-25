@@ -103,19 +103,38 @@ extension GeometryProxy {
     }
 
     /// True only when the app window occupies the full screen (not Split View, Slide Over, Stage Manager, or iPadOS 26 windowed mode).
+    /// Checks actual UIWindow bounds vs screen bounds so hiding the top status bar (`statusBarHidden(true)`)
+    /// never breaks full-screen detection or disables left-edge swipe gestures!
     var isFullScreenWindow: Bool {
         if windowControlsLeadingInset > 0 { return false }
-        let screenSize: CGSize = {
-            for scene in UIApplication.shared.connectedScenes {
-                if let ws = scene as? UIWindowScene, ws.activationState == .foregroundActive {
-                    return ws.screen.bounds.size
+        for scene in UIApplication.shared.connectedScenes {
+            if let ws = scene as? UIWindowScene, ws.activationState == .foregroundActive {
+                let screenSize = ws.screen.bounds.size
+                if let win = ws.windows.first(where: { $0.isKeyWindow }) ?? ws.windows.first {
+                    let winSize = win.bounds.size
+                    return abs(winSize.width - screenSize.width) < 4
+                        && abs(winSize.height - screenSize.height) < 4
                 }
+                let fullW = size.width + safeAreaInsets.leading + safeAreaInsets.trailing
+                let fullH = size.height + safeAreaInsets.top + safeAreaInsets.bottom
+                return abs(fullW - screenSize.width) < 4 && abs(fullH - screenSize.height) < 36
             }
-            return UIScreen.main.bounds.size
-        }()
+        }
+        let screenSize = UIScreen.main.bounds.size
         let fullW = size.width + safeAreaInsets.leading + safeAreaInsets.trailing
         let fullH = size.height + safeAreaInsets.top + safeAreaInsets.bottom
-        return abs(fullW - screenSize.width) < 4 && abs(fullH - screenSize.height) < 4
+        return abs(fullW - screenSize.width) < 4 && abs(fullH - screenSize.height) < 36
+    }
+}
+
+/// Shared sidebar layout metrics so Home Sidebar (`LibraryView`) and Dual-Open / Note Switcher Sidebar
+/// (`EditorView`) always use the exact same width and harmonious proportions across all iPad window sizes.
+enum SidebarLayoutMetrics {
+    static func drawerWidth(for containerWidth: CGFloat) -> CGFloat {
+        if containerWidth < 800 {
+            return min(380, max(286, containerWidth * 0.84))
+        }
+        return min(380, max(310, floor(containerWidth * 0.285)))
     }
 }
 

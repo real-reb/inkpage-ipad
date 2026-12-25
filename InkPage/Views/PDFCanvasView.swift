@@ -499,7 +499,7 @@ struct PDFCanvasView: UIViewRepresentable {
             canvases[index] = canvas
             canvas.isInfiniteWhiteboard = false
             canvas.pageIndex = index
-            canvas.showTopSeamHairline = (view.displayDirection != .horizontal) && index > 0
+            canvas.showTopSeamHairline = false
             canvas.pdfPage = page
             canvas.pageSize = page.bounds(for: .cropBox).size
             canvas.applyPaper(night, page:page)
@@ -799,9 +799,10 @@ struct PDFCanvasView: UIViewRepresentable {
                     let nContent = viewModel.ink.content(for: neighbor)
                     guard !nContent.images.isEmpty || !nContent.strokes.isEmpty else { continue }
                     let isAbove = (neighbor == index - 1)
+                    let pageGap = pdfView.pageBreakMargins.top + pdfView.pageBreakMargins.bottom
                     let offset = CGPoint(
                         x: (curSize.width - nSize.width) * 0.5,
-                        y: isAbove ? -nSize.height : curSize.height
+                        y: isAbove ? -(nSize.height + pageGap) : (curSize.height + pageGap)
                     )
                     let exclImg = (draggedSel?.pageIndex == neighbor) ? draggedSel!.imageIDs : []
                     let exclStr = (draggedSel?.pageIndex == neighbor) ? draggedSel!.strokeIDs : []
@@ -865,30 +866,30 @@ struct PDFCanvasView: UIViewRepresentable {
                 pdfView.displayMode = .singlePage
                 if !pdfView.isUsingPageViewController {
                     pdfView.usePageViewController(true, withViewOptions: [
-                        UIPageViewController.OptionsKey.interPageSpacing: narrowMargins ? 8 : 16
+                        UIPageViewController.OptionsKey.interPageSpacing: narrowMargins ? 10 : 20
                     ])
                 }
                 pdfView.pageShadowsEnabled = true
-                pdfView.pageBreakMargins = UIEdgeInsets(top: narrowMargins ? 4 : 12,
+                pdfView.pageBreakMargins = UIEdgeInsets(top: narrowMargins ? 6 : 14,
                                                         left: narrowMargins ? 2 : 18,
-                                                        bottom: narrowMargins ? 4 : 12,
+                                                        bottom: narrowMargins ? 6 : 14,
                                                         right: narrowMargins ? 2 : 18)
             } else {
-                // Seamless mode: vertical continuous scroll with zero gap so cross-page ink is completely continuous;
-                // each page draws an ultra-thin under-ink hairline at y=0 so the divider never covers strokes.
+                // Seamless vertical continuous scroll with a subtle 4pt gap between pages so page boundaries
+                // are clearly readable while cross-page ink stays collinear across the seam.
                 if pdfView.isUsingPageViewController {
                     pdfView.usePageViewController(false, withViewOptions: nil)
                 }
                 pdfView.displayMode = .singlePageContinuous
                 pdfView.displayDirection = .vertical
                 pdfView.pageShadowsEnabled = false
-                pdfView.pageBreakMargins = UIEdgeInsets(top: 0,
+                pdfView.pageBreakMargins = UIEdgeInsets(top: 2,
                                                         left: narrowMargins ? 0 : 28,
-                                                        bottom: 0,
+                                                        bottom: 2,
                                                         right: narrowMargins ? 0 : 28)
             }
-            for (idx, canvas) in canvases {
-                canvas.showTopSeamHairline = !singlePage && idx > 0
+            for (_, canvas) in canvases {
+                canvas.showTopSeamHairline = false
             }
             if let scroll = Self.findScrollView(in: pdfView) {
                 scroll.alwaysBounceHorizontal = singlePage

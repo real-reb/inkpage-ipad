@@ -4090,9 +4090,7 @@ private struct EditorWorkspaceView: View {
     @ViewBuilder
     private func noteSwitcherLayer(in chrome: GeometryProxy) -> some View {
         let size = chrome.size
-        let sidebarWidth: CGFloat = size.width < 800
-            ? min(380, max(286, size.width * 0.84))
-            : min(460, max(320, floor(size.width / 3.0)))
+        let sidebarWidth: CGFloat = SidebarLayoutMetrics.drawerWidth(for: size.width)
         let rawProgress: CGFloat = {
             if showingNoteSwitcher {
                 return max(0, min(1, 1 + switcherDragOffset / sidebarWidth))
@@ -4107,10 +4105,11 @@ private struct EditorWorkspaceView: View {
         let canEdgeSwipeSwitcher = !noSwitcher && chrome.isFullScreenWindow && !showingNoteSwitcher && !focused
 
         ZStack(alignment: .leading) {
-            // 1. Left-edge interactive swipe-to-open grabber (Full Screen mode only; works on notebooks & whiteboards)
+            // 1. Left-edge interactive swipe-to-open grabber (Full Screen mode only; works on notebooks & whiteboards,
+            //    including when top status bar is hidden)
             if canEdgeSwipeSwitcher {
                 Color.clear
-                    .frame(width: 22, height: max(120, size.height - 84))
+                    .frame(width: 26, height: max(120, size.height - 64))
                     .contentShape(Rectangle())
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
                     .highPriorityGesture(
@@ -4187,8 +4186,8 @@ private struct EditorWorkspaceView: View {
             if let dragged = switcherDraggedNote {
                 HStack(spacing: 10) {
                     SwitcherNoteThumb(item: dragged, store: store)
-                        .frame(width: 36, height: 46)
-                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .frame(width: 48, height: 38)
+                        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                     VStack(alignment: .leading, spacing: 2) {
                         Text(dragged.title)
                             .font(.subheadline.weight(.semibold))
@@ -4244,6 +4243,9 @@ private struct EditorWorkspaceView: View {
             isFullScreenWindowState = chrome.isFullScreenWindow
         }
         .onChange(of: chrome.windowControlsLeadingInset) { _ in
+            isFullScreenWindowState = chrome.isFullScreenWindow
+        }
+        .onChange(of: hideStatusBar) { _ in
             isFullScreenWindowState = chrome.isFullScreenWindow
         }
     }
@@ -4676,46 +4678,48 @@ private struct EditorWorkspaceView: View {
                 }
             }
 
-        return HStack(spacing: 10) {
+        return HStack(spacing: 12) {
             SwitcherNoteThumb(item: note, store: store)
-                .frame(width: 44, height: 56)
-                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .frame(width: 76, height: 60)
+                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .shadow(color: .black.opacity(0.09), radius: 5, y: 2)
                 .overlay(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .strokeBorder(isCurrent ? Color.markAccent : Color.primary.opacity(0.10),
-                                      lineWidth: isCurrent ? 1.5 : 0.7)
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .strokeBorder(isCurrent ? Color.markAccent : Color.primary.opacity(0.08),
+                                      lineWidth: isCurrent ? 1.5 : 0.6)
                 )
 
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 5) {
-                    Text(note.title)
-                        .font(.subheadline.weight(isCurrent ? .semibold : .medium))
-                        .foregroundStyle(.primary)
-                        .lineLimit(2)
-                }
+            VStack(alignment: .leading, spacing: 5) {
+                Text(note.title)
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(2)
                 HStack(spacing: 6) {
                     if isPrimary {
                         Text("主屏")
                             .font(.caption2.weight(.semibold))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 1.5)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
                             .background(Color.markAccent.opacity(0.16), in: Capsule())
                             .foregroundStyle(Color.markAccent)
                     } else if isSecondary {
                         Text("副屏")
                             .font(.caption2.weight(.semibold))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 1.5)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
                             .background(Color.blue.opacity(0.16), in: Capsule())
                             .foregroundStyle(.blue)
                     } else {
                         Text(switcherDisplayFolder(note.folder).components(separatedBy: "/").last ?? "未归档")
-                            .font(.caption2)
+                            .font(.caption.weight(.medium))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(switcherFolderTint(note.folder).opacity(0.12), in: Capsule())
                             .foregroundStyle(switcherFolderTint(note.folder))
                             .lineLimit(1)
                     }
                     Text(note.modifiedAt.formatted(.dateTime.month().day()))
-                        .font(.caption2)
+                        .font(.caption)
                         .foregroundStyle(.secondary)
                 }
             }
@@ -4726,19 +4730,19 @@ private struct EditorWorkspaceView: View {
                 switcherRowMenuItems(note, isPrimary: isPrimary, isSecondary: isSecondary)
             } label: {
                 Image(systemName: "ellipsis")
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(.secondary)
-                    .frame(width: 28, height: 32)
+                    .frame(width: 28, height: 34)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("更多分屏选项")
         }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 7)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 9)
         .background(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(isCurrent ? Color(uiColor: .systemBackground).opacity(0.90) : Color(uiColor: .systemBackground).opacity(0.55))
+                .fill(isCurrent ? Color(uiColor: .systemBackground).opacity(0.92) : Color(uiColor: .systemBackground).opacity(0.55))
         )
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)

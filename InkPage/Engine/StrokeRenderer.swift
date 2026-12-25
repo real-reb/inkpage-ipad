@@ -1040,6 +1040,40 @@ enum StrokeRenderer {
         }
         let unifiedPath: CGPath = fillPath
 
+        // Build ONE continuous closed outer perimeter path (exact Minkowski support of capsule + disk(r))
+        // so revealed tapes stroke with true uniform dashes instead of resetting dash phase per convex hull subpath!
+        var outerLeft: [CGPoint] = []
+        var outerRight: [CGPoint] = []
+        outerLeft.reserveCapacity(n)
+        outerRight.reserveCapacity(n)
+        for i in 0..<n {
+            let t = tangents[i]
+            var pn = CGPoint(x: -t.y, y: t.x)
+            if pn.x * nibs[i].x + pn.y * nibs[i].y < 0 {
+                pn = CGPoint(x: -pn.x, y: -pn.y)
+            }
+            outerLeft.append(CGPoint(x: leftPts[i].x + pn.x * r, y: leftPts[i].y + pn.y * r))
+            outerRight.append(CGPoint(x: rightPts[i].x - pn.x * r, y: rightPts[i].y - pn.y * r))
+        }
+        let continuousOutline = CGMutablePath()
+        continuousOutline.move(to: outerLeft[0])
+        for i in 1..<n {
+            continuousOutline.addLine(to: outerLeft[i])
+        }
+        // End cap around n - 1
+        let tEnd = tangents[n - 1]
+        continuousOutline.addLine(to: CGPoint(x: leftPts[n - 1].x + tEnd.x * r, y: leftPts[n - 1].y + tEnd.y * r))
+        continuousOutline.addLine(to: CGPoint(x: rightPts[n - 1].x + tEnd.x * r, y: rightPts[n - 1].y + tEnd.y * r))
+        continuousOutline.addLine(to: outerRight[n - 1])
+        for i in stride(from: n - 2, through: 0, by: -1) {
+            continuousOutline.addLine(to: outerRight[i])
+        }
+        // Start cap around 0
+        let tStart = tangents[0]
+        continuousOutline.addLine(to: CGPoint(x: rightPts[0].x - tStart.x * r, y: rightPts[0].y - tStart.y * r))
+        continuousOutline.addLine(to: CGPoint(x: leftPts[0].x - tStart.x * r, y: leftPts[0].y - tStart.y * r))
+        continuousOutline.closeSubpath()
+
         // 5. Fixed global bottom-right light normal so tape shadow NEVER flips 180° or teleports while curving.
         let shadowNormal = CGPoint(x: 0.42, y: 0.91)
 
@@ -1065,11 +1099,22 @@ enum StrokeRenderer {
         let sRail = makeRailPath(shadowRail)
         let hRail = makeRailPath(highlightRail)
         if cacheGeometry {
-            let entry = CachedTapeGeometry(tape: tape, fillPath: unifiedPath, outlinePath: unifiedPath,
+            let entry = CachedTapeGeometry(tape: tape, fillPath: unifiedPath, outlinePath: continuousOutline,
                                            shadowEdgePath: sRail, highlightEdgePath: hRail, shadowNormal: shadowNormal)
             tapeGeometryCache.setObject(entry, forKey: tape.id as NSUUID, cost: 512 + n * 64)
         }
-        return (unifiedPath, unifiedPath, sRail, hRail, shadowNormal)
+        return (unifiedPath, continuousOutline, sRail, hRail, shadowNormal)
+    }
+
+    /// Single source of truth for tape drop-shadow tiers so live drawing, single committed tape,
+    /// multi-tape groups, Metal whiteboard, and PDF export render pixel-identical shadows!
+    private static func tapeShadowTiers(offset: CGSize, blur: CGFloat, alpha: CGFloat) -> [(ox: CGFloat, oy: CGFloat, a: CGFloat)] {
+        let spread = max(0.6, blur * 0.42)
+        return [
+            (offset.width + spread * 0.70, offset.height + spread * 0.85, alpha * 0.24),
+            (offset.width + spread * 0.30, offset.height + spread * 0.38, alpha * 0.36),
+            (offset.width * 0.72,          offset.height * 0.72,          alpha * 0.48)
+        ]
     }
 
     /// Draws a 100% CTM-flip-invariant, zoom-invariant page-space feathered drop shadow + opaque fill
@@ -1088,13 +1133,7 @@ enum StrokeRenderer {
         context.setAllowsAntialiasing(true)
         context.setShouldAntialias(true)
 
-        let spread = max(0.6, blur * 0.42)
-        let tiers: [(ox: CGFloat, oy: CGFloat, a: CGFloat)] = [
-            (offset.width + spread * 0.70, offset.height + spread * 0.85, alpha * 0.24),
-            (offset.width + spread * 0.30, offset.height + spread * 0.38, alpha * 0.36),
-            (offset.width * 0.72,          offset.height * 0.72,          alpha * 0.48)
-        ]
-        for tier in tiers {
+        for tier in tapeShadowTiers(offset: offset, blur: blur, alpha: alpha) {
             context.saveGState()
             context.translateBy(x: tier.ox, y: tier.oy)
             context.addPath(path)
@@ -1246,15 +1285,15 @@ enum StrokeRenderer {
             }
             guard !tightLayerRect.isNull, !tightLayerRect.isEmpty else { return }
             context.saveGState()
-            context.setAlpha(0.24)
+            context.setAlpha(0.42)
             context.beginTransparencyLayer(in: tightLayerRect, auxiliaryInfo: nil)
             context.addPath(outlinePath)
             context.setStrokeColor(darkerEdge.cgColor)
-            context.setLineWidth(2.0)
+            context.setLineWidth(2.2)
             context.setLineJoin(.round)
             context.setLineCap(.round)
             context.setMiterLimit(2.0)
-            context.setLineDash(phase: 0, lengths: [5, 4])
+            context.setLineDash(phase: 0, lengths: [6, 4.5])
             context.strokePath()
             context.setBlendMode(.clear)
             context.addPath(fillPath)
@@ -1350,20 +1389,15 @@ enum StrokeRenderer {
         }
         guard !prepared.isEmpty else { return }
 
-        // Pass 1: Union outer shadow tiers for all tapes in the group.
+        // Pass 1: Union outer shadow tiers for all tapes in the group (identical tiers to live `fillWithSoftShadow`!).
         context.saveGState()
         context.setAllowsAntialiasing(true)
         context.setShouldAntialias(true)
         for item in prepared {
-            let tiers: [(CGFloat, CGFloat)] = [
-                (1.15, item.shadowAlpha * 0.24),
-                (0.70, item.shadowAlpha * 0.34),
-                (0.32, item.shadowAlpha * 0.42),
-            ]
-            for (scale, a) in tiers {
+            for tier in tapeShadowTiers(offset: item.shadowOffset, blur: item.shadowBlur, alpha: item.shadowAlpha) {
                 context.saveGState()
-                context.translateBy(x: item.shadowOffset.width * scale, y: item.shadowOffset.height * scale)
-                context.setFillColor(UIColor(white: 0, alpha: a).cgColor)
+                context.translateBy(x: tier.ox, y: tier.oy)
+                context.setFillColor(UIColor.black.withAlphaComponent(tier.a).cgColor)
                 context.addPath(item.fillPath)
                 context.fillPath(using: .winding)
                 context.restoreGState()

@@ -153,7 +153,7 @@ struct LibraryView: View {
 
     private var activeInlineSidebarWidth: CGFloat {
         guard !isOverlaySidebar, showingSidebar else { return 0 }
-        return min(410, max(310, floor(layoutWidth * 0.29)))
+        return SidebarLayoutMetrics.drawerWidth(for: layoutWidth)
     }
 
     private var gridAvailableWidth: CGFloat {
@@ -388,9 +388,7 @@ struct LibraryView: View {
         GeometryReader { geo in
             let width = max(geo.size.width, 320)
             let overlayMode = width < 800
-            let drawerWidth: CGFloat = overlayMode
-                ? min(380, max(286, width * 0.84))
-                : min(410, max(310, floor(width * 0.29)))
+            let drawerWidth: CGFloat = SidebarLayoutMetrics.drawerWidth(for: width)
 
             let rawProgress: CGFloat = {
                 guard overlayMode else { return showingSidebar ? 1 : 0 }
@@ -1997,20 +1995,20 @@ struct LibraryView: View {
                 folderLinks
                 ForEach(visibleItems) { item in
                     noteLink(item) {
-                        HStack(spacing: isUltraNarrow ? 12 : 16) {
+                        HStack(spacing: isUltraNarrow ? 14 : 18) {
                             LibraryCover(item: item)
-                                .frame(width: isUltraNarrow ? 74 : 104, height: isUltraNarrow ? 60 : 82)
+                                .frame(width: isUltraNarrow ? 84 : 118, height: isUltraNarrow ? 68 : 92)
                                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                                 .shadow(color: .black.opacity(0.10), radius: 6, y: 2)
-                            VStack(alignment:.leading,spacing:5) {
+                            VStack(alignment:.leading,spacing:6) {
                                 Text(item.title)
-                                    .font(isUltraNarrow ? .subheadline.weight(.semibold) : .headline)
+                                    .font(isUltraNarrow ? .system(size: 16, weight: .semibold) : .system(size: 18, weight: .semibold))
                                     .lineLimit(2)
                                 HStack(spacing: 8) {
                                     FolderChip(path:item.folder)
                                     if isUltraNarrow {
                                         Text(item.modifiedAt.formatted(.dateTime.month().day()))
-                                            .font(.caption2)
+                                            .font(.caption)
                                             .foregroundStyle(.secondary)
                                     }
                                 }
@@ -2018,9 +2016,9 @@ struct LibraryView: View {
                             Spacer(minLength: 4)
                             if !isUltraNarrow {
                                 Text(item.modifiedAt.formatted(.dateTime.year().month().day()))
-                                    .font(.subheadline).foregroundStyle(.secondary)
+                                    .font(.system(size: 15)).foregroundStyle(.secondary)
                             }
-                        }.padding(.vertical,10).frame(maxWidth:.infinity).contentShape(Rectangle())
+                        }.padding(.vertical,11).frame(maxWidth:.infinity).contentShape(Rectangle())
 
                     }
                 }
