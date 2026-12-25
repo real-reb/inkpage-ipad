@@ -2922,7 +2922,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let pop: UIVisualEffectView
         if #available(iOS 26.0, *) {
             pop = UIVisualEffectView(effect: UIGlassEffect(style: .regular))
-            pop.cornerConfiguration = .corners(radius: .fixed(18))
+            pop.cornerConfiguration = .capsule()
         } else {
             pop = UIVisualEffectView(effect: UIBlurEffect(style: .systemMaterial))
             pop.layer.cornerRadius = 18
