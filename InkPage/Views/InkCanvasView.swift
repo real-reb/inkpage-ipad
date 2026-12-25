@@ -430,7 +430,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     var onCrossPageNeighbors: ((InkCanvasView) -> [InkCanvasView])?
     var onHoverErasePreviewChanged: ((Set<UUID>, Set<UUID>) -> Void)?
     var onCrossPageStrokesFinished: (([(Int, InkStroke)]) -> Void)?
-    var onCrossPageErasePoint: ((Int, CGPoint, CGPoint?, ToolSettings) -> Void)?
+    var onCrossPageErasePoint: ((Int, CGPoint?, CGPoint, ToolSettings) -> Void)?
     var onLocalEraseModified: ((Int) -> Void)?
     var onCrossPageEraseEnded: (() -> Void)?
     var onCrossPageSmartHighlightChanged: ((Int, CGPoint, CGPoint, InkCanvasView) -> Void)?
@@ -1411,10 +1411,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                                 context: bCtx,
                                 includeGrain: false,
                                 infiniteBoard: false,
-                                paperStyle: PaperStyle(template: .none),
-                                nightPaper: isNight,
                                 dimmedStrokeIDs: dimStrokes,
                                 dimmedTapeIDs: dimTapes,
+                                paperStyle: PaperStyle(template: .none),
+                                nightPaper: isNight,
                                 preferSprites: true
                             )
                         }
@@ -5935,11 +5935,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     cullRect: cull,
                     context: context,
                     includeGrain: true, infiniteBoard:isInfiniteWhiteboard, replay: replayFrame,
-                    paperStyle: paperStyle,
-                    nightPaper: night,
                     dimmedStrokeIDs: effectiveHoveredEraseStrokeIDs,
                     dimmedTapeIDs: effectiveHoveredEraseTapeIDs,
                     dimmedMarkupIDs: hoveredWholeEraseMarkupIDs,
+                    paperStyle: paperStyle,
+                    nightPaper: night,
                     preferSprites: true
                 )
                 if !isInfiniteWhiteboard && !crossPageOverflow.isEmpty {
@@ -7917,7 +7917,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 let loc = touch.location(in: self)
                 if !isInfiniteWhiteboard, !bounds.contains(loc),
                    let cross = onCrossPageLookup?(loc, self), cross.pageIndex != pageIndex {
-                    onCrossPageErasePoint?(cross.pageIndex, cross.pagePoint, settings)
+                    onCrossPageErasePoint?(cross.pageIndex, nil, cross.pagePoint, settings)
                 } else {
                     let pt = pagePoint(from: loc)
                     lastLocalCenter = pt
@@ -8319,7 +8319,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 let loc = touch.location(in: self)
                 if !isInfiniteWhiteboard, !bounds.contains(loc),
                    let cross = onCrossPageLookup?(loc, self), cross.pageIndex != pageIndex {
-                    onCrossPageErasePoint?(cross.pageIndex, cross.pagePoint, settings)
+                    onCrossPageErasePoint?(cross.pageIndex, nil, cross.pagePoint, settings)
                 } else {
                     let res = applyEraser(at: pagePoint(from: loc), settings: settings, deferDisplay: true)
                     if res.modified {
