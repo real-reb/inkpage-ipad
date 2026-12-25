@@ -271,14 +271,17 @@ struct ImageCropSheet: View {
                 } else {
                     let nx = max(0, min(1, Double((value.location.x - imageFrame.minX) / imageFrame.width)))
                     let ny = max(0, min(1, Double((value.location.y - imageFrame.minY) / imageFrame.height)))
-                    let pt = NormalizedCropPoint(x: nx, y: ny)
                     if !isDrawingFreehand {
                         isDrawingFreehand = true
-                        visualMaskPoints = [pt]
+                        visualMaskPoints = [NormalizedCropPoint(x: nx, y: ny)]
                     } else if let last = visualMaskPoints.last {
-                        let dist = hypot(pt.x - last.x, pt.y - last.y)
-                        if dist >= 0.008 {
-                            visualMaskPoints.append(pt)
+                        let rawDist = hypot(nx - last.x, ny - last.y)
+                        // Fine 0.003 step + gentle input smoothing eliminates hand tremor without lag.
+                        if rawDist >= 0.003 {
+                            let alpha = min(0.82, max(0.45, rawDist * 28.0))
+                            let sx = max(0, min(1, last.x + (nx - last.x) * alpha))
+                            let sy = max(0, min(1, last.y + (ny - last.y) * alpha))
+                            visualMaskPoints.append(NormalizedCropPoint(x: sx, y: sy))
                         }
                     }
                 }
@@ -290,6 +293,8 @@ struct ImageCropSheet: View {
                     isDrawingFreehand = false
                     if visualMaskPoints.count < 3 {
                         visualMaskPoints = []
+                    } else {
+                        visualMaskPoints = Self.smoothClosedContour(visualMaskPoints)
                     }
                 }
             }
@@ -421,17 +426,13 @@ struct ImageCropSheet: View {
         if screenPoints.count >= 3 {
             Path { path in
                 path.addRect(imageFrame)
-                path.move(to: screenPoints[0])
-                for pt in screenPoints.dropFirst() { path.addLine(to: pt) }
-                path.closeSubpath()
+                Self.appendSmoothLoop(screenPoints, closed: true, to: &path)
             }
             .fill(Color.black.opacity(0.46), style: FillStyle(eoFill: true))
             .allowsHitTesting(false)
 
             Path { path in
-                path.move(to: screenPoints[0])
-                for pt in screenPoints.dropFirst() { path.addLine(to: pt) }
-                if !isDrawingFreehand { path.closeSubpath() }
+                Self.appendSmoothLoop(screenPoints, closed: !isDrawingFreehand, to: &path)
             }
             .stroke(
                 Color.markAccent,
@@ -537,6 +538,65 @@ struct ImageCropSheet: View {
             width: size.width,
             height: size.height
         )
+    }
+
+    /// Appends a C1-continuous quadratic midpoint Bézier curve so freehand crop contours have zero jagged corners.
+    private static func appendSmoothLoop(_ pts: [CGPoint], closed: Bool, to path: inout Path) {
+        guard pts.count >= 2 else { return }
+        if closed && pts.count >= 3 {
+            let n = pts.count
+            let start = CGPoint(x: (pts[n - 1].x + pts[0].x) * 0.5, y: (pts[n - 1].y + pts[0].y) * 0.5)
+            path.move(to: start)
+            for i in 0..<n {
+                let next = pts[(i + 1) % n]
+                let mid = CGPoint(x: (pts[i].x + next.x) * 0.5, y: (pts[i].y + next.y) * 0.5)
+                path.addQuadCurve(to: mid, control: pts[i])
+            }
+            path.closeSubpath()
+        } else {
+            path.move(to: pts[0])
+            if pts.count == 2 {
+                path.addLine(to: pts[1])
+                return
+            }
+            for i in 1..<(pts.count - 1) {
+                let mid = CGPoint(x: (pts[i].x + pts[i + 1].x) * 0.5, y: (pts[i].y + pts[i + 1].y) * 0.5)
+                path.addQuadCurve(to: mid, control: pts[i])
+            }
+            path.addLine(to: pts[pts.count - 1])
+        }
+    }
+
+    /// Gently removes micro-jitter & sharp kinks on pen-up while preserving the overall freehand silhouette.
+    private static func smoothClosedContour(_ raw: [NormalizedCropPoint]) -> [NormalizedCropPoint] {
+        guard raw.count >= 4 else { return raw }
+        // First drop near-duplicate samples so Laplacian smoothing operates over uniform arc spacing.
+        var pts: [NormalizedCropPoint] = [raw[0]]
+        for p in raw.dropFirst() {
+            let last = pts[pts.count - 1]
+            if hypot(p.x - last.x, p.y - last.y) >= 0.004 {
+                pts.append(p)
+            }
+        }
+        if pts.count >= 4, let f = pts.first, let l = pts.last, hypot(f.x - l.x, f.y - l.y) < 0.004 {
+            pts.removeLast()
+        }
+        guard pts.count >= 4 else { return raw }
+        for _ in 0..<2 {
+            let n = pts.count
+            var next = [NormalizedCropPoint]()
+            next.reserveCapacity(n)
+            for i in 0..<n {
+                let prev = pts[(i - 1 + n) % n]
+                let curr = pts[i]
+                let after = pts[(i + 1) % n]
+                let sx = max(0, min(1, 0.22 * prev.x + 0.56 * curr.x + 0.22 * after.x))
+                let sy = max(0, min(1, 0.22 * prev.y + 0.56 * curr.y + 0.22 * after.y))
+                next.append(NormalizedCropPoint(x: sx, y: sy))
+            }
+            pts = next
+        }
+        return pts
     }
 
     private static func toVisual(rect: NormalizedCropRect, mirroredX: Bool, mirroredY: Bool) -> NormalizedCropRect {

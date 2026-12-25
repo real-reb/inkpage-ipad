@@ -405,16 +405,16 @@ enum ImageToInkConverter {
                         y: annotation.mirroredY == true ? 1 : -1)
 
             if let mask = annotation.cropMaskPoints, mask.count >= 3 {
-                let maskPath = CGMutablePath()
                 let cw = max(activeCrop.width, 0.0001)
                 let ch = max(activeCrop.height, 0.0001)
-                for (idx, pt) in mask.enumerated() {
+                let localPts: [CGPoint] = mask.map { pt in
                     let u = (pt.x - activeCrop.x) / cw
                     let v = (pt.y - activeCrop.y) / ch
-                    let local = CGPoint(x: (u - 0.5) * fullW, y: (0.5 - v) * fullH)
-                    if idx == 0 { maskPath.move(to: local) } else { maskPath.addLine(to: local) }
+                    return CGPoint(x: (u - 0.5) * fullW, y: (0.5 - v) * fullH)
                 }
-                maskPath.closeSubpath()
+                let maskPath = StrokeRenderer.smoothClosedCropPath(localPts)
+                ctx.setAllowsAntialiasing(true)
+                ctx.setShouldAntialias(true)
                 ctx.addPath(maskPath)
                 ctx.clip()
             }

@@ -410,6 +410,29 @@ enum StrokeRenderer {
         return decoded
     }
 
+    /// Builds a C1-continuous closed quadratic midpoint Bézier CGPath for smooth anti-aliased freehand image cropping.
+    static func smoothClosedCropPath(_ pts: [CGPoint]) -> CGPath {
+        let path = CGMutablePath()
+        let n = pts.count
+        guard n >= 3 else {
+            if let first = pts.first {
+                path.move(to: first)
+                for p in pts.dropFirst() { path.addLine(to: p) }
+                path.closeSubpath()
+            }
+            return path
+        }
+        let start = CGPoint(x: (pts[n - 1].x + pts[0].x) * 0.5, y: (pts[n - 1].y + pts[0].y) * 0.5)
+        path.move(to: start)
+        for i in 0..<n {
+            let next = pts[(i + 1) % n]
+            let mid = CGPoint(x: (pts[i].x + next.x) * 0.5, y: (pts[i].y + next.y) * 0.5)
+            path.addQuadCurve(to: mid, control: pts[i])
+        }
+        path.closeSubpath()
+        return path
+    }
+
     static func drawImage(_ annotation: ImageAnnotation, context: CGContext) {
         guard let image = uiImage(for: annotation), let cgImage = image.cgImage else { return }
         let rect = CGRect(x: annotation.x, y: annotation.y,
@@ -433,16 +456,16 @@ enum StrokeRenderer {
         context.translateBy(x: rect.midX, y: rect.midY)
         context.scaleBy(x: annotation.mirroredX == true ? -1 : 1, y: annotation.mirroredY == true ? 1 : -1)
         if let mask = annotation.cropMaskPoints, mask.count >= 3 {
-            let maskPath = CGMutablePath()
             let cw = max(activeCrop.width, 0.0001)
             let ch = max(activeCrop.height, 0.0001)
-            for (idx, pt) in mask.enumerated() {
+            let localPts: [CGPoint] = mask.map { pt in
                 let u = (pt.x - activeCrop.x) / cw
                 let v = (pt.y - activeCrop.y) / ch
-                let local = CGPoint(x: (u - 0.5) * rect.width, y: (0.5 - v) * rect.height)
-                if idx == 0 { maskPath.move(to: local) } else { maskPath.addLine(to: local) }
+                return CGPoint(x: (u - 0.5) * rect.width, y: (0.5 - v) * rect.height)
             }
-            maskPath.closeSubpath()
+            let maskPath = Self.smoothClosedCropPath(localPts)
+            context.setAllowsAntialiasing(true)
+            context.setShouldAntialias(true)
             context.addPath(maskPath)
             context.clip()
         } else if annotation.roundedMedia == true {
