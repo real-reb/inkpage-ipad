@@ -227,6 +227,8 @@ final class MetalWhiteboardView: UIView {
     private var lastDrawableSize: CGSize = .zero
 
     private var strokeCache: [UUID: CachedStrokeMesh] = [:]
+    private var colorRGBCache: [String: (r: Float, g: Float, b: Float, a: CGFloat)] = [:]
+    private var colorRGBCacheNightKey: Int = -999
     private var objectCache: [UUID: CachedObjectTexture] = [:]
     private var objectCacheBytes = 0
     private var pendingAsyncObjects = Set<UUID>()
@@ -262,9 +264,19 @@ final class MetalWhiteboardView: UIView {
 
     func clearCaches() {
         strokeCache.removeAll()
+        colorRGBCache.removeAll()
         objectCache.removeAll()
         objectCacheBytes = 0
         pendingAsyncObjects.removeAll()
+    }
+
+    /// Immediately completes any deferred pen-lift handoff before a new stroke starts,
+    /// eliminating the rare 1-frame flicker when writing two strokes within 16ms.
+    func flushPendingHandoffIfNeeded() {
+        guard !pendingPresentedCallbacks.isEmpty else { return }
+        link?.invalidate()
+        link = nil
+        drawIfPossible(fromDisplayLink: true)
     }
 
     func render(scene: SceneState, onPresented: (() -> Void)? = nil) {
@@ -278,7 +290,7 @@ final class MetalWhiteboardView: UIView {
         if (scene.isNavigating || scene.replay != nil) && onPresented == nil {
             scheduleRedraw()
         } else {
-            drawIfPossible()
+            drawIfPossible(fromDisplayLink: false)
         }
     }
 
@@ -295,7 +307,7 @@ final class MetalWhiteboardView: UIView {
         link?.invalidate()
         link = nil
         if needsRedraw {
-            drawIfPossible()
+            drawIfPossible(fromDisplayLink: true)
         }
     }
 
@@ -404,7 +416,56 @@ final class MetalWhiteboardView: UIView {
         return (outPts, outW)
     }
 
-    private func cachedStrokeMesh(for stroke: InkStroke, device: MTLDevice) -> CachedStrokeMesh? {
+    private func fastRGBA(for rawStroke: InkStroke, night: Bool, layerOpacity: CGFloat) -> (r: Float, g: Float, b: Float, a: CGFloat) {
+        let nightKey = night ? NightPaper.floorByte : -1
+        if colorRGBCacheNightKey != nightKey {
+            colorRGBCache.removeAll(keepingCapacity: true)
+            colorRGBCacheNightKey = nightKey
+        }
+        let rgb: (r: Float, g: Float, b: Float, a: CGFloat)
+        if let cached = colorRGBCache[rawStroke.colorHex] {
+            rgb = cached
+        } else {
+            let effHex = night ? NightPaper.hex(rawStroke.colorHex) : rawStroke.colorHex
+            let base = UIColor(hex: effHex)
+            var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, baseA: CGFloat = 1
+            if !base.getRed(&r, green: &g, blue: &b, alpha: &baseA) {
+                var white: CGFloat = 0
+                if base.getWhite(&white, alpha: &baseA) { r = white; g = white; b = white }
+            }
+            rgb = (Float(r), Float(g), Float(b), baseA)
+            colorRGBCache[rawStroke.colorHex] = rgb
+        }
+        let strokeAlpha: CGFloat
+        switch rawStroke.tool {
+        case .highlighter:
+            strokeAlpha = rawStroke.highlighterOpacity ?? 0.38
+        case .ballpoint:
+            strokeAlpha = 0.96
+        case .pencil:
+            strokeAlpha = CGFloat(BrushMath.clamp(rawStroke.pencilOpacity ?? 1.0, 0.2, 1.0))
+        case .inkFeather:
+            if rawStroke.inkVersion == 6 {
+                let density = BrushMath.clamp(rawStroke.flowInkDensity ?? 0.89, 0, 1)
+                strokeAlpha = CGFloat(0.55 + 0.45 * density)
+            } else {
+                let density = BrushMath.clamp(rawStroke.flowInkDensity ?? 0.65, 0, 1)
+                let tiltShade = BrushMath.clamp(rawStroke.flowTiltShade ?? 0.68, 0, 1)
+                let sampleAlt = rawStroke.points.isEmpty ? (Double.pi / 2) : (rawStroke.points.first?.altitude ?? Double.pi / 2)
+                let sampleP = rawStroke.points.first?.pressure ?? 0.25
+                strokeAlpha = CGFloat(FlowBezier.featherAlpha(pressure: sampleP, altitude: sampleAlt,
+                                                              inkDensity: density, tiltShade: tiltShade))
+            }
+        default:
+            strokeAlpha = 1.0
+        }
+        return (rgb.r, rgb.g, rgb.b, strokeAlpha * rgb.a * layerOpacity)
+    }
+
+    private func cachedStrokeMesh(for stroke: InkStroke, fastNavigate: Bool = false, device: MTLDevice) -> CachedStrokeMesh? {
+        if fastNavigate, let hit = strokeCache[stroke.id] {
+            return hit
+        }
         let fp = Self.strokeFingerprint(stroke)
         if let hit = strokeCache[stroke.id], hit.fingerprint == fp {
             return hit
@@ -504,13 +565,19 @@ final class MetalWhiteboardView: UIView {
                 h.combine(1); h.combine(s.colorHex); h.combine(s.baseWidth); h.combine(s.points.count)
                 h.combine(s.shapeKind); h.combine(s.shapeFilled); h.combine(s.shapeRoundedCorners)
                 h.combine(s.shapeRotation); h.combine(s.lineStyle); h.combine(s.highlighterOpacity); h.combine(s.graphiteSeed)
-                if let f = s.points.first, let l = s.points.last {
-                    h.combine(Int(((l.x - f.x) * 100).rounded()))
-                    h.combine(Int(((l.y - f.y) * 100).rounded()))
-                    if s.points.count > 2 {
-                        let m = s.points[s.points.count / 2]
-                        h.combine(Int(((m.x - f.x) * 100).rounded()))
-                        h.combine(Int(((m.y - f.y) * 100).rounded()))
+                if let f = s.points.first {
+                    let count = s.points.count
+                    let step = max(1, count / 12)
+                    var i = 1
+                    while i < count {
+                        let p = s.points[i]
+                        h.combine(Int(((p.x - f.x) * 100).rounded()))
+                        h.combine(Int(((p.y - f.y) * 100).rounded()))
+                        i += step
+                    }
+                    if let l = s.points.last {
+                        h.combine(Int(((l.x - f.x) * 100).rounded()))
+                        h.combine(Int(((l.y - f.y) * 100).rounded()))
                     }
                 }
             case .text(let t):
@@ -761,19 +828,20 @@ final class MetalWhiteboardView: UIView {
         var items: [(mesh: CachedStrokeMesh, r: Float, g: Float, b: Float)]
     }
 
-    private func drawIfPossible() {
+    private func drawIfPossible(fromDisplayLink: Bool = false) {
         guard let scene = latestScene, let res = Self.resources,
               bounds.width > 0.5, bounds.height > 0.5 else { return }
         let drawStart = CACurrentMediaTime()
         let handoff = !pendingPresentedCallbacks.isEmpty
-        // Pace non-handoff commits to <= 1 per VSync so gesture end / inertia glide / updateUIView
-        // never double-submit inside one 16.6ms frame and starve the 3-drawable CAMetalLayer swapchain.
+        // Pace non-display-link commits so duplicate updateUIView calls never double-submit inside
+        // one VSync, while NEVER skipping an actual CADisplayLink tick (eliminates 29ms skipped frames!).
         let hz = Double(max(60, window?.screen.maximumFramesPerSecond ?? 60))
-        if !handoff && (drawStart - lastSubmitTime) < (0.72 / hz) {
+        if !handoff && !fromDisplayLink && (drawStart - lastSubmitTime) < (0.45 / hz) {
             scheduleRedraw()
             return
         }
-        guard frameSemaphore.wait(timeout: .now()) == .success else {
+        let waitTimeout: DispatchTime = handoff ? (.now() + .milliseconds(4)) : .now()
+        guard frameSemaphore.wait(timeout: waitTimeout) == .success else {
             scheduleRedraw()
             return
         }
@@ -837,16 +905,15 @@ final class MetalWhiteboardView: UIView {
                 if progress < 1 { cursor = replay.elapsed - onset }
                 effOpacity *= CGFloat(0.2 + 0.8 * progress)
             }
-            let s = NightPaper.stroke(rawStroke, scene.night)
-            if Self.isDirectVectorStroke(s) {
-                guard let mesh = cachedStrokeMesh(for: s, device: res.device),
+            if Self.isDirectVectorStroke(rawStroke) {
+                guard let mesh = cachedStrokeMesh(for: rawStroke, fastNavigate: scene.isNavigating && !handoff, device: res.device),
                       mesh.worldBounds.intersects(visibleWorld) else { return }
                 let progressive = cursor != nil && !mesh.isTranslucent && normalOpacity >= 0.995
                 if progressive { effOpacity = normalOpacity * 0.2 }
-                let rgba = MetalLiveInkView.resolvedRGBA(for: s, layerOpacity: effOpacity)
+                let rgba = fastRGBA(for: rawStroke, night: scene.night, layerOpacity: effOpacity)
                 // Route pencil strokes AND translucent/dimmed strokes through unionScratch (.max blend)
                 // so overlapping pencil capsule joints match live MetalLiveInkView 1:1 with zero dark-mode grain shift!
-                let isPencil = (s.tool == .pencil)
+                let isPencil = (rawStroke.tool == .pencil)
                 let wantsUnion = isPencil || mesh.isTranslucent || rgba.a < 0.995
                 if wantsUnion && unionJobs.count < maxScratchSlots {
                     if let lastCmd = commands.last,
@@ -854,11 +921,11 @@ final class MetalWhiteboardView: UIView {
                        abs(existingAlpha - Float(rgba.a)) < 0.005,
                        slot == unionJobs.count - 1,
                        unionJobs[slot].isPencil == isPencil,
-                       unionJobs[slot].colorHex == s.colorHex {
+                       unionJobs[slot].colorHex == rawStroke.colorHex {
                         unionJobs[slot].items.append((mesh, rgba.r, rgba.g, rgba.b))
                     } else {
                         let slot = unionJobs.count
-                        unionJobs.append(UnionPassJob(slot: slot, colorHex: s.colorHex, isPencil: isPencil,
+                        unionJobs.append(UnionPassJob(slot: slot, colorHex: rawStroke.colorHex, isPencil: isPencil,
                                                       items: [(mesh, rgba.r, rgba.g, rgba.b)]))
                         commands.append(.unionScratch(slot: slot, alpha: Float(rgba.a)))
                     }
@@ -874,8 +941,7 @@ final class MetalWhiteboardView: UIView {
             } else {
                 let item = RasterItem.stroke(rawStroke)
                 let rect = item.worldRect
-                let isSmallObj = rect.width * screenScale * zoom <= 320 && rect.height * screenScale * zoom <= 320
-                let allowSync = handoff || (isSmallObj && (CACurrentMediaTime() - drawStart) < 0.002)
+                let allowSync = handoff
                 guard rect.intersects(visibleWorld),
                       let tex = cachedObjectTexture(for: item, screenScale: screenScale, zoom: zoom,
                                                     visibleWorld: visibleWorld, night: scene.night, isNavigating: scene.isNavigating && !handoff,
@@ -888,7 +954,7 @@ final class MetalWhiteboardView: UIView {
             if let excluded, excluded.imageIDs.contains(img.id) { return }
             let item = RasterItem.image(img)
             let rect = item.worldRect
-            let allowSync = handoff || (CACurrentMediaTime() - drawStart) < 0.004
+            let allowSync = handoff
             guard rect.intersects(visibleWorld),
                   let tex = cachedObjectTexture(for: item, screenScale: screenScale, zoom: zoom,
                                                 visibleWorld: visibleWorld, night: scene.night, isNavigating: scene.isNavigating,
@@ -901,7 +967,7 @@ final class MetalWhiteboardView: UIView {
             if let excluded, excluded.textIDs.contains(txt.id) { return }
             let item = RasterItem.text(txt)
             let rect = item.worldRect
-            let allowSync = handoff || (CACurrentMediaTime() - drawStart) < 0.004
+            let allowSync = handoff
             guard rect.intersects(visibleWorld),
                   let tex = cachedObjectTexture(for: item, screenScale: screenScale, zoom: zoom,
                                                 visibleWorld: visibleWorld, night: scene.night, isNavigating: scene.isNavigating,
@@ -914,7 +980,7 @@ final class MetalWhiteboardView: UIView {
             let effOpacity = scene.dimmedTapeIDs.contains(tape.id) ? layerOpacity * 0.20 : layerOpacity
             let item = RasterItem.tape(tape)
             let rect = item.worldRect
-            let allowSync = handoff || (CACurrentMediaTime() - drawStart) < 0.004
+            let allowSync = handoff
             guard rect.intersects(visibleWorld),
                   let tex = cachedObjectTexture(for: item, screenScale: screenScale, zoom: zoom,
                                                 visibleWorld: visibleWorld, night: scene.night, isNavigating: scene.isNavigating && !handoff,
@@ -1167,7 +1233,7 @@ final class MetalWhiteboardView: UIView {
             command.present(drawable)
             command.commit()
         }
-        lastSubmitTime = CACurrentMediaTime()
+        lastSubmitTime = drawStart
 
         let drawEnd = CACurrentMediaTime()
         let totalUS = Int((drawEnd - drawStart) * 1e6)
@@ -1329,23 +1395,27 @@ static inline float wbValueNoise(float2 p) {
     return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
 }
 
-// Hardware-accelerated 2B graphite pencil fragment shader (byte-for-byte identical to MetalLiveInkView.pencilFragment
-// so live strokes and committed whiteboard strokes match 1:1 in both Light and Dark modes).
+// Hardware-accelerated GoodNotes-calibrated graphite pencil fragment shader
+// (byte-for-byte identical to MetalLiveInkView.pencilFragment so live and committed strokes match 1:1).
 fragment float4 wbPencilFragment(InkRaster in [[stage_in]], constant StrokeUniforms &u [[buffer(1)]]) {
     float d = sdUnevenCapsuleWB(in.uv, in.shape.x, in.shape.y, in.shape.z);
     float radius = max(max(in.shape.y, in.shape.z), 0.35f);
     float fw = max(length(float2(dfdx(d), dfdy(d))), 0.00001f);
-    float edgeMask = smoothstep(max(0.85f * fw, radius * 0.22f), -max(0.85f * fw, radius * 0.38f), d);
+    float edgeMask = smoothstep(max(0.85f * fw, radius * 0.18f), -max(0.85f * fw, radius * 0.30f), d);
     if (edgeMask <= 0.002f) { discard_fragment(); }
     float2 sp = in.page + u.style.xy;
-    float coarseTooth = wbValueNoise(sp * 0.95f);
-    float fineGrain = wbHash21(floor(sp * 3.6f));
-    float tooth = 0.66f * coarseTooth + 0.34f * fineGrain;
+    float microSpeckle = wbHash21(floor(sp * 5.5f));
+    float midGrain = wbHash21(floor(sp * 2.75f + float2(17.3f, 9.1f)));
+    float paperTooth = wbValueNoise(sp * 1.45f);
+    float tooth = 0.44f * microSpeckle + 0.30f * midGrain + 0.26f * paperTooth;
+    float pressAlpha = in.shape.w > 0.001f ? in.shape.w : 0.56f;
+    float pressNorm = clamp((pressAlpha - 0.10f) / 0.68f, 0.0f, 1.0f);
     float core = clamp(-d / radius, 0.0f, 1.0f);
-    float threshold = mix(0.60f, 0.22f, sqrt(core));
-    float deposit = smoothstep(threshold - 0.16f, threshold + 0.22f, tooth);
-    float pressAlpha = in.shape.w > 0.001f ? in.shape.w : 0.82f;
-    float finalA = edgeMask * deposit * clamp(0.70f + 0.28f * core, 0.0f, 1.0f) * pressAlpha * u.style.z;
+    float centerThresh = mix(0.50f, 0.30f, pressNorm);
+    float edgeThresh = mix(0.76f, 0.60f, pressNorm);
+    float threshold = mix(edgeThresh, centerThresh, pow(core, 0.65f));
+    float deposit = smoothstep(threshold - 0.08f, threshold + 0.10f, tooth);
+    float finalA = edgeMask * deposit * clamp(0.45f + 0.55f * pressAlpha, 0.14f, 0.86f) * (0.62f + 0.38f * core) * u.style.z;
     if (finalA <= 0.004f) { discard_fragment(); }
     return float4(u.color.rgb * finalA, finalA);
 }

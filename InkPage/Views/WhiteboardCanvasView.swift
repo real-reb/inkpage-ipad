@@ -254,7 +254,10 @@ struct WhiteboardCanvasView: UIViewRepresentable {
             threeFingerRedo.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
             threeFingerRedo.delegate = self
             canvas.addGestureRecognizer(threeFingerRedo)
-        shortcuts.install(on:canvas,model:viewModel)
+            shortcuts.install(on:canvas,model:viewModel)
+            if let edgePan = shortcuts.edgePanRecognizer {
+                panGesture?.require(toFail: edgePan)
+            }
 
             let pencilInteraction = UIPencilInteraction()
             pencilInteraction.delegate = self

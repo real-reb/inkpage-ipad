@@ -1250,17 +1250,105 @@ final class DocumentStore: ObservableObject {
         )
     }
 
-    /// Unified cover thumbnail (includes template & handwriting ink!) for Library Grid, List & Recently Deleted.
-    func thumbnail(for item: LibraryItem) -> UIImage? {
-        let ink = loadInk(for: item)
-        if item.isWhiteboard {
-            return renderWhiteboardThumbnail(ink: ink, maxWidth: 496)
+    // MARK: - Unified 2-Tier High-Resolution Cover Thumbnail Cache (RAM + Persistent Disk)
+
+    private static let thumbnailCacheVersion = "v2"
+    private static let thumbnailMemoryCache: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.countLimit = 260
+        c.totalCostLimit = 64 * 1024 * 1024
+        return c
+    }()
+    private static let thumbnailDiskIOQueue = DispatchQueue(label: "com.lou.inkpage.thumbDisk", qos: .utility)
+
+    private static func thumbnailCacheKey(for item: LibraryItem) -> String {
+        let stamp = Int64((item.modifiedAt.timeIntervalSince1970 * 1000.0).rounded())
+        return "\(item.id.uuidString)_\(stamp)_\(thumbnailCacheVersion)"
+    }
+
+    private static func thumbnailCacheDirectory() -> URL {
+        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let dir = base.appendingPathComponent("NoteThumbnails", isDirectory: true)
+        if !FileManager.default.fileExists(atPath: dir.path) {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         }
-        return renderPageImage(item: item, ink: ink, page: 0, scale: 0.45)
+        return dir
+    }
+
+    /// Fast synchronous Tier-1 RAM lookup (0.01ms) so Grid, List & Sidebar show cached covers on frame 0 with zero flicker.
+    func cachedThumbnailIfAvailable(for item: LibraryItem) -> UIImage? {
+        let key = Self.thumbnailCacheKey(for: item) as NSString
+        return Self.thumbnailMemoryCache.object(forKey: key)
+    }
+
+    /// Fast Tier-2 persistent disk lookup (survives app restarts — unmodified notes never re-parse PDF/JSON or redraw).
+    func diskCachedThumbnail(for item: LibraryItem) -> UIImage? {
+        let key = Self.thumbnailCacheKey(for: item)
+        if let mem = Self.thumbnailMemoryCache.object(forKey: key as NSString) {
+            return mem
+        }
+        let url = Self.thumbnailCacheDirectory().appendingPathComponent("\(key).jpg")
+        guard let data = try? Data(contentsOf: url), let img = UIImage(data: data) else {
+            return nil
+        }
+        let cost = Int(img.size.width * img.size.height * img.scale * img.scale * 4)
+        Self.thumbnailMemoryCache.setObject(img, forKey: key as NSString, cost: max(1, cost))
+        return img
+    }
+
+    private static func persistThumbnail(_ image: UIImage, for item: LibraryItem, key: String) {
+        let cost = Int(image.size.width * image.size.height * image.scale * image.scale * 4)
+        thumbnailMemoryCache.setObject(image, forKey: key as NSString, cost: max(1, cost))
+        let notePrefix = "\(item.id.uuidString)_"
+        let fileName = "\(key).jpg"
+        thumbnailDiskIOQueue.async {
+            let dir = thumbnailCacheDirectory()
+            let targetURL = dir.appendingPathComponent(fileName)
+            if let jpeg = image.jpegData(compressionQuality: 0.88) {
+                try? jpeg.write(to: targetURL, options: .atomic)
+            }
+            // Remove stale cached thumbnails from earlier revisions of this same note.
+            if let entries = try? FileManager.default.contentsOfDirectory(atPath: dir.path) {
+                for name in entries where name.hasPrefix(notePrefix) && name != fileName {
+                    try? FileManager.default.removeItem(at: dir.appendingPathComponent(name))
+                }
+            }
+        }
+    }
+
+    /// Unified high-resolution cover thumbnail (2-tier RAM + disk cache; unmodified notes reuse cache without redrawing).
+    func thumbnail(for item: LibraryItem) -> UIImage? {
+        let key = Self.thumbnailCacheKey(for: item)
+        if let hit = Self.thumbnailMemoryCache.object(forKey: key as NSString) {
+            return hit
+        }
+        if let diskHit = diskCachedThumbnail(for: item) {
+            return diskHit
+        }
+        let ink = loadInk(for: item)
+        let rendered: UIImage?
+        if item.isWhiteboard {
+            rendered = renderWhiteboardThumbnail(ink: ink, maxWidth: 840)
+        } else {
+            // Dynamically scale cover to crisp ~840px Retina width (e.g. 1.41x on A4 instead of blurry 0.45x).
+            let targetScale: CGFloat = {
+                guard let doc = loadDocument(for: item),
+                      let page = doc.page(at: 0) else { return 1.25 }
+                let bounds = page.bounds(for: .cropBox)
+                let w = max(bounds.width, 1)
+                return min(1.6, max(0.75, 840.0 / w))
+            }()
+            rendered = renderPageImage(item: item, ink: ink, page: 0, scale: targetScale)
+        }
+        if let rendered {
+            Self.persistThumbnail(rendered, for: item, key: key)
+        }
+        return rendered
     }
 
     func renderWhiteboardThumbnail(ink: DocumentInkData, aspectRatio: CGFloat = coverAspectRatio,
-                                   maxWidth: CGFloat = 496, includeBackground: Bool = true) -> UIImage? {
+                                   maxWidth: CGFloat = 840, includeBackground: Bool = true) -> UIImage? {
         let worldRect = Self.whiteboardThumbnailRect(ink: ink, aspectRatio: aspectRatio)
         let width = max(1, maxWidth)
         let height = max(1, (width / aspectRatio).rounded())

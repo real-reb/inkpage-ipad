@@ -184,13 +184,13 @@ enum BrushMath {
                 let widthFactor: Double
                 if pencilHasPressure(stroke) {
                     let f = pencilPressureFactor(for: stroke, pressure: point.pressure)
-                    widthFactor = 0.68 + 0.72 * f
+                    widthFactor = 0.62 + 0.76 * f
                 } else {
                     widthFactor = 1.0
                 }
-                return stroke.baseWidth * widthFactor * (1 + 0.6 * tilt)
+                return stroke.baseWidth * widthFactor * (1 + 0.80 * tilt)
             }
-            return stroke.baseWidth * (0.72 + 0.68 * normalizedPressure(point.pressure)) * (1 + 0.6 * tilt)
+            return stroke.baseWidth * (0.68 + 0.72 * normalizedPressure(point.pressure)) * (1 + 0.80 * tilt)
         case .highlighter:
             if stroke.inkVersion == 10 && stroke.lineStyle == .variable {
                 return penWidth(stroke, pressure: point.pressure, speed: velocity,
@@ -672,12 +672,13 @@ struct OneEuroFilter {
     }
 
     /// Exponentially calibrated One Euro parameters across the 3-12 Hz human tremor band:
-    /// low stabilization stays ultra-responsive; high stabilization yields buttery-smooth lines.
+    /// 0% passes raw input; high stabilization yields unmistakably smooth, tremor-free lines.
     static func parameters(stabilization: Double, ballpoint: Bool) -> (minCutoff: Double, beta: Double) {
         let s = BrushMath.clamp(stabilization, 0, 1)
-        if !ballpoint { return (18.0 * pow(0.014, s), 0.045 * pow(0.02, s)) }
-        let minCutoff = 18.0 * pow(0.122, s)   // 18 Hz -> 6.3 Hz (0.5) -> 2.2 Hz (1.0)
-        let beta = 0.06 * pow(0.20, s)         // 0.06 -> 0.027 (0.5) -> 0.012 (1.0)
+        if s < 0.02 { return (minCutoff: 120.0, beta: 1.0) }
+        if !ballpoint { return (18.0 * pow(0.032, s), 0.045 * pow(0.035, s)) }
+        let minCutoff = 18.0 * pow(0.045, s)   // 18 Hz -> 3.8 Hz (0.5) -> 0.81 Hz (1.0)
+        let beta = 0.05 * pow(0.04, s)         // 0.05 -> 0.010 (0.5) -> 0.002 (1.0)
         return (minCutoff: minCutoff, beta: beta)
     }
 }
@@ -753,12 +754,14 @@ struct FlowBezierFilter {
         }
         let dt = max(timestamp - pt, 1.0 / 480.0)
         let speed = hypot(x - px, y - py) / dt // pt/s
-        // α_min(s): 0.92 at s=0 down to 0.16 at s=1; velocity term β·s·v snaps α -> 0.96 on fast strokes.
-        let alphaMin = BrushMath.lerp(0.92, 0.16, s)
-        let beta = 0.00145
-        // Reduce low-speed tremor in the same pass, releasing on fast strokes.
-        let damping = BrushMath.clamp(stability,0,1) * 0.76 / (1 + speed / 320)
-        let alpha = max(0.08, BrushMath.clamp(alphaMin + beta * s * speed, 0.16, 0.96) * (1 - damping))
+        let stab = BrushMath.clamp(stability, 0, 1)
+        let eff = max(s, stab * 0.90)
+        // α_min: 0.92 at 0% down to 0.12 at 100%; velocity term releases cleanly on fast flicks
+        // while keeping everyday handwriting speed (200-500 pt/s) genuinely stabilized when stab is high.
+        let alphaMin = BrushMath.lerp(0.92, 0.12, eff)
+        let beta = BrushMath.lerp(0.00145, 0.00045, stab)
+        let damping = stab * 0.86 / (1.0 + speed / 680.0)
+        let alpha = max(0.055, BrushMath.clamp(alphaMin + beta * eff * speed, 0.12, 0.96) * (1.0 - damping))
         let fx = alpha * x + (1.0 - alpha) * px
         let fy = alpha * y + (1.0 - alpha) * py
         prevX = fx

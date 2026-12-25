@@ -2250,29 +2250,38 @@ private struct LibraryCover: View {
     @EnvironmentObject private var store: DocumentStore
     @State private var image: UIImage?
     private static let queue = DispatchQueue(label: "InkPage.covers", qos: .userInitiated)
-    private static let cache: NSCache<NSString,UIImage> = {
-        let c = NSCache<NSString,UIImage>()
-        c.totalCostLimit = 32*1024*1024
-        return c
-    }()
+
     var body: some View {
         let key = "\(item.id)-\(item.modifiedAt.timeIntervalSince1970)"
+        let displayed = image ?? store.cachedThumbnailIfAvailable(for: item)
         Color(uiColor: .secondarySystemGroupedBackground).overlay {
-            if let image { PaperPreview(source:image).scaledToFill().scaleEffect(1.015) }
+            if let displayed { PaperPreview(source: displayed).scaledToFill().scaleEffect(1.015) }
             else { Image(systemName: "doc").foregroundStyle(.secondary) }
         }.clipped().task(id: key) {
-            image = Self.cache.object(forKey: key as NSString)
-            guard image == nil else { return }
-            try? await Task.sleep(nanoseconds: 45_000_000)
-            guard !Task.isCancelled else { return }
+            if let mem = store.cachedThumbnailIfAvailable(for: item) {
+                if image !== mem { image = mem }
+                return
+            }
             let renderer = store, note = item
+            // Tier-2 disk cache hit returns in <1ms without artificial delay or re-rendering.
+            let diskHit: UIImage? = await withCheckedContinuation { continuation in
+                Self.queue.async {
+                    continuation.resume(returning: renderer.diskCachedThumbnail(for: note))
+                }
+            }
+            if let diskHit {
+                if !Task.isCancelled { image = diskHit }
+                return
+            }
+            // Brief debounce only when a brand-new or modified note actually needs rendering.
+            try? await Task.sleep(nanoseconds: 30_000_000)
+            guard !Task.isCancelled else { return }
             let result: UIImage? = await withCheckedContinuation { continuation in
                 Self.queue.async {
                     continuation.resume(returning: autoreleasepool { renderer.thumbnail(for: note) })
                 }
             }
             if let result, !Task.isCancelled {
-                Self.cache.setObject(result, forKey: key as NSString, cost: Int(result.size.width*result.size.height*4))
                 image = result
             }
         }

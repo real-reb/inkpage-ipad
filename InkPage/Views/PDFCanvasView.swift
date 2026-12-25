@@ -589,7 +589,7 @@ struct PDFCanvasView: UIViewRepresentable {
             canvases[index] = canvas
             canvas.isInfiniteWhiteboard = false
             canvas.pageIndex = index
-            canvas.showTopSeamHairline = false
+            canvas.showTopSeamHairline = (view.displayDirection != .horizontal && index > 0)
             canvas.pdfPage = page
             canvas.pageSize = page.bounds(for: .cropBox).size
             canvas.applyPaper(night, page:page)
@@ -634,10 +634,11 @@ struct PDFCanvasView: UIViewRepresentable {
                 viewModel?.setCanvasTouchActive(active)
             }
             // Synchronous main-thread callbacks eliminate 1-frame ink disappearance flicker!
-            canvas.onStrokeFinished = { [weak viewModel, weak canvas] page, stroke in
+            canvas.onStrokeFinished = { [weak self, weak viewModel, weak canvas] page, stroke in
                 guard let viewModel else { return }
                 let rev = viewModel.addStroke(page:page,stroke:stroke)
                 canvas?.appliedContentRevision = rev
+                self?.syncCrossPageOverflow()
                 if page == viewModel.pageCount-1 {
                     let session = viewModel.pageSession
                     DispatchQueue.main.asyncAfter(deadline:.now()+0.18) { [weak viewModel] in
@@ -648,10 +649,11 @@ struct PDFCanvasView: UIViewRepresentable {
             canvas.onEraseBegan = { [weak viewModel] page in
                 viewModel?.eraseBegan(page: page)
             }
-            canvas.onEraseEnded = { [weak viewModel, weak canvas] page, strokes in
+            canvas.onEraseEnded = { [weak self, weak viewModel, weak canvas] page, strokes in
                 guard let viewModel else { return }
                 let rev = viewModel.eraseEnded(page: page, content: strokes)
                 canvas?.appliedContentRevision = rev
+                self?.syncCrossPageOverflow()
             }
             canvas.onSelectionChanged = { [weak viewModel] selection in
                 viewModel?.selectionChanged(selection)
@@ -703,14 +705,17 @@ struct PDFCanvasView: UIViewRepresentable {
                 self.syncCrossPageOverflow()
                 viewModel.revealSelectionToolbar()
             }
-            canvas.onTapeFinished = { [weak viewModel] page, tape in
+            canvas.onTapeFinished = { [weak self, weak viewModel] page, tape in
                 viewModel?.addTape(page: page, tape: tape)
+                self?.syncCrossPageOverflow()
             }
-            canvas.onCrossPageTapesFinished = { [weak viewModel] entries in
+            canvas.onCrossPageTapesFinished = { [weak self, weak viewModel] entries in
                 viewModel?.addTapesAcrossPages(entries)
+                self?.syncCrossPageOverflow()
             }
-            canvas.onTapeToggle = { [weak viewModel] page, tapeID in
+            canvas.onTapeToggle = { [weak self, weak viewModel] page, tapeID in
                 viewModel?.toggleTape(page: page, tapeID: tapeID)
+                self?.syncCrossPageOverflow()
             }
             // Cross-page writing, erasing, and image/selection dragging across adjacent PDF pages.
             // In seamless reading mode, the narrow seam between adjacent pages is never treated as outside-page.
@@ -777,6 +782,7 @@ struct PDFCanvasView: UIViewRepresentable {
                     self.canvases[page]?.finishExternalEraser()
                 }
                 self.externalErasedPages.removeAll()
+                self.syncCrossPageOverflow()
             }
             canvas.isUserInteractionEnabled = true
             configureGestures(view, force: true)
@@ -884,7 +890,7 @@ struct PDFCanvasView: UIViewRepresentable {
                     guard let nPage = doc.page(at: neighbor) else { continue }
                     let nSize = nPage.bounds(for: .cropBox).size
                     let nContent = viewModel.ink.content(for: neighbor)
-                    guard !nContent.images.isEmpty || !nContent.strokes.isEmpty || !nContent.texts.isEmpty else { continue }
+                    guard !nContent.images.isEmpty || !nContent.strokes.isEmpty || !nContent.texts.isEmpty || !nContent.tapes.isEmpty else { continue }
                     let isAbove = (neighbor == index - 1)
                     // Use exact live PDFView layout transform when both canvases are mounted so overflow aligns to 0.0px!
                     let offset: CGPoint = {
@@ -911,33 +917,44 @@ struct PDFCanvasView: UIViewRepresentable {
                     let exclImg = activeDragSel?.imageIDs ?? []
                     let exclStr = activeDragSel?.strokeIDs ?? []
                     let exclTxt = activeDragSel?.textIDs ?? []
+                    let exclTape = activeDragSel?.tapeIDs ?? []
                     let overflowImages = nContent.images.filter { img in
                         guard !exclImg.contains(img.id) else { return false }
                         let r = StrokeRenderer.rotatedBounds(CGRect(x: img.x, y: img.y, width: img.width, height: img.height), img.rotation)
-                        return isAbove ? (r.maxY > nSize.height + 0.25) : (r.minY < -0.25)
+                        return isAbove ? (r.maxY > nSize.height + 0.1) : (r.minY < -0.1)
                     }
-                    let overflowShapes = nContent.strokes.filter { s in
-                        guard !exclStr.contains(s.id), (s.tool == .shape || s.shapeKind != nil) else { return false }
-                        let r = InkGeometry.strokeBounds(s)
-                        return isAbove ? (r.maxY > nSize.height + 0.25) : (r.minY < -0.25)
+                    // Include ALL crossing strokes (pen, pencil, highlighter, shapes!) so cross-page ink stays 1 unified stroke!
+                    let overflowStrokes = nContent.strokes.filter { s in
+                        guard !exclStr.contains(s.id) else { return false }
+                        let pad = max(2.0, s.baseWidth * 0.85)
+                        let r = InkGeometry.strokeBounds(s).insetBy(dx: -pad, dy: -pad)
+                        return isAbove ? (r.maxY > nSize.height + 0.1) : (r.minY < -0.1)
                     }
                     let overflowTexts = nContent.texts.filter { t in
                         guard !exclTxt.contains(t.id) else { return false }
                         let r = StrokeRenderer.actualTextRect(t)
-                        return isAbove ? (r.maxY > nSize.height + 0.25) : (r.minY < -0.25)
+                        return isAbove ? (r.maxY > nSize.height + 0.1) : (r.minY < -0.1)
                     }
-                    if !overflowImages.isEmpty || !overflowShapes.isEmpty || !overflowTexts.isEmpty {
+                    // Include ALL crossing tapes so cross-page tape stays 1 unified tape!
+                    let overflowTapes = nContent.tapes.filter { t in
+                        guard !exclTape.contains(t.id), t.points.count > 1 else { return false }
+                        let pad = max(6.0, t.width * 0.85)
+                        let r = InkGeometry.bounds(of: t.points.map(\.cgPoint)).insetBy(dx: -pad, dy: -pad)
+                        return isAbove ? (r.maxY > nSize.height + 0.1) : (r.minY < -0.1)
+                    }
+                    if !overflowImages.isEmpty || !overflowStrokes.isEmpty || !overflowTexts.isEmpty || !overflowTapes.isEmpty {
                         slices.append(InkCanvasView.CrossPageOverflowSlice(
                             sourcePage: neighbor,
                             offset: offset,
                             images: overflowImages,
-                            shapes: overflowShapes,
-                            texts: overflowTexts
+                            strokes: overflowStrokes,
+                            texts: overflowTexts,
+                            tapes: overflowTapes
                         ))
                     }
                 }
                 if canvas.crossPageOverflow != slices {
-                    let summary = slices.map { "src=p\($0.sourcePage) off=(\(Int($0.offset.x)),\(Int($0.offset.y))) img=\($0.images.count) shp=\($0.shapes.count) txt=\($0.texts.count)" }.joined(separator: ";")
+                    let summary = slices.map { "src=p\($0.sourcePage) off=(\(Int($0.offset.x)),\(Int($0.offset.y))) img=\($0.images.count) str=\($0.strokes.count) txt=\($0.texts.count) tape=\($0.tapes.count)" }.joined(separator: ";")
                     InkDiagnostics.shared.record("overflow_sync p\(index) gap=\(String(format: "%.1f", pageGap)) [\(summary)]")
                 }
                 canvas.setCrossPageOverflow(slices)
@@ -990,21 +1007,21 @@ struct PDFCanvasView: UIViewRepresentable {
                                                         bottom: narrowMargins ? 6 : 14,
                                                         right: narrowMargins ? 2 : 18)
             } else {
-                // Seamless vertical continuous scroll with a subtle 2.0pt (Option C) gap between pages
-                // sitting on the bottom layer so objects and ink flow continuously across the seam.
+                // Seamless vertical continuous scroll with ZERO dead inter-page gap (`top: 0, bottom: 0`)
+                // and a subtle 2.0pt under-ink seam hairline drawn at zPosition = -10 strictly beneath all ink/tapes/media!
                 if pdfView.isUsingPageViewController {
                     pdfView.usePageViewController(false, withViewOptions: nil)
                 }
                 pdfView.displayMode = .singlePageContinuous
                 pdfView.displayDirection = .vertical
                 pdfView.pageShadowsEnabled = false
-                pdfView.pageBreakMargins = UIEdgeInsets(top: 1,
+                pdfView.pageBreakMargins = UIEdgeInsets(top: 0,
                                                         left: narrowMargins ? 0 : 28,
-                                                        bottom: 1,
+                                                        bottom: 0,
                                                         right: narrowMargins ? 0 : 28)
             }
-            for (_, canvas) in canvases {
-                canvas.showTopSeamHairline = false
+            for (idx, canvas) in canvases {
+                canvas.showTopSeamHairline = (!singlePage && idx > 0)
             }
             if let scroll = Self.findScrollView(in: pdfView) {
                 scroll.alwaysBounceHorizontal = singlePage
@@ -1144,6 +1161,9 @@ struct PDFCanvasView: UIViewRepresentable {
                 scroll?.panGestureRecognizer.addTarget(self,action: #selector(updateGlide(_:)))
                 if let guardRec = selectionDragGuard, let scroll {
                     scroll.panGestureRecognizer.require(toFail: guardRec)
+                }
+                if let edgePan = shortcuts.edgePanRecognizer, let scroll {
+                    scroll.panGestureRecognizer.require(toFail: edgePan)
                 }
                 viewportObservation = scroll?.observe(\.bounds, options: [.new]) { [weak self] scrollView, _ in
                     guard let self else { return }

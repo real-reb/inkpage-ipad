@@ -265,6 +265,9 @@ private struct EditorWorkspaceView: View {
     @State private var switcherMounted = false
     @State private var noteSwitcherSplitMode = false
     @State private var isFullScreenWindowState = true
+    @State private var switcherSafeTop: CGFloat = 0
+    @State private var switcherSafeBottom: CGFloat = 0
+    @State private var switcherWindowControlsLeading: CGFloat = 0
     @State private var switcherDragOffset: CGFloat = 0
     @State private var isDraggingSwitcher = false
     @AppStorage("library.starred") private var switcherStarredRaw = ""
@@ -468,17 +471,30 @@ private struct EditorWorkspaceView: View {
                     .padding(.top, 6 + (hideStatusBar ? max(0,CGFloat(toolbarTopInset)-chrome.safeAreaInsets.top) : 0))
                     .padding(.bottom, 14)
                     .onAppear {
+                        switcherSafeTop = chrome.safeAreaInsets.top
+                        switcherSafeBottom = chrome.safeAreaInsets.bottom
+                        switcherWindowControlsLeading = chrome.windowControlsLeadingInset
                         if !hideStatusBar && chrome.safeAreaInsets.top > 0 {
                             toolbarTopInset = Double(chrome.safeAreaInsets.top)
                         }
                     }
                     .onChange(of:chrome.safeAreaInsets.top) { inset in
+                        switcherSafeTop = inset
                         if !hideStatusBar && inset > 0 { toolbarTopInset = Double(inset) }
                     }
+                    .onChange(of: chrome.safeAreaInsets.bottom) { switcherSafeBottom = $0 }
+                    .onChange(of: chrome.windowControlsLeadingInset) { switcherWindowControlsLeading = $0 }
                     if !focused { movablePalette(in: chrome) }
-                    noteSwitcherLayer(in: chrome)
                 }
                 .coordinateSpace(name: "editorChrome")
+
+                // Full-screen edge-to-edge Note Switcher layer (truly ignores safe area so neither
+                // the dimmed scrim nor the sidebar ever leaves a white strip behind the status bar!)
+                GeometryReader { fullGeo in
+                    noteSwitcherLayer(in: fullGeo)
+                }
+                .ignoresSafeArea()
+                .coordinateSpace(name: "editorSwitcher")
                 if activeViewModel.selection != nil && activeViewModel.isSelectionToolbarVisible {
                     GeometryReader { geo in
                         SelectionAnchor(model: activeViewModel) { frame in
@@ -683,8 +699,8 @@ private struct EditorWorkspaceView: View {
         .modifier(NoteTranslation(text:$translateShareText))
         .onChange(of:activeViewModel.focusToken) { _ in focused.toggle() }
         .onChange(of:activeViewModel.switchToken) { _ in
-            guard !noSwitcher, isFullScreenWindowState else { return }
-            withAnimation(.easeOut(duration: 0.32)) {
+            guard !noSwitcher, !focused else { return }
+            withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
                 noteSwitcherSplitMode = false
                 showingNoteSwitcher = true
                 switcherDragOffset = 0
@@ -4108,12 +4124,8 @@ private struct EditorWorkspaceView: View {
     }
 
     @ViewBuilder
-    private func noteSwitcherLayer(in chrome: GeometryProxy) -> some View {
-        let size = chrome.size
-        let topInset = chrome.safeAreaInsets.top
-        let bottomInset = chrome.safeAreaInsets.bottom
-        let fullHeight = size.height + topInset + bottomInset
-        let verticalBleedOffset = (bottomInset - topInset) * 0.5
+    private func noteSwitcherLayer(in fullGeo: GeometryProxy) -> some View {
+        let size = fullGeo.size
         let sidebarWidth: CGFloat = SidebarLayoutMetrics.drawerWidth(for: size.width)
         let rawProgress: CGFloat = {
             if showingNoteSwitcher {
@@ -4126,28 +4138,28 @@ private struct EditorWorkspaceView: View {
         let isDraggingCard = switcherDraggedNote != nil
         let activeZone = isDraggingCard ? computeDropZone(for: switcherDragPoint, in: size, sidebarWidth: sidebarWidth) : nil
 
-        let canEdgeSwipeSwitcher = !noSwitcher && chrome.isFullScreenWindow && !showingNoteSwitcher && !focused
+        let canEdgeSwipeSwitcher = !noSwitcher && !showingNoteSwitcher && !focused
 
         ZStack(alignment: .leading) {
-            // 1. Left-edge interactive swipe-to-open grabber (Full Screen mode only; works on notebooks & whiteboards,
-            //    including when top status bar is hidden)
+            // 1. Left-edge interactive swipe-to-open grabber (works on notebooks & whiteboards,
+            //    regardless of status bar visibility or windowing mode)
             if canEdgeSwipeSwitcher {
-                Color.clear
-                    .frame(width: 26, height: max(120, size.height - 64))
+                Color.black.opacity(0.001)
+                    .frame(width: 34, height: max(120, size.height - 68))
                     .contentShape(Rectangle())
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
                     .highPriorityGesture(
-                        DragGesture(minimumDistance: 10, coordinateSpace: .named("editorChrome"))
+                        DragGesture(minimumDistance: 8, coordinateSpace: .named("editorSwitcher"))
                             .onChanged { value in
                                 guard value.translation.width > 0,
-                                      abs(value.translation.width) > abs(value.translation.height) * 1.15 else { return }
+                                      abs(value.translation.width) > abs(value.translation.height) * 1.10 else { return }
                                 noteSwitcherSplitMode = false
                                 isDraggingSwitcher = true
                                 switcherDragOffset = min(sidebarWidth, max(0, value.translation.width))
                             }
                             .onEnded { value in
-                                let shouldOpen = value.translation.width > sidebarWidth * 0.25
-                                    || value.predictedEndTranslation.width > sidebarWidth * 0.42
+                                let shouldOpen = value.translation.width > sidebarWidth * 0.22
+                                    || value.predictedEndTranslation.width > sidebarWidth * 0.38
                                 withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
                                     if shouldOpen { showingNoteSwitcher = true }
                                     switcherDragOffset = 0
@@ -4157,11 +4169,10 @@ private struct EditorWorkspaceView: View {
                     )
             }
 
-            // 2. Persistent dimmed scrim spanning the entire screen height (including behind the status bar & home indicator)
+            // 2. Persistent dimmed scrim spanning the entire physical screen height (y = 0 to maxY, zero white top strip)
             Color.black
                 .opacity((isDraggingCard ? 0.08 : 0.18) * Double(rawProgress))
-                .frame(width: size.width, height: fullHeight)
-                .offset(y: verticalBleedOffset)
+                .frame(width: size.width, height: size.height)
                 .allowsHitTesting(isInteractive)
                 .onTapGesture {
                     closeNoteSwitcher()
@@ -4175,17 +4186,17 @@ private struct EditorWorkspaceView: View {
                     .transition(.opacity)
             }
 
-            // 3. Lazily mounted, then persistent Left Slide-In Note Switcher spanning full screen height (covers status bar seamlessly)
+            // 3. Lazily mounted, then persistent Left Slide-In Note Switcher spanning full physical screen height
             if switcherMounted || showingNoteSwitcher || isDraggingSwitcher || switcherDragOffset > 0.5 {
-            noteSwitcherSidebar(width: sidebarWidth, chrome: chrome)
-                .frame(width: sidebarWidth, height: fullHeight)
+            noteSwitcherSidebar(width: sidebarWidth)
+                .frame(width: sidebarWidth, height: size.height)
                 .opacity(rawProgress <= 0.001 ? 0 : (isDraggingCard && activeZone != nil ? 0.22 : 1.0))
-                .offset(x: -sidebarWidth * (1 - rawProgress), y: verticalBleedOffset)
+                .offset(x: -sidebarWidth * (1 - rawProgress))
                 .shadow(color: .black.opacity(0.18 * Double(rawProgress)), radius: 22, x: 6, y: 0)
                 .allowsHitTesting(isInteractive)
                 .accessibilityHidden(!showingNoteSwitcher)
                 .simultaneousGesture(
-                    DragGesture(minimumDistance: 16, coordinateSpace: .named("editorChrome"))
+                    DragGesture(minimumDistance: 16, coordinateSpace: .named("editorSwitcher"))
                         .onChanged { value in
                             guard showingNoteSwitcher,
                                   switcherDraggedNote == nil,
@@ -4234,7 +4245,7 @@ private struct EditorWorkspaceView: View {
         .animation(isDraggingSwitcher ? nil : .spring(response: 0.34, dampingFraction: 0.86), value: showingNoteSwitcher)
         .animation(.easeOut(duration: 0.16), value: activeZone)
         .onAppear {
-            isFullScreenWindowState = chrome.isFullScreenWindow
+            isFullScreenWindowState = fullGeo.isFullScreenWindow
             let fType = activeViewModel.item.isWhiteboard ? "whiteboard" : (activeViewModel.item.isNotebook ? "notebook" : "pdf")
             InkDiagnostics.shared.updateEnvironment(
                 screen: activeViewModel.item.isWhiteboard ? "editor_whiteboard" : "editor_note",
@@ -4263,14 +4274,11 @@ private struct EditorWorkspaceView: View {
         .onChange(of: isDraggingSwitcher) { dragging in
             if dragging { switcherMounted = true }
         }
-        .onChange(of: chrome.size) { _ in
-            isFullScreenWindowState = chrome.isFullScreenWindow
-        }
-        .onChange(of: chrome.windowControlsLeadingInset) { _ in
-            isFullScreenWindowState = chrome.isFullScreenWindow
+        .onChange(of: fullGeo.size) { _ in
+            isFullScreenWindowState = fullGeo.isFullScreenWindow
         }
         .onChange(of: hideStatusBar) { _ in
-            isFullScreenWindowState = chrome.isFullScreenWindow
+            isFullScreenWindowState = fullGeo.isFullScreenWindow
         }
     }
 
@@ -4311,12 +4319,12 @@ private struct EditorWorkspaceView: View {
             .position(x: rect.midX, y: rect.midY)
     }
 
-    private func noteSwitcherSidebar(width: CGFloat, chrome: GeometryProxy) -> some View {
-        let topInset = chrome.safeAreaInsets.top
-        let bottomInset = chrome.safeAreaInsets.bottom
-        let topPad: CGFloat = topInset + (topInset > 0 ? 10 : 14)
-        let leadingPad: CGFloat = chrome.windowControlsLeadingInset > 0
-            ? max(14, chrome.windowControlsLeadingInset + 8)
+    private func noteSwitcherSidebar(width: CGFloat) -> some View {
+        let effectiveTop: CGFloat = hideStatusBar ? 0 : max(switcherSafeTop, CGFloat(toolbarTopInset), 24)
+        let bottomInset = switcherSafeBottom
+        let topPad: CGFloat = hideStatusBar ? 14 : (effectiveTop + 6)
+        let leadingPad: CGFloat = switcherWindowControlsLeading > 0
+            ? max(14, switcherWindowControlsLeading + 8)
             : 14
         let nestedDrawerWidth = min(width * 0.88, max(240, width - 36))
         let activeHeaderTitle: String = {
@@ -4945,18 +4953,14 @@ private struct SwitcherNoteThumb: View {
     let store: DocumentStore
     @State private var image: UIImage?
     private static let queue = DispatchQueue(label: "InkPage.switcherThumbs", qos: .userInitiated)
-    private static let cache: NSCache<NSString, UIImage> = {
-        let c = NSCache<NSString, UIImage>()
-        c.totalCostLimit = 16 * 1024 * 1024
-        return c
-    }()
 
     var body: some View {
         let key = "sw-\(item.id)-\(item.modifiedAt.timeIntervalSince1970)"
+        let displayed = image ?? store.cachedThumbnailIfAvailable(for: item)
         Color(uiColor: .tertiarySystemGroupedBackground)
             .overlay {
-                if let image {
-                    Image(uiImage: image)
+                if let displayed {
+                    Image(uiImage: displayed)
                         .resizable()
                         .scaledToFill()
                 } else {
@@ -4967,8 +4971,8 @@ private struct SwitcherNoteThumb: View {
             }
             .clipped()
             .task(id: key) {
-                if let cached = Self.cache.object(forKey: key as NSString) {
-                    image = cached
+                if let cached = store.cachedThumbnailIfAvailable(for: item) {
+                    if image !== cached { image = cached }
                     return
                 }
                 let capturedStore = store
@@ -4979,7 +4983,6 @@ private struct SwitcherNoteThumb: View {
                     }
                 }
                 if let rendered, !Task.isCancelled {
-                    Self.cache.setObject(rendered, forKey: key as NSString, cost: Int(rendered.size.width * rendered.size.height * 4))
                     image = rendered
                 }
             }

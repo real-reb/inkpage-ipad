@@ -78,11 +78,16 @@ final class MetalLiveInkView: UIView {
         return SIMD2<Float>(ox, oy)
     }
 
-    /// Per-segment graphite pressure density weight stored in `InkGPUVertex.shape.w`.
-    static func pencilAlphaWeight(for stroke: InkStroke, pressure: Double) -> Float {
-        if !BrushMath.pencilHasPressure(stroke) { return 0.78 }
+    /// Per-segment GoodNotes-calibrated graphite density weight (pressure + tilt airy relief) stored in `shape.w`.
+    static func pencilAlphaWeight(for stroke: InkStroke, pressure: Double, altitude: Double = .pi / 2) -> Float {
+        let tilt = (stroke.tiltShading ?? true)
+            ? BrushMath.clamp(1.0 - altitude / (Double.pi / 2), 0, 1) : 0
+        let tiltAir = 1.0 - 0.26 * tilt
+        if !BrushMath.pencilHasPressure(stroke) {
+            return Float(BrushMath.clamp(0.62 * tiltAir, 0.08, 0.74))
+        }
         let f = BrushMath.pencilPressureFactor(for: stroke, pressure: pressure)
-        return Float(0.28 + 0.64 * f)
+        return Float(BrushMath.clamp((0.11 + 0.65 * pow(f, 1.22)) * tiltAir, 0.06, 0.78))
     }
 
     /// Builds degenerate-separated triangle-strip quads for variable-width round-ended tapered capsules.
@@ -102,7 +107,7 @@ final class MetalLiveInkView: UIView {
             let wj = j < widths.count ? widths[j] : wi
             let r = max(wi, wj) * 0.5 + padding
             let weight: Float = strokeForPencilWeight.map {
-                pencilAlphaWeight(for: $0, pressure: 0.5 * (a.pressure + b.pressure))
+                pencilAlphaWeight(for: $0, pressure: 0.5 * (a.pressure + b.pressure), altitude: 0.5 * (a.altitude + b.altitude))
             } ?? 0
             let shape = SIMD4<Float>(Float(len), Float(wi * 0.5), Float(wj * 0.5), weight)
             @inline(__always)
@@ -390,17 +395,22 @@ fragment float4 pencilFragment(Raster in [[stage_in]], constant Uniforms &u [[bu
     float d = sdUnevenCapsuleLive(in.uv, in.shape.x, in.shape.y, in.shape.z);
     float radius = max(max(in.shape.y, in.shape.z), 0.35f);
     float fw = max(length(float2(dfdx(d), dfdy(d))), 0.00001f);
-    float edgeMask = smoothstep(max(0.85f * fw, radius * 0.22f), -max(0.85f * fw, radius * 0.38f), d);
+    float edgeMask = smoothstep(max(0.85f * fw, radius * 0.18f), -max(0.85f * fw, radius * 0.30f), d);
     if (edgeMask <= 0.002f) { discard_fragment(); }
     float2 sp = in.page + u.style.xy;
-    float coarseTooth = livePencilNoise(sp * 0.95f);
-    float fineGrain = livePencilHash21(floor(sp * 3.6f));
-    float tooth = 0.66f * coarseTooth + 0.34f * fineGrain;
+    // GoodNotes-calibrated multi-scale dry graphite stipple: crisp micro-speckles over cold-press paper pores.
+    float microSpeckle = livePencilHash21(floor(sp * 5.5f));
+    float midGrain = livePencilHash21(floor(sp * 2.75f + float2(17.3f, 9.1f)));
+    float paperTooth = livePencilNoise(sp * 1.45f);
+    float tooth = 0.44f * microSpeckle + 0.30f * midGrain + 0.26f * paperTooth;
+    float pressAlpha = in.shape.w > 0.001f ? in.shape.w : 0.56f;
+    float pressNorm = clamp((pressAlpha - 0.10f) / 0.68f, 0.0f, 1.0f);
     float core = clamp(-d / radius, 0.0f, 1.0f);
-    float threshold = mix(0.60f, 0.22f, sqrt(core));
-    float deposit = smoothstep(threshold - 0.16f, threshold + 0.22f, tooth);
-    float pressAlpha = in.shape.w > 0.001f ? in.shape.w : 0.82f;
-    float a = edgeMask * deposit * clamp(0.70f + 0.28f * core, 0.0f, 1.0f) * pressAlpha * u.style.z;
+    float centerThresh = mix(0.50f, 0.30f, pressNorm);
+    float edgeThresh = mix(0.76f, 0.60f, pressNorm);
+    float threshold = mix(edgeThresh, centerThresh, pow(core, 0.65f));
+    float deposit = smoothstep(threshold - 0.08f, threshold + 0.10f, tooth);
+    float a = edgeMask * deposit * clamp(0.45f + 0.55f * pressAlpha, 0.14f, 0.86f) * (0.62f + 0.38f * core) * u.style.z;
     if (a <= 0.004f) { discard_fragment(); }
     return float4(u.color.rgb * a, a);
 }
