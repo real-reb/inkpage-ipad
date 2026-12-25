@@ -779,8 +779,7 @@ struct PDFCanvasView: UIViewRepresentable {
             }
             canvas.onCrossPageNeighbors = { [weak self] sourceCanvas in
                 guard let self, self.pdfView?.displayDirection != .horizontal else { return [] }
-                let idx = sourceCanvas.pageIndex
-                return [idx - 1, idx + 1].compactMap { self.canvases[$0] }.filter { $0.window != nil }
+                return self.canvases.values.filter { $0.window != nil && $0.pageIndex != sourceCanvas.pageIndex }
             }
             canvas.onHoverErasePreviewChanged = { [weak self] strokeIDs, tapeIDs in
                 guard let self else { return }
@@ -788,13 +787,20 @@ struct PDFCanvasView: UIViewRepresentable {
                     otherCanvas.setExternalHoveredErasePreview(strokes: strokeIDs, tapes: tapeIDs)
                 }
             }
-            canvas.onCrossPageErasePoint = { [weak self] targetPage, targetPoint, settings in
+            canvas.onCrossPageErasePoint = { [weak self] targetPage, prevPoint, targetPoint, settings in
                 guard let self, !self.forwardingCrossPageErase,
                       let targetCanvas = self.canvases[targetPage] else { return }
                 self.forwardingCrossPageErase = true
                 defer { self.forwardingCrossPageErase = false }
                 self.externalErasedPages.insert(targetPage)
-                targetCanvas.applyExternalEraser(at: targetPoint, settings: settings)
+                let modified = targetCanvas.applyExternalEraser(from: prevPoint, to: targetPoint, settings: settings)
+                if modified {
+                    self.syncCrossPageOverflow(useLiveEraseContent: true, immediateEraseRefresh: true)
+                }
+            }
+            canvas.onLocalEraseModified = { [weak self] _ in
+                guard let self, !self.forwardingCrossPageErase else { return }
+                self.syncCrossPageOverflow(useLiveEraseContent: true, immediateEraseRefresh: true)
             }
             canvas.onCrossPageEraseEnded = { [weak self] in
                 guard let self else { return }
@@ -803,6 +809,18 @@ struct PDFCanvasView: UIViewRepresentable {
                 }
                 self.externalErasedPages.removeAll()
                 self.syncCrossPageOverflow()
+            }
+            canvas.onCrossPageSmartHighlightChanged = { [weak self] sourcePage, startPagePt, viewPt, sourceCanvas in
+                guard let self else { return }
+                self.updateCrossPageSmartHighlight(sourcePage: sourcePage, startPagePt: startPagePt, currentViewPt: viewPt, sourceCanvas: sourceCanvas, commit: false)
+            }
+            canvas.onCrossPageSmartHighlightEnded = { [weak self] sourcePage, startPagePt, viewPt, sourceCanvas in
+                guard let self else { return }
+                self.updateCrossPageSmartHighlight(sourcePage: sourcePage, startPagePt: startPagePt, currentViewPt: viewPt, sourceCanvas: sourceCanvas, commit: true)
+            }
+            canvas.onCrossPageSmartHighlightCancelled = { [weak self] in
+                guard let self else { return }
+                self.clearCrossPageSmartHighlightPreviews()
             }
             canvas.isUserInteractionEnabled = true
             configureGestures(view, force: true)
@@ -884,9 +902,9 @@ struct PDFCanvasView: UIViewRepresentable {
             }
         }
 
-        /// Computes seamless cross-page overflow slices for images, shapes & text boxes straddling the boundary
-        /// between adjacent PDF pages so media objects are never clipped in half at page seams.
-        func syncCrossPageOverflow() {
+        /// Computes generalized N-page seamless overflow slices for images, shapes, text boxes, strokes, and tapes
+        /// straddling ANY number of PDF page boundaries (2, 3, 4, ... N pages), including live erase synchronization.
+        func syncCrossPageOverflow(useLiveEraseContent: Bool = false, immediateEraseRefresh: Bool = false) {
             guard let viewModel, let pdfView else { return }
             let isSeamlessVertical = pdfView.displayDirection != .horizontal
             guard isSeamlessVertical, let doc = pdfView.document else {
@@ -898,23 +916,88 @@ struct PDFCanvasView: UIViewRepresentable {
             }
             let pageCount = doc.pageCount
             let pageGap = pdfView.pageBreakMargins.top + pdfView.pageBreakMargins.bottom
+            // Precompute cumulative vertical positions in document space so N-page offsets work even for unmounted middle pages.
+            var pageSizes: [CGSize] = []
+            var pageTops: [CGFloat] = []
+            pageSizes.reserveCapacity(pageCount)
+            pageTops.reserveCapacity(pageCount)
+            var runningY: CGFloat = 0
+            for p in 0..<pageCount {
+                let sz = doc.page(at: p)?.bounds(for: .cropBox).size ?? .zero
+                pageTops.append(runningY)
+                pageSizes.append(sz)
+                runningY += sz.height + pageGap
+            }
+            // Only inspect source pages that actually contain at least one overflowing element (O(overflowing pages)).
+            struct OverflowSource {
+                let pageIndex: Int
+                let content: PageContent
+                let size: CGSize
+                let docTop: CGFloat
+                let hasTopOverflow: Bool
+                let hasBottomOverflow: Bool
+            }
+            var sources: [OverflowSource] = []
+            for s in 0..<pageCount {
+                let sContent: PageContent = {
+                    if useLiveEraseContent, let sc = canvases[s] {
+                        return sc.liveErasedContentSnapshot()
+                    }
+                    return viewModel.ink.content(for: s)
+                }()
+                guard !sContent.images.isEmpty || !sContent.strokes.isEmpty || !sContent.texts.isEmpty || !sContent.tapes.isEmpty else { continue }
+                let sSize = pageSizes[s]
+                var topOvf = false
+                var botOvf = false
+                for img in sContent.images where !(topOvf && botOvf) {
+                    let r = StrokeRenderer.rotatedBounds(CGRect(x: img.x, y: img.y, width: img.width, height: img.height), img.rotation)
+                    if r.minY < -0.1 { topOvf = true }
+                    if r.maxY > sSize.height + 0.1 { botOvf = true }
+                }
+                for st in sContent.strokes where !(topOvf && botOvf) {
+                    let pad = max(2.0, st.baseWidth * 0.85)
+                    let r = InkGeometry.strokeBounds(st).insetBy(dx: -pad, dy: -pad)
+                    if r.minY < -0.1 { topOvf = true }
+                    if r.maxY > sSize.height + 0.1 { botOvf = true }
+                }
+                for t in sContent.texts where !(topOvf && botOvf) {
+                    let r = StrokeRenderer.actualTextRect(t)
+                    if r.minY < -0.1 { topOvf = true }
+                    if r.maxY > sSize.height + 0.1 { botOvf = true }
+                }
+                for tp in sContent.tapes where tp.points.count > 1 && !(topOvf && botOvf) {
+                    let pad = max(6.0, tp.width * 0.85)
+                    let r = InkGeometry.bounds(of: tp.points.map(\.cgPoint)).insetBy(dx: -pad, dy: -pad)
+                    if r.minY < -0.1 { topOvf = true }
+                    if r.maxY > sSize.height + 0.1 { botOvf = true }
+                }
+                if topOvf || botOvf {
+                    sources.append(OverflowSource(
+                        pageIndex: s,
+                        content: sContent,
+                        size: sSize,
+                        docTop: pageTops[s],
+                        hasTopOverflow: topOvf,
+                        hasBottomOverflow: botOvf
+                    ))
+                }
+            }
             for (index, canvas) in canvases {
                 canvas.bottomSeamBridgeHeight = (index < pageCount - 1) ? pageGap : 0
-                guard let curPage = doc.page(at: index) else {
+                guard index >= 0, index < pageCount else {
                     canvas.setCrossPageOverflow([])
                     continue
                 }
-                let curSize = curPage.bounds(for: .cropBox).size
+                let curSize = pageSizes[index]
+                let curDocTop = pageTops[index]
+                let curIntersectRect = CGRect(x: -120, y: -max(pageGap, 4), width: curSize.width + 240, height: curSize.height + max(pageGap, 4) * 2)
                 var slices: [InkCanvasView.CrossPageOverflowSlice] = []
-                for neighbor in [index - 1, index + 1] where neighbor >= 0 && neighbor < pageCount {
-                    guard let nPage = doc.page(at: neighbor) else { continue }
-                    let nSize = nPage.bounds(for: .cropBox).size
-                    let nContent = viewModel.ink.content(for: neighbor)
-                    guard !nContent.images.isEmpty || !nContent.strokes.isEmpty || !nContent.texts.isEmpty || !nContent.tapes.isEmpty else { continue }
-                    let isAbove = (neighbor == index - 1)
+                for src in sources where src.pageIndex != index {
+                    if src.pageIndex < index && !src.hasBottomOverflow { continue }
+                    if src.pageIndex > index && !src.hasTopOverflow { continue }
                     // Use exact live PDFView layout transform when both canvases are mounted so overflow aligns to 0.0px!
                     let offset: CGPoint = {
-                        if let nCanvas = canvases[neighbor],
+                        if let nCanvas = canvases[src.pageIndex],
                            nCanvas.window != nil, canvas.window != nil,
                            !nCanvas.bounds.isEmpty, !canvas.bounds.isEmpty {
                             let originInCurView = canvas.convert(CGPoint.zero, from: nCanvas)
@@ -924,49 +1007,49 @@ struct PDFCanvasView: UIViewRepresentable {
                             }
                         }
                         return CGPoint(
-                            x: (curSize.width - nSize.width) * 0.5,
-                            y: isAbove ? -(nSize.height + pageGap) : (curSize.height + pageGap)
+                            x: (curSize.width - src.size.width) * 0.5,
+                            y: src.docTop - curDocTop
                         )
                     }()
-                    // Only hide the dragged object from neighbor overflow while `dragLayer` is actively painting it!
+                    // Only hide the dragged object from neighbor overflow while `dragLayer` / shape vertex editor is active!
                     let activeDragSel: LassoSelection? = {
-                        guard let sel = viewModel.selection, sel.pageIndex == neighbor,
-                              canvases[neighbor]?.isActivelyDraggingSelection == true else { return nil }
+                        guard let sel = viewModel.selection, sel.pageIndex == src.pageIndex,
+                              canvases[src.pageIndex]?.isActivelyDraggingSelection == true else { return nil }
                         return sel
                     }()
                     let exclImg = activeDragSel?.imageIDs ?? []
                     let exclStr = activeDragSel?.strokeIDs ?? []
                     let exclTxt = activeDragSel?.textIDs ?? []
                     let exclTape = activeDragSel?.tapeIDs ?? []
-                    let editingTextID: UUID? = (viewModel.showTextEditor && viewModel.editingTextPage == neighbor)
+                    let editingTextID: UUID? = (viewModel.showTextEditor && viewModel.editingTextPage == src.pageIndex)
                         ? viewModel.editingText?.id : nil
-                    let overflowImages = nContent.images.filter { img in
+                    let overflowImages = src.content.images.filter { img in
                         guard !exclImg.contains(img.id) else { return false }
                         let r = StrokeRenderer.rotatedBounds(CGRect(x: img.x, y: img.y, width: img.width, height: img.height), img.rotation)
-                        return isAbove ? (r.maxY > nSize.height + 0.1) : (r.minY < -0.1)
+                        return r.offsetBy(dx: offset.x, dy: offset.y).intersects(curIntersectRect)
                     }
-                    // Include ALL crossing strokes (pen, pencil, highlighter, shapes!) so cross-page ink stays 1 unified stroke!
-                    let overflowStrokes = nContent.strokes.filter { s in
+                    // Include ALL crossing strokes (pen, pencil, highlighter, shapes!) across ANY number of pages!
+                    let overflowStrokes = src.content.strokes.filter { s in
                         guard !exclStr.contains(s.id) else { return false }
                         let pad = max(2.0, s.baseWidth * 0.85)
                         let r = InkGeometry.strokeBounds(s).insetBy(dx: -pad, dy: -pad)
-                        return isAbove ? (r.maxY > nSize.height + 0.1) : (r.minY < -0.1)
+                        return r.offsetBy(dx: offset.x, dy: offset.y).intersects(curIntersectRect)
                     }
-                    let overflowTexts = nContent.texts.filter { t in
+                    let overflowTexts = src.content.texts.filter { t in
                         guard !exclTxt.contains(t.id), t.id != editingTextID else { return false }
                         let r = StrokeRenderer.actualTextRect(t)
-                        return isAbove ? (r.maxY > nSize.height + 0.1) : (r.minY < -0.1)
+                        return r.offsetBy(dx: offset.x, dy: offset.y).intersects(curIntersectRect)
                     }
-                    // Include ALL crossing tapes so cross-page tape stays 1 unified tape!
-                    let overflowTapes = nContent.tapes.filter { t in
+                    // Include ALL crossing tapes across ANY number of pages!
+                    let overflowTapes = src.content.tapes.filter { t in
                         guard !exclTape.contains(t.id), t.points.count > 1 else { return false }
                         let pad = max(6.0, t.width * 0.85)
                         let r = InkGeometry.bounds(of: t.points.map(\.cgPoint)).insetBy(dx: -pad, dy: -pad)
-                        return isAbove ? (r.maxY > nSize.height + 0.1) : (r.minY < -0.1)
+                        return r.offsetBy(dx: offset.x, dy: offset.y).intersects(curIntersectRect)
                     }
                     if !overflowImages.isEmpty || !overflowStrokes.isEmpty || !overflowTexts.isEmpty || !overflowTapes.isEmpty {
                         slices.append(InkCanvasView.CrossPageOverflowSlice(
-                            sourcePage: neighbor,
+                            sourcePage: src.pageIndex,
                             offset: offset,
                             images: overflowImages,
                             strokes: overflowStrokes,
@@ -975,11 +1058,87 @@ struct PDFCanvasView: UIViewRepresentable {
                         ))
                     }
                 }
-                if canvas.crossPageOverflow != slices {
+                if !immediateEraseRefresh && canvas.crossPageOverflow != slices {
                     let summary = slices.map { "src=p\($0.sourcePage) off=(\(Int($0.offset.x)),\(Int($0.offset.y))) img=\($0.images.count) str=\($0.strokes.count) txt=\($0.texts.count) tape=\($0.tapes.count)" }.joined(separator: ";")
                     InkDiagnostics.shared.record("overflow_sync p\(index) gap=\(String(format: "%.1f", pageGap)) [\(summary)]")
                 }
-                canvas.setCrossPageOverflow(slices)
+                canvas.setCrossPageOverflow(slices, immediateEraseRefresh: immediateEraseRefresh)
+            }
+        }
+
+        private func clearCrossPageSmartHighlightPreviews() {
+            for p in activeSmartHighlightPages {
+                canvases[p]?.setExternalSmartHighlightPreview(rects: [], colorHex: "#FFD60A", opacity: 0.4)
+            }
+            activeSmartHighlightPages.removeAll()
+        }
+
+        private func updateCrossPageSmartHighlight(sourcePage: Int, startPagePt: CGPoint, currentViewPt: CGPoint, sourceCanvas: InkCanvasView, commit: Bool) {
+            guard let pdfView, let doc = pdfView.document, let viewModel else {
+                clearCrossPageSmartHighlightPreviews()
+                return
+            }
+            let ptInPDF = sourceCanvas.convert(currentViewPt, to: pdfView)
+            var targetPage = sourcePage
+            var targetPagePt = sourceCanvas.pagePoint(from: currentViewPt)
+            if let hitPage = pdfView.page(for: ptInPDF, nearest: true) {
+                let hitIdx = doc.index(for: hitPage)
+                if hitIdx != NSNotFound, hitIdx >= 0, hitIdx < doc.pageCount {
+                    targetPage = hitIdx
+                    if let targetCanvas = canvases[hitIdx] {
+                        targetPagePt = targetCanvas.pagePoint(from: sourceCanvas.convert(currentViewPt, to: targetCanvas))
+                    } else {
+                        let pdfPt = pdfView.convert(ptInPDF, to: hitPage)
+                        let crop = hitPage.bounds(for: .cropBox)
+                        targetPagePt = CGPoint(x: pdfPt.x - crop.minX, y: crop.height - (pdfPt.y - crop.minY))
+                    }
+                }
+            }
+            let lo = min(sourcePage, targetPage)
+            let hi = max(sourcePage, targetPage)
+            let forward = targetPage >= sourcePage
+            let colorHex = viewModel.settings.colorHex(for: .highlighter)
+            let opacity = viewModel.settings.highlighterOpacity
+            var newPreviewPages = Set<Int>()
+            var entriesToCommit: [(Int, PDFMarkupKind, [CGRect], String)] = []
+            for p in lo...hi {
+                guard let pageCanvas = canvases[p] else { continue }
+                let sPt: CGPoint?
+                let ePt: CGPoint?
+                if lo == hi {
+                    sPt = startPagePt
+                    ePt = targetPagePt
+                } else if p == sourcePage {
+                    sPt = forward ? startPagePt : nil
+                    ePt = forward ? nil : startPagePt
+                } else if p == targetPage {
+                    sPt = forward ? nil : targetPagePt
+                    ePt = forward ? targetPagePt : nil
+                } else {
+                    sPt = nil
+                    ePt = nil
+                }
+                if let res = pageCanvas.pdfCharacterRange(from: sPt, to: ePt), !res.rects.isEmpty {
+                    if commit {
+                        entriesToCommit.append((p, .highlight, res.rects, res.text))
+                    } else {
+                        newPreviewPages.insert(p)
+                        pageCanvas.setExternalSmartHighlightPreview(rects: res.rects, colorHex: colorHex, opacity: opacity)
+                    }
+                } else if !commit {
+                    pageCanvas.setExternalSmartHighlightPreview(rects: [], colorHex: colorHex, opacity: opacity)
+                }
+            }
+            if commit {
+                clearCrossPageSmartHighlightPreviews()
+                if !entriesToCommit.isEmpty {
+                    viewModel.addPDFMarkupsAcrossPages(entriesToCommit)
+                }
+            } else {
+                for old in activeSmartHighlightPages where !newPreviewPages.contains(old) {
+                    canvases[old]?.setExternalSmartHighlightPreview(rects: [], colorHex: colorHex, opacity: opacity)
+                }
+                activeSmartHighlightPages = newPreviewPages
             }
         }
 
@@ -1004,6 +1163,7 @@ struct PDFCanvasView: UIViewRepresentable {
         private var lastAppliedLayout: (Bool, Bool)?
         private var externalErasedPages = Set<Int>()
         private var forwardingCrossPageErase = false
+        private var activeSmartHighlightPages = Set<Int>()
         private let pullHint = UILabel()
         private let ring = CAShapeLayer()
         private var armedEdge = 0

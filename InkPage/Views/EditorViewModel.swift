@@ -3053,22 +3053,32 @@ final class EditorViewModel: ObservableObject {
     }
 
     func addPDFMarkup(page: Int, kind: PDFMarkupKind, rects: [CGRect], text: String) {
-        let validRects = rects.filter { !$0.isNull && !$0.isEmpty }
-        guard !validRects.isEmpty else { return }
+        addPDFMarkupsAcrossPages([(page, kind, rects, text)])
+    }
+
+    func addPDFMarkupsAcrossPages(_ entries: [(Int, PDFMarkupKind, [CGRect], String)]) {
+        let validEntries = entries.compactMap { entry -> (Int, PDFMarkupKind, [CGRect], String)? in
+            let validRects = entry.2.filter { !$0.isNull && !$0.isEmpty }
+            return validRects.isEmpty ? nil : (entry.0, entry.1, validRects, entry.3)
+        }
+        guard !validEntries.isEmpty else { return }
         let finishTrace = traceMutation()
         defer { finishTrace() }
         // Highlighter color & opacity always follow the Highlighter brush!
         let colorHex = settings.colorHex(for: .highlighter)
-        let opacity = kind == .highlight ? settings.highlighterOpacity : 0.92
-        let markup = PDFTextMarkup(
-            kind: kind,
-            rects: validRects,
-            colorHex: colorHex,
-            opacity: opacity,
-            text: text,
-            layerID: ink.activeLayer.id
-        )
-        mutateContent(page: page) { content in
+        let activeLayerID = ink.activeLayer.id
+        snapshotForUndo()
+        for (page, kind, validRects, text) in validEntries {
+            let opacity = kind == .highlight ? settings.highlighterOpacity : 0.92
+            let markup = PDFTextMarkup(
+                kind: kind,
+                rects: validRects,
+                colorHex: colorHex,
+                opacity: opacity,
+                text: text,
+                layerID: activeLayerID
+            )
+            var content = ink.content(for: page)
             if kind == .highlight {
                 // Replace overlapping ink on the same text baseline without stacking alpha.
                 for index in content.pdfMarkups.indices {
@@ -3077,10 +3087,10 @@ final class EditorViewModel: ObservableObject {
                     var pieces = previous.rects
                     for band in validRects {
                         pieces = pieces.flatMap { old -> [CGRect] in
-                            guard old.intersects(band), abs(old.midY-band.midY) < min(old.height,band.height)*0.4 else { return [old] }
-                            var rest:[CGRect] = []
-                            if old.minX < band.minX { rest.append(CGRect(x:old.minX,y:old.minY,width:band.minX-old.minX,height:old.height)) }
-                            if old.maxX > band.maxX { rest.append(CGRect(x:band.maxX,y:old.minY,width:old.maxX-band.maxX,height:old.height)) }
+                            guard old.intersects(band), abs(old.midY - band.midY) < min(old.height, band.height) * 0.4 else { return [old] }
+                            var rest: [CGRect] = []
+                            if old.minX < band.minX { rest.append(CGRect(x: old.minX, y: old.minY, width: band.minX - old.minX, height: old.height)) }
+                            if old.maxX > band.maxX { rest.append(CGRect(x: band.maxX, y: old.minY, width: old.maxX - band.maxX, height: old.height)) }
                             return rest
                         }
                     }
@@ -3089,8 +3099,12 @@ final class EditorViewModel: ObservableObject {
                 content.pdfMarkups.removeAll { $0.rects.isEmpty }
             }
             content.pdfMarkups.append(markup)
+            ink.setContent(content, for: page)
+            _ = bumpPageRevision(page)
         }
+        inkVersion += 1
         activePDFTextSelection = nil
+        scheduleSave()
     }
 
     func currentSelectedMarkup() -> PDFTextMarkup? {

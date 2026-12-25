@@ -69,13 +69,7 @@ final class MetalLiveInkView: UIView {
 
     func clear() {
         stopScheduling()
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
         isHidden = true
-        // Release stale CAMetalLayer front-drawable contents immediately so the next touchdown
-        // NEVER flashes 1 VSync of the previous stroke!
-        metal.contents = nil
-        CATransaction.commit()
         hasPresented = false
         isPencilStroke = false
         committedBuffer = nil
@@ -150,17 +144,20 @@ final class MetalLiveInkView: UIView {
 
         let baseAlpha: Double
         let isGoodNotesPencil = stroke.inkVersion == 11
+        let tilt = (stroke.tiltShading ?? true)
+            ? BrushMath.clamp(1.0 - p.altitude / (Double.pi / 2), 0, 1) : 0
+        let tiltAir = 1.0 - 0.24 * tilt
         if stroke.pencilOpacity != nil || !BrushMath.pencilHasPressure(stroke) {
             let density = BrushMath.clamp(stroke.pencilOpacity ?? 1.0, 0.2, 1.0)
             if !BrushMath.pencilHasPressure(stroke) {
-                baseAlpha = (isGoodNotesPencil ? 0.72 : (soft ? 0.56 : 0.68)) * density
+                baseAlpha = (isGoodNotesPencil ? 0.48 : (soft ? 0.56 : 0.68)) * density * tiltAir
             } else if isGoodNotesPencil {
-                baseAlpha = (0.22 + 0.64 * f) * density
+                baseAlpha = (0.11 + 0.44 * pow(f, 1.30)) * density * tiltAir
             } else {
                 baseAlpha = (soft ? (0.10 + 0.52 * f) : (0.13 + 0.77 * f)) * density
             }
         } else if isGoodNotesPencil {
-            baseAlpha = 0.22 + 0.64 * f
+            baseAlpha = (0.11 + 0.44 * pow(f, 1.30)) * tiltAir
         } else {
             baseAlpha = soft ? (0.12 + 0.48 * f) : (0.13 + 0.77 * f)
         }
@@ -192,7 +189,7 @@ final class MetalLiveInkView: UIView {
     static func appendAllPencilDustStamps(for stroke: InkStroke, into out: inout [InkGPUVertex], times: inout [Float]) {
         guard let first = stroke.points.first else { return }
         let level = stroke.inkVersion == 11 ? 3 : (stroke.inkVersion == 8 ? StrokeRenderer.dustTier(for: stroke.baseWidth) : 0)
-        let step = max(0.04, stroke.baseWidth * (level == 3 ? 0.17 : (level == 0 ? 0.25 : 0.22)))
+        let step = max(0.04, stroke.baseWidth * (level == 3 ? 0.25 : (level == 0 ? 0.25 : 0.22)))
         var optTimes: [Float]? = times
         emitPencilDustStamp(first, index: 0, stroke: stroke, into: &out, endTimes: &optTimes)
         var next = step
@@ -368,7 +365,7 @@ final class MetalLiveInkView: UIView {
         tail.removeAll(keepingCapacity: true)
         if isPencilStroke {
             let level = stroke.inkVersion == 11 ? 3 : (stroke.inkVersion == 8 ? StrokeRenderer.dustTier(for: stroke.baseWidth) : 0)
-            let step = max(0.04, stroke.baseWidth * (level == 3 ? 0.17 : (level == 0 ? 0.25 : 0.22)))
+            let step = max(0.04, stroke.baseWidth * (level == 3 ? 0.25 : (level == 0 ? 0.25 : 0.22)))
             if pencilCursor.processedPoints == 0 || abs(pencilCursor.step - step) > 1e-6 || stroke.points.count < pencilCursor.processedPoints {
                 pencilCursor = PencilDustLiveCursor(processedPoints: 0, next: step, index: 1, step: step)
                 count = 0

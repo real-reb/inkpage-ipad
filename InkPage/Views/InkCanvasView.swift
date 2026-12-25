@@ -430,8 +430,12 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     var onCrossPageNeighbors: ((InkCanvasView) -> [InkCanvasView])?
     var onHoverErasePreviewChanged: ((Set<UUID>, Set<UUID>) -> Void)?
     var onCrossPageStrokesFinished: (([(Int, InkStroke)]) -> Void)?
-    var onCrossPageErasePoint: ((Int, CGPoint, ToolSettings) -> Void)?
+    var onCrossPageErasePoint: ((Int, CGPoint, CGPoint?, ToolSettings) -> Void)?
+    var onLocalEraseModified: ((Int) -> Void)?
     var onCrossPageEraseEnded: (() -> Void)?
+    var onCrossPageSmartHighlightChanged: ((Int, CGPoint, CGPoint, InkCanvasView) -> Void)?
+    var onCrossPageSmartHighlightEnded: ((Int, CGPoint, CGPoint, InkCanvasView) -> Void)?
+    var onCrossPageSmartHighlightCancelled: (() -> Void)?
     private var crossPageSegments: [Int: [[InkPoint]]] = [:]
     private var activeCrossPage: Int?
     private var crossPageCanvases: [Int: InkCanvasView] = [:]
@@ -650,10 +654,30 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         cacheExcludingSelection && (!dragLayer.isHidden || pendingDragReveal || activeShapeVertexIndex != nil)
     }
     private(set) var crossPageOverflow: [CrossPageOverflowSlice] = []
-    func setCrossPageOverflow(_ slices: [CrossPageOverflowSlice]) {
+    func setCrossPageOverflow(_ slices: [CrossPageOverflowSlice], immediateEraseRefresh: Bool = false) {
         guard crossPageOverflow != slices else { return }
         crossPageOverflow = slices
+        if immediateEraseRefresh && !isInfiniteWhiteboard && window != nil && isErasing {
+            let worldRect = CGRect(origin: .zero, size: pageSize)
+            _ = patchPDFEraseBitmap(damagePageRect: worldRect, fullRedraw: true)
+            return
+        }
         invalidateCache()
+    }
+    func liveErasedContentSnapshot() -> PageContent {
+        guard isErasing, let eraseGrid, eraseGrid.changed else { return content }
+        var snapshot = content
+        snapshot.strokes = eraseGrid.finalStrokes()
+        return snapshot
+    }
+    func refreshEraseOverflowImmediate() {
+        guard !isInfiniteWhiteboard, window != nil, !bounds.isEmpty else { return }
+        if isErasing {
+            let worldRect = CGRect(origin: .zero, size: pageSize)
+            _ = patchPDFEraseBitmap(damagePageRect: worldRect, fullRedraw: true)
+        } else {
+            invalidateCache()
+        }
     }
     private func drawCrossPageOverflow(
         _ slices: [CrossPageOverflowSlice],
@@ -747,13 +771,18 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             context.restoreGState()
         }
     }
-    func applyExternalEraser(at point: CGPoint, settings: ToolSettings) {
+    @discardableResult
+    func applyExternalEraser(from prevPoint: CGPoint?, to point: CGPoint, settings: ToolSettings) -> Bool {
         if !isErasing {
             isErasing = true
             eraseGrid = EraseGrid(strokes)
             onEraseBegan?(pageIndex)
         }
-        applyEraser(at: point, settings: settings, allowCrossPageForward: false)
+        if let prevPoint {
+            previousEraserPoint = prevPoint
+        }
+        let result = applyEraser(at: point, settings: settings, allowCrossPageForward: false)
+        return result.modified
     }
     func finishExternalEraser() {
         guard isErasing else { return }
@@ -1341,7 +1370,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 let seamTexts = visible.texts.filter { StrokeRenderer.actualTextRect($0).maxY > thresholdY }
                 let seamStrokes = visible.strokes.filter { InkGeometry.strokeBounds($0).maxY > thresholdY }
                 let seamTapes = visible.tapes.filter { InkGeometry.bounds(of: $0.points.map(\.cgPoint)).maxY > thresholdY - $0.width }
-                let belowOverflow = overflowSlices.filter { $0.sourcePage == curPageIdx + 1 }
+                let belowOverflow = overflowSlices.filter { $0.sourcePage > curPageIdx }
                 if !seamImages.isEmpty || !seamTexts.isEmpty || !seamStrokes.isEmpty || !seamTapes.isEmpty || !belowOverflow.isEmpty {
                     let stripPageY = pgSize.height - 0.5
                     let stripPageH = bridgeH + 1.0
@@ -1372,6 +1401,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                                 infiniteBoard: false,
                                 paperStyle: PaperStyle(template: .none),
                                 nightPaper: isNight,
+                                dimmedStrokeIDs: dimStrokes,
+                                dimmedTapeIDs: dimTapes,
                                 preferSprites: true
                             )
                         }
@@ -1947,6 +1978,120 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private func globalScreenRect(forPageRect pageRect: CGRect) -> CGRect {
         let vr = viewRect(fromPage: pageRect)
         return convert(vr, to: nil)
+    }
+
+    /// Generalized N-page native PDF character range extractor.
+    /// Pass `startPt = nil` to begin at character 0 of this page, and/or `endPt = nil` to extend to the last character.
+    func pdfCharacterRange(from startPt: CGPoint?, to endPt: CGPoint?) -> (text: String, rects: [CGRect])? {
+        guard let pdfPage, pdfPage.numberOfCharacters > 0, let string = pdfPage.string as NSString? else { return nil }
+        let lastIdx = pdfPage.numberOfCharacters - 1
+        let i: Int
+        if let startPt {
+            guard let pa = pdfCoord(fromPage: startPt) else { return nil }
+            let hit = pdfPage.characterIndex(at: pa)
+            i = hit >= 0 ? min(hit, lastIdx) : 0
+        } else {
+            i = 0
+        }
+        let j: Int
+        if let endPt {
+            guard let pb = pdfCoord(fromPage: endPt) else { return nil }
+            var hit = pdfPage.characterIndex(at: pb)
+            let anchor = pdfPage.characterBounds(at: i)
+            if startPt != nil && abs(anchor.midY - pb.y) < anchor.height * 0.62 {
+                let snapped = pdfPage.characterIndex(at: CGPoint(x: pb.x, y: anchor.midY))
+                if snapped >= 0 { hit = snapped }
+            }
+            j = hit >= 0 ? min(hit, lastIdx) : lastIdx
+        } else {
+            j = lastIdx
+        }
+        let lo = min(i, j)
+        let hi = max(i, j)
+        let range = NSRange(location: lo, length: hi - lo + 1)
+        guard range.length > 0, NSMaxRange(range) <= string.length else { return nil }
+        let bands = normalizedLineBands(for: range, on: pdfPage, string: string)
+        guard !bands.isEmpty else { return nil }
+        return (string.substring(with: range), bands)
+    }
+
+    private func normalizedLineBands(for range: NSRange, on pdfPage: PDFPage, string: NSString) -> [CGRect] {
+        struct LineGroup {
+            var rect: CGRect
+            var maxGlyphH: CGFloat
+            var typicalTop: CGFloat
+            var typicalBottom: CGFloat
+            var hasFullGlyph: Bool
+        }
+        var groups: [LineGroup] = []
+        for index in range.location..<NSMaxRange(range) {
+            guard let glyph = highlightGlyphs[index] ?? pageCoordRect(fromPDF: pdfPage.characterBounds(at: index)),
+                  glyph.width > 0, glyph.height > 0, glyph.width.isFinite, glyph.height.isFinite else { continue }
+            if isSmartHighlightingPDF { highlightGlyphs[index] = glyph }
+            let ch = string.substring(with: NSRange(location: index, length: 1))
+            let isPunct = ch.trimmingCharacters(in: .punctuationCharacters.union(.whitespacesAndNewlines)).isEmpty
+            if var last = groups.last {
+                let refH = max(last.maxGlyphH, glyph.height)
+                let sameLineY = (glyph.minY <= last.rect.maxY + refH * 0.35 && glyph.maxY >= last.rect.minY - refH * 0.35)
+                    || abs(last.rect.midY - glyph.midY) < refH * 0.65
+                let horizClose = glyph.minX <= last.rect.maxX + refH * 2.4 && glyph.maxX >= last.rect.minX - refH * 2.4
+                if sameLineY && horizClose {
+                    last.rect = last.rect.union(glyph)
+                    if !isPunct && glyph.height >= last.maxGlyphH * 0.65 {
+                        if !last.hasFullGlyph {
+                            last.typicalTop = glyph.minY
+                            last.typicalBottom = glyph.maxY
+                            last.hasFullGlyph = true
+                        } else {
+                            last.typicalTop = min(last.typicalTop, glyph.minY)
+                            last.typicalBottom = max(last.typicalBottom, glyph.maxY)
+                        }
+                        last.maxGlyphH = max(last.maxGlyphH, glyph.height)
+                    }
+                    groups[groups.count - 1] = last
+                    continue
+                }
+            }
+            groups.append(LineGroup(
+                rect: glyph,
+                maxGlyphH: glyph.height,
+                typicalTop: glyph.minY,
+                typicalBottom: glyph.maxY,
+                hasFullGlyph: !isPunct
+            ))
+        }
+        let fallbackH = groups.first(where: { $0.hasFullGlyph }).map { $0.typicalBottom - $0.typicalTop }
+        return groups.map { g in
+            if g.hasFullGlyph {
+                let top = min(g.rect.minY, g.typicalTop)
+                let bottom = max(g.rect.maxY, g.typicalBottom)
+                return CGRect(x: g.rect.minX, y: top, width: g.rect.width, height: max(bottom - top, g.maxGlyphH))
+            } else if let h = fallbackH, h > g.rect.height {
+                let bottom = g.rect.maxY
+                return CGRect(x: g.rect.minX, y: bottom - h, width: g.rect.width, height: h)
+            }
+            return g.rect
+        }
+    }
+
+    func setExternalSmartHighlightPreview(rects: [CGRect], colorHex: String, opacity: Double) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        guard !rects.isEmpty else {
+            pdfSmartHighlightPreviewLayer.path = nil
+            return
+        }
+        let path = CGMutablePath()
+        for r in rects {
+            let padY = max(1.2, r.height * 0.09)
+            let vr = viewRect(fromPage: r.insetBy(dx: -1.0, dy: -padY))
+            path.addPath(UIBezierPath(roundedRect: vr, cornerRadius: min(2.4, vr.height * 0.14)).cgPath)
+        }
+        pdfSmartHighlightPreviewLayer.zPosition = 149
+        pdfSmartHighlightPreviewLayer.path = path
+        pdfSmartHighlightPreviewLayer.fillColor = UIColor(hex: colorHex)
+            .withAlphaComponent(CGFloat(BrushMath.clamp(opacity, 0.05, 1.0))).cgColor
     }
 
     private func renderSmartHighlightPreview() {
@@ -5768,6 +5913,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     includeGrain: true, infiniteBoard:isInfiniteWhiteboard, replay: replayFrame,
                     paperStyle: paperStyle,
                     nightPaper: night,
+                    dimmedStrokeIDs: effectiveHoveredEraseStrokeIDs,
+                    dimmedTapeIDs: effectiveHoveredEraseTapeIDs,
+                    dimmedMarkupIDs: hoveredWholeEraseMarkupIDs,
                     preferSprites: true
                 )
                 if !isInfiniteWhiteboard && !crossPageOverflow.isEmpty {
@@ -8043,7 +8191,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             break
         default:
             if isSmartHighlightingPDF {
-                if let res = pdfRange(from: smartHighlightStartPoint, to: point) {
+                let viewLoc = active.location(in: self)
+                if !isInfiniteWhiteboard, let onCrossPageSmartHighlightChanged {
+                    onCrossPageSmartHighlightChanged(pageIndex, smartHighlightStartPoint, viewLoc, self)
+                } else if let res = pdfRange(from: smartHighlightStartPoint, to: point) {
                     let prevLen = smartHighlightText.count
                     smartHighlightText = res.text
                     smartHighlightRects = res.rects
@@ -8461,19 +8612,24 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             smartHighlightTimer?.invalidate()
             smartHighlightTimer = nil
             if isSmartHighlightingPDF {
-                if let res = pdfRange(from: smartHighlightStartPoint, to: point) {
-                    smartHighlightText = res.text
-                    smartHighlightRects = res.rects
-                }
+                let viewLoc = active.location(in: self)
                 isSmartHighlightingPDF = false
                 renderSmartHighlightPreview()
-                if !smartHighlightRects.isEmpty {
-                    textModel?.addPDFMarkup(
-                        page: pageIndex,
-                        kind: .highlight,
-                        rects: smartHighlightRects,
-                        text: smartHighlightText
-                    )
+                if !isInfiniteWhiteboard, let onCrossPageSmartHighlightEnded {
+                    onCrossPageSmartHighlightEnded(pageIndex, smartHighlightStartPoint, viewLoc, self)
+                } else {
+                    if let res = pdfRange(from: smartHighlightStartPoint, to: point) {
+                        smartHighlightText = res.text
+                        smartHighlightRects = res.rects
+                    }
+                    if !smartHighlightRects.isEmpty {
+                        textModel?.addPDFMarkup(
+                            page: pageIndex,
+                            kind: .highlight,
+                            rects: smartHighlightRects,
+                            text: smartHighlightText
+                        )
+                    }
                 }
                 smartHighlightRects = []
                 smartHighlightText = ""
@@ -8567,6 +8723,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         if isSmartHighlightingPDF {
             isSmartHighlightingPDF = false
             renderSmartHighlightPreview()
+            onCrossPageSmartHighlightCancelled?()
         }
         smartHighlightRects = []
         smartHighlightText = ""
@@ -9211,6 +9368,20 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         )
     }
 
+    private func tapeIntersectsEraser(_ tape: TapeAnnotation, from start: CGPoint, to end: CGPoint, radius: Double) -> Bool {
+        let reach = radius + tape.width / 2
+        let pts = tape.points.map(\.cgPoint)
+        if tape.isFilledShape == true && (InkGeometry.pointInPolygon(end, polygon: pts) || InkGeometry.pointInPolygon(start, polygon: pts)) {
+            return true
+        }
+        if pts.contains(where: { BrushMath.distance(from: $0, toSegment: start, end) <= reach }) { return true }
+        return zip(pts, pts.dropFirst()).contains { a, b in
+            InkGeometry.segmentsIntersect(start, end, a, b)
+            || BrushMath.distance(from: end, toSegment: a, b) <= reach
+            || BrushMath.distance(from: start, toSegment: a, b) <= reach
+        }
+    }
+
     @discardableResult
     private func applyEraser(at center: CGPoint, settings: ToolSettings, deferDisplay: Bool = false, allowCrossPageForward: Bool = true) -> (modified: Bool, damage: CGRect, fullRedraw: Bool) {
         let prev = previousEraserPoint
@@ -9218,20 +9389,25 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         eraserCenter = center
         let radius = settings.width(for: .eraser) / 2
 
-        // Forward eraser touches onto any neighbor-owned cross-page stroke or tape protruding onto this page!
+        // Forward eraser touches onto ANY neighbor-owned cross-page stroke or tape protruding onto this page!
+        // Uses the exact same swept segment + `radius + tape.width / 2` geometry as local erasing.
         // `allowCrossPageForward == false` when invoked from `applyExternalEraser` prevents mutual ping-pong recursion!
         if allowCrossPageForward, !crossPageOverflow.isEmpty, let onCrossPageErasePoint {
+            let sweepStart = prev ?? center
             for slice in crossPageOverflow {
                 let np = CGPoint(x: center.x - slice.offset.x, y: center.y - slice.offset.y)
+                let prevNP = CGPoint(x: sweepStart.x - slice.offset.x, y: sweepStart.y - slice.offset.y)
                 let hitsStroke = slice.strokes.contains { s in
                     isEditable(s.layerID) && (!settings.eraserHighlighterOnly || s.tool == .highlighter)
-                        && BrushMath.strokeHit(s, center: np, radius: radius + 2)
+                        && (BrushMath.strokeHit(s, center: np, radius: radius + 2)
+                            || BrushMath.strokeHit(s, center: prevNP, radius: radius + 2)
+                            || !EraserEngine.erasePath(strokes: [s], from: prevNP, to: np, radius: radius, mode: settings.eraserMode, highlighterOnly: settings.eraserHighlighterOnly).elementsEqual([s], by: { $0.id == $1.id }))
                 }
                 let hitsTape = !settings.eraserHighlighterOnly && slice.tapes.contains { t in
-                    isEditable(t.layerID) && matchesTape(t, at: np)
+                    isEditable(t.layerID) && tapeIntersectsEraser(t, from: prevNP, to: np, radius: radius)
                 }
                 if hitsStroke || hitsTape {
-                    onCrossPageErasePoint(slice.sourcePage, np, settings)
+                    onCrossPageErasePoint(slice.sourcePage, prevNP, np, settings)
                 }
             }
         }
@@ -9262,14 +9438,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             let start = prev ?? center
             next.tapes.removeAll { tape in
                 guard isEditable(tape.layerID) else { return false }
-                let reach = radius + tape.width / 2
-                let pts = tape.points.lazy.map(\.cgPoint)
-                if pts.contains(where: { BrushMath.distance(from: $0, toSegment: start, center) <= reach }) { return true }
-                return zip(pts, pts.dropFirst()).contains { a, b in
-                    InkGeometry.segmentsIntersect(start, center, a, b)
-                    || BrushMath.distance(from: center, toSegment: a, b) <= reach
-                    || BrushMath.distance(from: start, toSegment: a, b) <= reach
-                }
+                return tapeIntersectsEraser(tape, from: start, to: center, radius: radius)
             }
         }
         let tapeRemoved = next.tapes.count != content.tapes.count
@@ -9309,6 +9478,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             content = next
         }
         let needsFull = tapeRemoved || markupRemoved
+        if allowCrossPageForward {
+            onLocalEraseModified?(pageIndex)
+        }
         if !deferDisplay {
             flushEraserDisplay(damage: damage, fullRedraw: needsFull)
             updateEraserCursorLayer(center: center, settings: settings)
@@ -9367,6 +9539,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 context: ctx,
                 includeGrain: true,
                 infiniteBoard: false,
+                dimmedMarkupIDs: hoveredWholeEraseMarkupIDs,
                 paperStyle: paperStyle,
                 nightPaper: night,
                 preferSprites: true
@@ -9438,6 +9611,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             context: ctx,
             includeGrain: true,
             infiniteBoard: false,
+            dimmedMarkupIDs: hoveredWholeEraseMarkupIDs,
             paperStyle: paperStyle,
             nightPaper: night,
             preferSprites: true

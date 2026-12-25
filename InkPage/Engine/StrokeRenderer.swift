@@ -1404,8 +1404,8 @@ enum StrokeRenderer {
                 seed = seed &* 6364136223846793005 &+ 1442695040888963407
                 return Double(seed >> 32) / 4294967296.0
             }
-            // GoodNotes-inspired 2B graphite tooth: denser fine-grain core with organic feathered paper pores at rim.
-            let count = level == 3 ? 18 + (key / 8) * 11 : (4 + (key / 8) * 5) * (level + 1)
+            // GoodNotes-inspired 2B graphite tooth: balanced fine-grain core with breathable paper pores even at heavy pressure.
+            let count = level == 3 ? 18 + (key / 8) * 8 : (4 + (key / 8) * 5) * (level + 1)
             let phase = level == 0 ? 0 : random() * 2 * Double.pi
             for i in 0..<count {
                 // Jittered golden angle keeps the core populated without a grid.
@@ -1616,17 +1616,20 @@ enum StrokeRenderer {
             let key = band * 8 + Int(hash >> 29)
             let baseAlpha: Double
             let isGoodNotesPencil = stroke.inkVersion == 11
+            let tilt = (stroke.tiltShading ?? true)
+                ? BrushMath.clamp(1.0 - p.altitude / (Double.pi / 2), 0, 1) : 0
+            let tiltAir = 1.0 - 0.24 * tilt
             if stroke.pencilOpacity != nil || !BrushMath.pencilHasPressure(stroke) {
                 let density = BrushMath.clamp(stroke.pencilOpacity ?? 1.0, 0.2, 1.0)
                 if !BrushMath.pencilHasPressure(stroke) {
-                    baseAlpha = (isGoodNotesPencil ? 0.72 : (soft ? 0.56 : 0.68)) * density
+                    baseAlpha = (isGoodNotesPencil ? 0.48 : (soft ? 0.56 : 0.68)) * density * tiltAir
                 } else if isGoodNotesPencil {
-                    baseAlpha = (0.22 + 0.64 * f) * density
+                    baseAlpha = (0.11 + 0.44 * pow(f, 1.30)) * density * tiltAir
                 } else {
                     baseAlpha = (soft ? (0.10 + 0.52 * f) : (0.13 + 0.77 * f)) * density
                 }
             } else if isGoodNotesPencil {
-                baseAlpha = 0.22 + 0.64 * f
+                baseAlpha = (0.11 + 0.44 * pow(f, 1.30)) * tiltAir
             } else {
                 baseAlpha = soft ? (0.12 + 0.48 * f) : (0.13 + 0.77 * f)
             }
@@ -1644,7 +1647,7 @@ enum StrokeRenderer {
             context.restoreGState()
         }
         stamp(first,0)
-        let step = max(0.04,stroke.baseWidth * (level == 3 ? 0.17 : (level == 0 ? 0.25 : 0.22)))
+        let step = max(0.04,stroke.baseWidth * (level == 3 ? 0.25 : (level == 0 ? 0.25 : 0.22)))
         var next = step
         var idx = 1
         if let stream, stream.step != step {
