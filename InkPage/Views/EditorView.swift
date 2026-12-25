@@ -3490,7 +3490,7 @@ private struct EditorWorkspaceView: View {
                 }
                 if activeViewModel.selection?.strokeIDs.isEmpty == false {
                     Button { activeViewModel.isSelectionToolbarVisible = false; convertWriting() } label: {
-                        Label("转换", systemImage: "textformat.abc")
+                        Label("转换", systemImage: "wand.and.stars")
                     }
                 }
                 Divider()
@@ -4045,6 +4045,11 @@ private struct EditorWorkspaceView: View {
                 || item.folder.localizedCaseInsensitiveContains(q)
             guard matchesQuery else { return false }
             if let folder = switcherSelectedFolder {
+                // When browsing a folder without search, show ONLY direct notes in that folder;
+                // child subfolders are displayed as Notability-style cards directly above the notes!
+                if q.isEmpty {
+                    return item.folder == folder
+                }
                 return item.folder == folder || item.folder.hasPrefix(folder + "/")
             }
             switch switcherTab {
@@ -4382,41 +4387,125 @@ private struct EditorWorkspaceView: View {
                 .padding(.horizontal, 12)
                 .padding(.bottom, 8)
 
-                // Fixed 4 category tabs: 所有笔记 / 最近 / 收藏 / 未归档 (no folder pills)
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 18) {
-                        ForEach(tabItems, id: \.id) { tab in
-                            let isActive = switcherSelectedFolder == nil && switcherTab == tab.id
-                            Button {
-                                switcherSelectedFolder = nil
-                                switcherTab = tab.id
-                            } label: {
-                                Text(tab.title)
-                                    .font(.subheadline.weight(isActive ? .semibold : .medium))
-                                    .foregroundStyle(isActive ? Color.primary : Color.secondary)
-                                    .frame(minHeight: 36)
-                                    .overlay(alignment: .bottom) {
-                                        if isActive {
-                                            Capsule()
-                                                .fill(Color.markAccent)
-                                                .frame(height: 2.5)
-                                        }
-                                    }
+                // When inside a folder, show a clean parent-back bar (if nested); otherwise show the 4 category tabs.
+                if let selectedFolder = switcherSelectedFolder {
+                    let parentPath: String? = {
+                        let comps = selectedFolder.components(separatedBy: "/")
+                        guard comps.count > 1 else { return nil }
+                        return comps.dropLast().joined(separator: "/")
+                    }()
+                    HStack(spacing: 8) {
+                        Button {
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                                if let parentPath {
+                                    switcherSelectedFolder = parentPath
+                                } else {
+                                    switcherSelectedFolder = nil
+                                    switcherTab = "__all__"
+                                }
                             }
-                            .buttonStyle(.plain)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "chevron.left")
+                                    .font(.caption.weight(.semibold))
+                                Text(parentPath?.components(separatedBy: "/").last ?? "所有笔记")
+                                    .font(.subheadline.weight(.medium))
+                            }
+                            .foregroundStyle(Color.markAccent)
+                            .padding(.vertical, 4)
                         }
+                        .buttonStyle(.plain)
+                        Spacer()
                     }
                     .padding(.horizontal, 14)
+                    .padding(.bottom, 6)
+                } else {
+                    // Fixed 4 category tabs: 所有笔记 / 最近 / 收藏 / 未归档 (no folder pills)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 18) {
+                            ForEach(tabItems, id: \.id) { tab in
+                                let isActive = switcherSelectedFolder == nil && switcherTab == tab.id
+                                Button {
+                                    switcherSelectedFolder = nil
+                                    switcherTab = tab.id
+                                } label: {
+                                    Text(tab.title)
+                                        .font(.subheadline.weight(isActive ? .semibold : .medium))
+                                        .foregroundStyle(isActive ? Color.primary : Color.secondary)
+                                        .frame(minHeight: 36)
+                                        .overlay(alignment: .bottom) {
+                                            if isActive {
+                                                Capsule()
+                                                    .fill(Color.markAccent)
+                                                    .frame(height: 2.5)
+                                            }
+                                        }
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                    }
+                    .padding(.bottom, 6)
                 }
-                .padding(.bottom, 6)
 
                 Divider().opacity(0.5)
 
-                // Flat scrollable note list for the selected tab or folder
+                // Scrollable content: direct child subfolder cards (Notability-style) + direct notes in the selected folder/tab
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 6) {
+                    LazyVStack(alignment: .leading, spacing: 8) {
+                        let q = switcherSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let childFolders: [String] = (q.isEmpty && switcherSelectedFolder != nil)
+                            ? switcherSubfolders(of: switcherSelectedFolder!)
+                            : []
+                        if !childFolders.isEmpty {
+                            VStack(spacing: 8) {
+                                ForEach(childFolders, id: \.self) { subPath in
+                                    let subName = subPath.components(separatedBy: "/").last ?? subPath
+                                    let subCount = store.count(in: subPath)
+                                    let subTint = switcherFolderTint(subPath)
+                                    Button {
+                                        withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                                            switcherSelectedFolder = subPath
+                                        }
+                                    } label: {
+                                        HStack(spacing: 12) {
+                                            Image(systemName: "folder.fill")
+                                                .font(.system(size: 16, weight: .semibold))
+                                                .foregroundStyle(subTint)
+                                                .frame(width: 22)
+                                            Text(subName)
+                                                .font(.system(size: 16, weight: .semibold))
+                                                .foregroundStyle(.primary)
+                                                .lineLimit(1)
+                                            Spacer()
+                                            Text("\(subCount)")
+                                                .font(.subheadline.weight(.medium).monospacedDigit())
+                                                .foregroundStyle(.secondary)
+                                            Image(systemName: "chevron.right")
+                                                .font(.caption.weight(.semibold))
+                                                .foregroundStyle(.tertiary)
+                                        }
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 12)
+                                        .background(
+                                            Color(uiColor: .systemBackground).opacity(colorScheme == .dark ? 0.52 : 0.88),
+                                            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                        )
+                                        .overlay {
+                                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                                .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.08), lineWidth: 0.8)
+                                        }
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(.horizontal, 4)
+                            .padding(.bottom, 4)
+                        }
+
                         let items = switcherFilteredNotes
-                        if items.isEmpty {
+                        if items.isEmpty && childFolders.isEmpty {
                             Text("此分类下暂无笔记")
                                 .font(.subheadline)
                                 .foregroundStyle(.secondary)

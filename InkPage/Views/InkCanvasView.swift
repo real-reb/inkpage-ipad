@@ -1190,6 +1190,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let overflowSlices = crossPageOverflow
         let bridgeH = bottomSeamBridgeHeight
         let pgSize = pageSize
+        let curPageIdx = pageIndex
         let viewBoundsW = bounds.width
         let viewBoundsH = bounds.height
         pageRenderQueue.async { [weak self] in
@@ -1242,7 +1243,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             let cgImage = ctx.makeImage()
 
             // Render a tiny transparent bridge strip across the 2.0pt seamless page gap ONLY when
-            // images, shapes, text boxes, tapes, or strokes cross the bottom edge so the gap stays on the bottom layer.
+            // images, shapes, text boxes, tapes, or strokes (either owned by this page OR protruding up from
+            // the page below via `overflowSlices`) cross the bottom edge so the seam stays strictly on the bottom layer!
             var bridgeImage: CGImage?
             if bridgeH > 0.1, pgSize.width > 1, pgSize.height > 1 {
                 let thresholdY = pgSize.height - 2.0
@@ -1252,7 +1254,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 let seamTexts = visible.texts.filter { StrokeRenderer.actualTextRect($0).maxY > thresholdY }
                 let seamStrokes = visible.strokes.filter { InkGeometry.strokeBounds($0).maxY > thresholdY }
                 let seamTapes = visible.tapes.filter { InkGeometry.bounds(of: $0.points.map(\.cgPoint)).maxY > thresholdY - $0.width }
-                if !seamImages.isEmpty || !seamTexts.isEmpty || !seamStrokes.isEmpty || !seamTapes.isEmpty {
+                let belowOverflow = overflowSlices.filter { $0.sourcePage == curPageIdx + 1 }
+                if !seamImages.isEmpty || !seamTexts.isEmpty || !seamStrokes.isEmpty || !seamTapes.isEmpty || !belowOverflow.isEmpty {
                     let stripPageY = pgSize.height - 0.5
                     let stripPageH = bridgeH + 1.0
                     let bW = max(1, min(4096, Int(ceil(viewBoundsW * effectiveScaleX))))
@@ -1270,19 +1273,24 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                         let seamContent = PageContent(strokes: seamStrokes, texts: seamTexts, images: seamImages, tapes: seamTapes)
                         let stripRect = CGRect(x: 0, y: stripPageY, width: pgSize.width, height: stripPageH)
                         UIGraphicsPushContext(bCtx)
-                        StrokeRenderer.drawPage(
-                            template: .none,
-                            content: NightPaper.page(seamContent, isNight),
-                            layers: lyr,
-                            in: stripRect,
-                            cullRect: stripRect.insetBy(dx: -40, dy: -40),
-                            context: bCtx,
-                            includeGrain: false,
-                            infiniteBoard: false,
-                            paperStyle: PaperStyle(template: .none),
-                            nightPaper: isNight,
-                            preferSprites: true
-                        )
+                        if !seamContent.isEmpty {
+                            StrokeRenderer.drawPage(
+                                template: .none,
+                                content: NightPaper.page(seamContent, isNight),
+                                layers: lyr,
+                                in: stripRect,
+                                cullRect: stripRect.insetBy(dx: -40, dy: -40),
+                                context: bCtx,
+                                includeGrain: false,
+                                infiniteBoard: false,
+                                paperStyle: PaperStyle(template: .none),
+                                nightPaper: isNight,
+                                preferSprites: true
+                            )
+                        }
+                        if !belowOverflow.isEmpty {
+                            self.drawCrossPageOverflow(belowOverflow, layers: lyr, night: isNight, context: bCtx)
+                        }
                         UIGraphicsPopContext()
                         bridgeImage = bCtx.makeImage()
                     }
@@ -1325,9 +1333,14 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 self.staticInkReady = true
                 if let bridgeImage, bridgeH > 0.1 {
                     self.clipsToBounds = false
+                    // Unclip BOTH `_PDFPageOverlayContainerView` (parent) AND `PDFPageView` (grand) so the 2.0pt seam bridge renders above the page gap!
                     if let parent = self.superview, !(parent is UIScrollView) {
                         parent.clipsToBounds = false
+                        if let grand = parent.superview, !(grand is UIScrollView) {
+                            grand.clipsToBounds = false
+                        }
                     }
+                    self.seamBridgeLayer.zPosition = 5
                     self.seamBridgeLayer.contents = bridgeImage
                     self.seamBridgeLayer.frame = CGRect(x: 0, y: viewBoundsH - 0.5 * sy, width: viewBoundsW, height: (bridgeH + 1.0) * sy)
                     self.seamBridgeLayer.contentsScale = effectiveScaleX
@@ -5518,30 +5531,58 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 let end = beam.samples.count - 1
                 let start = beam.metalStableCount
                 let slice = BrushMath.fairLocalSlice(real: beam.samples, start: start, end: end, baseWidth: Double(diameter))
-                var tailPts = [InkPoint]()
-                var tailWidths = [Double]()
+                var rawPts = [InkPoint]()
+                var rawWidths = [Double]()
                 let count = end - start + 1
-                tailPts.reserveCapacity(count)
-                tailWidths.reserveCapacity(count)
+                rawPts.reserveCapacity(count)
+                rawWidths.reserveCapacity(count)
                 for i in start...end {
                     let pt = slice.points[i - slice.offset]
-                    tailPts.append(pt)
+                    rawPts.append(pt)
                     let w = pencil ? FlowBezier.baseWidth(w0: Double(diameter), pressure: pt.pressure, velocity: 0, flex: settings.aeroFlex) : Double(diameter)
-                    let prev = tailWidths.last ?? beam.metalStableWidth ?? w
-                    tailWidths.append(i == start ? prev : prev * 0.42 + w * 0.58)
+                    let prev = rawWidths.last ?? beam.metalStableWidth ?? w
+                    rawWidths.append(i == start ? prev : prev * 0.42 + w * 0.58)
                 }
+                // Subdivide curves smoothly (quadratic midpoint smoothing) so fast laser sweeps have zero polygonal kinks or jaggies!
+                var tailPts = [InkPoint]()
+                var tailWidths = [Double]()
                 let newStable = max(start, end - 6)
-                let lockSegs = max(0, newStable - start)
+                let rawLockSegs = max(0, newStable - start)
+                var subdividedLockSegs = 0
+                tailPts.reserveCapacity(rawPts.count * 2)
+                tailWidths.reserveCapacity(rawWidths.count * 2)
+                if rawPts.count >= 3 {
+                    tailPts.append(rawPts[0])
+                    tailWidths.append(rawWidths[0])
+                    for k in 1..<(rawPts.count - 1) {
+                        let a = rawPts[k - 1], b = rawPts[k], c = rawPts[k + 1]
+                        let wa = rawWidths[k - 1], wb = rawWidths[k], wc = rawWidths[k + 1]
+                        let m1 = InkPoint(x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5, pressure: (a.pressure + b.pressure) * 0.5, altitude: b.altitude, azimuth: b.azimuth, time: (a.time + b.time) * 0.5)
+                        let m2 = InkPoint(x: (b.x + c.x) * 0.5, y: (b.y + c.y) * 0.5, pressure: (b.pressure + c.pressure) * 0.5, altitude: b.altitude, azimuth: b.azimuth, time: (b.time + c.time) * 0.5)
+                        let q = InkPoint(x: 0.25 * m1.x + 0.5 * b.x + 0.25 * m2.x, y: 0.25 * m1.y + 0.5 * b.y + 0.25 * m2.y, pressure: b.pressure, altitude: b.altitude, azimuth: b.azimuth, time: b.time)
+                        tailPts.append(q)
+                        tailWidths.append(0.25 * wa + 0.5 * wb + 0.25 * wc)
+                        tailPts.append(m2)
+                        tailWidths.append(0.5 * wb + 0.5 * wc)
+                        if k == rawLockSegs { subdividedLockSegs = tailPts.count - 1 }
+                    }
+                    tailPts.append(rawPts.last!)
+                    tailWidths.append(rawWidths.last!)
+                } else {
+                    tailPts = rawPts
+                    tailWidths = rawWidths
+                    subdividedLockSegs = rawLockSegs
+                }
                 if let nextPrefixVerts = laserView.updateTrailTail(
                     prefixVertexCount: beam.metalStableVerts,
-                    lockSegmentCount: lockSegs,
+                    lockSegmentCount: subdividedLockSegs,
                     tailPoints: tailPts,
                     tailWidths: tailWidths,
                     color: color,
                     area: area, density: density, origin: origin, sx: scaleX, sy: scaleY
                 ) {
-                    if lockSegs > 0 {
-                        beam.metalStableWidth = tailWidths[lockSegs]
+                    if rawLockSegs > 0 {
+                        beam.metalStableWidth = rawWidths[rawLockSegs]
                         beam.metalStableCount = newStable
                         beam.metalStableVerts = nextPrefixVerts
                     }
@@ -6785,15 +6826,25 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         switch currentTool {
         case .eraser:
             isErasing = true
-            // Reuse existing spatial index (O(1) reset) instead of rebuilding over thousands of strokes on main thread!
-            if let existing = viewportIndex, existing.original.count == strokes.count {
-                existing.resetEdits()
-                eraseGrid = existing
-            } else {
-                let grid = EraseGrid(strokes)
-                viewportIndex = grid
-                eraseGrid = grid
+            // Cancel any in-flight async PDF render so it cannot overwrite live erasures,
+            // and flush pending surface ink so just-written strokes erase IMMEDIATELY without waiting for pen-up!
+            if !isInfiniteWhiteboard {
+                bumpPDFRenderGeneration()
+                pdfAsyncRenderInFlight = false
+                let hadPending = !pendingInk.isEmpty || !pendingTapes.isEmpty
+                pendingInk = []
+                pendingTapes = []
+                if surface.layer.contents != nil {
+                    surface.layer.contents = nil
+                }
+                if hadPending {
+                    staticInkReady = false
+                }
             }
+            // Always construct fresh spatial index (<0.5ms) so moved/undone/new strokes are never missed.
+            let grid = EraseGrid(strokes)
+            viewportIndex = grid
+            eraseGrid = grid
             onEraseBegan?(pageIndex)
             applyEraser(at: point, settings: settings)
             return
@@ -7413,7 +7464,6 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 hypot(viewLoc.x - lassoTouchStartView.x, viewLoc.y - lassoTouchStartView.y)
             )
             if isMovingSelection, var currentSelection = selection {
-                onSelectionDragActiveChanged?(false)
                 cacheExcludingSelection = false
                 let canDeferDragClear = window != nil && replayFrame == nil && dragLayer.contents != nil && !currentSelection.isEmpty
                 if handle != nil && lassoMaxViewTravel > 2 {
@@ -7446,6 +7496,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     } else {
                         invalidateCache()
                     }
+                    onSelectionDragActiveChanged?(false)
                 } else if lassoMaxViewTravel < 7 {
                     // Single tap INSIDE selection -> evoke the modification toolbar!
                     moveOffset = .zero
@@ -7453,10 +7504,16 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                         selectionCommitState = .awaitingCurrentRender
                         invalidateCache()
                     }
+                    onSelectionDragActiveChanged?(false)
                     onSelectionTappedInside?()
                 } else {
-                    let dx = Double(moveOffset.x)
-                    let dy = Double(moveOffset.y)
+                    var dx = Double(moveOffset.x)
+                    var dy = Double(moveOffset.y)
+                    if abs(dx) <= 0.5 && abs(dy) <= 0.5 {
+                        // Fallback to direct lift displacement if a delayed final move didn't update `moveOffset`.
+                        dx = Double(point.x - moveStart.x)
+                        dy = Double(point.y - moveStart.y)
+                    }
                     if abs(dx) > 0.5 || abs(dy) > 0.5 {
                         let movedBounds = currentSelection.bounds.offsetBy(dx: dx, dy: dy)
                         let movedCenterView = viewPoint(fromPage: CGPoint(x: movedBounds.midX, y: movedBounds.midY))
@@ -7503,6 +7560,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                             onSelectionTappedInside?()
                         }
                     } else {
+                        InkDiagnostics.shared.record("sel_drag_noop p\(pageIndex) travel=\(Int(lassoMaxViewTravel)) off=(\(Int(moveOffset.x)),\(Int(moveOffset.y))) raw=(\(Int(point.x - moveStart.x)),\(Int(point.y - moveStart.y)))")
+                        onSelectionDragActiveChanged?(false)
                         if canDeferDragClear {
                             selectionCommitState = .awaitingCurrentRender
                         }
@@ -7681,7 +7740,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 stroke.writtenAt = Date().addingTimeInterval(-max(0, active.timestamp - strokeStartTime))
                 if let end = livePoints.last {
                     let shift = preview.map { hypot($0.x-end.x,$0.y-end.y) * scaleX * zoomRenderScale } ?? 0
-                    InkDiagnostics.shared.record("lift samples=\(livePoints.count) preview_delta_pt=\(shift) held=\(stroke.restedAtLift == true)")
+                    let forces = livePoints.map(\.pressure)
+                    let minF = forces.min() ?? 0
+                    let maxF = forces.max() ?? 0
+                    let avgF = forces.reduce(0, +) / Double(max(1, forces.count))
+                    InkDiagnostics.shared.record("lift samples=\(livePoints.count) preview_delta_pt=\(String(format: "%.2f", shift)) held=\(stroke.restedAtLift == true) force=\(String(format: "%.2f/%.2f/%.2f", minF, avgF, maxF))")
                 }
                 if stroke.points.count > 1 && stroke.shapeKind == nil && stroke.tool != .shape {
                     if stroke.tool == .pencil {
@@ -8088,14 +8151,14 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                         let cosA = (inLen > 1e-4 && stepLen > 1e-4)
                             ? (dx * inDX + dy * inDY) / (stepLen * inLen)
                             : 1.0
-                        let shortLift = dt > 0.0005 && dt <= 0.055 && stepPt >= 0.25 && stepPt <= 10.0 &&
-                            cosA >= -0.15 && liftSpeedPt <= max(inSpeedPt * 2.8, 950.0)
-                        let flickLift = dt > 0.0005 && dt <= 0.045 && stepPt > 10.0 && stepPt <= 32.0 &&
-                            cosA >= 0.35 && liftSpeedPt <= max(inSpeedPt * 2.2, 1350.0)
+                        let shortLift = dt > 0.0005 && dt <= 0.045 && stepPt >= 0.25 && stepPt <= 5.5 &&
+                            cosA >= -0.10 && liftSpeedPt <= max(inSpeedPt * 2.4, 850.0)
+                        let flickLift = dt > 0.0005 && dt <= 0.035 && stepPt > 5.5 && stepPt <= 12.0 &&
+                            cosA >= 0.55 && liftSpeedPt <= max(inSpeedPt * 1.9, 1150.0)
                         acceptLift = shortLift || flickLift
                     } else {
-                        acceptLift = dt > 0.0005 && dt <= 0.055 && stepPt >= 0.25 && stepPt <= 14.0 &&
-                            liftSpeedPt <= 950.0
+                        acceptLift = dt > 0.0005 && dt <= 0.045 && stepPt >= 0.25 && stepPt <= 6.5 &&
+                            liftSpeedPt <= 850.0
                     }
                     if acceptLift {
                         var tip = InkPoint(
@@ -8156,7 +8219,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 livePoints.append(real)
             }
         }
-        // On lift, smoothly close any residual smoothing-filter lag up to lastRawPoint so fast strokes don't snap back.
+        // On lift, only close tiny residual smoothing lag (<= 4.5pt) so strokes NEVER jump rightward on lift!
         if touch.phase == .ended, lockedTool != .pencil,
            let raw = lastRawPoint, let filtered = livePoints.last, livePoints.count >= 2 {
             let viewScale = Double(max(0.01, scaleX * zoomRenderScale))
@@ -8164,29 +8227,19 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             let dy = raw.y - filtered.y
             let lagPt = hypot(dx, dy) * viewScale
             let restGap = touch.timestamp - strokeStartTime - raw.time
-            if lagPt >= 0.25 && lagPt <= 28.0 && restGap <= 0.080 {
+            if lagPt >= 0.25 && lagPt <= 4.5 && restGap <= 0.050 {
                 let prev = livePoints[livePoints.count - 2]
                 let vx = filtered.x - prev.x
                 let vy = filtered.y - prev.y
                 let vLen = hypot(vx, vy)
                 let dLen = hypot(dx, dy)
                 let align = (vLen > 1e-4 && dLen > 1e-4) ? (dx * vx + dy * vy) / (dLen * vLen) : 1.0
-                if align >= -0.20 {
+                if align >= 0.15 {
                     let endTime = max(filtered.time + 0.001, raw.time)
-                    if lagPt > 3.0 {
-                        livePoints.append(InkPoint(
-                            x: filtered.x + dx * 0.5,
-                            y: filtered.y + dy * 0.5,
-                            pressure: filtered.pressure * 0.85,
-                            altitude: raw.altitude,
-                            azimuth: raw.azimuth,
-                            time: (filtered.time + endTime) * 0.5
-                        ))
-                    }
                     livePoints.append(InkPoint(
                         x: raw.x,
                         y: raw.y,
-                        pressure: max(0.03, filtered.pressure * 0.72),
+                        pressure: max(0.03, filtered.pressure * 0.80),
                         altitude: raw.altitude,
                         azimuth: raw.azimuth,
                         time: endTime
@@ -8204,8 +8257,12 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         guard distance > 0.05, dot > 0.68 * distance * hypot(b.x-a.x,b.y-a.y) else { return }
         let pixelScale = Double(max(0.01, scaleX * zoomRenderScale))
         let speed = distance * pixelScale / max(0.001,tip.time-b.time)
-        let horizon = lockedTool == .aeroPen ? 0.014 : min(0.010, 0.85 / Double(window?.screen.maximumFramesPerSecond ?? 60))
-        let limit = min(distance * 1.6, BrushMath.clamp(speed * horizon, 1.0, lockedTool == .aeroPen ? 5.5 : 3.5) / pixelScale)
+        let screenHz = Double(max(60, window?.screen.maximumFramesPerSecond ?? 60))
+        let horizon = (lockedTool == .aeroPen || lockedTool == .fountainPen || lockedTool == .ballpoint)
+            ? min(0.020, 1.15 / screenHz)
+            : min(0.014, 0.90 / screenHz)
+        let maxPredPt: Double = (lockedTool == .aeroPen || lockedTool == .fountainPen || lockedTool == .ballpoint) ? 9.0 : 4.5
+        let limit = min(distance * 1.9, BrushMath.clamp(speed * horizon, 1.2, maxPredPt) / pixelScale)
         // Reduce visible corrections on corners and before lift. Only the
         // transient tail uses prediction, never the stored samples.
         let alignment = dot / max(0.000001,distance * hypot(b.x-a.x,b.y-a.y))
@@ -8272,16 +8329,16 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                                        minCutoff: params.minCutoff, beta: params.beta)
                 }
             }
-            // Zero-lag stabilizer: keep the live tip tightly locked to the Apple Pencil nib (<= 6pt max)
-            // so pen response speed is never reduced; smoothing is applied behind the tip on trailing samples.
+            // Zero-lag stabilizer: keep the live tip tightly locked to the Apple Pencil nib (<= 3.8pt max)
+            // so pen response speed is immediate and lifting never jumps rightward.
             stabilizerX = x
             stabilizerY = y
             stabilizerTime = touch.timestamp
             if touch.type == .pencil && strongLevel >= 0.02 {
                 let dx = x - location.x, dy = y - location.y
                 let distance = hypot(dx, dy) * scaleX * zoomRenderScale
-                let maxAllowance = 5.5
-                let allowance = 1.2 + maxAllowance * strongLevel
+                let maxAllowance = 3.0
+                let allowance = 0.8 + maxAllowance * strongLevel
                 if distance > allowance {
                     x = location.x + dx * allowance / distance
                     y = location.y + dy * allowance / distance
@@ -8491,14 +8548,21 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         if let existing = eraseBitmapContext { return existing }
         let area = (staticInkReady && !staticInkLayer.frame.isEmpty) ? staticInkLayer.frame : (surface.frame.isEmpty ? bounds : surface.frame)
         guard area.width > 1, area.height > 1 else { return nil }
-        // Cap live-erasing backing store at ~4MP (16MB) so blitting & incremental dirty-rect updates
-        // stay < 2ms even at 300% zoom; full Retina sharpness restores asynchronously on pen-up.
-        let desiredScale = max(1.0, staticInkReady ? staticInkLayer.contentsScale : computeTargetBackingScale())
-        let maxPixels: CGFloat = 4_000_000
-        let areaPts = max(1, area.width * area.height)
-        let cappedScale = min(desiredScale, sqrt(maxPixels / areaPts))
-        let pxW = max(1, min(4096, Int(ceil(area.width * cappedScale))))
-        let pxH = max(1, min(4096, Int(ceil(area.height * cappedScale))))
+        // Preserve EXACT native staticInkLayer resolution (1:1 pixel match up to 4096px) so erasing NEVER blurs
+        // or changes thickness/shape of surrounding strokes!
+        let existingCG: CGImage? = (staticInkReady && staticInkLayer.contents != nil && CFGetTypeID(staticInkLayer.contents as CFTypeRef) == CGImage.typeID)
+            ? (staticInkLayer.contents as! CGImage)
+            : nil
+        let pxW: Int
+        let pxH: Int
+        if let cg = existingCG {
+            pxW = max(1, min(4096, cg.width))
+            pxH = max(1, min(4096, cg.height))
+        } else {
+            let desiredScale = max(1.0, computeTargetBackingScale())
+            pxW = max(1, min(4096, Int(ceil(area.width * desiredScale))))
+            pxH = max(1, min(4096, Int(ceil(area.height * desiredScale))))
+        }
         let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
         guard let space = CGColorSpace(name: CGColorSpace.sRGB),
               let ctx = CGContext(data: nil, width: pxW, height: pxH, bitsPerComponent: 8,
@@ -8508,11 +8572,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         ctx.setAllowsAntialiasing(true)
         ctx.setShouldAntialias(true)
         ctx.clear(CGRect(x: 0, y: 0, width: pxW, height: pxH))
-        if staticInkReady, let existingImg = staticInkLayer.contents, CFGetTypeID(existingImg as CFTypeRef) == CGImage.typeID {
-            let cgImg = existingImg as! CGImage
+        if let cgImg = existingCG {
             ctx.draw(cgImg, in: CGRect(x: 0, y: 0, width: pxW, height: pxH))
         } else {
-            // Rare fallback if staticInkLayer wasn't ready yet: seed once.
+            // Seed once at full native resolution when staticInkLayer wasn't ready (e.g. just committed pending ink).
             let effSX = CGFloat(pxW) / area.width
             let effSY = CGFloat(pxH) / area.height
             ctx.saveGState()
@@ -8530,12 +8593,15 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 in: worldRect,
                 cullRect: worldRect,
                 context: ctx,
-                includeGrain: false,
+                includeGrain: true,
                 infiniteBoard: false,
                 paperStyle: paperStyle,
                 nightPaper: night,
                 preferSprites: true
             )
+            if !crossPageOverflow.isEmpty {
+                drawCrossPageOverflow(crossPageOverflow, layers: layers, night: night, context: ctx)
+            }
             UIGraphicsPopContext()
             ctx.restoreGState()
         }
@@ -8547,6 +8613,13 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
 
     private func patchPDFEraseBitmap(damagePageRect: CGRect, fullRedraw: Bool) -> Bool {
+        if eraseBitmapContext != nil && !fullRedraw {
+            let damageView = viewRect(fromPage: damagePageRect)
+            if !eraseBitmapArea.intersects(damageView) {
+                eraseBitmapContext = nil
+                staticInkReady = false
+            }
+        }
         guard let ctx = ensurePDFEraseBitmapContext(), eraseBitmapArea.width > 0, eraseBitmapArea.height > 0 else {
             return false
         }
@@ -8558,12 +8631,12 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             ? CGRect(origin: pagePoint(from: area.origin),
                      size: CGSize(width: area.width / max(scaleX, 0.0001),
                                   height: area.height / max(scaleY, 0.0001)))
-            : damagePageRect.insetBy(dx: -6, dy: -6).intersection(worldRect)
+            : damagePageRect.insetBy(dx: -18, dy: -18).intersection(worldRect)
         guard !dirtyPage.isNull, !dirtyPage.isEmpty else { return true }
 
         var visible = content
         if let eraseGrid {
-            visible.strokes = eraseGrid.visible(in: dirtyPage)
+            visible.strokes = eraseGrid.visible(in: dirtyPage.insetBy(dx: -24, dy: -24))
         }
         if inlineText != nil, let id = textModel?.editingText?.id {
             visible.texts.removeAll { $0.id == id }
@@ -8591,7 +8664,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             in: worldRect,
             cullRect: dirtyPage,
             context: ctx,
-            includeGrain: false,
+            includeGrain: true,
             infiniteBoard: false,
             paperStyle: paperStyle,
             nightPaper: night,

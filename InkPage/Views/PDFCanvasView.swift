@@ -1215,6 +1215,11 @@ struct PDFCanvasView: UIViewRepresentable {
                     if drawingMode && recognizer.allowedTouchTypes != directOnly {
                         recognizer.allowedTouchTypes = directOnly
                     }
+                    // Eliminate ~350ms touchesEnded delay from PDFView's internal tap/selection recognizers
+                    // so finger image/shape drops commit immediately on finger lift instead of snapping back!
+                    if !(recognizer is UIPanGestureRecognizer) && !(recognizer is UIPinchGestureRecognizer) {
+                        recognizer.delaysTouchesEnded = false
+                    }
                     if let tap = recognizer as? UITapGestureRecognizer, tap.numberOfTapsRequired >= 2 {
                         // Disable double-tap-to-zoom completely in drawing mode when palm rejection is on,
                         // and always block it while Pencil is active.

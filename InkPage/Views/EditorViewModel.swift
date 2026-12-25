@@ -2466,17 +2466,41 @@ final class EditorViewModel: ObservableObject {
         let targetX: CGFloat
         let targetY: CGFloat
         let width: CGFloat
+        var insertPage = currentPage
 
         if item.isWhiteboard {
             width = min(whiteboardViewportRect.width * 0.58, whiteboardViewportRect.height * 0.6 / max(aspect, 0.01))
             let height = width * aspect
             targetX = whiteboardViewportRect.midX - width / 2
             targetY = whiteboardViewportRect.midY - height / 2
+        } else if let pdfView = linkedPDFs.allObjects.first(where: { $0.window != nil && !$0.bounds.isEmpty }),
+                  let doc = pdfView.document,
+                  let centerPage = pdfView.page(for: CGPoint(x: pdfView.bounds.midX, y: pdfView.bounds.midY), nearest: true) ?? pdfView.currentPage {
+            let pageIdx = doc.index(for: centerPage)
+            if pageIdx != NSNotFound && pageIdx >= 0 && pageIdx < pageCount {
+                insertPage = pageIdx
+            }
+            let crop = centerPage.bounds(for: .cropBox)
+            let pSize = crop.size
+            let visibleInPDF = pdfView.convert(pdfView.bounds, to: centerPage)
+            let visW = min(pSize.width, max(80, visibleInPDF.width))
+            let visH = min(pSize.height, max(80, visibleInPDF.height))
+            width = min(visW * 0.62, visH * 0.56 / max(aspect, 0.01), pSize.width * 0.68)
+            let height = width * aspect
+            let centerPDF = pdfView.convert(CGPoint(x: pdfView.bounds.midX, y: pdfView.bounds.midY), to: centerPage)
+            let centerPageX = centerPDF.x - crop.minX
+            let centerPageY = crop.height - (centerPDF.y - crop.minY)
+            // Keep center inside the visible page bounds while honoring exact viewport center!
+            let clampedCenterX = min(max(centerPageX, width * 0.5), max(width * 0.5, pSize.width - width * 0.5))
+            let clampedCenterY = min(max(centerPageY, height * 0.5), max(height * 0.5, pSize.height - height * 0.5))
+            targetX = clampedCenterX - width / 2
+            targetY = clampedCenterY - height / 2
         } else {
-            let pSize = pageSize(currentPage)
+            let pSize = pageSize(insertPage)
             width = min(pSize.width * 0.58, pSize.height * 0.6 / max(aspect, 0.01))
+            let height = width * aspect
             targetX = (pSize.width - width) / 2
-            targetY = pSize.height * 0.22
+            targetY = (pSize.height - height) / 2
         }
 
         let annotationID = UUID()
@@ -2490,10 +2514,10 @@ final class EditorViewModel: ObservableObject {
             width: width,
             height: width * aspect,
             layerID: ink.activeLayer.id)
-        mutateContent(page: currentPage) { content in
+        mutateContent(page: insertPage) { content in
             content.images.append(annotation)
         }
-        selectObjects(in: PageContent(images: [annotation]), page: currentPage)
+        selectObjects(in: PageContent(images: [annotation]), page: insertPage)
     }
 
     // MARK: Layers
