@@ -979,7 +979,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 includeGrain: true,
                 infiniteBoard: false,
                 paperStyle: style,
-                nightPaper: night
+                nightPaper: night,
+                preferSprites: true
             )
             UIGraphicsPopContext()
             if let cgImage = ctx.makeImage() {
@@ -1422,10 +1423,13 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
 
     private func showLiveInk(_ tool:ToolKind, settings:ToolSettings) -> Bool {
-        // Zero-stall Metal live ink for ALL solid & variable-width pens/highlighters/inkFeather!
-        // Only dashed/dotted lines and graphite dust pencil fall back to lightweight dirty-rect surface.
-        guard !cpuOnly, window != nil, !livePoints.isEmpty,
-              [.aeroPen, .fountainPen, .ballpoint, .highlighter, .inkFeather].contains(tool) else { return false }
+        // Zero-stall Metal live ink for solid & variable-width pens/highlighters/inkFeather,
+        // PLUS graphite pencil on Metal Whiteboard (matching MetalWhiteboardView's wbPencilFragment 1:1
+        // so lifting the pencil NEVER shifts grain texture in Dark or Light mode, and avoids CPU surface RAM spikes!).
+        let gpuTools: [ToolKind] = usesMetalWhiteboard
+            ? [.aeroPen, .fountainPen, .ballpoint, .highlighter, .inkFeather, .pencil]
+            : [.aeroPen, .fountainPen, .ballpoint, .highlighter, .inkFeather]
+        guard !cpuOnly, window != nil, !livePoints.isEmpty, gpuTools.contains(tool) else { return false }
         let style = settings.lineStyle(for: tool)
         guard style == .uniform || style == .variable else { return false }
         if gpuInk == nil {
@@ -6938,7 +6942,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         // Never clear `pendingTapes` on touchdown: an earlier tape may still be baking into
         // `staticInkLayer` / `metalBoard` asynchronously; wiping it here caused the previous tape to flicker!
         awaitingAsyncPDFCommit = false
-        if usesMetalWhiteboard && (currentTool == .pencil || currentTool == .tape) && pendingTapes.isEmpty {
+        if usesMetalWhiteboard && currentTool == .tape && pendingTapes.isEmpty {
             surface.layer.contents = nil
             surface.setNeedsDisplay()
         }

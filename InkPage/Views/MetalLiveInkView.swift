@@ -49,6 +49,7 @@ final class MetalLiveInkView: UIView {
     private var uniforms = Uniforms()
     private var link: CADisplayLink?
     private var hasPresented = false
+    private var isPencilStroke = false
     private var lastPresentTime: CFTimeInterval = 0
     private let frameSemaphore = DispatchSemaphore(value: 3)
     var fallback: (() -> Void)?
@@ -62,14 +63,31 @@ final class MetalLiveInkView: UIView {
         stopScheduling()
         isHidden = true
         hasPresented = false
+        isPencilStroke = false
         committedBuffer = nil
         count = 0
         stream = InkStream()
         tail.removeAll(keepingCapacity: true)
     }
 
+    /// Deterministic paper-grain seed offset shared identically by MetalLiveInkView & MetalWhiteboardView.
+    static func pencilSeedOffset(for stroke: InkStroke) -> SIMD2<Float> {
+        let seed = stroke.graphiteSeed ?? 0
+        let ox = Float(seed & 0xFFFF) * 0.037
+        let oy = Float((seed >> 16) & 0xFFFF) * 0.037
+        return SIMD2<Float>(ox, oy)
+    }
+
+    /// Per-segment graphite pressure density weight stored in `InkGPUVertex.shape.w`.
+    static func pencilAlphaWeight(for stroke: InkStroke, pressure: Double) -> Float {
+        if !BrushMath.pencilHasPressure(stroke) { return 0.78 }
+        let f = BrushMath.pencilPressureFactor(for: stroke, pressure: pressure)
+        return Float(0.28 + 0.64 * f)
+    }
+
     /// Builds degenerate-separated triangle-strip quads for variable-width round-ended tapered capsules.
-    static func appendCapsules(_ points: [InkPoint], _ widths: [Double], padding: Double, into out: inout [InkGPUVertex]) {
+    static func appendCapsules(_ points: [InkPoint], _ widths: [Double], padding: Double,
+                               strokeForPencilWeight: InkStroke? = nil, into out: inout [InkGPUVertex]) {
         guard !points.isEmpty else { return }
         let segCount = max(1, points.count - 1)
         out.reserveCapacity(out.count + segCount * 6)
@@ -83,7 +101,10 @@ final class MetalLiveInkView: UIView {
             let wi = i < widths.count ? widths[i] : widths.last ?? 1.0
             let wj = j < widths.count ? widths[j] : wi
             let r = max(wi, wj) * 0.5 + padding
-            let shape = SIMD4<Float>(Float(len), Float(wi * 0.5), Float(wj * 0.5), 0)
+            let weight: Float = strokeForPencilWeight.map {
+                pencilAlphaWeight(for: $0, pressure: 0.5 * (a.pressure + b.pressure))
+            } ?? 0
+            let shape = SIMD4<Float>(Float(len), Float(wi * 0.5), Float(wj * 0.5), weight)
             @inline(__always)
             func vertex(_ x: Double, _ y: Double) -> InkGPUVertex {
                 InkGPUVertex(
@@ -119,6 +140,8 @@ final class MetalLiveInkView: UIView {
             strokeAlpha = stroke.highlighterOpacity ?? 0.38
         case .ballpoint:
             strokeAlpha = 0.96
+        case .pencil:
+            strokeAlpha = CGFloat(BrushMath.clamp(stroke.pencilOpacity ?? 1.0, 0.2, 1.0))
         case .inkFeather:
             if stroke.inkVersion == 6 {
                 let density = BrushMath.clamp(stroke.flowInkDensity ?? 0.89, 0, 1)
@@ -163,11 +186,15 @@ final class MetalLiveInkView: UIView {
         let rgba = Self.resolvedRGBA(for: stroke, layerOpacity: layerOpacity)
         alpha = rgba.a
         uniforms.color = SIMD4<Float>(rgba.r, rgba.g, rgba.b, 1.0)
-        if stroke.tool == .inkFeather {
+        isPencilStroke = (stroke.tool == .pencil)
+        if stroke.tool == .pencil {
+            let seedOff = Self.pencilSeedOffset(for: stroke)
+            uniforms.style = SIMD4<Float>(seedOff.x, seedOff.y, 1.0, 0)
+        } else if stroke.tool == .inkFeather {
             let grain = BrushMath.clamp(stroke.flowFeatherGrain ?? (stroke.inkVersion == 6 ? 0.44 : 0.35), 0, 1)
-            uniforms.style.x = Float(grain)
+            uniforms.style = SIMD4<Float>(Float(grain), 0, 0, 0)
         } else {
-            uniforms.style.x = 0
+            uniforms.style = SIMD4<Float>(0, 0, 0, 0)
         }
         // Map exact `area.width / area.height` across NDC [-1, 1] so Metal live ink aligns to 0.000px
         // with `staticInkLayer` (eliminates rightward jump on pen lift!).
@@ -182,10 +209,11 @@ final class MetalLiveInkView: UIView {
         let padding = Double(2.25 / max(clampedDensity * min(sx, sy), 0.01))
         var added = [InkGPUVertex]()
         tail.removeAll(keepingCapacity: true)
+        let pencilRef: InkStroke? = isPencilStroke ? stroke : nil
         stream.mesh(stroke, predictions: predictions, append: { points, widths in
-            Self.appendCapsules(points, widths, padding: padding, into: &added)
+            Self.appendCapsules(points, widths, padding: padding, strokeForPencilWeight: pencilRef, into: &added)
         }, tail: { points, widths in
-            Self.appendCapsules(points, widths, padding: padding, into: &self.tail)
+            Self.appendCapsules(points, widths, padding: padding, strokeForPencilWeight: pencilRef, into: &self.tail)
         })
         if !added.isEmpty {
             let bytes = count * MemoryLayout<InkGPUVertex>.stride
@@ -260,7 +288,8 @@ final class MetalLiveInkView: UIView {
             fallback?()
             return
         }
-        encoder.setRenderPipelineState(pipeline)
+        let activePipeline = isPencilStroke ? (Self.pencilPipeline ?? pipeline) : pipeline
+        encoder.setRenderPipelineState(activePipeline)
         encoder.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
         if let committedBuffer, count > 0 {
@@ -342,6 +371,39 @@ fragment float4 inkFragment(Raster in [[stage_in]], constant Uniforms &u [[buffe
     }
     return float4(u.color.rgb * a, a);
 }
+static inline float livePencilHash21(float2 p) {
+    float3 p3 = fract(float3(p.xyx) * 0.1031f);
+    p3 += dot(p3, p3.yzx + 33.33f);
+    return fract((p3.x + p3.y) * p3.z);
+}
+static inline float livePencilNoise(float2 p) {
+    float2 i = floor(p);
+    float2 f = fract(p);
+    float2 u = f * f * (3.0f - 2.0f * f);
+    float a = livePencilHash21(i);
+    float b = livePencilHash21(i + float2(1.0f, 0.0f));
+    float c = livePencilHash21(i + float2(0.0f, 1.0f));
+    float d = livePencilHash21(i + float2(1.0f, 1.0f));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+fragment float4 pencilFragment(Raster in [[stage_in]], constant Uniforms &u [[buffer(1)]]) {
+    float d = sdUnevenCapsuleLive(in.uv, in.shape.x, in.shape.y, in.shape.z);
+    float radius = max(max(in.shape.y, in.shape.z), 0.35f);
+    float fw = max(length(float2(dfdx(d), dfdy(d))), 0.00001f);
+    float edgeMask = smoothstep(max(0.85f * fw, radius * 0.22f), -max(0.85f * fw, radius * 0.38f), d);
+    if (edgeMask <= 0.002f) { discard_fragment(); }
+    float2 sp = in.page + u.style.xy;
+    float coarseTooth = livePencilNoise(sp * 0.95f);
+    float fineGrain = livePencilHash21(floor(sp * 3.6f));
+    float tooth = 0.66f * coarseTooth + 0.34f * fineGrain;
+    float core = clamp(-d / radius, 0.0f, 1.0f);
+    float threshold = mix(0.60f, 0.22f, sqrt(core));
+    float deposit = smoothstep(threshold - 0.16f, threshold + 0.22f, tooth);
+    float pressAlpha = in.shape.w > 0.001f ? in.shape.w : 0.82f;
+    float a = edgeMask * deposit * clamp(0.70f + 0.28f * core, 0.0f, 1.0f) * pressAlpha * u.style.z;
+    if (a <= 0.004f) { discard_fragment(); }
+    return float4(u.color.rgb * a, a);
+}
 fragment float4 laserFragment(Raster in [[stage_in]], constant Uniforms &u [[buffer(1)]]) {
     float r = max(mix(in.shape.y, in.shape.z, clamp(in.uv.x / max(in.shape.x, 0.0001f), 0.0f, 1.0f)), 0.0001f);
     float signedD = sdUnevenCapsuleLive(in.uv, in.shape.x, in.shape.y, in.shape.z);
@@ -368,6 +430,26 @@ fragment float4 laserFragment(Raster in [[stage_in]], constant Uniforms &u [[buf
     return float4(outRGB, outA);
 }
 """
+
+    static let pencilPipeline: MTLRenderPipelineState? = {
+        guard let (device, _, _) = sharedResources else { return nil }
+        var library = device.makeDefaultLibrary()
+        if library?.makeFunction(name: "pencilFragment") == nil {
+            library = try? device.makeLibrary(source: source, options: nil)
+        }
+        let d = MTLRenderPipelineDescriptor()
+        d.vertexFunction = library?.makeFunction(name: "inkVertex")
+        d.fragmentFunction = library?.makeFunction(name: "pencilFragment")
+        guard d.vertexFunction != nil, d.fragmentFunction != nil else { return nil }
+        let target = d.colorAttachments[0]!
+        target.pixelFormat = .bgra8Unorm
+        target.isBlendingEnabled = true
+        target.rgbBlendOperation = .max
+        target.alphaBlendOperation = .max
+        target.destinationRGBBlendFactor = .one
+        target.destinationAlphaBlendFactor = .one
+        return try? device.makeRenderPipelineState(descriptor: d)
+    }()
 
     static let laserPipeline: MTLRenderPipelineState? = {
         guard let (device, _, _) = sharedResources else { return nil }
@@ -695,7 +777,8 @@ final class MetalLaserView: UIView {
             clear()
             return
         }
-        encoder.setRenderPipelineState(pipeline)
+        let activePipeline = isPencilStroke ? (Self.pencilPipeline ?? pipeline) : pipeline
+        encoder.setRenderPipelineState(activePipeline)
         encoder.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
 
