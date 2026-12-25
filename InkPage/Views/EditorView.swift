@@ -4095,6 +4095,10 @@ private struct EditorWorkspaceView: View {
     @ViewBuilder
     private func noteSwitcherLayer(in chrome: GeometryProxy) -> some View {
         let size = chrome.size
+        let topInset = chrome.safeAreaInsets.top
+        let bottomInset = chrome.safeAreaInsets.bottom
+        let fullHeight = size.height + topInset + bottomInset
+        let verticalBleedOffset = (bottomInset - topInset) * 0.5
         let sidebarWidth: CGFloat = SidebarLayoutMetrics.drawerWidth(for: size.width)
         let rawProgress: CGFloat = {
             if showingNoteSwitcher {
@@ -4138,10 +4142,11 @@ private struct EditorWorkspaceView: View {
                     )
             }
 
-            // 2. Persistent dimmed scrim + Live Drop-Zone highlight overlay (never torn down mid-close)
+            // 2. Persistent dimmed scrim spanning the entire screen height (including behind the status bar & home indicator)
             Color.black
                 .opacity((isDraggingCard ? 0.08 : 0.18) * Double(rawProgress))
-                .ignoresSafeArea()
+                .frame(width: size.width, height: fullHeight)
+                .offset(y: verticalBleedOffset)
                 .allowsHitTesting(isInteractive)
                 .onTapGesture {
                     closeNoteSwitcher()
@@ -4155,12 +4160,12 @@ private struct EditorWorkspaceView: View {
                     .transition(.opacity)
             }
 
-            // 3. Lazily mounted, then persistent Left Slide-In Note Switcher for instant Editor launch & silky slide-in/out
+            // 3. Lazily mounted, then persistent Left Slide-In Note Switcher spanning full screen height (covers status bar seamlessly)
             if switcherMounted || showingNoteSwitcher || isDraggingSwitcher || switcherDragOffset > 0.5 {
             noteSwitcherSidebar(width: sidebarWidth, chrome: chrome)
-                .frame(width: sidebarWidth, height: size.height)
-                .opacity(isDraggingCard && activeZone != nil ? 0.22 : 1.0)
-                .offset(x: -sidebarWidth * (1 - rawProgress))
+                .frame(width: sidebarWidth, height: fullHeight)
+                .opacity(rawProgress <= 0.001 ? 0 : (isDraggingCard && activeZone != nil ? 0.22 : 1.0))
+                .offset(x: -sidebarWidth * (1 - rawProgress), y: verticalBleedOffset)
                 .shadow(color: .black.opacity(0.18 * Double(rawProgress)), radius: 22, x: 6, y: 0)
                 .allowsHitTesting(isInteractive)
                 .accessibilityHidden(!showingNoteSwitcher)
@@ -4211,7 +4216,6 @@ private struct EditorWorkspaceView: View {
                 .allowsHitTesting(false)
             }
         }
-        .clipped()
         .animation(isDraggingSwitcher ? nil : .spring(response: 0.34, dampingFraction: 0.86), value: showingNoteSwitcher)
         .animation(.easeOut(duration: 0.16), value: activeZone)
         .onAppear {
@@ -4293,7 +4297,9 @@ private struct EditorWorkspaceView: View {
     }
 
     private func noteSwitcherSidebar(width: CGFloat, chrome: GeometryProxy) -> some View {
-        let topPad: CGFloat = max(12, chrome.safeAreaInsets.top > 0 ? 10 : 14)
+        let topInset = chrome.safeAreaInsets.top
+        let bottomInset = chrome.safeAreaInsets.bottom
+        let topPad: CGFloat = topInset + (topInset > 0 ? 10 : 14)
         let leadingPad: CGFloat = chrome.windowControlsLeadingInset > 0
             ? max(14, chrome.windowControlsLeadingInset + 8)
             : 14
@@ -4518,14 +4524,14 @@ private struct EditorWorkspaceView: View {
                         }
                     }
                     .padding(.horizontal, 10)
-                    .padding(.vertical, 10)
+                    .padding(.top, 10)
+                    .padding(.bottom, max(16, bottomInset + 10))
                 }
             }
 
             // Dimmed scrim inside noteSwitcherSidebar when nested folder drawer is open
             Color.black
                 .opacity(showingSwitcherFolderDrawer ? 0.24 : 0)
-                .ignoresSafeArea()
                 .allowsHitTesting(showingSwitcherFolderDrawer)
                 .onTapGesture {
                     withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
@@ -4600,7 +4606,7 @@ private struct EditorWorkspaceView: View {
                     }
                     .animation(.spring(response: 0.34, dampingFraction: 0.84), value: switcherExpandedFolders)
                     .padding(.horizontal, 10)
-                    .padding(.bottom, 24)
+                    .padding(.bottom, max(24, bottomInset + 16))
                 }
             }
             .frame(width: nestedDrawerWidth)
@@ -4610,7 +4616,6 @@ private struct EditorWorkspaceView: View {
                 Rectangle()
                     .fill(Color.primary.opacity(0.10))
                     .frame(width: 0.5)
-                    .ignoresSafeArea()
             }
             .shadow(color: .black.opacity(showingSwitcherFolderDrawer ? 0.20 : 0), radius: 18, x: 4, y: 0)
             .offset(x: showingSwitcherFolderDrawer ? 0 : -nestedDrawerWidth)
@@ -4629,13 +4634,11 @@ private struct EditorWorkspaceView: View {
                     .offset(x: -90, y: 360)
             }
             .clipped()
-            .ignoresSafeArea()
         }
         .overlay(alignment: .trailing) {
             Rectangle()
                 .fill(Color.primary.opacity(0.10))
                 .frame(width: 0.5)
-                .ignoresSafeArea()
         }
     }
 
@@ -5673,7 +5676,6 @@ struct EditorSettingsSheet: View {
                             Toggle("智能对齐参考线", isOn: $alignObjects)
                             Toggle("吸附到纸张网格/横线", isOn: $snapToGrid)
                             Toggle("点笔迹跳转录音", isOn: $audioTapToListen)
-                            Toggle("显示状态栏",isOn:Binding(get:{ !hideStatusBar },set:{ hideStatusBar = !$0 }))
                         }
                         Section("页面") {
                             Toggle("末页书写时自动添加下一页",isOn:$autoExtendPages)
@@ -5712,6 +5714,7 @@ struct EditorSettingsSheet: View {
                                 }
                                 .padding(.vertical, 2)
                             }
+                            Toggle("隐藏状态栏", isOn: $hideStatusBar)
                         } header: { Text("显示") } footer: {
                             Text("采用统一智能反色，平滑反转纸面、PDF、笔迹与色板明暗并保留色相；拖动灰度条可在纯黑与柔和深灰之间自由调节。切回浅色或导出时恢复原色。")
                         }

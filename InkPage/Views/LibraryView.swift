@@ -387,6 +387,10 @@ struct LibraryView: View {
     private var libraryRootContainer: some View {
         GeometryReader { geo in
             let width = max(geo.size.width, 320)
+            let topInset = geo.safeAreaInsets.top
+            let bottomInset = geo.safeAreaInsets.bottom
+            let fullHeight = geo.size.height + topInset + bottomInset
+            let verticalBleedOffset = (bottomInset - topInset) * 0.5
             let overlayMode = width < 800
             let drawerWidth: CGFloat = SidebarLayoutMetrics.drawerWidth(for: width)
 
@@ -434,10 +438,11 @@ struct LibraryView: View {
                         )
                 }
 
-                // Persistent dimmed scrim backdrop for smooth fade-in / fade-out in overlay mode
+                // Persistent dimmed scrim backdrop spanning full screen height (including behind status bar & home indicator)
                 Color.black
                     .opacity(overlayMode ? 0.28 * Double(rawProgress) : 0)
-                    .ignoresSafeArea()
+                    .frame(width: width, height: fullHeight)
+                    .offset(y: verticalBleedOffset)
                     .allowsHitTesting(overlayMode && (showingSidebar || isDraggingDrawer))
                     .onTapGesture {
                         dismissOverlaySidebarIfNeeded()
@@ -445,17 +450,17 @@ struct LibraryView: View {
                     .accessibilityAddTraits(.isButton)
                     .accessibilityLabel("关闭侧栏")
 
-                // Persistent sidebar drawer with smooth spring slide-in & slide-out in both wide & narrow modes
-                sidebar
-                    .frame(width: drawerWidth, height: geo.size.height)
+                // Persistent sidebar drawer spanning full screen height (covers status bar seamlessly in both wide & overlay modes)
+                sidebar(topInset: topInset, bottomInset: bottomInset)
+                    .frame(width: drawerWidth, height: fullHeight)
+                    .opacity(rawProgress <= 0.001 ? 0 : 1)
                     .overlay(alignment: .trailing) {
                         Rectangle()
                             .fill(Color.primary.opacity(0.10))
                             .frame(width: 0.5)
-                            .ignoresSafeArea()
                     }
                     .shadow(color: .black.opacity(overlayMode ? 0.18 * Double(rawProgress) : 0), radius: 22, x: 6, y: 0)
-                    .offset(x: drawerOffsetX)
+                    .offset(x: drawerOffsetX, y: verticalBleedOffset)
                     .allowsHitTesting(showingSidebar || isDraggingDrawer)
                     .accessibilityHidden(!showingSidebar)
                     .simultaneousGesture(
@@ -480,7 +485,6 @@ struct LibraryView: View {
                     )
             }
             .frame(width: width, height: geo.size.height, alignment: .leading)
-            .clipped()
             .animation(isDraggingDrawer ? nil : .spring(response: 0.34, dampingFraction: 0.86), value: showingSidebar)
             .onAppear {
                 layoutWidth = width
@@ -900,7 +904,7 @@ struct LibraryView: View {
 
     // MARK: - Sidebar (Subjects)
 
-    private var sidebar: some View {
+    private func sidebar(topInset: CGFloat, bottomInset: CGFloat) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 12) {
                 Button {
@@ -936,7 +940,8 @@ struct LibraryView: View {
             }
             .padding(.leading, max(16, windowControlsLeading > 0 ? windowControlsLeading + 8 : 16))
             .padding(.trailing, 16)
-            .padding(.vertical, 14)
+            .padding(.top, topInset + 14)
+            .padding(.bottom, 14)
 
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
@@ -1077,7 +1082,7 @@ struct LibraryView: View {
                 }
                 .animation(.spring(response: 0.34, dampingFraction: 0.84), value: expandedFolders)
                 .padding(.horizontal, 10)
-                .padding(.bottom, 24)
+                .padding(.bottom, max(24, bottomInset + 16))
             }
 
         }
@@ -1091,7 +1096,6 @@ struct LibraryView: View {
                     .offset(x: -110, y: 420)
             }
             .clipped()
-            .ignoresSafeArea()
         }
     }
 
@@ -2154,14 +2158,25 @@ struct LibraryView: View {
     }
 
     private var emptyState: some View {
-        VStack(spacing: 16) {
-            Spacer()
+        let title: String = {
+            if selectedTag != nil { return "暂无匹配内容" }
+            if selectedFolder != nil { return "暂无笔记" }
+            return "开始记录"
+        }()
+        let subtitle: String = {
+            if selectedTag != nil { return "在笔记中添加此标签后将自动显示在这里" }
+            if selectedFolder != nil { return "在此文件夹中新建笔记、白板，或导入文件" }
+            return "新建笔记、白板，或导入文件开始使用"
+        }()
+        return VStack(spacing: 14) {
+            Spacer(minLength: 0)
             Image(systemName: "scribble.variable")
-                .font(.system(size: 52))
+                .font(.system(size: 48, weight: .medium))
                 .foregroundStyle(Color.markAccent)
-            Text("把 PDF、Markdown、PPT、Word 与无限白板变成顺滑的纸")
+            Text(title)
                 .font(.title2.weight(.semibold))
-            Text("导入 PDF / Markdown / PPT / Word（自动转 PDF）、新建纸张笔记或无限大白板。\n钢笔防抖、荧光笔、形状、套索、录音同步全部本地运行。")
+            Text(subtitle)
+                .font(.subheadline)
                 .multilineTextAlignment(.center)
                 .foregroundStyle(.secondary)
             Group {
@@ -2220,8 +2235,10 @@ struct LibraryView: View {
                 }
             }
             .padding(.top, 6)
-            Spacer()
+            Spacer(minLength: 0)
         }
+        .padding(.horizontal, 24)
+        .padding(.bottom, isCompactHeader ? 64 : 96)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
