@@ -2413,10 +2413,19 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }
         else { dragScale = min(8, max(0.1, hypot(x,y)/max(0.01,hypot(u,v)))) }
         dragY = dragScale
+        var singleReflowedText: TextAnnotation? = nil
         if handle == .resize, let selection, selection.count == 1, let id = selection.textIDs.first,
-           let text = content.texts.first(where: { $0.id == id }), (text.rotation ?? 0) == 0, abs(u)>0.1, abs(v)>0.1 {
+           var text = content.texts.first(where: { $0.id == id }), (text.rotation ?? 0) == 0, abs(u)>0.1, abs(v)>0.1 {
             dragScale = min(20,max(0.1,x/u))
             dragY = min(20,max(0.1,y/v))
+            let oldRect = StrokeRenderer.actualTextRect(text)
+            let geomT = geometryTransform
+            let newOrigin = CGPoint(x: text.x, y: text.y).applying(geomT)
+            text.x = newOrigin.x
+            text.y = newOrigin.y
+            text.width = max(20, oldRect.width * dragScale)
+            text.minimumHeight = max(12, oldRect.height * dragY)
+            singleReflowedText = text
         }
         let origin = viewPoint(fromPage: transformCenter)
         let t = CGAffineTransform(translationX: origin.x, y: origin.y)
@@ -2424,10 +2433,103 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             .translatedBy(x: -origin.x, y: -origin.y)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        for part in [outline, selectionFrame, knobs, rotationIcon, dragLayer] as [CALayer] {
-            let c = part.position
+
+        let newCorners: [CGPoint]
+        if let reflowed = singleReflowedText {
+            // Live-reflow single text box at original crisp fontSize (never stretch text like taffy!).
+            let reflowRect = StrokeRenderer.actualTextRect(reflowed)
+            let paddedPage = reflowRect.insetBy(dx: -16, dy: -16)
+            let snapScale = selectionDragScale(for: paddedPage)
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = snapScale
+            format.preferredRange = .standard
+            let rendered = UIGraphicsImageRenderer(size: paddedPage.size, format: format).image { renderer in
+                let ctx = renderer.cgContext
+                ctx.translateBy(x: -paddedPage.minX, y: -paddedPage.minY)
+                let nightPage = NightPaper.page(PageContent(strokes: [], texts: [reflowed], images: [], tapes: []), night)
+                if let nt = nightPage.texts.first {
+                    StrokeRenderer.drawText(nt, context: ctx)
+                }
+            }
+            dragLayer.setAffineTransform(.identity)
+            dragLayer.frame = viewRect(fromPage: paddedPage)
+            dragLayer.contents = rendered.cgImage
+            dragLayer.isHidden = false
+            newCorners = controls(viewRect(fromPage: reflowRect))
+        } else {
+            let c = dragLayer.position
             let q = c.applying(t)
-            part.setAffineTransform(CGAffineTransform(a:t.a,b:t.b,c:t.c,d:t.d,tx:q.x-c.x,ty:q.y-c.y))
+            dragLayer.setAffineTransform(CGAffineTransform(a:t.a,b:t.b,c:t.c,d:t.d,tx:q.x-c.x,ty:q.y-c.y))
+            newCorners = frameCorners(selectionBox).map { $0.applying(t) }
+        }
+
+        // Keep selection border, 4 corner dots, and rotation button at constant unstretched screen geometry!
+        let r = 5.5 / max(zoomRenderScale, 0.2)
+        for chrome in [outline, selectionFrame, knobs] as [CALayer] {
+            chrome.setAffineTransform(.identity)
+        }
+        if newCorners.count >= 4 {
+            let framePath = CGMutablePath()
+            framePath.addLines(between: newCorners)
+            framePath.closeSubpath()
+            selectionFrame.isHidden = false
+            selectionFrame.path = framePath
+            selectionFrame.lineWidth = 0.8 / max(zoomRenderScale, 0.2)
+
+            let dots = CGMutablePath()
+            for p in newCorners {
+                dots.addEllipse(in: CGRect(x: p.x - r, y: p.y - r, width: 2 * r, height: 2 * r))
+            }
+            knobs.isHidden = false
+            knobs.path = dots
+
+            let gap = 74 / max(zoomRenderScale, 0.2)
+            let edgeDX = newCorners[2].x - newCorners[1].x
+            let edgeDY = newCorners[2].y - newCorners[1].y
+            let edgeLen = hypot(edgeDX, edgeDY)
+            let rotPos: CGPoint
+            if edgeLen > 0.001 {
+                let sc = gap / edgeLen
+                rotPos = CGPoint(
+                    x: (newCorners[2].x + newCorners[3].x) * 0.5 + edgeDX * sc,
+                    y: (newCorners[2].y + newCorners[3].y) * 0.5 + edgeDY * sc
+                )
+            } else {
+                let topDX = newCorners[1].x - newCorners[0].x
+                let topDY = newCorners[1].y - newCorners[0].y
+                let topLen = max(0.001, hypot(topDX, topDY))
+                rotPos = CGPoint(
+                    x: (newCorners[0].x + newCorners[1].x) * 0.5 - (topDY / topLen) * gap,
+                    y: (newCorners[0].y + newCorners[1].y) * 0.5 + (topDX / topLen) * gap
+                )
+            }
+            rotationIcon.bounds = CGRect(x: 0, y: 0, width: 6 * r, height: 6 * r)
+            rotationIcon.position = rotPos
+            rotationIcon.setAffineTransform(CGAffineTransform(rotationAngle: dragAngle))
+        }
+        if singleReflowedText != nil {
+            let outPath = CGMutablePath()
+            outPath.addLines(between: newCorners)
+            outPath.closeSubpath()
+            outline.path = outPath
+            outline.lineWidth = 1 / max(zoomRenderScale, 0.2)
+        } else if lassoPolygon.count > 1 {
+            let transformedPoly = lassoPolygon.map { viewPoint(fromPage: $0).applying(t) }
+            let outPath = CGMutablePath()
+            outPath.move(to: transformedPoly[0])
+            var prev = transformedPoly[0]
+            for next in transformedPoly.dropFirst() {
+                if rectangleOutline {
+                    outPath.addLine(to: next)
+                } else {
+                    outPath.addQuadCurve(to: CGPoint(x: (prev.x + next.x) * 0.5, y: (prev.y + next.y) * 0.5), control: prev)
+                }
+                prev = next
+            }
+            outPath.addLine(to: prev)
+            outPath.closeSubpath()
+            outline.path = outPath
+            outline.lineWidth = 1 / max(zoomRenderScale, 0.2)
         }
         CATransaction.commit()
     }
@@ -3297,6 +3399,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private var dragBox: CGRect?
     private var isDraggingTextBox = false
     private var textActionBarHidden = false
+    private var lastTextDragEndTime: CFTimeInterval = 0
     private var textOpenTool: ToolKind?
 
     private final class TextBarDismissWatcher: UIGestureRecognizer {
@@ -3313,15 +3416,32 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             }
             let hitControl = touches.contains { touch in
                 owner.editorControls.contains { ctrl in
-                    !ctrl.isHidden && ctrl.bounds.insetBy(dx: -8, dy: -8).contains(touch.location(in: ctrl))
+                    !ctrl.isHidden && ctrl.bounds.insetBy(dx: -12, dy: -12).contains(touch.location(in: ctrl))
                 }
             }
             let hitEditor = owner.inlineText.map { editor in
                 touches.contains { touch in
-                    editor.bounds.insetBy(dx: -6, dy: -6).contains(touch.location(in: editor))
+                    editor.bounds.insetBy(dx: -8, dy: -8).contains(touch.location(in: editor))
                 }
             } ?? false
-            if !hitPanel && !hitControl && !hitEditor {
+            // Never dismiss the floating text bar when tapping the software keyboard or its inputAccessoryView bar!
+            let hitKeyboardOrAccessory = touches.contains { touch in
+                if let accessory = owner.inlineText?.inputAccessoryView,
+                   let v = touch.view, v.isDescendant(of: accessory) {
+                    return true
+                }
+                if let touchWin = touch.window, touchWin !== owner.window {
+                    return true
+                }
+                if owner.textBoxLastKeyboardHeight > 20, let win = owner.window {
+                    let ptInWin = touch.location(in: win)
+                    if ptInWin.y >= win.bounds.maxY - owner.textBoxLastKeyboardHeight - 56 {
+                        return true
+                    }
+                }
+                return false
+            }
+            if !hitPanel && !hitControl && !hitEditor && !hitKeyboardOrAccessory {
                 owner.hideTextActionBar()
             }
             state = .failed
@@ -3356,6 +3476,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
     @objc private func toggleTextActionBarFromHandle() {
         guard let editor = inlineText, !isDraggingTextBox else { return }
+        // Ignore stray touchUpInside right after releasing a drag on the move grip!
+        guard CACurrentMediaTime() - lastTextDragEndTime > 0.28 else { return }
         textActionBarHidden.toggle()
         positionText(editor)
         if !textActionBarHidden {
@@ -3379,6 +3501,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let finishing = [.ended, .failed, .cancelled].contains(pan.state)
         defer {
             if finishing {
+                lastTextDragEndTime = CACurrentMediaTime()
                 dragBox = nil
                 isDraggingTextBox = false
                 textActionBarHidden = false
@@ -3923,6 +4046,14 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         !textLocked
     }
 
+    func textViewDidBeginEditing(_ textView: UITextView) {
+        guard inlineText === textView else { return }
+        textActionBarHidden = false
+        positionText(textView)
+        installTextBarDismissWatcher()
+        syncTextFormattingBar()
+    }
+
     func textViewDidChange(_ textView: UITextView) {
         preserveEnclosingScrollOffset(duration: 0.16) {
             positionText(textView)
@@ -4352,7 +4483,13 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 area = visible.insetBy(dx:-max(0,(limit-visible.width)/2),dy:-max(0,(limit-visible.height)/2)).intersection(bounds)
             }
             zoomRenderScale = factor
-            if let editor = inlineText { repositionTextChromeDuringNavigation(editor) }
+            if let editor = inlineText {
+                if duringPinch {
+                    repositionTextChromeDuringNavigation(editor)
+                } else {
+                    positionText(editor)
+                }
+            }
         }
         let target = retina*factor
         let staticNeedsScale = !isInfiniteWhiteboard && staticInkReady && abs(staticInkLayer.contentsScale - target) > 0.05
@@ -7484,6 +7621,12 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                         if let exactCorners = rotatableSelectionCorners(currentSelection) {
                             lassoPolygon = exactCorners
                             currentSelection.bounds = InkGeometry.bounds(of: exactCorners)
+                            selection = currentSelection
+                        } else if currentSelection.count == 1, let tid = currentSelection.textIDs.first,
+                                  let updatedText = content.texts.first(where: { $0.id == tid }) {
+                            let exactRect = StrokeRenderer.actualTextRect(updatedText)
+                            currentSelection.bounds = exactRect
+                            lassoPolygon = controls(exactRect)
                             selection = currentSelection
                         }
                         textModel?.transformSelection(currentSelection, by: t, scale: dragScale, angle: dragAngle)
