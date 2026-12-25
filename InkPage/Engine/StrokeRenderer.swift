@@ -1148,20 +1148,22 @@ enum StrokeRenderer {
         context.restoreGState()
     }
 
-    /// Draws 45° diagonal sheen stripes anchored strictly to page-space coordinates (`x + y = k * step`)
-    /// so texture phase and angle NEVER drift or swim while drawing, resizing, or snapping a tape.
-    private static func drawPageAnchoredTapeStripes(in bounds: CGRect, width: CGFloat, context: CGContext) {
-        let stripeStep = max(18.0, width * 0.85)
-        let bandWidth = max(3.6, stripeStep * 0.24)
-        let minSum = bounds.minX + bounds.minY - bandWidth
-        let maxSum = bounds.maxX + bounds.maxY + bandWidth
+    /// Draws 45° diagonal sheen stripes anchored to the tape's own start point (`origin`)
+    /// so moving, zooming, panning, or viewport-cropping a tape NEVER shifts or alters its stripe texture.
+    private static func drawTapeStripes(in bounds: CGRect, origin: CGPoint, width: CGFloat, context: CGContext) {
+        let stripeStep = max(6.0, width * 0.85)
+        let bandWidth = max(1.8, stripeStep * 0.24)
+        let originSum = origin.x + origin.y
+        let minRel = (bounds.minX + bounds.minY) - originSum - bandWidth
+        let maxRel = (bounds.maxX + bounds.maxY) - originSum + bandWidth
         let yBottom = bounds.maxY + bandWidth
         let yTop = bounds.minY - bandWidth
         context.setStrokeColor(UIColor.white.withAlphaComponent(0.16).cgColor)
         context.setLineWidth(bandWidth)
         context.beginPath()
-        var c = floor(minSum / stripeStep) * stripeStep
-        while c <= maxSum {
+        var c = originSum + floor(minRel / stripeStep) * stripeStep
+        let maxC = originSum + maxRel
+        while c <= maxC {
             context.move(to: CGPoint(x: c - yBottom, y: yBottom))
             context.addLine(to: CGPoint(x: c - yTop, y: yTop))
             c += stripeStep
@@ -1241,7 +1243,7 @@ enum StrokeRenderer {
             context.saveGState()
             context.addPath(fillPath)
             context.clip()
-            drawPageAnchoredTapeStripes(in: fillBounds, width: width, context: context)
+            drawTapeStripes(in: fillBounds, origin: tape.points.first?.cgPoint ?? fillBounds.origin, width: width, context: context)
 
             context.addPath(fillPath)
             context.setStrokeColor(UIColor.white.withAlphaComponent(0.24).cgColor)
@@ -1323,13 +1325,13 @@ enum StrokeRenderer {
             in: context
         )
 
-        // 2. Clipped unified interior: page-anchored 45° diagonal sheen (zero drift while drawing).
+        // 2. Clipped unified interior: tape-anchored 45° diagonal sheen (invariant to move, pan, and zoom).
         let stripeBounds = (!clipBox.isNull && !clipBox.isEmpty) ? stripBounds.intersection(clipBox.insetBy(dx: -8, dy: -8)) : stripBounds
         if !stripeBounds.isNull && !stripeBounds.isEmpty {
             context.saveGState()
             context.addPath(fillPath)
             context.clip(using: .winding)
-            drawPageAnchoredTapeStripes(in: stripeBounds, width: width, context: context)
+            drawTapeStripes(in: stripeBounds, origin: tape.points.first?.cgPoint ?? stripBounds.origin, width: width, context: context)
             context.restoreGState()
         }
     }
@@ -1416,7 +1418,7 @@ enum StrokeRenderer {
         }
         context.restoreGState()
 
-        // Pass 3: Unified page-anchored 45° diagonal sheen clipped to each tape body.
+        // Pass 3: Tape-anchored 45° diagonal sheen clipped to each tape body (invariant to move/pan/zoom).
         for item in prepared {
             let stripeBounds = (!clipBox.isNull && !clipBox.isEmpty)
                 ? item.bounds.intersection(clipBox.insetBy(dx: -8, dy: -8))
@@ -1425,7 +1427,7 @@ enum StrokeRenderer {
                 context.saveGState()
                 context.addPath(item.fillPath)
                 context.clip(using: .winding)
-                drawPageAnchoredTapeStripes(in: stripeBounds, width: item.width, context: context)
+                drawTapeStripes(in: stripeBounds, origin: item.tape.points.first?.cgPoint ?? item.bounds.origin, width: item.width, context: context)
                 context.restoreGState()
             }
         }

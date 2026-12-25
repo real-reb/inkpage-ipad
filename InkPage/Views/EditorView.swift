@@ -385,6 +385,7 @@ private struct EditorWorkspaceView: View {
     @State private var croppingImage: ImageAnnotation? = nil
     @State private var containerWidth: CGFloat = 1200
     @State private var splitVertical: Bool = false
+    @State private var topPaletteHeight: CGFloat = 0
 
     private var settings: ToolSettings { activeViewModel.settings }
     private var tool: ToolKind { settings.selectedTool }
@@ -425,10 +426,13 @@ private struct EditorWorkspaceView: View {
                         }
                         if activeAudio.isRecording || activeAudio.playingURL != nil {
                             floatingAudioBar
+                                .padding(.top, (!focused && effectiveToolbarDockEdge == .top) ? max(0, topPaletteHeight - 44) : 0)
                         }
                         ViewportHUDOverlay(hud: activeViewModel.hud) {
                             activeViewModel.resetZoom()
                         }
+                        .padding(.top, (!focused && effectiveToolbarDockEdge == .top && !(activeAudio.isRecording || activeAudio.playingURL != nil)) ? max(0, topPaletteHeight - 44) : 0)
+                        .animation(.easeOut(duration: 0.18), value: topPaletteHeight)
                         Spacer()
                         if !activeViewModel.item.isWhiteboard {
                             let chromeBottom = chrome.frame(in: .global).maxY
@@ -2696,6 +2700,17 @@ private struct EditorWorkspaceView: View {
         }
         .fixedSize(horizontal: !needsPaging && !hasVisibleSecondaryOptions, vertical: false)
         .frame(maxWidth: effectiveCapWidth)
+        .background(
+            GeometryReader { geo in
+                Color.clear
+                    .onAppear {
+                        if !expandUpward { topPaletteHeight = geo.size.height }
+                    }
+                    .onChange(of: geo.size.height) { h in
+                        if !expandUpward { topPaletteHeight = h }
+                    }
+            }
+        )
         .background(Color.black.opacity(0.001))
         .contentShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
         .liquidGlass(cornerRadius: 22, interactive: false))

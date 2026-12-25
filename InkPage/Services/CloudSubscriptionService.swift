@@ -36,6 +36,8 @@ final class SubscriptionManager: ObservableObject {
 
     private var updatesTask: Task<Void, Never>?
     private var kvsObserver: NSObjectProtocol?
+    private var isRefreshingEntitlements = false
+    private var lastAutoRefreshTime: TimeInterval = 0
 
     init() {
         bootstrapDefaultPlusEntitlement()
@@ -136,12 +138,23 @@ final class SubscriptionManager: ObservableObject {
 
     /// Refreshes StoreKit 2 entitlements and syncs Plus status into iCloud Key-Value Store.
     func refreshEntitlements(userInitiated: Bool) async {
-        if userInitiated { isSyncingStore = true }
-        defer { if userInitiated { isSyncingStore = false } }
+        let now = Date().timeIntervalSince1970
+        if isRefreshingEntitlements { return }
+        if !userInitiated && (now - lastAutoRefreshTime) < 60 { return }
+        isRefreshingEntitlements = true
+        defer {
+            isRefreshingEntitlements = false
+            if !userInitiated { lastAutoRefreshTime = Date().timeIntervalSince1970 }
+        }
+        if userInitiated && !isSyncingStore { isSyncingStore = true }
+        defer { if userInitiated && isSyncingStore { isSyncingStore = false } }
 
         // Fetch catalog products if available (gracefully ignored on unsigned/sideloaded builds).
         if let products = try? await Product.products(for: Self.plusProductIDs), !products.isEmpty {
-            availableProducts = products.sorted { $0.price < $1.price }
+            let sorted = products.sorted { $0.price < $1.price }
+            if availableProducts.map(\.id) != sorted.map(\.id) {
+                availableProducts = sorted
+            }
         }
 
         var latestExpiration: Date?
@@ -161,10 +174,10 @@ final class SubscriptionManager: ObservableObject {
 
         let kvs = NSUbiquitousKeyValueStore.default
         if foundStoreEntitlement {
-            isPlusActive = true
-            planDisplayName = "Markable Plus"
-            renewalDate = latestExpiration
-            entitlementSource = .appStoreSubscription
+            if !isPlusActive { isPlusActive = true }
+            if planDisplayName != "Markable Plus" { planDisplayName = "Markable Plus" }
+            if renewalDate != latestExpiration { renewalDate = latestExpiration }
+            if entitlementSource != .appStoreSubscription { entitlementSource = .appStoreSubscription }
             kvs.set(true, forKey: Self.kvsEntitlementKey)
             kvs.set(planDisplayName, forKey: Self.kvsPlanNameKey)
             if let exp = latestExpiration {
@@ -173,13 +186,13 @@ final class SubscriptionManager: ObservableObject {
             }
             kvs.synchronize()
         } else {
-            // Preserve default Plus membership & iCloud entitlement sync.
-            isPlusActive = true
-            planDisplayName = "Markable Plus"
+            // Preserve default Plus membership & iCloud entitlement sync without firing redundant @Published updates.
+            if !isPlusActive { isPlusActive = true }
+            if planDisplayName != "Markable Plus" { planDisplayName = "Markable Plus" }
             kvs.set(true, forKey: Self.kvsEntitlementKey)
             kvs.set(planDisplayName, forKey: Self.kvsPlanNameKey)
             kvs.synchronize()
-            if entitlementSource != .iCloudSynced {
+            if entitlementSource != .iCloudSynced && entitlementSource != .defaultPlus {
                 entitlementSource = .defaultPlus
             }
         }
@@ -390,15 +403,18 @@ final class CloudSyncService: ObservableObject {
             let container = fm.url(forUbiquityContainerIdentifier: nil)
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
-                self.iCloudAccountSignedIn = hasToken
-                self.containerAvailable = (container != nil)
+                let avail = (container != nil)
+                let note: String
                 if !hasToken {
-                    self.statusFootnote = "未检测到已登录的 iCloud 账户。请在 iPad「系统设置 → Apple ID → iCloud」中登录并开启 iCloud 云盘。"
+                    note = "未检测到已登录的 iCloud 账户。请在 iPad「系统设置 → Apple ID → iCloud」中登录并开启 iCloud 云盘。"
                 } else if container == nil {
-                    self.statusFootnote = "当前安装包签名未启用 iCloud 容器权限；使用支持 iCloud 的证书重签后即可自动同步，也可使用下方「导出备份到 iCloud 云盘」手动备份。"
+                    note = "当前安装包签名未启用 iCloud 容器权限；使用支持 iCloud 的证书重签后即可自动同步，也可使用下方「导出备份到 iCloud 云盘」手动备份。"
                 } else {
-                    self.statusFootnote = "已连接 iCloud 云盘容器（Markable Plus 专属权益），笔记、文件夹与批注将自动多端同步。"
+                    note = "已连接 iCloud 云盘容器（Markable Plus 专属权益），笔记、文件夹与批注将自动多端同步。"
                 }
+                if self.iCloudAccountSignedIn != hasToken { self.iCloudAccountSignedIn = hasToken }
+                if self.containerAvailable != avail { self.containerAvailable = avail }
+                if self.statusFootnote != note { self.statusFootnote = note }
             }
         }
     }

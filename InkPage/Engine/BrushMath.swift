@@ -1079,6 +1079,16 @@ enum InkGeometry {
         switch kind {
         case .line:
             return [start, end]
+        case .curve:
+            let dx = end.x - start.x, dy = end.y - start.y
+            let chord = hypot(dx, dy)
+            let midX = (start.x + end.x) * 0.5
+            let midY = (start.y + end.y) * 0.5
+            let nx = chord > 1e-4 ? -dy / chord : 0
+            let ny = chord > 1e-4 ? dx / chord : -1
+            let arch = chord * 0.22
+            let mid = CGPoint(x: midX + nx * arch, y: midY + ny * arch)
+            return curvePoints(from: start, through: mid, to: end)
         case .arrow:
             let angle = atan2(end.y - start.y, end.x - start.x)
             let head = max(14, min(34, hypot(end.x - start.x, end.y - start.y) * 0.22))
@@ -1124,6 +1134,23 @@ enum InkGeometry {
                 return roundedPolygonPoints(vertices: vertices, cornerRadius: radius)
             }
             return vertices + [vertices[0]]
+        }
+    }
+
+    /// Generates a smooth quadratic Bézier curve passing exactly through `start`, `mid` (at t = 0.5), and `end`.
+    static func curvePoints(from start: CGPoint, through mid: CGPoint, to end: CGPoint, steps: Int = 36) -> [CGPoint] {
+        let count = max(8, steps % 2 == 0 ? steps : steps + 1)
+        let ctrl = CGPoint(
+            x: 2.0 * mid.x - 0.5 * (start.x + end.x),
+            y: 2.0 * mid.y - 0.5 * (start.y + end.y)
+        )
+        return (0...count).map { i in
+            let t = CGFloat(i) / CGFloat(count)
+            let u = 1.0 - t
+            return CGPoint(
+                x: u * u * start.x + 2.0 * u * t * ctrl.x + t * t * end.x,
+                y: u * u * start.y + 2.0 * u * t * ctrl.y + t * t * end.y
+            )
         }
     }
 
@@ -1249,6 +1276,61 @@ enum InkGeometry {
                 }
                 if valid && left && right {
                     return (.arrow, shapePoints(kind: .arrow, from: first, to: tip))
+                }
+            }
+        }
+
+        // 2.5) Smooth Open Curve (Notability 3-point editable quadratic Bézier arc)
+        if chord > max(20, span * 0.30), travel > chord * 1.015, travel < chord * 2.45 {
+            var maxDev: CGFloat = 0
+            for p in points {
+                let d = BrushMath.distance(from: p, toSegment: first, last)
+                if d > maxDev { maxDev = d }
+            }
+            if maxDev >= max(3.8, chord * 0.055), maxDev <= chord * 1.25 {
+                // Least-squares quadratic Bézier control point C parameterized by normalized arc length.
+                var cum = [CGFloat](repeating: 0, count: points.count)
+                for i in 1..<points.count {
+                    cum[i] = cum[i - 1] + length(points[i - 1], points[i])
+                }
+                let totalL = max(1e-4, cum[points.count - 1])
+                var sumW2: CGFloat = 0
+                var sumWRx: CGFloat = 0
+                var sumWRy: CGFloat = 0
+                for i in 1..<(points.count - 1) {
+                    let t = cum[i] / totalL
+                    let u = 1.0 - t
+                    let w = 2.0 * u * t
+                    let rx = points[i].x - u * u * first.x - t * t * last.x
+                    let ry = points[i].y - u * u * first.y - t * t * last.y
+                    sumW2 += w * w
+                    sumWRx += w * rx
+                    sumWRy += w * ry
+                }
+                if sumW2 > 1e-4 {
+                    let ctrl = CGPoint(x: sumWRx / sumW2, y: sumWRy / sumW2)
+                    let mid = CGPoint(
+                        x: 0.25 * first.x + 0.5 * ctrl.x + 0.25 * last.x,
+                        y: 0.25 * first.y + 0.5 * ctrl.y + 0.25 * last.y
+                    )
+                    var errSqSum: CGFloat = 0
+                    var maxErr: CGFloat = 0
+                    for i in 0..<points.count {
+                        let t = cum[i] / totalL
+                        let u = 1.0 - t
+                        let bx = u * u * first.x + 2.0 * u * t * ctrl.x + t * t * last.x
+                        let by = u * u * first.y + 2.0 * u * t * ctrl.y + t * t * last.y
+                        let e = hypot(points[i].x - bx, points[i].y - by)
+                        errSqSum += e * e
+                        if e > maxErr { maxErr = e }
+                    }
+                    let rmsErr = sqrt(errSqSum / CGFloat(points.count))
+                    // Accept smooth arcs while rejecting sharp V-corners and S-waves.
+                    if rmsErr < max(3.6, span * 0.052),
+                       maxErr < max(7.5, span * 0.105),
+                       maxErr < maxDev * 0.42 {
+                        return (.curve, curvePoints(from: first, through: mid, to: last))
+                    }
                 }
             }
         }

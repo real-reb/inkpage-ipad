@@ -408,11 +408,12 @@ struct AudioRecordingMeta: Codable, Equatable {
 }
 
 enum ShapeKind: String, Codable, CaseIterable, Identifiable {
-    case line, arrow, rectangle, ellipse, triangle, pentagon, hexagon
+    case line, curve, arrow, rectangle, ellipse, triangle, pentagon, hexagon
     var id: String { rawValue }
     var title: String {
         switch self {
         case .line: return "直线"
+        case .curve: return "曲线"
         case .arrow: return "箭头"
         case .rectangle: return "矩形"
         case .ellipse: return "椭圆"
@@ -424,6 +425,7 @@ enum ShapeKind: String, Codable, CaseIterable, Identifiable {
     var systemImage: String {
         switch self {
         case .line: return "line.diagonal"
+        case .curve: return "point.topleft.down.to.point.bottomright.curvepath"
         case .arrow: return "arrow.up.right"
         case .rectangle: return "rectangle"
         case .ellipse: return "oval"

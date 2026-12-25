@@ -529,17 +529,13 @@ final class MetalWhiteboardView: UIView {
             case .tape(let t):
                 h.combine(4); h.combine(t.colorHex); h.combine(t.width); h.combine(t.revealed)
                 h.combine(t.shapeKind); h.combine(t.isFilledShape); h.combine(t.points.count)
-                if let f = t.points.first {
-                    h.combine(Int((f.x * 100).rounded())); h.combine(Int((f.y * 100).rounded()))
-                    h.combine(Int((f.azimuth * 100).rounded()))
-                }
-                if t.points.count > 2 {
-                    let m = t.points[t.points.count / 2]
-                    h.combine(Int((m.x * 100).rounded())); h.combine(Int((m.y * 100).rounded()))
-                }
-                if let l = t.points.last {
-                    h.combine(Int((l.x * 100).rounded())); h.combine(Int((l.y * 100).rounded()))
-                    h.combine(Int((l.azimuth * 100).rounded()))
+                if let f = t.points.first, let l = t.points.last {
+                    h.combine(Int(((l.x - f.x) * 100).rounded())); h.combine(Int(((l.y - f.y) * 100).rounded()))
+                    h.combine(Int((f.azimuth * 100).rounded())); h.combine(Int((l.azimuth * 100).rounded()))
+                    if t.points.count > 2 {
+                        let m = t.points[t.points.count / 2]
+                        h.combine(Int(((m.x - f.x) * 100).rounded())); h.combine(Int(((m.y - f.y) * 100).rounded()))
+                    }
                 }
             }
             return h.finalize()

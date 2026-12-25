@@ -2002,6 +2002,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         switch shape.shapeKind {
         case .line:
             return [pts.first!, pts.last!]
+        case .curve:
+            return [pts.first!, pts[pts.count / 2], pts.last!]
         case .arrow:
             if pts.count >= 2 { return [pts[0], pts[1]] }
             return [pts.first!, pts.last!]
@@ -2061,6 +2063,18 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             let a = vertexIndex == 0 ? newPt : handles[0]
             let b = vertexIndex == 1 ? newPt : handles[1]
             return makePts([a, b])
+        case .curve:
+            let p0 = vertexIndex == 0 ? newPt : handles[0]
+            let p2 = vertexIndex == 2 ? newPt : handles[2]
+            var mid = vertexIndex == 1 ? newPt : handles[1]
+            if vertexIndex == 1 {
+                let chord = hypot(p2.x - p0.x, p2.y - p0.y)
+                let snapDist = max(6.0, chord * 0.045)
+                if BrushMath.distance(from: mid, toSegment: p0, p2) < snapDist {
+                    mid = CGPoint(x: (p0.x + p2.x) * 0.5, y: (p0.y + p2.y) * 0.5)
+                }
+            }
+            return makePts(InkGeometry.curvePoints(from: p0, through: mid, to: p2))
         case .arrow:
             let a = vertexIndex == 0 ? newPt : handles[0]
             let b = vertexIndex == 1 ? newPt : handles[1]
@@ -2110,33 +2124,35 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         defer { CATransaction.commit() }
         guard let stroke, !stroke.points.isEmpty else {
             shapePreviewLayer.path = nil
+            shapePreviewLayer.fillColor = nil
             return
         }
-        let path = CGMutablePath()
-        let viewPts = stroke.points.map { viewPoint(fromPage: $0.cgPoint) }
-        if viewPts.count == 5,
-           hypot(stroke.points[1].x - stroke.points[3].x, stroke.points[1].y - stroke.points[3].y) < 0.01 {
-            path.move(to: viewPts[0]); path.addLine(to: viewPts[1])
-            path.move(to: viewPts[2]); path.addLine(to: viewPts[1]); path.addLine(to: viewPts[4])
-        } else {
-            let isClosed = viewPts.count >= 4
-                && hypot(stroke.points.first!.x - stroke.points.last!.x, stroke.points.first!.y - stroke.points.last!.y) < 0.5
-            path.move(to: viewPts[0])
-            let endIndex = isClosed ? (viewPts.count - 1) : viewPts.count
-            for i in 1..<endIndex { path.addLine(to: viewPts[i]) }
-            if isClosed { path.closeSubpath() }
-        }
-        shapePreviewLayer.path = path
-        shapePreviewLayer.strokeColor = UIColor(hex: NightPaper.stroke(stroke,night).colorHex).cgColor
+        var xform = CGAffineTransform(translationX: offsetX, y: offsetY).scaledBy(x: scaleX, y: scaleY)
+        let pagePath = StrokeRenderer.shapeCGPath(for: stroke)
+        let viewPath = pagePath.copy(using: &xform) ?? pagePath
+        let color = UIColor(hex: NightPaper.stroke(stroke, night).colorHex).cgColor
+        shapePreviewLayer.path = viewPath
+        shapePreviewLayer.strokeColor = color
+        shapePreviewLayer.fillColor = (stroke.shapeFilled == true) ? color : nil
         shapePreviewLayer.opacity = stroke.tool == .highlighter ? Float(stroke.highlighterOpacity ?? 0.38) : 1.0
         shapePreviewLayer.lineWidth = CGFloat(stroke.baseWidth) * scaleX
+        shapePreviewLayer.lineCap = .round
+        let pts = stroke.points
+        let isClosed = pts.count >= 4
+            && hypot(pts.first!.x - pts.last!.x, pts.first!.y - pts.last!.y) < 0.5
         let rounded = stroke.shapeRoundedCorners ?? false
-        shapePreviewLayer.lineJoin = rounded ? .round : .miter
+        if isClosed && !rounded && (stroke.shapeKind == .rectangle || stroke.shapeKind == .triangle || pts.count <= 6) {
+            shapePreviewLayer.lineJoin = .miter
+            shapePreviewLayer.miterLimit = 8
+        } else {
+            shapePreviewLayer.lineJoin = .round
+            shapePreviewLayer.miterLimit = 4
+        }
         if let style = stroke.lineStyle {
             let w = CGFloat(stroke.baseWidth) * scaleX
             switch style {
-            case .dashed: shapePreviewLayer.lineDashPattern = [NSNumber(value: Double(max(5, w * 3.0))), NSNumber(value: Double(max(3.5, w * 2.2)))]
-            case .dotted: shapePreviewLayer.lineDashPattern = [0.01, NSNumber(value: Double(max(3.5, w * 2.2)))]
+            case .dashed: shapePreviewLayer.lineDashPattern = [NSNumber(value: Double(max(5 * scaleX, w * 3.0))), NSNumber(value: Double(max(3.5 * scaleX, w * 2.2)))]
+            case .dotted: shapePreviewLayer.lineDashPattern = [0.01, NSNumber(value: Double(max(3.5 * scaleX, w * 2.2)))]
             case .uniform, .variable: shapePreviewLayer.lineDashPattern = nil
             }
         } else {
@@ -2473,12 +2489,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             chrome.setAffineTransform(.identity)
         }
         if newCorners.count >= 4 {
-            let framePath = CGMutablePath()
-            framePath.addLines(between: newCorners)
-            framePath.closeSubpath()
-            selectionFrame.isHidden = false
-            selectionFrame.path = framePath
-            selectionFrame.lineWidth = 0.8 / max(zoomRenderScale, 0.2)
+            // Keep clean circular handles only (no connecting frame lines over media/shapes).
+            selectionFrame.isHidden = true
+            selectionFrame.path = nil
 
             let dots = CGMutablePath()
             for p in newCorners {
@@ -5973,25 +5986,18 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         defer { CATransaction.commit() }
         let visible = selection != nil && !isDrawingLasso && lassoPolygon.count > 1
         let hasSelectedContent = !(selection?.isEmpty ?? true)
-        selectionFrame.isHidden = !visible
+        selectionFrame.isHidden = true
+        selectionFrame.path = nil
         knobs.isHidden = !visible
         rotationIcon.isHidden = !visible || !hasSelectedContent
         if visible && !isMovingSelection {
             let box = selectionBox
             let r = 5.5 / zoomRenderScale
             if let shape = selectedSingleShape {
-                // Keep rotated OBB selection frame & rotation handle aligned with image rotation behavior,
-                // while retaining vertex handles directly on the shape.
+                // Keep rotated OBB geometry for rotation handle, while displaying ONLY clean vertex dots (no connecting frame line).
                 if lassoPolygon.count < 4 {
                     lassoPolygon = shapeCorners(shape)
                 }
-                let framePts = frameCorners(box)
-                let framePath = CGMutablePath()
-                framePath.addLines(between: framePts)
-                framePath.closeSubpath()
-                selectionFrame.isHidden = false
-                selectionFrame.path = framePath
-                selectionFrame.lineWidth = 0.8 / zoomRenderScale
                 outline.path = nil
                 outline.removeAllAnimations()
                 let dots = CGMutablePath()
@@ -6006,17 +6012,13 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 rotationIcon.position = rotationPoint(box)
                 return
             }
-            let framePath = CGMutablePath()
-            framePath.addLines(between: frameCorners(box))
-            framePath.closeSubpath()
-            selectionFrame.path = framePath
-            selectionFrame.lineWidth = 0.8 / zoomRenderScale
             let dots = CGMutablePath()
             for p in frameCorners(box) {
                 dots.addEllipse(in: CGRect(x:p.x-r, y:p.y-r, width:2*r, height:2*r))
             }
             knobs.path = dots
-            knobs.strokeColor = nil
+            knobs.strokeColor = UIColor.white.cgColor
+            knobs.lineWidth = 1.4 / zoomRenderScale
             rotationIcon.bounds = CGRect(x:0,y:0,width:6*r,height:6*r)
             rotationIcon.position = rotationPoint(box)
         }
@@ -6695,7 +6697,6 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             if aligned.lockedAxis != nil {
                 vertices = InkGeometry.shapePoints(kind: kind, from: start, to: aligned.point)
                 snapLineLockedAxis = aligned.lockedAxis
-                renderAlignmentGuides(aligned.guide.map { [$0] } ?? [])
             } else {
                 snapLineLockedAxis = nil
             }
@@ -6749,7 +6750,6 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     alignHaptic.selectionChanged()
                 }
             }
-            renderAlignmentGuides(aligned.guide.map { [$0] } ?? [])
             let vertices = InkGeometry.shapePoints(kind: kind, from: start, to: aligned.point)
             stroke.points = zip(snapOriginal, vertices).map { sample, vertex in
                 var result = sample
@@ -6757,6 +6757,27 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 result.y = vertex.y
                 return result
             }
+        } else if stroke.shapeKind == .curve, let origEnd = snapOriginal.last?.cgPoint {
+            // Smoothly stretch & rotate the detected curve from `start` to `point` preserving its proportional arch.
+            let origMid = snapOriginal[snapOriginal.count / 2].cgPoint
+            let odx = origEnd.x - start.x, ody = origEnd.y - start.y
+            let origLen = max(1, hypot(odx, ody))
+            let ndx = point.x - start.x, ndy = point.y - start.y
+            let newLen = max(1, hypot(ndx, ndy))
+            let u0x = odx / origLen, u0y = ody / origLen
+            let n0x = -u0y, n0y = u0x
+            let relX = origMid.x - start.x, relY = origMid.y - start.y
+            let along = (relX * u0x + relY * u0y) / origLen
+            let across = (relX * n0x + relY * n0y) / origLen
+            let u1x = ndx / newLen, u1y = ndy / newLen
+            let n1x = -u1y, n1y = u1x
+            let newMid = CGPoint(
+                x: start.x + u1x * (along * newLen) + n1x * (across * newLen),
+                y: start.y + u1y * (along * newLen) + n1y * (across * newLen)
+            )
+            let vertices = InkGeometry.curvePoints(from: start, through: newMid, to: point, steps: max(8, snapOriginal.count - 1))
+            let templateP = snapOriginal[0]
+            stroke.points = vertices.map { InkPoint(x: $0.x, y: $0.y, pressure: templateP.pressure, altitude: templateP.altitude, azimuth: 0, time: 0) }
         } else {
             let box = InkGeometry.bounds(of: snapOriginal.map(\.cgPoint))
             let center = CGPoint(x: box.midX,y: box.midY)
@@ -6864,8 +6885,19 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     }
                     cacheExcludingSelection = true
                     onSelectionDragActiveChanged?(true)
-                    invalidateCache()
-                    renderShapePreviewLayer(stroke: shape)
+                    if usesMetalWhiteboard {
+                        // Atomic GPU handoff: hide the committed Metal shape and display `shapePreviewLayer`
+                        // in the exact same CoreAnimation transaction so drag-begin has ZERO flicker!
+                        let initialSnapshot = shape
+                        renderMetalWhiteboard { [weak self] in
+                            guard let self, self.activeShapeVertexIndex != nil,
+                                  self.editingShapePoints == initialSnapshot.points else { return }
+                            self.renderShapePreviewLayer(stroke: initialSnapshot)
+                        }
+                    } else {
+                        renderShapePreviewLayer(stroke: shape)
+                        invalidateCache()
+                    }
                     return
                 }
                 if settings.selectedTool != .lasso && hitTestsActiveSelection(pt) {
@@ -7139,13 +7171,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 knobs.path = dots
                 let corners = shapeCorners(base)
                 let viewCorners = corners.map { viewPoint(fromPage: $0) }
+                selectionFrame.isHidden = true
+                selectionFrame.path = nil
                 if viewCorners.count >= 4 {
-                    let framePath = CGMutablePath()
-                    framePath.addLines(between: viewCorners)
-                    framePath.closeSubpath()
-                    selectionFrame.isHidden = false
-                    selectionFrame.path = framePath
-                    selectionFrame.lineWidth = 0.8 / zoomRenderScale
                     let gap = 74 / zoomRenderScale
                     let dx = viewCorners[2].x - viewCorners[1].x
                     let dy = viewCorners[2].y - viewCorners[1].y

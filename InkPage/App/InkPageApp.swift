@@ -73,8 +73,14 @@ struct InkPageApp: App {
                     InkDiagnostics.shared.handleScenePhaseChanged(isActive: state == .active, isBackground: state == .background)
                     if state == .active {
                         Self.applyAppearance(appearanceMode)
-                        cloudSync.handleSceneDidBecomeActive()
-                        Task { await subscription.refreshEntitlements(userInitiated: false) }
+                        // Defer foreground cloud/entitlement sync off SwiftUI's scenePhase transaction
+                        // to prevent iPadOS 27 SwiftUICore/Concurrency SIGTRAP on foreground resume.
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                            cloudSync.handleSceneDidBecomeActive()
+                            Task { @MainActor in
+                                await subscription.refreshEntitlements(userInitiated: false)
+                            }
+                        }
                     }
                     UIApplication.shared.isIdleTimerDisabled = keepAwake && state == .active
                 }
