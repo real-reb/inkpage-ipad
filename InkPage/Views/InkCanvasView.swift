@@ -793,11 +793,15 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                         hlRun.append((s, CGFloat(lyr.opacity)))
                     } else {
                         flushOverflowHL()
+                        let needsLayer = dimmed && s.shapeFilled == true
                         context.saveGState()
                         context.setAlpha(CGFloat(lyr.opacity) * (dimmed ? 0.20 : 1.0))
-                        if dimmed { context.beginTransparencyLayer(auxiliaryInfo: nil) }
+                        if needsLayer {
+                            let pad = max(12.0, s.width * 2.0)
+                            context.beginTransparencyLayer(in: InkGeometry.strokeBounds(s).insetBy(dx: -pad, dy: -pad), auxiliaryInfo: nil)
+                        }
                         StrokeRenderer.draw(s, context: context, includeGrain: false, preferSprites: true)
-                        if dimmed { context.endTransparencyLayer() }
+                        if needsLayer { context.endTransparencyLayer() }
                         context.restoreGState()
                     }
                 }
@@ -807,11 +811,15 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     let lyr = layerFor(s.layerID)
                     guard lyr.visible else { continue }
                     let dimmed = dimStrokes.contains(s.id)
+                    let needsLayer = dimmed && s.shapeFilled == true
                     context.saveGState()
                     context.setAlpha(CGFloat(lyr.opacity) * (dimmed ? 0.20 : 1.0))
-                    if dimmed { context.beginTransparencyLayer(auxiliaryInfo: nil) }
+                    if needsLayer {
+                        let pad = max(12.0, s.width * 2.0)
+                        context.beginTransparencyLayer(in: InkGeometry.strokeBounds(s).insetBy(dx: -pad, dy: -pad), auxiliaryInfo: nil)
+                    }
                     StrokeRenderer.draw(s, context: context, includeGrain: false, preferSprites: true)
-                    if dimmed { context.endTransparencyLayer() }
+                    if needsLayer { context.endTransparencyLayer() }
                     context.restoreGState()
                 }
             }
@@ -819,10 +827,14 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 let lyr = layerFor(s.layerID)
                 guard lyr.visible else { continue }
                 let dimmed = dimStrokes.contains(s.id)
+                let needsLayer = dimmed && (s.tool == .pencil || s.shapeFilled == true)
                 context.saveGState()
                 if dimmed {
                     context.setAlpha(CGFloat(lyr.opacity) * 0.20)
-                    context.beginTransparencyLayer(auxiliaryInfo: nil)
+                    if needsLayer {
+                        let pad = max(12.0, s.width * 2.0)
+                        context.beginTransparencyLayer(in: InkGeometry.strokeBounds(s).insetBy(dx: -pad, dy: -pad), auxiliaryInfo: nil)
+                    }
                 } else {
                     context.setAlpha(CGFloat(lyr.opacity))
                 }
@@ -831,7 +843,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 } else {
                     StrokeRenderer.draw(s, context: context, includeGrain: true, preferSprites: true)
                 }
-                if dimmed { context.endTransparencyLayer() }
+                if needsLayer { context.endTransparencyLayer() }
                 context.restoreGState()
             }
             for text in nightSlice.texts {
@@ -847,7 +859,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 let dimmed = dimTapes.contains(tape.id)
                 context.saveGState()
                 context.setAlpha(CGFloat(lyr.opacity) * (dimmed ? 0.20 : 1.0))
-                if dimmed { context.beginTransparencyLayer(auxiliaryInfo: nil) }
+                if dimmed {
+                    let pad = max(14.0, tape.width * 1.5)
+                    let tRect = InkGeometry.bounds(of: tape.points.map(\.cgPoint)).insetBy(dx: -pad, dy: -pad)
+                    context.beginTransparencyLayer(in: tRect, auxiliaryInfo: nil)
+                }
                 StrokeRenderer.drawTape(tape, context: context)
                 if dimmed { context.endTransparencyLayer() }
                 context.restoreGState()
@@ -1495,21 +1511,36 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private var hoveredWholeEraseMarkupIDs: Set<UUID> = []
     private var externalHoveredEraseStrokeIDs: Set<UUID> = []
     private var externalHoveredEraseTapeIDs: Set<UUID> = []
+    private var pendingHoverPDFRedraw = false
+    private var lastHoverEraseCheckPoint: CGPoint?
+    private var lastHoverEraseCheckTime: CFTimeInterval = 0
     private var effectiveHoveredEraseStrokeIDs: Set<UUID> {
         externalHoveredEraseStrokeIDs.isEmpty ? hoveredWholeEraseStrokeIDs : hoveredWholeEraseStrokeIDs.union(externalHoveredEraseStrokeIDs)
     }
     private var effectiveHoveredEraseTapeIDs: Set<UUID> {
         externalHoveredEraseTapeIDs.isEmpty ? hoveredWholeEraseTapeIDs : hoveredWholeEraseTapeIDs.union(externalHoveredEraseTapeIDs)
     }
+    private func requestHoverEraseRedraw() {
+        if usesMetalWhiteboard {
+            renderMetalWhiteboard()
+        } else if !isInfiniteWhiteboard {
+            // Coalesce rapid 120Hz hover changes: never abort an in-flight render (which would cause
+            // multi-second starvation when sweeping over dense stroke clusters); instead schedule one
+            // follow-up pass as soon as the active frame commits!
+            if pdfAsyncRenderInFlight {
+                pendingHoverPDFRedraw = true
+            } else {
+                scheduleAsyncPDFInkRender()
+            }
+        } else {
+            invalidateCache()
+        }
+    }
     func setExternalHoveredErasePreview(strokes: Set<UUID>, tapes: Set<UUID>) {
         guard externalHoveredEraseStrokeIDs != strokes || externalHoveredEraseTapeIDs != tapes else { return }
         externalHoveredEraseStrokeIDs = strokes
         externalHoveredEraseTapeIDs = tapes
-        if !isInfiniteWhiteboard {
-            scheduleAsyncPDFInkRender()
-        } else {
-            invalidateCache()
-        }
+        requestHoverEraseRedraw()
     }
     private var usingGPU = false
     private var cpuOnly = false
@@ -1660,6 +1691,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }
 
         pdfAsyncRenderInFlight = true
+        pendingHoverPDFRedraw = false
         let ox = offsetX, oy = offsetY, sx = scaleX, sy = scaleY
         let tpl = paperStyle.template
         let pStyle = paperStyle
@@ -1915,6 +1947,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     self.surface.layer.contents = nil
                 }
                 CATransaction.commit()
+                if self.pendingHoverPDFRedraw {
+                    self.pendingHoverPDFRedraw = false
+                    self.scheduleAsyncPDFInkRender()
+                }
             }
         }
     }
@@ -5557,6 +5593,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
 
     private func clearHoveredWholeErasePreview(redraw: Bool = true) {
+        lastHoverEraseCheckPoint = nil
         let hadLocal = !hoveredWholeEraseStrokeIDs.isEmpty
             || !hoveredWholeEraseTapeIDs.isEmpty
             || !hoveredWholeEraseMarkupIDs.isEmpty
@@ -5566,16 +5603,19 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         hoveredWholeEraseMarkupIDs.removeAll()
         onHoverErasePreviewChanged?([], [])
         guard redraw else { return }
-        if usesMetalWhiteboard {
-            renderMetalWhiteboard()
-        } else if !isInfiniteWhiteboard {
-            scheduleAsyncPDFInkRender()
-        } else {
-            invalidateCache()
-        }
+        requestHoverEraseRedraw()
     }
 
     private func updateHoveredWholeErasePreview(at viewPoint: CGPoint, settings: ToolSettings) {
+        let now = CACurrentMediaTime()
+        if let prev = lastHoverEraseCheckPoint,
+           hypot(viewPoint.x - prev.x, viewPoint.y - prev.y) < 1.5,
+           now - lastHoverEraseCheckTime < 0.016 {
+            return
+        }
+        lastHoverEraseCheckPoint = viewPoint
+        lastHoverEraseCheckTime = now
+
         let center = pagePoint(from: viewPoint)
         let radius = settings.width(for: .eraser) / 2
         let hitBox = CGRect(origin: center, size: .zero).insetBy(dx: -radius - 4, dy: -radius - 4)
@@ -5587,6 +5627,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             for stroke in candidates {
                 guard isEditable(stroke.layerID),
                       !settings.eraserHighlighterOnly || stroke.tool == .highlighter,
+                      InkGeometry.strokeBounds(stroke).intersects(hitBox),
                       BrushMath.strokeHit(stroke, center: center, radius: radius) else { continue }
                 nextStrokes.insert(stroke.id)
             }
@@ -5597,6 +5638,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             for tape in content.tapes where isEditable(tape.layerID) {
                 let reach = radius + tape.width / 2
                 let pts = tape.points.map(\.cgPoint)
+                guard InkGeometry.bounds(of: pts).insetBy(dx: -reach, dy: -reach).contains(center) else { continue }
                 if (tape.isFilledShape == true && InkGeometry.pointInPolygon(center, polygon: pts))
                     || pts.contains(where: { hypot($0.x - center.x, $0.y - center.y) <= reach })
                     || zip(pts, pts.dropFirst()).contains(where: { BrushMath.distance(from: center, toSegment: $0, $1) <= reach }) {
@@ -5608,9 +5650,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         // Also hit-test cross-page overflow strokes & tapes so hovering on EITHER page dims both pages simultaneously!
         for slice in crossPageOverflow {
             let np = CGPoint(x: center.x - slice.offset.x, y: center.y - slice.offset.y)
+            let npBox = CGRect(origin: np, size: .zero).insetBy(dx: -radius - 4, dy: -radius - 4)
             for stroke in slice.strokes {
                 guard isEditable(stroke.layerID),
                       !settings.eraserHighlighterOnly || stroke.tool == .highlighter,
+                      InkGeometry.strokeBounds(stroke).intersects(npBox),
                       BrushMath.strokeHit(stroke, center: np, radius: radius) else { continue }
                 nextStrokes.insert(stroke.id)
             }
@@ -5618,6 +5662,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 for tape in slice.tapes where isEditable(tape.layerID) {
                     let reach = radius + tape.width / 2
                     let pts = tape.points.map(\.cgPoint)
+                    guard InkGeometry.bounds(of: pts).insetBy(dx: -reach, dy: -reach).contains(np) else { continue }
                     if (tape.isFilledShape == true && InkGeometry.pointInPolygon(np, polygon: pts))
                         || pts.contains(where: { hypot($0.x - np.x, $0.y - np.y) <= reach })
                         || zip(pts, pts.dropFirst()).contains(where: { BrushMath.distance(from: np, toSegment: $0, $1) <= reach }) {
@@ -5644,13 +5689,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         hoveredWholeEraseTapeIDs = nextTapes
         hoveredWholeEraseMarkupIDs = nextMarkups
         onHoverErasePreviewChanged?(nextStrokes, nextTapes)
-        if usesMetalWhiteboard {
-            renderMetalWhiteboard()
-        } else if !isInfiniteWhiteboard {
-            scheduleAsyncPDFInkRender()
-        } else {
-            invalidateCache()
-        }
+        requestHoverEraseRedraw()
     }
 
     @objc private func trackHover(_ gesture: UIHoverGestureRecognizer) {

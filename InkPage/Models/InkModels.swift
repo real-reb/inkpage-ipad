@@ -265,24 +265,24 @@ struct PaperColorPreset: Identifiable, Equatable {
 }
 
 enum CoverCategory: String, CaseIterable, Identifiable {
-    case simple = "简单"
-    case colorful = "彩色"
-    case geometric = "几何"
+    case simple = "极简工坊"
+    case colorful = "自然肌理"
+    case geometric = "现代几何"
     var id: String { rawValue }
 }
 
 enum CoverStyle: String, Codable, CaseIterable, Identifiable {
-    // 简单
+    // 极简工坊 (rawValue preserved for backward compatibility with saved notes)
     case bright
     case journey
     case minimal
     case stripe
     case plain
-    // 彩色
+    // 自然肌理
     case sandFlow
     case waveRibbon
     case watercolor
-    // 几何
+    // 现代几何
     case gridGeo
     case polkaDots
     case wavyLines
@@ -292,18 +292,18 @@ enum CoverStyle: String, Codable, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .bright: return "亮色"
-        case .journey: return "旅程"
-        case .minimal: return "简约"
-        case .stripe: return "实线"
-        case .plain: return "素色"
-        case .sandFlow: return "粉金流沙"
-        case .waveRibbon: return "流云"
-        case .watercolor: return "桃花流水"
-        case .gridGeo: return "棋盘格"
-        case .polkaDots: return "斑斑点点"
-        case .wavyLines: return "波浪"
-        case .zigzag: return "锯齿线条"
+        case .bright: return "装帧书脊"
+        case .journey: return "建筑弧窗"
+        case .minimal: return "留白信笺"
+        case .stripe: return "双色腰封"
+        case .plain: return "压纹素笺"
+        case .sandFlow: return "层峦山影"
+        case .waveRibbon: return "等高地貌"
+        case .watercolor: return "日落光晕"
+        case .gridGeo: return "包豪斯色块"
+        case .polkaDots: return "星轨坐标"
+        case .wavyLines: return "声波律动"
+        case .zigzag: return "折纸棱面"
         }
     }
 
@@ -317,23 +317,23 @@ enum CoverStyle: String, Codable, CaseIterable, Identifiable {
 
     var paletteHexes: [String] {
         switch self {
-        case .bright: return ["#4CD3F2", "#3B82F6", "#F472B6", "#6B21A8", "#DC2626"]
-        case .journey: return ["#13233A", "#1E3A5F", "#2D4A3E", "#4A2545", "#1F2937"]
-        case .minimal: return ["#B29F8A", "#2C2C2E", "#5B7C99", "#D9A79C", "#7D917E"]
-        case .stripe: return ["#EAB308", "#2563EB", "#EF4444", "#10B981", "#8B5CF6"]
-        case .plain: return ["#F3F4F6", "#FBF6E8", "#E0F2FE", "#FCE7F3", "#27272A"]
-        case .sandFlow: return ["#E5E8C3", "#F5D0C5", "#CBE4DE", "#DDD6FE"]
-        case .waveRibbon: return ["#1B2A4A", "#3D2C5E", "#1F4E5F", "#5C2A2A"]
-        case .watercolor: return ["#DCE8F5", "#F9E2E7", "#E2F1E7", "#EDE9FE"]
-        case .gridGeo: return ["#C8A28F", "#3B82F6", "#1C1C1E", "#6B7280"]
-        case .polkaDots: return ["#1C1C1E", "#2563EB", "#92400E", "#0D9488"]
-        case .wavyLines: return ["#B08968", "#3B82F6", "#1C1C1E", "#6366F1"]
-        case .zigzag: return ["#C7B99E", "#3B82F6", "#1C1C1E", "#64748B"]
+        case .bright: return ["#2B4C7E", "#1F5E5B", "#7C3F58", "#B45309", "#27272A"]
+        case .journey: return ["#1E293B", "#2D4A3E", "#4A2C40", "#3B3355", "#5C3A21"]
+        case .minimal: return ["#F5F0E6", "#E8EEF2", "#ECEAE4", "#23272F", "#F4EAE6"]
+        case .stripe: return ["#0F766E", "#2563EB", "#C2410C", "#7C3AED", "#1F2937"]
+        case .plain: return ["#EAE4D7", "#DCE6F0", "#E2ECE5", "#26282E", "#F2E2DC"]
+        case .sandFlow: return ["#4F6D7A", "#6B8E78", "#9A6B5C", "#5B5F97"]
+        case .waveRibbon: return ["#1E3A5F", "#284B43", "#4A3248", "#2B2D42"]
+        case .watercolor: return ["#E76F51", "#3D7EA6", "#8B6BB1", "#529471"]
+        case .gridGeo: return ["#264653", "#D95D39", "#3B5B8A", "#2F5233"]
+        case .polkaDots: return ["#1B263B", "#2F3E46", "#3D2C4D", "#1E3A3A"]
+        case .wavyLines: return ["#0F57AD", "#0D9488", "#9333EA", "#B91C1C"]
+        case .zigzag: return ["#335C67", "#6D597A", "#8D5B4C", "#2B3A4A"]
         }
     }
 
     var defaultColorHex: String {
-        paletteHexes.first ?? "#4CD3F2"
+        paletteHexes.first ?? "#2B4C7E"
     }
 }
 
@@ -1099,19 +1099,83 @@ struct ToolSettings: Codable, Equatable {
     var minWidthFactor: Double = 0.25      // lightest-pressure width ratio
     static let initialSwatches = ["#1C1C1E","#0A5CFF","#FF3B30","#34C759","#FF9500","#AF52DE"]
     var swatches = ToolSettings.initialSwatches
+    /// Independent per-tool color swatch presets so editing pen swatches never modifies highlighter, pencil, tape, etc.
+    var toolSwatches: [String: [String]] = [:]
+
+    static func defaultSwatches(for tool: ToolKind) -> [String] {
+        switch tool {
+        case .highlighter:
+            return ["#FFD60A", "#FF9F0A", "#FF6482", "#34C759", "#64D2FF", "#BF5AF2"]
+        case .pencil:
+            return ["#3A3A3C", "#1C1C1E", "#636366", "#0A5CFF", "#FF3B30", "#34C759"]
+        case .tape:
+            return ["#FFCC99", "#FFE599", "#B6E2D3", "#C5D9F8", "#E6CCF5", "#F8C8DC"]
+        case .laserPointer:
+            return ["#FF3B30", "#0A5CFF", "#34C759", "#FF9500", "#AF52DE", "#00C7BE"]
+        default:
+            return initialSwatches
+        }
+    }
+
+    func swatches(for tool: ToolKind) -> [String] {
+        if let custom = toolSwatches[tool.rawValue], !custom.isEmpty {
+            return Array(custom.prefix(6))
+        }
+        return Self.defaultSwatches(for: tool)
+    }
+
+    mutating func setSwatches(_ list: [String], for tool: ToolKind) {
+        let normalized = list.map { $0.uppercased() }.filter { !$0.isEmpty }
+        guard !normalized.isEmpty else { return }
+        toolSwatches[tool.rawValue] = Array(normalized.prefix(6))
+    }
+
     mutating func addSwatch(_ value: String, for tool: ToolKind) {
         let hex = value.uppercased()
-        if !swatches.contains(hex) {
-            if swatches.count >= 6 { swatches.removeLast() }
-            swatches.append(hex)
+        var list = swatches(for: tool)
+        if !list.contains(hex) {
+            if list.count >= 6 { list.removeLast() }
+            list.append(hex)
+            toolSwatches[tool.rawValue] = list
         }
-        setColorHex(hex,for:tool)
+        setColorHex(hex, for: tool)
     }
+
+    mutating func replaceSwatch(at index: Int, with value: String, for tool: ToolKind) {
+        let hex = value.uppercased()
+        var list = swatches(for: tool)
+        if list.indices.contains(index) {
+            if let existingIdx = list.firstIndex(of: hex), existingIdx != index {
+                list.swapAt(existingIdx, index)
+            } else {
+                list[index] = hex
+            }
+            toolSwatches[tool.rawValue] = list
+        } else {
+            addSwatch(hex, for: tool)
+            return
+        }
+        setColorHex(hex, for: tool)
+    }
+
+    mutating func moveSwatch(from sourceHex: String, to targetHex: String, for tool: ToolKind) {
+        var list = swatches(for: tool)
+        let s = sourceHex.uppercased()
+        let t = targetHex.uppercased()
+        guard s != t, let fromIdx = list.firstIndex(of: s), let toIdx = list.firstIndex(of: t) else { return }
+        let moved = list.remove(at: fromIdx)
+        list.insert(moved, at: toIdx)
+        toolSwatches[tool.rawValue] = list
+    }
+
     mutating func removeSwatch(_ value: String, for tool: ToolKind) {
-        guard swatches.count > 1, let index = swatches.firstIndex(of:value) else { return }
-        swatches.remove(at:index)
-        if colorHex(for:tool).uppercased() == value {
-            setColorHex(swatches[min(index,swatches.count-1)],for:tool)
+        var list = swatches(for: tool)
+        let upper = value.uppercased()
+        guard list.count > 1, let index = list.firstIndex(of: upper) else { return }
+        list.remove(at: index)
+        toolSwatches[tool.rawValue] = list
+        if colorHex(for: tool).uppercased() == upper {
+            setColorHex(list[min(index, list.count - 1)], for: tool)
         }
     }
     var recentColors: [String] = []
@@ -1162,7 +1226,7 @@ struct ToolSettings: Codable, Equatable {
         case highlighterOpacity, highlighterStacking, followsPencil, rectangularLasso, tipSharpness, velocityThinning, eraserMode
         case excludedKinds, eraserHighlighterOnly, laserMode, fingerDrawing, palmRejection, twoFingerUndoEnabled
         case shapeKind, shapeRoundedCorners, shapeSnapEnabled
-        case textBold, favorites, tiltShading, minWidthFactor, recentColors, swatches
+        case textBold, favorites, tiltShading, minWidthFactor, recentColors, swatches, toolSwatches
         case pencilOpacity, pencilPressureSensitivity
         case glassOpacity, toolbarOrder, hiddenTools
         case penProfileVersion, aeroStability, aeroFlex, aeroTaper, aeroChisel, aeroAutoSmooth
@@ -1205,6 +1269,7 @@ struct ToolSettings: Codable, Equatable {
         if let saved = try c.decodeIfPresent([String].self, forKey:.swatches), !saved.isEmpty {
             swatches = Array(saved.prefix(6))
         }
+        toolSwatches = try c.decodeIfPresent([String: [String]].self, forKey: .toolSwatches) ?? [:]
         recentColors = try c.decodeIfPresent([String].self, forKey: .recentColors) ?? []
         glassOpacity = try c.decodeIfPresent(Double.self, forKey: .glassOpacity) ?? 0.34
         let rawOrder = try c.decodeIfPresent([ToolKind].self, forKey: .toolbarOrder) ?? ToolKind.allCases

@@ -69,9 +69,10 @@ private struct FolderReceiver: DropDelegate {
     }
 }
 
-private func libraryTint(_ path:String, customHex: String? = nil) -> Color {
+private func libraryTint(_ path:String, customHex: String? = nil, colorful: Bool = false) -> Color {
     if let hex = customHex, !hex.isEmpty { return Color(hex: hex) }
     if path == "未分类" || path.isEmpty { return .secondary }
+    if !colorful { return Color.markAccent }
     let palette:[Color] = [.teal,.blue,.purple,.orange,.pink,.green,.indigo,.brown]
     return palette[path.utf8.reduce(0) { ($0 * 31 + Int($1)) % palette.count }]
 }
@@ -79,8 +80,11 @@ private func libraryTint(_ path:String, customHex: String? = nil) -> Color {
 private struct FolderChip: View {
     let store: DocumentStore
     let path:String
+    @AppStorage("colorfulFolders") private var colorfulFolders = false
+    @ObservedObject private var appTheme = AppTheme.shared
     var body:some View {
-        let tint = libraryTint(path, customHex: store.folderColorHex(for: path))
+        let _ = appTheme.themeHex
+        let tint = libraryTint(path, customHex: store.folderColorHex(for: path), colorful: colorfulFolders)
         let name = path == "未分类" || path.isEmpty ? "未归档" : String(path.split(separator:"/").last ?? "")
         Text(name).font(.caption2.weight(.semibold)).lineLimit(1)
             .padding(.horizontal,8).padding(.vertical,3)
@@ -90,12 +94,12 @@ private struct FolderChip: View {
     }
 }
 
-/// Notability-style library: subject sidebar on the left, uniformly-sized note
-/// cards on the right, working settings / tips / sort / batch actions, and
-/// "新建" menu supporting Infinite Whiteboards, Notebooks, PDFs, Photos & Scans.
+/// Markable library: subject sidebar with docked settings footer on the left,
+/// direct view/sort/batch controls and custom Liquid Glass creation menu on the right.
 struct LibraryView: View {
     @AppStorage("hideStatusBar") private var hideStatusBar = false
     @AppStorage("colorfulFolders") private var colorfulFolders = false
+    @ObservedObject private var appTheme = AppTheme.shared
     @Environment(\.colorScheme) private var colorScheme
     @EnvironmentObject private var store: DocumentStore
     @ObservedObject private var searchIndex = GlobalSearchService.shared
@@ -851,35 +855,32 @@ struct LibraryView: View {
     // MARK: - Sidebar (Subjects)
 
     private func sidebar(topInset: CGFloat, bottomInset: CGFloat) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 12) {
-                Button {
-                    showingSettings = true
-                } label: {
-                    Image(systemName: "gearshape")
-                        .font(.title3)
-                        .foregroundStyle(.primary.opacity(0.75))
-                        .frame(width: 36, height: 36)
-                        .background(Color(uiColor: .systemBackground).opacity(0.65), in: Circle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("全局设置")
+        let _ = appTheme.themeHex
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 10) {
+                Image("HomeMark")
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 24, height: 26)
+                    .accessibilityHidden(true)
 
                 Text("Markable")
-                    .font(.headline)
+                    .font(.headline.weight(.bold))
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
 
                 Spacer()
 
                 Button {
+                    newFolderParent = nil
                     newFolderName = ""
                     showingNewFolder = true
                 } label: {
                     Image(systemName: "folder.badge.plus")
-                        .font(.title3)
+                        .font(.system(size: 17, weight: .semibold))
                         .foregroundStyle(Color.markAccent)
-                        .frame(width: 36, height: 36)
+                        .frame(width: 34, height: 34)
+                        .background(Color.markAccent.opacity(0.12), in: Circle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("新建主题")
@@ -1028,15 +1029,61 @@ struct LibraryView: View {
                 }
                 .animation(.spring(response: 0.34, dampingFraction: 0.84), value: expandedFolders)
                 .padding(.horizontal, 10)
-                .padding(.bottom, max(24, bottomInset + 16))
+                .padding(.bottom, 14)
             }
 
+            Divider().opacity(0.45)
+
+            // Dedicated Markable sidebar footer for Settings & Guide
+            HStack(spacing: 8) {
+                Button {
+                    InkDiagnostics.shared.recordAction("open_settings", detail: "sidebar_footer")
+                    showingSettings = true
+                } label: {
+                    HStack(spacing: 7) {
+                        Image(systemName: "gearshape.fill")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(Color.markAccent)
+                        Text("偏好设置")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12)
+                    .frame(height: 40)
+                    .background(Color(uiColor: .systemBackground).opacity(0.65),
+                                in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("全局设置")
+
+                Button {
+                    showingTips = true
+                } label: {
+                    Image(systemName: "questionmark.circle")
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 40, height: 40)
+                        .background(Color(uiColor: .systemBackground).opacity(0.65),
+                                    in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("手势与使用技巧")
+                .popover(isPresented: $showingTips) {
+                    QuickTipsPopover()
+                        .frame(width: min(340, max(280, layoutWidth - 32)))
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 10)
+            .padding(.bottom, max(14, bottomInset + 8))
         }
         .background {
             ZStack {
                 Color(uiColor: .secondarySystemGroupedBackground)
                 Circle()
-                    .fill(Color.teal.opacity(0.10))
+                    .fill(Color.markAccent.opacity(0.08))
                     .frame(width: 300, height: 300)
                     .blur(radius: 70)
                     .offset(x: -110, y: 420)
@@ -1113,7 +1160,8 @@ struct LibraryView: View {
     }
 
     private func folderTint(_ path: String) -> Color {
-        libraryTint(path, customHex: store.folderColorHex(for: path))
+        let _ = appTheme.themeHex
+        return libraryTint(path, customHex: store.folderColorHex(for: path), colorful: colorfulFolders)
     }
 
     @ViewBuilder
@@ -1335,59 +1383,26 @@ struct LibraryView: View {
     // MARK: - Main Grid / List
 
     private var mainContent: some View {
+        let _ = appTheme.themeHex
         let headerTitle = home ? "" : (selectedTag.map { "#\($0)" } ?? selectedFolder?.components(separatedBy: "/").last ?? tab.rawValue)
         let isMainAtWindowLeading = isOverlaySidebar || !showingSidebar
         let leadingPad: CGFloat = isMainAtWindowLeading && windowControlsLeading > 0
             ? max(contentHorizontalPadding, windowControlsLeading + 8)
             : contentHorizontalPadding
         let inlineBatchBar = isSelecting && (layoutWidth - leadingPad) >= 560
-        let hideStandaloneSparkles = (layoutWidth - leadingPad) < 305
+        let availableHeaderWidth = layoutWidth - leadingPad
+        let showInlineViewToggle = !home && !isSelecting && availableHeaderWidth >= 340
+        let showBatchShortcut = !isSelecting && !visibleItems.isEmpty && availableHeaderWidth >= 360
         return VStack(spacing: 0) {
-            // Row 1: Notability-style top control bar (clears iPadOS window traffic lights on leading edge)
+            // Row 1: Original Markable top action bar (sidebar + direct view switcher on left; sort + select + settings(if sidebar closed) + themed New on right)
             HStack(alignment: .center, spacing: isCompactHeader ? 8 : 10) {
-                if isMainAtWindowLeading {
-                    // Independent circular Liquid Glass buttons for sidebar toggle & settings with tap/hover feedback
-                    HStack(spacing: 8) {
-                        Button {
-                            withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
-                                drawerDragOffset = 0
-                                isDraggingDrawer = false
-                                showingSidebar.toggle()
-                                InkDiagnostics.shared.recordAction("toggle_sidebar", detail: showingSidebar ? "open" : "close")
-                            }
-                        } label: {
-                            Image(systemName: "sidebar.left")
-                                .font(.system(size: 16, weight: .semibold))
-                                .foregroundStyle(showingSidebar ? Color.markAccent : Color.primary)
-                                .frame(width: 40, height: 40)
-                                .liquidGlass(cornerRadius: 999, interactive: true)
-                                .contentShape(Circle())
-                                .hoverEffect(.lift)
-                        }
-                        .buttonStyle(LiquidGlassCircleButtonStyle())
-                        .accessibilityLabel(showingSidebar ? "收起侧栏" : "展开侧栏")
-
-                        Button {
-                            InkDiagnostics.shared.recordAction("open_settings", detail: "library_header")
-                            showingSettings = true
-                        } label: {
-                            Image(systemName: "gearshape")
-                                .font(.system(size: 16, weight: .semibold))
-                                .foregroundStyle(.primary)
-                                .frame(width: 40, height: 40)
-                                .liquidGlass(cornerRadius: 999, interactive: true)
-                                .contentShape(Circle())
-                                .hoverEffect(.lift)
-                        }
-                        .buttonStyle(LiquidGlassCircleButtonStyle())
-                        .accessibilityLabel("全局设置")
-                    }
-                } else {
+                HStack(spacing: 8) {
                     Button {
                         withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
                             drawerDragOffset = 0
                             isDraggingDrawer = false
                             showingSidebar.toggle()
+                            InkDiagnostics.shared.recordAction("toggle_sidebar", detail: showingSidebar ? "open" : "close")
                         }
                     } label: {
                         Image(systemName: "sidebar.left")
@@ -1399,7 +1414,47 @@ struct LibraryView: View {
                             .hoverEffect(.lift)
                     }
                     .buttonStyle(LiquidGlassCircleButtonStyle())
-                    .accessibilityLabel("收起侧栏")
+                    .accessibilityLabel(showingSidebar ? "收起侧栏" : "展开侧栏")
+
+                    // Direct 1-tap Grid / List switcher pill (replaces burying layout toggle inside `...`)
+                    if showInlineViewToggle {
+                        HStack(spacing: 2) {
+                            Button {
+                                withAnimation(.easeOut(duration: 0.20)) {
+                                    isHome = false
+                                    isListMode = false
+                                }
+                                InkDiagnostics.shared.recordAction("toggle_view_mode", detail: "grid")
+                            } label: {
+                                Image(systemName: "square.grid.2x2")
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(!isListMode ? Color.markAccent : Color.secondary)
+                                    .frame(width: 34, height: 32)
+                                    .background(!isListMode ? Color.markAccent.opacity(0.14) : Color.clear, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("网格视图")
+
+                            Button {
+                                withAnimation(.easeOut(duration: 0.20)) {
+                                    isHome = false
+                                    isListMode = true
+                                }
+                                InkDiagnostics.shared.recordAction("toggle_view_mode", detail: "list")
+                            } label: {
+                                Image(systemName: "list.bullet")
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(isListMode ? Color.markAccent : Color.secondary)
+                                    .frame(width: 34, height: 32)
+                                    .background(isListMode ? Color.markAccent.opacity(0.14) : Color.clear, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("列表视图")
+                        }
+                        .padding(4)
+                        .frame(height: 40)
+                        .liquidGlass(cornerRadius: 999, interactive: false)
+                    }
                 }
 
                 Spacer(minLength: 4)
@@ -1407,20 +1462,13 @@ struct LibraryView: View {
                 if inlineBatchBar {
                     batchSelectionBar
                 } else if !isSelecting {
-                    if isListMode && !home && !visibleItems.isEmpty && !isCompactHeader {
-                        Button("选择") {
-                            selectedItemIDs.removeAll()
-                            isSelecting = true
-                        }.buttonStyle(.bordered)
-                    }
-
-                    // Independent circular Liquid Glass buttons for tips & more menu with tap/hover feedback
                     HStack(spacing: 8) {
-                        if !hideStandaloneSparkles {
+                        if showBatchShortcut {
                             Button {
-                                showingTips = true
+                                selectedItemIDs.removeAll()
+                                isSelecting = true
                             } label: {
-                                Image(systemName: "sparkles")
+                                Image(systemName: "checkmark.circle")
                                     .font(.system(size: 16, weight: .semibold))
                                     .foregroundStyle(.primary)
                                     .frame(width: 40, height: 40)
@@ -1429,11 +1477,7 @@ struct LibraryView: View {
                                     .hoverEffect(.lift)
                             }
                             .buttonStyle(LiquidGlassCircleButtonStyle())
-                            .accessibilityLabel("手势与使用技巧")
-                            .popover(isPresented: $showingTips) {
-                                QuickTipsPopover()
-                                    .frame(width: min(340, max(280, layoutWidth - 32)))
-                            }
+                            .accessibilityLabel("批量选择笔记")
                         }
 
                         Menu {
@@ -1450,35 +1494,41 @@ struct LibraryView: View {
                                     }
                                 }
                             }
-                            Section("布局与管理") {
-                                Button {
-                                    withAnimation(.easeOut(duration: 0.20)) {
-                                        isHome = false
-                                        isListMode.toggle()
+                            if !showInlineViewToggle || !showBatchShortcut || isMainAtWindowLeading {
+                                Section("视图与管理") {
+                                    if !showInlineViewToggle {
+                                        Button {
+                                            withAnimation(.easeOut(duration: 0.20)) {
+                                                isHome = false
+                                                isListMode.toggle()
+                                            }
+                                            InkDiagnostics.shared.recordAction("toggle_view_mode", detail: isListMode ? "list" : "grid")
+                                        } label: {
+                                            Label(isListMode ? "切换为网格预览" : "切换为紧凑列表",
+                                                  systemImage: isListMode ? "square.grid.2x2" : "list.bullet")
+                                        }
                                     }
-                                    InkDiagnostics.shared.recordAction("toggle_view_mode", detail: isListMode ? "list" : "grid")
-                                } label: {
-                                    Label(isListMode ? "切换为网格预览" : "切换为紧凑列表",
-                                          systemImage: isListMode ? "square.grid.2x2" : "list.bullet")
-                                }
-                                if !visibleItems.isEmpty {
-                                    Button {
-                                        selectedItemIDs.removeAll()
-                                        isSelecting = true
-                                    } label: {
-                                        Label("批量选择笔记", systemImage: "checkmark.circle")
+                                    if !showBatchShortcut && !visibleItems.isEmpty {
+                                        Button {
+                                            selectedItemIDs.removeAll()
+                                            isSelecting = true
+                                        } label: {
+                                            Label("批量选择笔记", systemImage: "checkmark.circle")
+                                        }
                                     }
-                                }
-                                Button {
-                                    InkDiagnostics.shared.recordAction("open_settings", detail: "more_menu")
-                                    showingSettings = true
-                                } label: {
-                                    Label("全局设置与工具栏排序", systemImage: "slider.horizontal.3")
+                                    if isMainAtWindowLeading {
+                                        Button {
+                                            InkDiagnostics.shared.recordAction("open_settings", detail: "header_menu")
+                                            showingSettings = true
+                                        } label: {
+                                            Label("偏好设置", systemImage: "gearshape")
+                                        }
+                                    }
                                 }
                             }
                         } label: {
-                            Image(systemName: "ellipsis")
-                                .font(.system(size: 16, weight: .semibold))
+                            Image(systemName: "arrow.up.arrow.down")
+                                .font(.system(size: 15, weight: .semibold))
                                 .foregroundStyle(.primary)
                                 .frame(width: 40, height: 40)
                                 .liquidGlass(cornerRadius: 999, interactive: true)
@@ -1486,7 +1536,7 @@ struct LibraryView: View {
                                 .hoverEffect(.lift)
                         }
                         .buttonStyle(LiquidGlassCircleButtonStyle())
-                        .accessibilityLabel("排序与视图菜单")
+                        .accessibilityLabel("排序与管理")
                     }
 
                     newMenu
@@ -1547,17 +1597,42 @@ struct LibraryView: View {
                 globalSearchResultsContent
             } else if home {
                 ScrollView {
-                    VStack(spacing: isUltraNarrow ? 16 : 20) {
-                        Image("HomeMark").resizable().scaledToFit()
-                            .frame(width: isUltraNarrow ? 60 : 74, height: isUltraNarrow ? 65 : 80)
-                            .accessibilityHidden(true)
-                        Text(Date.now.formatted(.dateTime.month().day().weekday(.wide)))
-                            .font(isUltraNarrow ? .title3.weight(.semibold) : .title2)
+                    VStack(alignment: .leading, spacing: isUltraNarrow ? 16 : 22) {
+                        // Original Markable workspace greeting banner
+                        HStack(alignment: .center, spacing: 14) {
+                            Image("HomeMark")
+                                .resizable()
+                                .scaledToFit()
+                                .frame(width: isUltraNarrow ? 44 : 52, height: isUltraNarrow ? 48 : 56)
+                                .accessibilityHidden(true)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(Date.now.formatted(.dateTime.month().day().weekday(.wide)))
+                                    .font(isUltraNarrow ? .title3.bold() : .title2.bold())
+                                Text("共 \(store.items.count) 篇笔记与白板")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                        }
+                        .padding(.top, 4)
+
                         quickActions
-                        Text("最近的笔记")
-                            .font(.title3.bold())
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.top, isUltraNarrow ? 12 : 20)
+
+                        HStack {
+                            Text("最近编辑")
+                                .font(.title3.bold())
+                            Spacer()
+                            if !store.items.isEmpty {
+                                Button("查看全部") {
+                                    isHome = false
+                                    selectedFolder = nil
+                                    selectedTag = nil
+                                }
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(Color.markAccent)
+                            }
+                        }
+                        .padding(.top, isUltraNarrow ? 8 : 12)
                         ScrollView(.horizontal, showsIndicators: false) {
                             LazyHStack(alignment: .top, spacing: isUltraNarrow ? 14 : 20) {
                                 ForEach(store.items.sorted { $0.modifiedAt > $1.modifiedAt }.prefix(20)) { item in
@@ -1571,7 +1646,7 @@ struct LibraryView: View {
                         if store.items.isEmpty { Text("新建或导入第一篇笔记").foregroundStyle(.secondary) }
                     }
                     .padding(.horizontal, contentHorizontalPadding)
-                    .padding(.vertical, isCompactHeader ? 16 : 26)
+                    .padding(.vertical, isCompactHeader ? 14 : 22)
                 }
             } else if visibleItems.isEmpty && children.isEmpty {
                 emptyState
@@ -1745,33 +1820,53 @@ struct LibraryView: View {
 
     private var quickActions: some View {
         let folder = selectedFolder ?? "未分类"
-        let actionButtons = Group {
-            Button { openNew(store.createWhiteboard(template: EditorDefaults.template(board:true), folder: folder)) } label: {
-                Label("白板", systemImage: "rectangle.dashed").frame(maxWidth: .infinity, minHeight: 34)
-            }
-            Button { openNew(store.createNotebook(template: EditorDefaults.template(board:false), folder: folder), record: true) } label: {
-                Label("录制", systemImage: "mic").frame(maxWidth: .infinity, minHeight: 34)
-            }
-            Button { showingImporter = true } label: {
-                Label("导入", systemImage: "square.and.arrow.down").frame(maxWidth: .infinity, minHeight: 34)
-            }
-            Button { creatingNotebook = true } label: {
-                Label("模板", systemImage: "square.grid.2x2").frame(maxWidth: .infinity, minHeight: 34)
+        let cards: [(title: String, subtitle: String, icon: String, action: () -> Void)] = [
+            ("新建笔记", "挑选纸张与封面", "doc.badge.plus", { creatingNotebook = true }),
+            ("无限白板", "自由延伸画布", "rectangle.dashed", {
+                openNew(store.createWhiteboard(template: EditorDefaults.template(board: true), folder: folder))
+            }),
+            ("导入文件", "PDF / Office / .mark", "square.and.arrow.down", { showingImporter = true }),
+            ("录音笔记", "边记边同步转写", "mic.fill", {
+                openNew(store.createNotebook(template: EditorDefaults.template(board: false), folder: folder), record: true)
+            })
+        ]
+        let gridCols = Array(repeating: GridItem(.flexible(), spacing: 10), count: isUltraNarrow ? 2 : 4)
+        return LazyVGrid(columns: gridCols, spacing: 10) {
+            ForEach(Array(cards.enumerated()), id: \.offset) { _, card in
+                Button(action: card.action) {
+                    HStack(spacing: 10) {
+                        Image(systemName: card.icon)
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(Color.markAccent)
+                            .frame(width: 34, height: 34)
+                            .background(Color.markAccent.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(card.title)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            if !isUltraNarrow {
+                                Text(card.subtitle)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .background(Color(uiColor: .secondarySystemGroupedBackground),
+                                in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.07), lineWidth: 0.8)
+                    )
+                }
+                .buttonStyle(.plain)
+                .hoverEffect(.lift)
             }
         }
-        return Group {
-            if isUltraNarrow {
-                LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
-                    actionButtons
-                }
-            } else {
-                HStack(spacing: 10) {
-                    actionButtons
-                }
-            }
-        }
-        .buttonStyle(.bordered)
-        .font(.subheadline)
     }
 
     private var folderLinks: some View {
@@ -2035,6 +2130,7 @@ struct LibraryView: View {
         return LibraryNewButton(
             iconOnly: iconOnly,
             compact: isCompactHeader,
+            themeHex: appTheme.themeHex,
             onQuickCreateNotebook: {
                 let defaultStyle = CustomTemplateStore.defaultPaperStyle(board: false)
                 openNew(store.createNotebook(
@@ -2262,7 +2358,261 @@ private struct DocumentCard: View {
     }
 }
 
-// MARK: - Native UIKit New Creation Button (Reliable Apple Pencil Slide-Select + Double-Tap Quick Create)
+// MARK: - Custom Liquid Glass Creation Menu (100% Deterministic Apple Pencil Press-Drag-Select + Double-Tap Quick Create)
+
+private final class CreationMenuOverlayView: UIView {
+    struct RowItem {
+        let title: String
+        let icon: UIImage?
+        let hasDividerAfter: Bool
+        let action: () -> Void
+    }
+
+    private weak var anchorButton: UIView?
+    private let items: [RowItem]
+    private let onDismiss: () -> Void
+    private let cardContainer = UIView()
+    private let glassView: UIVisualEffectView
+    private var rowViews: [UIView] = []
+    private let selectionFeedback = UISelectionFeedbackGenerator()
+    private(set) var highlightedIndex: Int? = nil
+
+    init(anchorButton: UIView, items: [RowItem], onDismiss: @escaping () -> Void) {
+        self.anchorButton = anchorButton
+        self.items = items
+        self.onDismiss = onDismiss
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            let effect = UIGlassEffect(style: .regular)
+            self.glassView = UIVisualEffectView(effect: effect)
+            self.glassView.cornerConfiguration = .corners(radius: 20)
+        } else {
+            self.glassView = UIVisualEffectView(effect: UIBlurEffect(style: .systemMaterial))
+            self.glassView.layer.cornerRadius = 20
+            self.glassView.layer.cornerCurve = .continuous
+            self.glassView.clipsToBounds = true
+        }
+        #else
+        self.glassView = UIVisualEffectView(effect: UIBlurEffect(style: .systemMaterial))
+        self.glassView.layer.cornerRadius = 20
+        self.glassView.layer.cornerCurve = .continuous
+        self.glassView.clipsToBounds = true
+        #endif
+        super.init(frame: .zero)
+        backgroundColor = .clear
+        buildMenuCard()
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    private func buildMenuCard() {
+        cardContainer.backgroundColor = .clear
+        cardContainer.layer.shadowColor = UIColor.black.cgColor
+        cardContainer.layer.shadowOpacity = 0.18
+        cardContainer.layer.shadowRadius = 22
+        cardContainer.layer.shadowOffset = CGSize(width: 0, height: 10)
+        addSubview(cardContainer)
+
+        glassView.translatesAutoresizingMaskIntoConstraints = false
+        glassView.layer.borderWidth = 0.6
+        glassView.layer.borderColor = UIColor.separator.withAlphaComponent(0.35).cgColor
+        cardContainer.addSubview(glassView)
+        NSLayoutConstraint.activate([
+            glassView.leadingAnchor.constraint(equalTo: cardContainer.leadingAnchor),
+            glassView.trailingAnchor.constraint(equalTo: cardContainer.trailingAnchor),
+            glassView.topAnchor.constraint(equalTo: cardContainer.topAnchor),
+            glassView.bottomAnchor.constraint(equalTo: cardContainer.bottomAnchor)
+        ])
+
+        let stack = UIStackView()
+        stack.axis = .vertical
+        stack.spacing = 2
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        glassView.contentView.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: glassView.contentView.leadingAnchor, constant: 6),
+            stack.trailingAnchor.constraint(equalTo: glassView.contentView.trailingAnchor, constant: -6),
+            stack.topAnchor.constraint(equalTo: glassView.contentView.topAnchor, constant: 8),
+            stack.bottomAnchor.constraint(equalTo: glassView.contentView.bottomAnchor, constant: -8)
+        ])
+
+        rowViews.removeAll()
+        for (idx, item) in items.enumerated() {
+            let row = UIControl()
+            row.tag = idx
+            row.layer.cornerRadius = 12
+            row.layer.cornerCurve = .continuous
+            row.translatesAutoresizingMaskIntoConstraints = false
+            row.heightAnchor.constraint(equalToConstant: 44).isActive = true
+
+            let iconView = UIImageView(image: item.icon)
+            iconView.contentMode = .scaleAspectFit
+            iconView.tintColor = .label
+            iconView.translatesAutoresizingMaskIntoConstraints = false
+            iconView.isUserInteractionEnabled = false
+
+            let label = UILabel()
+            label.text = item.title
+            label.font = UIFont.systemFont(ofSize: 15.5, weight: .medium)
+            label.textColor = .label
+            label.translatesAutoresizingMaskIntoConstraints = false
+            label.isUserInteractionEnabled = false
+
+            row.addSubview(iconView)
+            row.addSubview(label)
+            NSLayoutConstraint.activate([
+                iconView.leadingAnchor.constraint(equalTo: row.leadingAnchor, constant: 12),
+                iconView.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+                iconView.widthAnchor.constraint(equalToConstant: 20),
+                iconView.heightAnchor.constraint(equalToConstant: 20),
+                label.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 11),
+                label.trailingAnchor.constraint(equalTo: row.trailingAnchor, constant: -14),
+                label.centerYAnchor.constraint(equalTo: row.centerYAnchor)
+            ])
+
+            row.addTarget(self, action: #selector(handleRowTap(_:)), for: .touchUpInside)
+            row.addTarget(self, action: #selector(handleRowDown(_:)), for: [.touchDown, .touchDragEnter])
+            row.addTarget(self, action: #selector(handleRowCancel(_:)), for: [.touchDragExit, .touchCancel])
+            let hover = UIHoverGestureRecognizer(target: self, action: #selector(handleRowHover(_:)))
+            row.addGestureRecognizer(hover)
+
+            stack.addArrangedSubview(row)
+            rowViews.append(row)
+
+            if item.hasDividerAfter {
+                let sepWrap = UIView()
+                sepWrap.translatesAutoresizingMaskIntoConstraints = false
+                sepWrap.heightAnchor.constraint(equalToConstant: 9).isActive = true
+                let sep = UIView()
+                sep.backgroundColor = UIColor.separator.withAlphaComponent(0.32)
+                sep.translatesAutoresizingMaskIntoConstraints = false
+                sepWrap.addSubview(sep)
+                NSLayoutConstraint.activate([
+                    sep.leadingAnchor.constraint(equalTo: sepWrap.leadingAnchor, constant: 10),
+                    sep.trailingAnchor.constraint(equalTo: sepWrap.trailingAnchor, constant: -10),
+                    sep.centerYAnchor.constraint(equalTo: sepWrap.centerYAnchor),
+                    sep.heightAnchor.constraint(equalToConstant: 0.6)
+                ])
+                stack.addArrangedSubview(sepWrap)
+            }
+        }
+    }
+
+    func positionCard(in window: UIWindow) {
+        frame = window.bounds
+        let cardW: CGFloat = 232
+        let dividerCount = items.filter { $0.hasDividerAfter }.count
+        let cardH: CGFloat = CGFloat(items.count) * 46 + CGFloat(dividerCount) * 11 + 16
+        let anchorRect = anchorButton.map { $0.convert($0.bounds, to: window) } ?? CGRect(x: window.bounds.maxX - 110, y: 60, width: 96, height: 40)
+        let x = min(max(12, anchorRect.maxX - cardW), window.bounds.maxX - cardW - 12)
+        let y = min(anchorRect.maxY + 8, window.bounds.maxY - cardH - 16)
+        cardContainer.frame = CGRect(x: x, y: y, width: cardW, height: cardH)
+        cardContainer.layoutIfNeeded()
+    }
+
+    func animateIn() {
+        let savedFrame = cardContainer.frame
+        cardContainer.layer.anchorPoint = CGPoint(x: 0.85, y: 0.0)
+        cardContainer.frame = savedFrame
+        cardContainer.alpha = 0
+        cardContainer.transform = CGAffineTransform(scaleX: 0.88, y: 0.88)
+        selectionFeedback.prepare()
+        UIView.animate(withDuration: 0.24, delay: 0, usingSpringWithDamping: 0.84, initialSpringVelocity: 0.5, options: [.allowUserInteraction]) {
+            self.cardContainer.alpha = 1
+            self.cardContainer.transform = .identity
+        }
+    }
+
+    func animateOut(completion: (() -> Void)? = nil) {
+        UIView.animate(withDuration: 0.14, delay: 0, options: [.curveEaseIn, .beginFromCurrentState]) {
+            self.cardContainer.alpha = 0
+            self.cardContainer.transform = CGAffineTransform(scaleX: 0.92, y: 0.92)
+        } completion: { _ in
+            self.removeFromSuperview()
+            completion?()
+        }
+    }
+
+    func updateHighlight(forWindowPoint pt: CGPoint) {
+        var matched: Int? = nil
+        for (idx, row) in rowViews.enumerated() {
+            let rect = row.convert(row.bounds, to: self).insetBy(dx: -4, dy: -2)
+            if rect.contains(pt) {
+                matched = idx
+                break
+            }
+        }
+        setHighlightedIndex(matched, haptic: true)
+    }
+
+    func setHighlightedIndex(_ index: Int?, haptic: Bool) {
+        guard highlightedIndex != index else { return }
+        highlightedIndex = index
+        if haptic, index != nil {
+            selectionFeedback.selectionChanged()
+        }
+        for (i, row) in rowViews.enumerated() {
+            let active = (i == index)
+            row.backgroundColor = active ? UIColor.label.withAlphaComponent(0.11) : .clear
+        }
+    }
+
+    func triggerHighlightedItem() -> Bool {
+        guard let idx = highlightedIndex, idx >= 0, idx < items.count else { return false }
+        let action = items[idx].action
+        onDismiss()
+        DispatchQueue.main.async { action() }
+        return true
+    }
+
+    @objc private func handleRowTap(_ sender: UIControl) {
+        let idx = sender.tag
+        guard idx >= 0, idx < items.count else { return }
+        let action = items[idx].action
+        onDismiss()
+        DispatchQueue.main.async { action() }
+    }
+
+    @objc private func handleRowDown(_ sender: UIControl) {
+        setHighlightedIndex(sender.tag, haptic: false)
+    }
+
+    @objc private func handleRowCancel(_ sender: UIControl) {
+        if highlightedIndex == sender.tag {
+            setHighlightedIndex(nil, haptic: false)
+        }
+    }
+
+    @objc private func handleRowHover(_ recognizer: UIHoverGestureRecognizer) {
+        guard let row = recognizer.view else { return }
+        switch recognizer.state {
+        case .began, .changed:
+            setHighlightedIndex(row.tag, haptic: false)
+        default:
+            if highlightedIndex == row.tag {
+                setHighlightedIndex(nil, haptic: false)
+            }
+        }
+    }
+
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        // Allow tapping directly on anchorButton again so fast double-tap quick-create always reaches it!
+        if let anchorButton, anchorButton.window != nil {
+            let btnRect = anchorButton.convert(anchorButton.bounds, to: self).insetBy(dx: -6, dy: -6)
+            if btnRect.contains(point) {
+                return nil
+            }
+        }
+        return super.hitTest(point, with: event)
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let pt = touches.first?.location(in: self) else { return }
+        if !cardContainer.frame.contains(pt) {
+            onDismiss()
+        }
+    }
+}
 
 private final class NewCreationUIButton: UIButton {
     var onQuickCreateNotebook: (() -> Void)?
@@ -2273,41 +2623,34 @@ private final class NewCreationUIButton: UIButton {
     var onScanDocument: (() -> Void)?
     var onCreateFolder: (() -> Void)?
 
-    private var menuOpenedAt: CFTimeInterval = 0
-    private var executedMenuAction = false
-    private var secondTapHitButton = false
-    private weak var windowWatcher: MenuRetapWatcher?
-
-    private final class MenuRetapWatcher: UIGestureRecognizer {
-        weak var targetButton: NewCreationUIButton?
-        override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
-            super.touchesBegan(touches, with: event)
-            guard let btn = targetButton else { state = .failed; return }
-            let hit = touches.contains { btn.bounds.insetBy(dx: -16, dy: -16).contains($0.location(in: btn)) }
-            if hit {
-                btn.secondTapHitButton = true
-            }
-            state = .failed
-        }
-    }
+    private var activeMenuOverlay: CreationMenuOverlayView?
+    private var menuOpenedByTapAt: CFTimeInterval = 0
+    private var touchDownPoint: CGPoint = .zero
+    private var wasMenuOpenOnTouchDown = false
+    private var openedByHoldOrDrag = false
+    private var didDragIntoMenu = false
+    private var holdWorkItem: DispatchWorkItem?
+    private let impactFeedback = UIImpactFeedbackGenerator(style: .light)
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        showsMenuAsPrimaryAction = true
-        preferredMenuElementOrder = .fixed
         isPointerInteractionEnabled = true
         layer.shadowColor = UIColor.black.cgColor
         layer.shadowOpacity = 0.16
         layer.shadowRadius = 8
         layer.shadowOffset = CGSize(width: 0, height: 3)
-        rebuildMenu()
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
+    deinit {
+        holdWorkItem?.cancel()
+        activeMenuOverlay?.removeFromSuperview()
+    }
+
     func configureStyle(iconOnly: Bool, compact: Bool) {
         var cfg = UIButton.Configuration.filled()
-        cfg.baseBackgroundColor = UIColor(red: 0.06, green: 0.34, blue: 0.68, alpha: 1.0)
+        cfg.baseBackgroundColor = AppTheme.buttonUIColor
         cfg.baseForegroundColor = .white
         cfg.cornerStyle = .capsule
         if iconOnly {
@@ -2335,69 +2678,158 @@ private final class NewCreationUIButton: UIButton {
         configuration = cfg
     }
 
-    func rebuildMenu() {
-        func wrap(_ action: @escaping () -> Void) -> UIActionHandler {
-            return { [weak self] _ in
-                self?.executedMenuAction = true
-                action()
-            }
-        }
-        let primary = UIMenu(options: .displayInline, children: [
-            UIAction(title: "无限白板", image: UIImage(named: "CreationMenuWhiteboard") ?? UIImage(systemName: "rectangle.dashed"), handler: wrap { [weak self] in self?.onCreateWhiteboard?() }),
-            UIAction(title: "新建笔记（选纸张）", image: UIImage(named: "CreationMenuNewNote") ?? UIImage(systemName: "doc.badge.plus"), handler: wrap { [weak self] in self?.onCreateNotebookPicker?() })
-        ])
-        let imports = UIMenu(options: .displayInline, children: [
-            UIAction(title: "导入文件", image: UIImage(named: "CreationMenuPDF") ?? UIImage(systemName: "square.and.arrow.down"), handler: wrap { [weak self] in self?.onImportFile?() }),
-            UIAction(title: "从相册导入图片", image: UIImage(named: "CreationMenuPhotos") ?? UIImage(systemName: "photo.on.rectangle"), handler: wrap { [weak self] in self?.onImportPhoto?() }),
-            UIAction(title: "相机扫描文档", image: UIImage(named: "CreationMenuScan") ?? UIImage(systemName: "doc.viewfinder"), handler: wrap { [weak self] in self?.onScanDocument?() })
-        ])
-        let folders = UIMenu(options: .displayInline, children: [
-            UIAction(title: "新建文件夹", image: UIImage(named: "CreationMenuFolder") ?? UIImage(systemName: "folder.badge.plus"), handler: wrap { [weak self] in self?.onCreateFolder?() })
-        ])
-        menu = UIMenu(children: [primary, imports, folders])
-    }
-
-    private func installWindowWatcher() {
-        removeWindowWatcher()
-        guard let win = window else { return }
-        let watcher = MenuRetapWatcher()
-        watcher.targetButton = self
-        watcher.cancelsTouchesInView = false
-        watcher.delaysTouchesBegan = false
-        watcher.delaysTouchesEnded = false
-        watcher.allowedTouchTypes = [
-            NSNumber(value: UITouch.TouchType.direct.rawValue),
-            NSNumber(value: UITouch.TouchType.pencil.rawValue)
+    private func makeRowItems() -> [CreationMenuOverlayView.RowItem] {
+        [
+            .init(title: "无限白板",
+                  icon: UIImage(named: "CreationMenuWhiteboard") ?? UIImage(systemName: "rectangle.dashed"),
+                  hasDividerAfter: false) { [weak self] in self?.onCreateWhiteboard?() },
+            .init(title: "新建笔记（选纸张）",
+                  icon: UIImage(named: "CreationMenuNewNote") ?? UIImage(systemName: "doc.badge.plus"),
+                  hasDividerAfter: true) { [weak self] in self?.onCreateNotebookPicker?() },
+            .init(title: "导入文件",
+                  icon: UIImage(named: "CreationMenuPDF") ?? UIImage(systemName: "square.and.arrow.down"),
+                  hasDividerAfter: false) { [weak self] in self?.onImportFile?() },
+            .init(title: "从相册导入图片",
+                  icon: UIImage(named: "CreationMenuPhotos") ?? UIImage(systemName: "photo.on.rectangle"),
+                  hasDividerAfter: false) { [weak self] in self?.onImportPhoto?() },
+            .init(title: "相机扫描文档",
+                  icon: UIImage(named: "CreationMenuScan") ?? UIImage(systemName: "doc.viewfinder"),
+                  hasDividerAfter: true) { [weak self] in self?.onScanDocument?() },
+            .init(title: "新建文件夹",
+                  icon: UIImage(named: "CreationMenuFolder") ?? UIImage(systemName: "folder.badge.plus"),
+                  hasDividerAfter: false) { [weak self] in self?.onCreateFolder?() }
         ]
-        win.addGestureRecognizer(watcher)
-        windowWatcher = watcher
     }
 
-    private func removeWindowWatcher() {
-        if let w = windowWatcher {
-            w.view?.removeGestureRecognizer(w)
-            windowWatcher = nil
+    private func presentMenuOverlay(fromHold: Bool) {
+        guard activeMenuOverlay == nil, let win = window else { return }
+        let overlay = CreationMenuOverlayView(anchorButton: self, items: makeRowItems()) { [weak self] in
+            self?.dismissMenuOverlay()
+        }
+        overlay.positionCard(in: win)
+        win.addSubview(overlay)
+        overlay.animateIn()
+        activeMenuOverlay = overlay
+        if fromHold {
+            impactFeedback.impactOccurred()
+        } else {
+            menuOpenedByTapAt = CACurrentMediaTime()
         }
     }
 
-    override func contextMenuInteraction(_ interaction: UIContextMenuInteraction, willDisplayMenuFor configuration: UIContextMenuConfiguration, animator: UIContextMenuInteractionAnimating?) {
-        super.contextMenuInteraction(interaction, willDisplayMenuFor: configuration, animator: animator)
-        menuOpenedAt = CACurrentMediaTime()
-        executedMenuAction = false
-        secondTapHitButton = false
-        installWindowWatcher()
+    private func dismissMenuOverlay() {
+        holdWorkItem?.cancel()
+        holdWorkItem = nil
+        guard let overlay = activeMenuOverlay else { return }
+        activeMenuOverlay = nil
+        overlay.animateOut()
     }
 
-    override func contextMenuInteraction(_ interaction: UIContextMenuInteraction, willEndFor configuration: UIContextMenuConfiguration, animator: UIContextMenuInteractionAnimating?) {
-        super.contextMenuInteraction(interaction, willEndFor: configuration, animator: animator)
-        removeWindowWatcher()
-        let elapsed = CACurrentMediaTime() - menuOpenedAt
-        let shouldQuickCreate = !executedMenuAction && secondTapHitButton && elapsed < 0.45
-        secondTapHitButton = false
-        if shouldQuickCreate {
-            DispatchQueue.main.async { [weak self] in
-                self?.onQuickCreateNotebook?()
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        super.touchesBegan(touches, with: event)
+        guard let touch = touches.first, let win = window else { return }
+        touchDownPoint = touch.location(in: win)
+        wasMenuOpenOnTouchDown = (activeMenuOverlay != nil)
+        openedByHoldOrDrag = false
+        didDragIntoMenu = false
+        holdWorkItem?.cancel()
+        impactFeedback.prepare()
+
+        UIView.animate(withDuration: 0.10) {
+            self.transform = CGAffineTransform(scaleX: 0.96, y: 0.96)
+            self.alpha = 0.88
+        }
+
+        if !wasMenuOpenOnTouchDown {
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.openedByHoldOrDrag = true
+                self.presentMenuOverlay(fromHold: true)
             }
+            holdWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18, execute: work)
+        }
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        super.touchesMoved(touches, with: event)
+        guard let touch = touches.first, let win = window else { return }
+        let pt = touch.location(in: win)
+        let dy = pt.y - touchDownPoint.y
+        let dist = hypot(pt.x - touchDownPoint.x, dy)
+
+        // Immediate downward drag with Apple Pencil or finger opens the menu right away
+        if activeMenuOverlay == nil && dy > 10 {
+            holdWorkItem?.cancel()
+            holdWorkItem = nil
+            openedByHoldOrDrag = true
+            presentMenuOverlay(fromHold: true)
+        }
+
+        if let overlay = activeMenuOverlay {
+            overlay.updateHighlight(forWindowPoint: pt)
+            if overlay.highlightedIndex != nil || dist > 14 {
+                didDragIntoMenu = true
+            }
+        }
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        super.touchesEnded(touches, with: event)
+        holdWorkItem?.cancel()
+        holdWorkItem = nil
+        UIView.animate(withDuration: 0.14) {
+            self.transform = .identity
+            self.alpha = 1.0
+        }
+
+        if let touch = touches.first, let win = window, let overlay = activeMenuOverlay {
+            let pt = touch.location(in: win)
+            overlay.updateHighlight(forWindowPoint: pt)
+        }
+
+        if openedByHoldOrDrag {
+            // User long-pressed or dragged downward to open the menu
+            if let overlay = activeMenuOverlay, overlay.triggerHighlightedItem() {
+                return
+            }
+            if didDragIntoMenu {
+                // Dragged out and released outside all menu items -> dismiss without creating anything
+                dismissMenuOverlay()
+            }
+            // Otherwise: held briefly and released right over the button -> keep menu open for tapping
+            return
+        }
+
+        if wasMenuOpenOnTouchDown {
+            if didDragIntoMenu {
+                if let overlay = activeMenuOverlay, overlay.triggerHighlightedItem() {
+                    return
+                }
+                dismissMenuOverlay()
+                return
+            }
+            // Clean second tap on "+ 新建" itself!
+            let elapsed = CACurrentMediaTime() - menuOpenedByTapAt
+            dismissMenuOverlay()
+            if elapsed < 0.45 {
+                DispatchQueue.main.async { [weak self] in
+                    self?.onQuickCreateNotebook?()
+                }
+            }
+        } else {
+            // Clean single tap on "+ 新建" -> present menu and leave it open
+            presentMenuOverlay(fromHold: false)
+        }
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        super.touchesCancelled(touches, with: event)
+        holdWorkItem?.cancel()
+        holdWorkItem = nil
+        UIView.animate(withDuration: 0.12) {
+            self.transform = .identity
+            self.alpha = 1.0
         }
     }
 }
@@ -2414,6 +2846,7 @@ private extension UIFont {
 private struct LibraryNewButton: UIViewRepresentable {
     let iconOnly: Bool
     let compact: Bool
+    let themeHex: String
     let onQuickCreateNotebook: () -> Void
     let onCreateWhiteboard: () -> Void
     let onCreateNotebookPicker: () -> Void
@@ -2430,6 +2863,7 @@ private struct LibraryNewButton: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: NewCreationUIButton, context: Context) {
+        let _ = themeHex
         updateCallbacks(uiView)
         uiView.configureStyle(iconOnly: iconOnly, compact: compact)
     }

@@ -186,14 +186,21 @@ enum StrokeRenderer {
             context.setAlpha(CGFloat(layer.opacity))
             func paint(_ stroke: InkStroke) {
                 let dimmed = dimmedStrokeIDs.contains(stroke.id)
+                let needsBoundedLayer = dimmed && (stroke.tool == .pencil || stroke.shapeFilled == true)
                 if dimmed {
                     context.saveGState()
                     context.setAlpha(CGFloat(layer.opacity) * 0.20)
-                    context.beginTransparencyLayer(auxiliaryInfo: nil)
+                    if needsBoundedLayer {
+                        let pad = max(12.0, stroke.width * 2.0)
+                        let layerRect = InkGeometry.strokeBounds(stroke).insetBy(dx: -pad, dy: -pad)
+                        context.beginTransparencyLayer(in: layerRect, auxiliaryInfo: nil)
+                    }
                 }
                 defer {
                     if dimmed {
-                        context.endTransparencyLayer()
+                        if needsBoundedLayer {
+                            context.endTransparencyLayer()
+                        }
                         context.restoreGState()
                     }
                 }
@@ -2838,227 +2845,366 @@ enum StrokeRenderer {
             return UIColor(red: min(1, r + (1 - r) * amount), green: min(1, g + (1 - g) * amount), blue: min(1, b + (1 - b) * amount), alpha: a)
         }
 
+        let isDark = UIColor.isDarkHex(colorHex)
+        let inkTone = isDark ? UIColor.white : UIColor.black
+
         switch cover {
         case .bright:
+            // 装帧书脊：精装布面书脊 + 细双压线 + 极简书签切角
             context.setFillColor(base.cgColor)
             context.fill(rect)
-            // Classic notebook elastic band on the right
-            let bandW = w * 0.052
-            let bandX = rect.maxX - w * 0.14
-            context.setFillColor(darkened(base, factor: 0.72).cgColor)
-            context.fill(CGRect(x: bandX, y: rect.minY, width: bandW, height: h))
-            // Subtle spine shadow on the left
-            context.setFillColor(UIColor.black.withAlphaComponent(0.08).cgColor)
-            context.fill(CGRect(x: rect.minX, y: rect.minY, width: w * 0.04, height: h))
+            let spineW = w * 0.145
+            context.setFillColor(darkened(base, factor: 0.78).cgColor)
+            context.fill(CGRect(x: rect.minX, y: rect.minY, width: spineW, height: h))
+            // 书脊压槽高光与暗线
+            context.setFillColor(UIColor.black.withAlphaComponent(0.18).cgColor)
+            context.fill(CGRect(x: rect.minX + spineW, y: rect.minY, width: max(1.0, w * 0.005), height: h))
+            context.setFillColor(UIColor.white.withAlphaComponent(0.16).cgColor)
+            context.fill(CGRect(x: rect.minX + spineW + max(1.0, w * 0.005), y: rect.minY, width: max(0.8, w * 0.004), height: h))
+            // 右侧极简留白标签卡
+            let plate = CGRect(x: rect.minX + w * 0.28, y: rect.minY + h * 0.24, width: w * 0.56, height: h * 0.16)
+            let platePath = UIBezierPath(roundedRect: plate, cornerRadius: w * 0.022).cgPath
+            context.addPath(platePath)
+            context.setFillColor(lightened(base, amount: 0.88).withAlphaComponent(0.92).cgColor)
+            context.fillPath()
+            // 标签内两条精细目录线
+            context.setStrokeColor(darkened(base, factor: 0.65).withAlphaComponent(0.35).cgColor)
+            context.setLineWidth(max(0.8, w * 0.0035))
+            context.move(to: CGPoint(x: plate.minX + w * 0.06, y: plate.midY - h * 0.018))
+            context.addLine(to: CGPoint(x: plate.maxX - w * 0.10, y: plate.midY - h * 0.018))
+            context.move(to: CGPoint(x: plate.minX + w * 0.06, y: plate.midY + h * 0.022))
+            context.addLine(to: CGPoint(x: plate.maxX - w * 0.22, y: plate.midY + h * 0.022))
+            context.strokePath()
 
         case .journey:
-            context.setFillColor(base.cgColor)
+            // 建筑弧窗：极简拱门画廊构图 + 嵌套拱线
+            context.setFillColor(lightened(base, amount: 0.78).cgColor)
             context.fill(rect)
-            let ribbon = CGMutablePath()
-            ribbon.move(to: CGPoint(x: rect.minX - w * 0.05, y: rect.minY + h * 0.12))
-            ribbon.addCurve(
-                to: CGPoint(x: rect.minX + w * 0.42, y: rect.minY + h * 0.36),
-                control1: CGPoint(x: rect.minX + w * 0.30, y: rect.minY + h * 0.02),
-                control2: CGPoint(x: rect.minX + w * 0.08, y: rect.minY + h * 0.42)
-            )
-            ribbon.addCurve(
-                to: CGPoint(x: rect.maxX + w * 0.06, y: rect.minY + h * 0.62),
-                control1: CGPoint(x: rect.minX + w * 0.88, y: rect.minY + h * 0.28),
-                control2: CGPoint(x: rect.minX + w * 0.56, y: rect.minY + h * 0.64)
-            )
-            context.addPath(ribbon)
-            context.setStrokeColor(UIColor(hex: "#46B5D1").cgColor)
-            context.setLineWidth(w * 0.068)
-            context.setLineCap(.round)
-            context.strokePath()
-            // White rounded title plaque
-            let labelRect = CGRect(x: rect.minX + w * 0.18, y: rect.minY + h * 0.31, width: w * 0.64, height: h * 0.15)
-            let labelPath = UIBezierPath(roundedRect: labelRect, cornerRadius: w * 0.035).cgPath
-            context.addPath(labelPath)
-            context.setFillColor(UIColor.white.cgColor)
+            let archW = w * 0.68
+            let archH = h * 0.74
+            let archX = rect.midX - archW * 0.5
+            let archTopY = rect.minY + h * 0.13
+            let archRadius = archW * 0.5
+            let archPath = CGMutablePath()
+            archPath.move(to: CGPoint(x: archX, y: archTopY + archH))
+            archPath.addLine(to: CGPoint(x: archX, y: archTopY + archRadius))
+            archPath.addArc(center: CGPoint(x: rect.midX, y: archTopY + archRadius), radius: archRadius, startAngle: .pi, endAngle: 0, clockwise: false)
+            archPath.addLine(to: CGPoint(x: archX + archW, y: archTopY + archH))
+            archPath.closeSubpath()
+            context.addPath(archPath)
+            context.setFillColor(base.cgColor)
             context.fillPath()
+            // 内部精细拱门轮廓线
+            let inset = w * 0.055
+            let innerW = archW - inset * 2
+            let innerR = innerW * 0.5
+            let innerPath = CGMutablePath()
+            innerPath.move(to: CGPoint(x: archX + inset, y: archTopY + archH - inset * 0.8))
+            innerPath.addLine(to: CGPoint(x: archX + inset, y: archTopY + inset + innerR))
+            innerPath.addArc(center: CGPoint(x: rect.midX, y: archTopY + inset + innerR), radius: innerR, startAngle: .pi, endAngle: 0, clockwise: false)
+            innerPath.addLine(to: CGPoint(x: archX + archW - inset, y: archTopY + archH - inset * 0.8))
+            context.addPath(innerPath)
+            context.setStrokeColor(inkTone.withAlphaComponent(0.28).cgColor)
+            context.setLineWidth(max(1.0, w * 0.0045))
+            context.strokePath()
+            // 地平基线
+            context.setStrokeColor(darkened(base, factor: 0.7).withAlphaComponent(0.45).cgColor)
+            context.setLineWidth(max(1.0, w * 0.005))
+            context.move(to: CGPoint(x: rect.minX + w * 0.10, y: archTopY + archH))
+            context.addLine(to: CGPoint(x: rect.maxX - w * 0.10, y: archTopY + archH))
+            context.strokePath()
 
         case .minimal:
+            // 留白信笺：双线画框 + 顶部目录横栏
             context.setFillColor(base.cgColor)
             context.fill(rect)
-            let lineC = UIColor.isDarkHex(colorHex) ? UIColor.white.withAlphaComponent(0.28) : UIColor.black.withAlphaComponent(0.22)
-            context.setStrokeColor(lineC.cgColor)
-            context.setLineWidth(max(1.0, w * 0.004))
-            context.move(to: CGPoint(x: rect.minX + w * 0.12, y: rect.minY + h * 0.30))
-            context.addLine(to: CGPoint(x: rect.maxX - w * 0.12, y: rect.minY + h * 0.30))
+            let pad = w * 0.09
+            let outer = rect.insetBy(dx: pad, dy: pad)
+            context.setStrokeColor(inkTone.withAlphaComponent(0.20).cgColor)
+            context.setLineWidth(max(0.9, w * 0.0038))
+            context.stroke(outer)
+            let inner = outer.insetBy(dx: w * 0.02, dy: w * 0.02)
+            context.setStrokeColor(inkTone.withAlphaComponent(0.11).cgColor)
+            context.setLineWidth(max(0.6, w * 0.0022))
+            context.stroke(inner)
+            // 左上角极简索引块
+            let badge = CGRect(x: inner.minX + w * 0.06, y: inner.minY + h * 0.08, width: w * 0.14, height: max(2.0, h * 0.012))
+            context.setFillColor(inkTone.withAlphaComponent(0.28).cgColor)
+            context.fill(badge)
+            // 右下角细长编号线
+            context.setStrokeColor(inkTone.withAlphaComponent(0.22).cgColor)
+            context.setLineWidth(max(0.8, w * 0.0032))
+            context.move(to: CGPoint(x: inner.maxX - w * 0.28, y: inner.maxY - h * 0.08))
+            context.addLine(to: CGPoint(x: inner.maxX - w * 0.06, y: inner.maxY - h * 0.08))
             context.strokePath()
-            for i in 0..<3 {
-                let ly = rect.maxY - h * 0.18 + CGFloat(i) * h * 0.038
-                context.move(to: CGPoint(x: rect.maxX - w * 0.34, y: ly))
-                context.addLine(to: CGPoint(x: rect.maxX - w * 0.12, y: ly))
-                context.strokePath()
-            }
 
         case .stripe:
-            context.setFillColor(UIColor.white.cgColor)
+            // 双色腰封：温润米白底面 + 横向彩色腰封 + 细边饰线
+            context.setFillColor(UIColor(hex: "#F8F6F1").cgColor)
             context.fill(rect)
-            let bandW = w * 0.075
+            let bandY = rect.minY + h * 0.56
+            let bandH = h * 0.24
             context.setFillColor(base.cgColor)
-            context.fill(CGRect(x: rect.maxX - w * 0.18, y: rect.minY, width: bandW, height: h))
+            context.fill(CGRect(x: rect.minX, y: bandY, width: w, height: bandH))
+            // 腰封上下饰线
+            let trimColor = darkened(base, factor: 0.72).withAlphaComponent(0.55)
+            context.setFillColor(trimColor.cgColor)
+            let trimH = max(1.0, h * 0.006)
+            context.fill(CGRect(x: rect.minX, y: bandY + h * 0.016, width: w, height: trimH))
+            context.fill(CGRect(x: rect.minX, y: bandY + bandH - h * 0.016 - trimH, width: w, height: trimH))
+            // 顶部留白区细小色标点
+            let dotR = w * 0.018
+            context.setFillColor(base.withAlphaComponent(0.85).cgColor)
+            context.fillEllipse(in: CGRect(x: rect.minX + w * 0.11, y: rect.minY + h * 0.10, width: dotR * 2, height: dotR * 2))
 
         case .plain:
+            // 压纹素笺：沉静底色 + 盲压凹陷内框 + 四角十字定位
             context.setFillColor(base.cgColor)
             context.fill(rect)
-            let accent = UIColor.isDarkHex(colorHex) ? UIColor.white.withAlphaComponent(0.08) : UIColor.black.withAlphaComponent(0.05)
-            context.setFillColor(accent.cgColor)
-            context.fill(CGRect(x: rect.minX + w * 0.16, y: rect.minY + h * 0.14, width: w * 0.68, height: h * 0.68))
+            let insetRect = CGRect(x: rect.minX + w * 0.14, y: rect.minY + h * 0.13, width: w * 0.72, height: h * 0.74)
+            let recessPath = UIBezierPath(roundedRect: insetRect, cornerRadius: w * 0.025).cgPath
+            context.addPath(recessPath)
+            context.setFillColor((isDark ? UIColor.white.withAlphaComponent(0.05) : UIColor.black.withAlphaComponent(0.045)).cgColor)
+            context.fillPath()
+            context.addPath(recessPath)
+            context.setStrokeColor(inkTone.withAlphaComponent(0.14).cgColor)
+            context.setLineWidth(max(0.8, w * 0.003))
+            context.strokePath()
+            // 四角微细定标线
+            let mark = w * 0.032
+            let corners = [
+                CGPoint(x: insetRect.minX + w * 0.04, y: insetRect.minY + w * 0.04),
+                CGPoint(x: insetRect.maxX - w * 0.04, y: insetRect.minY + w * 0.04),
+                CGPoint(x: insetRect.minX + w * 0.04, y: insetRect.maxY - w * 0.04),
+                CGPoint(x: insetRect.maxX - w * 0.04, y: insetRect.maxY - w * 0.04)
+            ]
+            context.setStrokeColor(inkTone.withAlphaComponent(0.24).cgColor)
+            context.setLineWidth(max(0.7, w * 0.0028))
+            for pt in corners {
+                context.move(to: CGPoint(x: pt.x - mark * 0.5, y: pt.y))
+                context.addLine(to: CGPoint(x: pt.x + mark * 0.5, y: pt.y))
+                context.move(to: CGPoint(x: pt.x, y: pt.y - mark * 0.5))
+                context.addLine(to: CGPoint(x: pt.x, y: pt.y + mark * 0.5))
+            }
+            context.strokePath()
 
         case .sandFlow:
-            context.setFillColor(lightened(base, amount: 0.35).cgColor)
+            // 层峦山影：四重远近山脊剪影 + 柔和晨雾
+            context.setFillColor(lightened(base, amount: 0.76).cgColor)
             context.fill(rect)
-            let p1 = CGMutablePath()
-            p1.move(to: CGPoint(x: rect.minX, y: rect.minY + h * 0.18))
-            p1.addCurve(to: CGPoint(x: rect.maxX, y: rect.minY + h * 0.42),
-                        control1: CGPoint(x: rect.minX + w * 0.35, y: rect.minY + h * 0.02),
-                        control2: CGPoint(x: rect.minX + w * 0.65, y: rect.minY + h * 0.52))
-            p1.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY))
-            p1.addLine(to: CGPoint(x: rect.minX, y: rect.maxY))
-            p1.closeSubpath()
-            context.addPath(p1)
-            context.setFillColor(base.cgColor)
-            context.fillPath()
-            let p2 = CGMutablePath()
-            p2.move(to: CGPoint(x: rect.minX, y: rect.minY + h * 0.56))
-            p2.addCurve(to: CGPoint(x: rect.maxX, y: rect.minY + h * 0.72),
-                        control1: CGPoint(x: rect.minX + w * 0.40, y: rect.minY + h * 0.44),
-                        control2: CGPoint(x: rect.minX + w * 0.72, y: rect.minY + h * 0.88))
-            p2.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY))
-            p2.addLine(to: CGPoint(x: rect.minX, y: rect.maxY))
-            p2.closeSubpath()
-            context.addPath(p2)
-            context.setFillColor(darkened(base, factor: 0.88).cgColor)
-            context.fillPath()
+            // 远方微光圆日
+            let sunR = w * 0.11
+            context.setFillColor(UIColor.white.withAlphaComponent(0.65).cgColor)
+            context.fillEllipse(in: CGRect(x: rect.minX + w * 0.64, y: rect.minY + h * 0.14, width: sunR * 2, height: sunR * 2))
+            let layers: [(yBase: CGFloat, peaks: [(CGFloat, CGFloat)], color: UIColor)] = [
+                (0.46, [(0.0, 0.46), (0.24, 0.34), (0.50, 0.43), (0.76, 0.32), (1.0, 0.42)], lightened(base, amount: 0.48)),
+                (0.58, [(0.0, 0.56), (0.20, 0.48), (0.44, 0.55), (0.68, 0.44), (1.0, 0.54)], lightened(base, amount: 0.22)),
+                (0.70, [(0.0, 0.68), (0.30, 0.58), (0.58, 0.66), (0.84, 0.57), (1.0, 0.66)], base),
+                (0.82, [(0.0, 0.80), (0.22, 0.73), (0.52, 0.82), (0.78, 0.72), (1.0, 0.79)], darkened(base, factor: 0.76))
+            ]
+            for layer in layers {
+                let p = CGMutablePath()
+                p.move(to: CGPoint(x: rect.minX, y: rect.minY + h * layer.peaks[0].1))
+                for idx in 1..<layer.peaks.count {
+                    let prev = layer.peaks[idx - 1]
+                    let curr = layer.peaks[idx]
+                    let midX = (prev.0 + curr.0) * 0.5
+                    p.addCurve(
+                        to: CGPoint(x: rect.minX + w * curr.0, y: rect.minY + h * curr.1),
+                        control1: CGPoint(x: rect.minX + w * midX, y: rect.minY + h * prev.1),
+                        control2: CGPoint(x: rect.minX + w * midX, y: rect.minY + h * curr.1)
+                    )
+                }
+                p.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY))
+                p.addLine(to: CGPoint(x: rect.minX, y: rect.maxY))
+                p.closeSubpath()
+                context.addPath(p)
+                context.setFillColor(layer.color.cgColor)
+                context.fillPath()
+            }
 
         case .waveRibbon:
+            // 等高地貌：双峰同心等高线地形图
             context.setFillColor(base.cgColor)
             context.fill(rect)
-            context.setStrokeColor(UIColor.white.withAlphaComponent(0.28).cgColor)
-            context.setLineWidth(max(1.2, w * 0.006))
-            let rows = 14
-            for i in 0..<rows {
-                let y = rect.minY + h * (CGFloat(i) + 0.5) / CGFloat(rows)
-                let wave = CGMutablePath()
-                wave.move(to: CGPoint(x: rect.minX, y: y))
-                wave.addCurve(to: CGPoint(x: rect.maxX, y: y),
-                              control1: CGPoint(x: rect.minX + w * 0.33, y: y - h * 0.04),
-                              control2: CGPoint(x: rect.minX + w * 0.66, y: y + h * 0.04))
-                context.addPath(wave)
-                context.strokePath()
+            let centers: [(CGPoint, CGFloat, CGFloat)] = [
+                (CGPoint(x: rect.minX + w * 0.28, y: rect.minY + h * 0.34), 1.0, 0.78),
+                (CGPoint(x: rect.minX + w * 0.76, y: rect.minY + h * 0.70), 0.92, 1.15)
+            ]
+            for (center, sx, sy) in centers {
+                for ring in 1...9 {
+                    let radius = w * (0.055 * CGFloat(ring))
+                    let isMajor = ring % 3 == 0
+                    let path = CGMutablePath()
+                    let steps = 48
+                    for s in 0...steps {
+                        let a = CGFloat(s) / CGFloat(steps) * .pi * 2
+                        let wobble = 1.0 + 0.14 * sin(a * 3 + CGFloat(ring) * 0.4) + 0.08 * cos(a * 2 - CGFloat(ring) * 0.3)
+                        let px = center.x + cos(a) * radius * sx * wobble
+                        let py = center.y + sin(a) * radius * sy * wobble
+                        if s == 0 { path.move(to: CGPoint(x: px, y: py)) }
+                        else { path.addLine(to: CGPoint(x: px, y: py)) }
+                    }
+                    path.closeSubpath()
+                    context.addPath(path)
+                    context.setStrokeColor(inkTone.withAlphaComponent(isMajor ? 0.34 : 0.17).cgColor)
+                    context.setLineWidth(max(0.8, w * (isMajor ? 0.0052 : 0.0028)))
+                    context.strokePath()
+                }
             }
 
         case .watercolor:
-            context.setFillColor(lightened(base, amount: 0.55).cgColor)
+            // 日落光晕：暖雾地平线与多重柔和光晕圆盘
+            context.setFillColor(lightened(base, amount: 0.72).cgColor)
             context.fill(rect)
-            let blobs: [(CGFloat, CGFloat, CGFloat, CGFloat, CGFloat)] = [
-                (0.24, 0.28, 0.36, 0.24, 0.55),
-                (0.72, 0.46, 0.34, 0.28, 0.42),
-                (0.36, 0.74, 0.42, 0.26, 0.50)
-            ]
-            for (cx, cy, rx, ry, alpha) in blobs {
-                let r = CGRect(x: rect.minX + w * (cx - rx), y: rect.minY + h * (cy - ry), width: w * rx * 2, height: h * ry * 2)
+            let horizonY = rect.minY + h * 0.62
+            // 上半部柔光渐变圆环
+            let sunCenter = CGPoint(x: rect.midX, y: horizonY - h * 0.04)
+            let haloRadii: [(CGFloat, CGFloat)] = [(0.52, 0.14), (0.37, 0.22), (0.24, 0.36), (0.14, 0.78)]
+            for (rFrac, alpha) in haloRadii {
+                let rad = w * rFrac
                 context.setFillColor(base.withAlphaComponent(alpha).cgColor)
-                context.fillEllipse(in: r)
+                context.fillEllipse(in: CGRect(x: sunCenter.x - rad, y: sunCenter.y - rad, width: rad * 2, height: rad * 2))
             }
-
-        case .gridGeo:
-            context.setFillColor(UIColor.white.cgColor)
-            context.fill(rect)
-            let step = w / 5.0
-            context.setStrokeColor(base.withAlphaComponent(0.55).cgColor)
-            context.setLineWidth(max(1.0, w * 0.005))
-            var x = rect.minX
-            while x <= rect.maxX + 1 {
-                context.move(to: CGPoint(x: x, y: rect.minY))
-                context.addLine(to: CGPoint(x: x, y: rect.maxY))
-                x += step
-            }
-            var y = rect.minY
-            while y <= rect.maxY + 1 {
-                context.move(to: CGPoint(x: rect.minX, y: y))
-                context.addLine(to: CGPoint(x: rect.maxX, y: y))
-                y += step
-            }
-            context.strokePath()
-            // Accent diagonals & dots
-            context.setStrokeColor(base.withAlphaComponent(0.28).cgColor)
-            var row = 0
-            var gy = rect.minY
-            while gy < rect.maxY {
-                var col = 0
-                var gx = rect.minX
-                while gx < rect.maxX {
-                    if (row + col) % 2 == 0 {
-                        context.move(to: CGPoint(x: gx, y: gy))
-                        context.addLine(to: CGPoint(x: gx + step, y: gy + step))
-                    }
-                    gx += step; col += 1
-                }
-                gy += step; row += 1
-            }
-            context.strokePath()
-
-        case .polkaDots:
-            context.setFillColor(UIColor.white.cgColor)
-            context.fill(rect)
-            let cols = 5, rows = 7
-            let dx = w / CGFloat(cols), dy = h / CGFloat(rows)
-            for r in 0..<rows {
-                for c in 0..<cols {
-                    let jitterX = CGFloat(((r * 17 + c * 31) % 7) - 3) * (dx * 0.08)
-                    let jitterY = CGFloat(((r * 23 + c * 13) % 7) - 3) * (dy * 0.08)
-                    let cx = rect.minX + (CGFloat(c) + 0.5) * dx + jitterX
-                    let cy = rect.minY + (CGFloat(r) + 0.5) * dy + jitterY
-                    let rad = w * (((r + c) % 3 == 0) ? 0.022 : 0.013)
-                    context.setFillColor(base.withAlphaComponent(((r + c) % 2 == 0) ? 0.85 : 0.45).cgColor)
-                    context.fillEllipse(in: CGRect(x: cx - rad, y: cy - rad, width: rad * 2, height: rad * 2))
-                }
-            }
-
-        case .wavyLines:
-            context.setFillColor(UIColor.white.cgColor)
-            context.fill(rect)
-            context.setStrokeColor(base.cgColor)
-            context.setLineWidth(max(2.0, w * 0.026))
+            // 下半部深色海面与倒影
+            context.setFillColor(darkened(base, factor: 0.78).withAlphaComponent(0.92).cgColor)
+            context.fill(CGRect(x: rect.minX, y: horizonY, width: w, height: rect.maxY - horizonY))
+            // 水平微光倒影条
+            context.setStrokeColor(lightened(base, amount: 0.75).withAlphaComponent(0.55).cgColor)
             context.setLineCap(.round)
-            let bands = 6
-            for i in 0..<bands {
-                let y = rect.minY + h * (CGFloat(i) + 0.65) / CGFloat(bands)
-                let wave = CGMutablePath()
-                wave.move(to: CGPoint(x: rect.minX - w * 0.05, y: y))
-                wave.addCurve(to: CGPoint(x: rect.minX + w * 0.5, y: y),
-                              control1: CGPoint(x: rect.minX + w * 0.15, y: y - h * 0.06),
-                              control2: CGPoint(x: rect.minX + w * 0.35, y: y + h * 0.06))
-                wave.addCurve(to: CGPoint(x: rect.maxX + w * 0.05, y: y),
-                              control1: CGPoint(x: rect.minX + w * 0.65, y: y - h * 0.06),
-                              control2: CGPoint(x: rect.minX + w * 0.85, y: y + h * 0.06))
-                context.addPath(wave)
+            for i in 0..<6 {
+                let y = horizonY + h * (0.04 + CGFloat(i) * 0.045)
+                let span = w * max(0.08, 0.34 - CGFloat(i) * 0.048)
+                context.setLineWidth(max(1.2, h * 0.008))
+                context.move(to: CGPoint(x: rect.midX - span, y: y))
+                context.addLine(to: CGPoint(x: rect.midX + span, y: y))
                 context.strokePath()
             }
 
-        case .zigzag:
-            context.setFillColor(UIColor.white.cgColor)
+        case .gridGeo:
+            // 包豪斯色块：非对称现代主义色块 + 四分之一圆弧
+            context.setFillColor(UIColor(hex: "#F6F4EE").cgColor)
             context.fill(rect)
-            let cols = 4, rows = 6
-            let cw = w / CGFloat(cols), ch = h / CGFloat(rows)
-            for r in 0..<rows {
-                for c in 0..<cols {
-                    let x0 = rect.minX + CGFloat(c) * cw
-                    let y0 = rect.minY + CGFloat(r) * ch
-                    let tri = CGMutablePath()
-                    tri.move(to: CGPoint(x: x0, y: y0 + ch))
-                    tri.addLine(to: CGPoint(x: x0 + cw * 0.5, y: y0))
-                    tri.addLine(to: CGPoint(x: x0 + cw, y: y0 + ch))
-                    tri.closeSubpath()
-                    context.addPath(tri)
-                    let alpha: CGFloat = (r + c) % 2 == 0 ? 0.72 : 0.36
-                    context.setFillColor(base.withAlphaComponent(alpha).cgColor)
-                    context.fillPath()
+            // 左上主色块
+            context.setFillColor(base.cgColor)
+            context.fill(CGRect(x: rect.minX, y: rect.minY, width: w * 0.56, height: h * 0.38))
+            // 右上深色小块
+            context.setFillColor(darkened(base, factor: 0.62).cgColor)
+            context.fill(CGRect(x: rect.minX + w * 0.56, y: rect.minY, width: w * 0.44, height: h * 0.19))
+            // 中部大四分之一扇形
+            let arcR = w * 0.54
+            let arcOrigin = CGPoint(x: rect.minX + w * 0.56, y: rect.minY + h * 0.38)
+            let quarter = CGMutablePath()
+            quarter.move(to: arcOrigin)
+            quarter.addArc(center: arcOrigin, radius: arcR, startAngle: .pi * 0.5, endAngle: .pi, clockwise: false)
+            quarter.closeSubpath()
+            context.addPath(quarter)
+            context.setFillColor(lightened(base, amount: 0.42).cgColor)
+            context.fillPath()
+            // 右下角纯色实心圆
+            let circleR = w * 0.16
+            context.setFillColor(base.withAlphaComponent(0.88).cgColor)
+            context.fillEllipse(in: CGRect(x: rect.maxX - w * 0.14 - circleR * 2, y: rect.maxY - h * 0.10 - circleR * 2, width: circleR * 2, height: circleR * 2))
+            // 结构细线分割
+            context.setStrokeColor(UIColor.black.withAlphaComponent(0.18).cgColor)
+            context.setLineWidth(max(1.0, w * 0.004))
+            context.move(to: CGPoint(x: rect.minX + w * 0.56, y: rect.minY))
+            context.addLine(to: CGPoint(x: rect.minX + w * 0.56, y: rect.maxY))
+            context.move(to: CGPoint(x: rect.minX, y: rect.minY + h * 0.38))
+            context.addLine(to: CGPoint(x: rect.maxX, y: rect.minY + h * 0.38))
+            context.strokePath()
+
+        case .polkaDots:
+            // 星轨坐标：精密轨道同心圆 + 十字星标 + 轨道星点
+            context.setFillColor(base.cgColor)
+            context.fill(rect)
+            let center = CGPoint(x: rect.minX + w * 0.52, y: rect.minY + h * 0.48)
+            // 十字坐标轴
+            context.setStrokeColor(inkTone.withAlphaComponent(0.14).cgColor)
+            context.setLineWidth(max(0.7, w * 0.0028))
+            context.move(to: CGPoint(x: rect.minX + w * 0.08, y: center.y))
+            context.addLine(to: CGPoint(x: rect.maxX - w * 0.08, y: center.y))
+            context.move(to: CGPoint(x: center.x, y: rect.minY + h * 0.08))
+            context.addLine(to: CGPoint(x: center.x, y: rect.maxY - h * 0.08))
+            context.strokePath()
+            // 同心轨道弧
+            let orbitSpecs: [(CGFloat, CGFloat, CGFloat, CGFloat)] = [
+                (0.14, 0.2, 5.2, 0.34),
+                (0.26, 1.1, 6.0, 0.28),
+                (0.39, -0.5, 4.4, 0.24),
+                (0.53, 0.7, 5.1, 0.18)
+            ]
+            for (rFrac, startA, endA, alpha) in orbitSpecs {
+                let rad = w * rFrac
+                let arc = CGMutablePath()
+                arc.addArc(center: center, radius: rad, startAngle: startA, endAngle: endA, clockwise: false)
+                context.addPath(arc)
+                context.setStrokeColor(inkTone.withAlphaComponent(alpha).cgColor)
+                context.setLineWidth(max(0.9, w * 0.0038))
+                context.strokePath()
+                // 轨道端星点
+                let sx = center.x + cos(endA) * rad
+                let sy = center.y + sin(endA) * rad
+                let starR = w * 0.015
+                context.setFillColor(inkTone.withAlphaComponent(0.85).cgColor)
+                context.fillEllipse(in: CGRect(x: sx - starR, y: sy - starR, width: starR * 2, height: starR * 2))
+            }
+            // 中心核点
+            let coreR = w * 0.024
+            context.setFillColor(lightened(base, amount: 0.72).cgColor)
+            context.fillEllipse(in: CGRect(x: center.x - coreR, y: center.y - coreR, width: coreR * 2, height: coreR * 2))
+
+        case .wavyLines:
+            // 声波律动：居中对称音频谐波竖条
+            context.setFillColor(lightened(base, amount: 0.86).cgColor)
+            context.fill(rect)
+            let count = 21
+            let usableW = w * 0.74
+            let startX = rect.midX - usableW * 0.5
+            let spacing = usableW / CGFloat(count - 1)
+            let barW = max(1.8, spacing * 0.46)
+            for i in 0..<count {
+                let norm = (CGFloat(i) / CGFloat(count - 1)) * 2.0 - 1.0 // -1...1
+                let envelope = exp(-norm * norm * 2.4)
+                let harmonic = 0.45 + 0.55 * abs(sin(CGFloat(i) * 0.78 + 0.4))
+                let barH = max(h * 0.04, h * 0.46 * envelope * harmonic)
+                let bx = startX + CGFloat(i) * spacing - barW * 0.5
+                let by = rect.midY - barH * 0.5
+                let pill = UIBezierPath(roundedRect: CGRect(x: bx, y: by, width: barW, height: barH), cornerRadius: barW * 0.5).cgPath
+                context.addPath(pill)
+                let barColor = (i % 3 == 0) ? darkened(base, factor: 0.82) : base.withAlphaComponent(0.78)
+                context.setFillColor(barColor.cgColor)
+                context.fillPath()
+            }
+
+        case .zigzag:
+            // 折纸棱面：低多边形折纸几何切面
+            context.setFillColor(lightened(base, amount: 0.72).cgColor)
+            context.fill(rect)
+            let facets: [([CGPoint], UIColor)] = [
+                ([CGPoint(x: 0, y: 0), CGPoint(x: 0.62, y: 0), CGPoint(x: 0.36, y: 0.38)], lightened(base, amount: 0.36)),
+                ([CGPoint(x: 0.62, y: 0), CGPoint(x: 1, y: 0), CGPoint(x: 1, y: 0.32), CGPoint(x: 0.36, y: 0.38)], base),
+                ([CGPoint(x: 0, y: 0), CGPoint(x: 0.36, y: 0.38), CGPoint(x: 0, y: 0.62)], lightened(base, amount: 0.16)),
+                ([CGPoint(x: 0.36, y: 0.38), CGPoint(x: 1, y: 0.32), CGPoint(x: 0.68, y: 0.68)], darkened(base, factor: 0.84)),
+                ([CGPoint(x: 0, y: 0.62), CGPoint(x: 0.36, y: 0.38), CGPoint(x: 0.68, y: 0.68), CGPoint(x: 0.24, y: 1)], base.withAlphaComponent(0.9)),
+                ([CGPoint(x: 1, y: 0.32), CGPoint(x: 1, y: 1), CGPoint(x: 0.68, y: 0.68)], darkened(base, factor: 0.68)),
+                ([CGPoint(x: 0.24, y: 1), CGPoint(x: 0.68, y: 0.68), CGPoint(x: 1, y: 1)], lightened(base, amount: 0.28)),
+                ([CGPoint(x: 0, y: 0.62), CGPoint(x: 0.24, y: 1), CGPoint(x: 0, y: 1)], darkened(base, factor: 0.74))
+            ]
+            for (pts, color) in facets {
+                let p = CGMutablePath()
+                for (idx, pt) in pts.enumerated() {
+                    let mapped = CGPoint(x: rect.minX + pt.x * w, y: rect.minY + pt.y * h)
+                    if idx == 0 { p.move(to: mapped) } else { p.addLine(to: mapped) }
                 }
+                p.closeSubpath()
+                context.addPath(p)
+                context.setFillColor(color.cgColor)
+                context.fillPath()
+                context.addPath(p)
+                context.setStrokeColor(UIColor.white.withAlphaComponent(0.18).cgColor)
+                context.setLineWidth(max(0.7, w * 0.0025))
+                context.strokePath()
             }
         }
     }

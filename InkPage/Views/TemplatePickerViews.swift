@@ -128,7 +128,7 @@ struct NoteTemplatePickerSheet: View {
     @State private var showingFileImporter = false
     @State private var showingPhotoPicker = false
     @State private var importError: String?
-    @State private var savedDefaultFeedback = false
+    @State private var savedDefaultStyle: PaperStyle
 
     init(
         isWhiteboard: Bool,
@@ -173,6 +173,7 @@ struct NoteTemplatePickerSheet: View {
         _customCoverColor = State(initialValue: Color(hex: resolvedCoverHex))
         _applyToAllPages = State(initialValue: isWhiteboard ? true : !defaultSinglePage)
         _customColor = State(initialValue: Color(hex: paperDraft.backgroundHex))
+        _savedDefaultStyle = State(initialValue: CustomTemplateStore.defaultPaperStyle(board: isWhiteboard))
     }
 
     private var coverPreviewStyle: PaperStyle {
@@ -752,20 +753,25 @@ struct NoteTemplatePickerSheet: View {
                     }
 
                     // 6) Save as Default convenience action
+                    let isCurrentDefault = (mergedDraftStyle == savedDefaultStyle)
                     Button {
                         CustomTemplateStore.saveDefaultPaperStyle(mergedDraftStyle, board: isWhiteboard)
-                        savedDefaultFeedback = true
+                        savedDefaultStyle = mergedDraftStyle
                     } label: {
                         HStack {
-                            Image(systemName: savedDefaultFeedback ? "checkmark.circle.fill" : "star")
-                            Text(savedDefaultFeedback
+                            Image(systemName: isCurrentDefault ? "checkmark.circle.fill" : "star")
+                            Text(isCurrentDefault
                                  ? "已设为新建\(isWhiteboard ? "白板" : "笔记")默认模板"
                                  : "将此配置设为新建\(isWhiteboard ? "白板" : "笔记")默认模板")
                         }
                         .font(.subheadline.weight(.medium))
+                        .foregroundStyle(isCurrentDefault ? Color.markAccent : Color.primary)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 11)
-                        .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
+                        .background(
+                            (isCurrentDefault ? Color.markAccent.opacity(0.12) : Color.secondary.opacity(0.12)),
+                            in: RoundedRectangle(cornerRadius: 12)
+                        )
                     }
                     .buttonStyle(.plain)
                     .padding(.horizontal)

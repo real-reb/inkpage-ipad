@@ -246,7 +246,31 @@ private struct SelectionAnchor<Content: View>: View {
     }
 }
 
+private struct SwatchReorderDropDelegate: DropDelegate {
+    let targetHex: String
+    let tool: ToolKind
+    @ObservedObject var viewModel: EditorViewModel
+    @Binding var draggingHex: String?
+
+    func dropEntered(info: DropInfo) {
+        guard let draggingHex, draggingHex != targetHex else { return }
+        withAnimation(.spring(response: 0.24, dampingFraction: 0.84)) {
+            viewModel.settings.moveSwatch(from: draggingHex, to: targetHex, for: tool)
+        }
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        DropProposal(operation: .move)
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        draggingHex = nil
+        return true
+    }
+}
+
 private struct EditorWorkspaceView: View {
+    @ObservedObject private var appTheme = AppTheme.shared
     @AppStorage(NightPaper.enabledKey) private var nightPaperEnabled = true
     @AppStorage(NightPaper.grayKey) private var nightPaperGray = NightPaper.defaultGray
     @AppStorage("toolbarTopInset") private var toolbarTopInset = 24.0
@@ -370,10 +394,19 @@ private struct EditorWorkspaceView: View {
     @State private var showingPlaybackSettingsPopover = false
     @State private var showingTranscriptSidebar = false
     @State private var showingSearch = false
+    @State private var sidebarSearchQuery = ""
+    @State private var sidebarSearchHits: [EditorViewModel.SearchHit] = []
+    @State private var sidebarSearchScope = 0
+    @State private var sidebarSearchingOCR = false
+    @State private var sidebarSearched = false
+    @State private var sidebarSearchTask: Task<Void, Never>?
+    @FocusState private var sidebarSearchFocused: Bool
     @State private var showingExportOptions = false
     @State private var showingPhotoPicker = false
     @State private var showingLayers = false
     @State private var showingPalette = false
+    @State private var palettePopoverSlot: Int? = nil
+    @State private var draggingSwatchHex: String? = nil
     @State private var showFilters = false
     @State private var showingLassoColorPopover = false
     @State private var showingLassoFillColorPopover = false
@@ -588,20 +621,10 @@ private struct EditorWorkspaceView: View {
                         insertion: .move(edge: .trailing).combined(with: .opacity),
                         removal: .move(edge: .trailing).combined(with: .opacity)
                     ))
-                } else if showingSearch {
-                    Divider()
-                        .transition(.opacity)
-                    SearchView(viewModel: activeViewModel, showing: $showingSearch)
-                        .id(activeViewModel.item.id)
-                        .frame(width: 244)
-                        .transition(.asymmetric(
-                            insertion: .move(edge: .trailing).combined(with: .opacity),
-                            removal: .move(edge: .trailing).combined(with: .opacity)
-                        ))
                 } else if showingThumbnails {
                     Divider()
                         .transition(.opacity)
-                    thumbnailSidebar(width: 260)
+                    thumbnailSidebar(width: 268)
                         .transition(.asymmetric(
                             insertion: .move(edge: .trailing).combined(with: .opacity),
                             removal: .move(edge: .trailing).combined(with: .opacity)
@@ -633,10 +656,6 @@ private struct EditorWorkspaceView: View {
                         }
                     }
                     .frame(width: rightDrawerWidth)
-                } else if showingSearch {
-                    SearchView(viewModel: activeViewModel, showing: $showingSearch)
-                        .id(activeViewModel.item.id)
-                        .frame(width: rightDrawerWidth)
                 } else if showingThumbnails {
                     thumbnailSidebar(width: rightDrawerWidth)
                 }
@@ -659,9 +678,34 @@ private struct EditorWorkspaceView: View {
         }
         #if targetEnvironment(simulator)
         .onAppear {
-            if CommandLine.arguments.contains("-InkPageSearchPreview") { showingSearch = true }
+            if CommandLine.arguments.contains("-InkPageSearchPreview") {
+                showingThumbnails = true
+                sidebarTab = 0
+                sidebarSearchQuery = "Markable"
+            }
         }
         #endif
+        .onChange(of: showingThumbnails) { isOpen in
+            if !isOpen {
+                sidebarSearchFocused = false
+                sidebarSearchTask?.cancel()
+                if !sidebarSearchQuery.isEmpty {
+                    sidebarSearchQuery = ""
+                    sidebarSearchHits = []
+                    sidebarSearched = false
+                    sidebarSearchingOCR = false
+                }
+                activeViewModel.clearSearchHighlights()
+            }
+        }
+        .onChange(of: activeViewModel.item.id) { _ in
+            sidebarSearchTask?.cancel()
+            sidebarSearchQuery = ""
+            sidebarSearchHits = []
+            sidebarSearched = false
+            sidebarSearchingOCR = false
+            activeViewModel.clearSearchHighlights()
+        }
         .environment(\.glassSurfaceOpacity, settings.glassOpacity)
         .animation(.spring(response: 0.36, dampingFraction: 0.86, blendDuration: 0.12), value: showingThumbnails)
         .animation(.spring(response: 0.36, dampingFraction: 0.86, blendDuration: 0.12), value: showingSearch)
@@ -1130,7 +1174,7 @@ private struct EditorWorkspaceView: View {
                 UIPasteboard.general.string = pdfSel.text
                 activeViewModel.clearPDFTextOverlays()
             } label: {
-                Image(systemName: "doc.on.doc")
+                MarkActionIcon(kind: .copy, size: 17)
                     .frame(width: 40, height: 38)
             }
             .accessibilityLabel("拷贝")
@@ -1216,7 +1260,7 @@ private struct EditorWorkspaceView: View {
                     UIPasteboard.general.string = markup.text
                     activeViewModel.selectedPDFMarkup = nil
                 } label: {
-                    Image(systemName: "doc.on.doc")
+                    MarkActionIcon(kind: .copy, size: 17)
                         .frame(width: 40, height: 38)
                 }
                 .accessibilityLabel("拷贝文字")
@@ -1432,11 +1476,12 @@ private struct EditorWorkspaceView: View {
     }
 
     private func rightNavCapsule(compactExport: Bool, hideStandaloneSettings: Bool = false, ultraCompact: Bool = false) -> some View {
-        HStack(spacing: 2) {
+        let _ = appTheme.themeHex
+        return HStack(spacing: 2) {
             // 1) Layers (moves into menu on ultra-compact Slide Over so nav bar stays clean)
             if !ultraCompact {
                 Button { showingLayers = true } label: {
-                    Image(systemName: "square.3.layers.3d")
+                    MarkActionIcon(kind: .layers, size: 18)
                         .frame(width: 34, height: 36)
                 }
                 .accessibilityLabel("图层")
@@ -1456,7 +1501,11 @@ private struct EditorWorkspaceView: View {
                 if ultraCompact {
                     Section("快捷面板") {
                         Button { showingLayers = true } label: {
-                            Label("图层管理", systemImage: "square.3.layers.3d")
+                            Label {
+                                Text("图层管理")
+                            } icon: {
+                                Image(uiImage: MarkActionIcon.templateUIImage(.layers, size: 18))
+                            }
                         }
                         Button { showingSplitPicker = true } label: {
                             Label(isSplit ? "管理双开笔记" : "双开笔记", systemImage: "rectangle.split.2x1")
@@ -1491,8 +1540,12 @@ private struct EditorWorkspaceView: View {
                     }
                     Button {
                         withAnimation(.spring(response: 0.36, dampingFraction: 0.86, blendDuration: 0.12)) {
-                            showingThumbnails = false
-                            showingSearch.toggle()
+                            showingTranscriptSidebar = false
+                            showingThumbnails = true
+                            sidebarTab = 0
+                        }
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
+                            sidebarSearchFocused = true
                         }
                     } label: {
                         Label("搜索文本与手写", systemImage: "magnifyingglass")
@@ -1526,7 +1579,11 @@ private struct EditorWorkspaceView: View {
                                 Label("添加空白页（在后面）", systemImage: "doc.badge.plus")
                             }
                             Button { activeViewModel.duplicateCurrentPage() } label: {
-                                Label("复制当前页（含批注）", systemImage: "plus.square.on.square")
+                                Label {
+                                    Text("复制当前页（含批注）")
+                                } icon: {
+                                    Image(uiImage: MarkActionIcon.templateUIImage(.duplicate, size: 18))
+                                }
                             }
                             Button { activeViewModel.toggleBookmarkCurrentPage() } label: {
                                 Label(activeViewModel.ink.bookmarks.contains {
@@ -1640,22 +1697,15 @@ private struct EditorWorkspaceView: View {
                 .accessibilityLabel("双开笔记")
             }
 
-            // 5) Right sidebar (Pages / Bookmarks / Outline / Layers / Search)
+            // 5) Right sidebar (Pages / Bookmarks / Outline / Layers + Inline Search)
             Button {
                 withAnimation(.spring(response: 0.36, dampingFraction: 0.86, blendDuration: 0.12)) {
-                    if showingSearch {
-                        showingSearch = false
-                        showingTranscriptSidebar = false
-                        showingThumbnails = true
-                    } else {
-                        showingTranscriptSidebar = false
-                        showingThumbnails.toggle()
-                    }
+                    showingTranscriptSidebar = false
+                    showingThumbnails.toggle()
                 }
             } label: {
                 Image(systemName: "sidebar.right")
-                    .foregroundStyle(showingThumbnails && !showingSearch
-                                     ? Color.markAccent : Color.primary)
+                    .foregroundStyle(showingThumbnails ? Color.markAccent : Color.primary)
                     .frame(width: 34, height: 36)
             }
             .accessibilityLabel("侧栏")
@@ -1992,14 +2042,26 @@ private struct EditorWorkspaceView: View {
             }
         case .search:
             Button {
-                withAnimation(.easeOut(duration: 0.22)) {
-                    if !showingSearch { showingThumbnails = false; showingTranscriptSidebar = false }
-                    showingSearch.toggle()
+                if showingThumbnails && (!sidebarSearchQuery.isEmpty || sidebarSearchFocused) {
+                    withAnimation(.easeOut(duration: 0.22)) {
+                        sidebarSearchFocused = false
+                        sidebarSearchQuery = ""
+                        showingThumbnails = false
+                    }
+                } else {
+                    withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                        showingTranscriptSidebar = false
+                        showingThumbnails = true
+                        sidebarTab = 0
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
+                        sidebarSearchFocused = true
+                    }
                 }
             } label: {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 17))
-                    .foregroundStyle(showingSearch ? Color.markAccent : Color.primary)
+                    .foregroundStyle((showingThumbnails && (!sidebarSearchQuery.isEmpty || sidebarSearchFocused)) ? Color.markAccent : Color.primary)
                     .frame(width: w, height: h)
             }
             .accessibilityLabel("搜索手写与文本")
@@ -2073,18 +2135,24 @@ private struct EditorWorkspaceView: View {
     }
 
     private var verticalColorColumn: some View {
-        let hexes = settings.swatches
+        let hexes = settings.swatches(for: tool)
         let activeHex = settings.colorHex(for: tool).uppercased()
         let isCustomColor = !hexes.contains(activeHex)
         return VStack(spacing: 7) {
-            ForEach(hexes, id: \.self) { hex in
-                let selected = settings.colorHex(for: tool).uppercased() == hex
+            ForEach(Array(hexes.enumerated()), id: \.element) { idx, hex in
+                let selected = activeHex == hex
                 Button {
-                    activeViewModel.settings.setColorHex(hex, for: tool)
+                    if selected {
+                        palettePopoverSlot = idx
+                    } else {
+                        activeViewModel.settings.setColorHex(hex, for: tool)
+                    }
                 } label: {
                     Circle()
                         .fill(Color.markSample(hex))
                         .frame(width: 22, height: 22)
+                        .opacity(draggingSwatchHex == hex ? 0.55 : 1.0)
+                        .scaleEffect(draggingSwatchHex == hex ? 1.12 : 1.0)
                         .overlay(
                             Circle()
                                 .strokeBorder(Color.white, lineWidth: selected ? 2 : 0)
@@ -2097,14 +2165,37 @@ private struct EditorWorkspaceView: View {
                         )
                 }
                 .buttonStyle(.plain)
+                .onDrag {
+                    draggingSwatchHex = hex
+                    return NSItemProvider(object: hex as NSString)
+                }
+                .onDrop(of: [.text], delegate: SwatchReorderDropDelegate(
+                    targetHex: hex,
+                    tool: tool,
+                    viewModel: activeViewModel,
+                    draggingHex: $draggingSwatchHex
+                ))
+                .popover(isPresented: Binding(
+                    get: { palettePopoverSlot == idx },
+                    set: { if !$0 && palettePopoverSlot == idx { palettePopoverSlot = nil } }
+                ), arrowEdge: toolbarPopoverArrowEdge) {
+                    PalettePanel(viewModel: activeViewModel, editingSlotIndex: idx)
+                        .frame(width: 360, height: 470)
+                }
                 .contextMenu {
+                    Button {
+                        activeViewModel.settings.setColorHex(hex, for: tool)
+                        palettePopoverSlot = idx
+                    } label: {
+                        Label("编辑颜色…", systemImage: "paintpalette")
+                    }
                     Button("删除颜色", role: .destructive) {
                         activeViewModel.settings.removeSwatch(hex, for: tool)
                     }.disabled(hexes.count == 1)
                 }
                 .accessibilityLabel("颜色 \(hex)")
             }
-            Button { showingPalette = true } label: {
+            Button { palettePopoverSlot = -1 } label: {
                 ZStack {
                     Circle()
                         .fill(isCustomColor ? Color.markSample(activeHex) : Color.secondary.opacity(0.16))
@@ -2121,9 +2212,17 @@ private struct EditorWorkspaceView: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel("更多颜色")
-            .popover(isPresented: $showingPalette, arrowEdge: toolbarPopoverArrowEdge) {
-                PalettePanel(viewModel: activeViewModel)
-                    .frame(width: 360, height: 460)
+            .popover(isPresented: Binding(
+                get: { palettePopoverSlot == -1 || showingPalette },
+                set: {
+                    if !$0 {
+                        if palettePopoverSlot == -1 { palettePopoverSlot = nil }
+                        showingPalette = false
+                    }
+                }
+            ), arrowEdge: toolbarPopoverArrowEdge) {
+                PalettePanel(viewModel: activeViewModel, editingSlotIndex: nil)
+                    .frame(width: 360, height: 470)
             }
         }
     }
@@ -2894,19 +2993,27 @@ private struct EditorWorkspaceView: View {
         .accessibilityLabel(kind.title)
     }
 
-    // MARK: - Notability Color Swatches + Palette Button
+    // MARK: - Per-Tool Color Swatches (Tap Selected for Palette + Drag to Reorder)
 
     private var colorPalette: some View {
-        let hexes = settings.swatches
+        let hexes = settings.swatches(for: tool)
+        let activeHex = settings.colorHex(for: tool).uppercased()
+        let isCustomColor = !hexes.contains(activeHex)
         return HStack(spacing: 7) {
-            ForEach(hexes, id: \.self) { hex in
-                let selected = settings.colorHex(for: tool).uppercased() == hex
+            ForEach(Array(hexes.enumerated()), id: \.element) { idx, hex in
+                let selected = activeHex == hex
                 Button {
-                    activeViewModel.settings.setColorHex(hex, for: tool)
+                    if selected {
+                        palettePopoverSlot = idx
+                    } else {
+                        activeViewModel.settings.setColorHex(hex, for: tool)
+                    }
                 } label: {
                     Circle()
                         .fill(Color.markSample(hex))
                         .frame(width: 22, height: 22)
+                        .opacity(draggingSwatchHex == hex ? 0.55 : 1.0)
+                        .scaleEffect(draggingSwatchHex == hex ? 1.12 : 1.0)
                         .overlay(
                             Circle()
                                 .strokeBorder(Color.white, lineWidth: selected ? 2 : 0)
@@ -2918,16 +3025,38 @@ private struct EditorWorkspaceView: View {
                                 .padding(selected ? -2 : 0)
                         )
                 }
+                .buttonStyle(.plain)
+                .onDrag {
+                    draggingSwatchHex = hex
+                    return NSItemProvider(object: hex as NSString)
+                }
+                .onDrop(of: [.text], delegate: SwatchReorderDropDelegate(
+                    targetHex: hex,
+                    tool: tool,
+                    viewModel: activeViewModel,
+                    draggingHex: $draggingSwatchHex
+                ))
+                .popover(isPresented: Binding(
+                    get: { palettePopoverSlot == idx },
+                    set: { if !$0 && palettePopoverSlot == idx { palettePopoverSlot = nil } }
+                ), arrowEdge: toolbarPopoverArrowEdge) {
+                    PalettePanel(viewModel: activeViewModel, editingSlotIndex: idx)
+                        .frame(width: 360, height: 470)
+                }
                 .contextMenu {
-                    Button("删除颜色",role:.destructive) {
-                        activeViewModel.settings.removeSwatch(hex,for:tool)
+                    Button {
+                        activeViewModel.settings.setColorHex(hex, for: tool)
+                        palettePopoverSlot = idx
+                    } label: {
+                        Label("编辑颜色…", systemImage: "paintpalette")
+                    }
+                    Button("删除颜色", role: .destructive) {
+                        activeViewModel.settings.removeSwatch(hex, for: tool)
                     }.disabled(hexes.count == 1)
                 }
                 .accessibilityLabel("颜色 \(hex)")
             }
-            let activeHex = settings.colorHex(for: tool).uppercased()
-            let isCustomColor = !hexes.contains(activeHex)
-            Button { showingPalette = true } label: {
+            Button { palettePopoverSlot = -1 } label: {
                 ZStack {
                     Circle()
                         .fill(isCustomColor ? Color.markSample(activeHex) : Color.secondary.opacity(0.16))
@@ -2942,10 +3071,19 @@ private struct EditorWorkspaceView: View {
                         .foregroundStyle(isCustomColor ? .white : .secondary)
                 }
             }
+            .buttonStyle(.plain)
             .accessibilityLabel("更多颜色")
-            .popover(isPresented: $showingPalette, arrowEdge: toolbarPopoverArrowEdge) {
-                PalettePanel(viewModel: activeViewModel)
-                    .frame(width: 360, height: 460)
+            .popover(isPresented: Binding(
+                get: { palettePopoverSlot == -1 || showingPalette },
+                set: {
+                    if !$0 {
+                        if palettePopoverSlot == -1 { palettePopoverSlot = nil }
+                        showingPalette = false
+                    }
+                }
+            ), arrowEdge: toolbarPopoverArrowEdge) {
+                PalettePanel(viewModel: activeViewModel, editingSlotIndex: nil)
+                    .frame(width: 360, height: 470)
             }
         }
     }
@@ -3273,16 +3411,16 @@ private struct EditorWorkspaceView: View {
 
     @ViewBuilder private var editButtons: some View {
         Button { activeViewModel.duplicateSelection() } label: {
-            Image(systemName: "plus.square.on.square").frame(width: 42, height: 44)
+            MarkActionIcon(kind: .duplicate, size: 17).frame(width: 42, height: 44)
         }.accessibilityLabel("复制")
         Button { activeViewModel.copyInk(cut: true) } label: {
-            Image(systemName: "scissors").frame(width: 42, height: 44)
+            MarkActionIcon(kind: .cut, size: 17).frame(width: 42, height: 44)
         }.accessibilityLabel("剪切")
         Button { activeViewModel.copyInk() } label: {
-            Image(systemName: "doc.on.doc").frame(width: 42, height: 44)
+            MarkActionIcon(kind: .copy, size: 17).frame(width: 42, height: 44)
         }.accessibilityLabel("拷贝")
         Button { activeViewModel.pasteInk() } label: {
-            Image(systemName: "doc.on.clipboard").frame(width: 42, height: 44)
+            MarkActionIcon(kind: .paste, size: 17).frame(width: 42, height: 44)
         }.accessibilityLabel("粘贴")
         Button { activeViewModel.deleteSelection() } label: {
             Image(systemName: "trash").foregroundStyle(.red).frame(width: 42, height: 44)
@@ -3310,19 +3448,19 @@ private struct EditorWorkspaceView: View {
 
     @ViewBuilder private var stepButtons: some View {
         Button { activeViewModel.reorderSelection(.up) } label: {
-            Image(systemName: "square.3.layers.3d.top.filled").frame(width: 42, height: 44).contentShape(Rectangle())
+            MarkActionIcon(kind: .moveUp, size: 17).frame(width: 42, height: 44).contentShape(Rectangle())
         }.accessibilityLabel("上移一层")
         Button { activeViewModel.reorderSelection(.down) } label: {
-            Image(systemName: "square.3.layers.3d.bottom.filled").frame(width: 42, height: 44).contentShape(Rectangle())
+            MarkActionIcon(kind: .moveDown, size: 17).frame(width: 42, height: 44).contentShape(Rectangle())
         }.accessibilityLabel("下移一层")
     }
 
     @ViewBuilder private var layerTargets: some View {
         Button { activeViewModel.reorderSelection(.front) } label: {
-            Label("置于本层顶层", systemImage: "square.3.layers.3d.top.filled")
+            Label { Text("置于本层顶层") } icon: { Image(uiImage: MarkActionIcon.templateUIImage(.moveUp, size: 18)) }
         }
         Button { activeViewModel.reorderSelection(.back) } label: {
-            Label("置于本层底层", systemImage: "square.3.layers.3d.bottom.filled")
+            Label { Text("置于本层底层") } icon: { Image(uiImage: MarkActionIcon.templateUIImage(.moveDown, size: 18)) }
         }
         Menu {
             Button { activeViewModel.moveSelectedObjects() } label: {
@@ -3331,12 +3469,12 @@ private struct EditorWorkspaceView: View {
             Divider()
             ForEach(Array(activeViewModel.ink.layers.reversed())) { layer in
                 Button { activeViewModel.moveSelectedObjects(to: layer) } label: {
-                    Label(layer.name, systemImage: "square.2.layers.3d")
+                    Label { Text(layer.name) } icon: { Image(uiImage: MarkActionIcon.templateUIImage(.layers, size: 18)) }
                 }
                 .disabled(!layer.visible || layer.locked)
             }
         } label: {
-            Label("移到图层", systemImage: "square.2.layers.3d")
+            Label { Text("移到图层") } icon: { Image(uiImage: MarkActionIcon.templateUIImage(.layers, size: 18)) }
         }
     }
 
@@ -3352,9 +3490,8 @@ private struct EditorWorkspaceView: View {
     }
 
     @ViewBuilder private var lassoStylePopoverContent: some View {
-        let swatches = activeViewModel.settings.swatches.isEmpty
-            ? ToolSettings.initialSwatches
-            : Array(activeViewModel.settings.swatches.prefix(6))
+        let swatchTool: ToolKind = activeViewModel.settings.selectedTool.usesColor ? activeViewModel.settings.selectedTool : .aeroPen
+        let swatches = Array(activeViewModel.settings.swatches(for: swatchTool).prefix(6))
         VStack(spacing: 12) {
             HStack(spacing: 11) {
                 ForEach(swatches, id: \.self) { hex in
@@ -3432,9 +3569,8 @@ private struct EditorWorkspaceView: View {
     }
 
     @ViewBuilder private var lassoFillColorPopoverContent: some View {
-        let swatches = activeViewModel.settings.swatches.isEmpty
-            ? ToolSettings.initialSwatches
-            : Array(activeViewModel.settings.swatches.prefix(6))
+        let swatchTool: ToolKind = activeViewModel.settings.selectedTool.usesColor ? activeViewModel.settings.selectedTool : .aeroPen
+        let swatches = Array(activeViewModel.settings.swatches(for: swatchTool).prefix(6))
         let curFillTool = activeViewModel.selectedFillTool
         let isFilled = activeViewModel.selectedFillColorHex != nil
         VStack(spacing: 12) {
@@ -3564,7 +3700,7 @@ private struct EditorWorkspaceView: View {
                         case .paste: activeViewModel.pasteInk()
                         }
                     } label: {
-                        Image(systemName: action == .copy ? "doc.on.doc" : "doc.on.clipboard")
+                        MarkActionIcon(kind: action == .copy ? .copy : .paste, size: 17)
                             .frame(width: 40, height: 38)
                     }
                     .accessibilityLabel(action.rawValue)
@@ -3593,11 +3729,11 @@ private struct EditorWorkspaceView: View {
                         }
                     }.padding()
                 }.accessibilityLabel("文字颜色")
-                Button { activeViewModel.duplicateSelection() } label: { Image(systemName: "plus.square.on.square").frame(width: 40, height: 38) }.accessibilityLabel("复制")
-                Button { activeViewModel.copyInk(cut: true) } label: { Image(systemName: "scissors").frame(width: 40, height: 38) }.accessibilityLabel("剪切")
-                Button { activeViewModel.copyInk() } label: { Image(systemName: "doc.on.doc").frame(width: 40, height: 38) }.accessibilityLabel("拷贝")
-                Button { activeViewModel.reorderSelection(.up) } label: { Image(systemName: "square.3.layers.3d.top.filled").frame(width: 40, height: 38) }.accessibilityLabel("上移一层")
-                Button { activeViewModel.reorderSelection(.down) } label: { Image(systemName: "square.3.layers.3d.bottom.filled").frame(width: 40, height: 38) }.accessibilityLabel("下移一层")
+                Button { activeViewModel.duplicateSelection() } label: { MarkActionIcon(kind: .duplicate, size: 17).frame(width: 40, height: 38) }.accessibilityLabel("复制")
+                Button { activeViewModel.copyInk(cut: true) } label: { MarkActionIcon(kind: .cut, size: 17).frame(width: 40, height: 38) }.accessibilityLabel("剪切")
+                Button { activeViewModel.copyInk() } label: { MarkActionIcon(kind: .copy, size: 17).frame(width: 40, height: 38) }.accessibilityLabel("拷贝")
+                Button { activeViewModel.reorderSelection(.up) } label: { MarkActionIcon(kind: .moveUp, size: 17).frame(width: 40, height: 38) }.accessibilityLabel("上移一层")
+                Button { activeViewModel.reorderSelection(.down) } label: { MarkActionIcon(kind: .moveDown, size: 17).frame(width: 40, height: 38) }.accessibilityLabel("下移一层")
                 Button { activeViewModel.deleteSelection() } label: {
                     Image(systemName: "trash").foregroundStyle(.red).frame(width: 40, height: 38)
                 }.accessibilityLabel("删除")
@@ -3610,23 +3746,23 @@ private struct EditorWorkspaceView: View {
                     }
                     Divider()
                     Button { activeViewModel.duplicateSelection() } label: {
-                        Label("复制", systemImage: "plus.square.on.square")
+                        Label { Text("复制") } icon: { Image(uiImage: MarkActionIcon.templateUIImage(.duplicate, size: 18)) }
                     }
                     Button { activeViewModel.copyInk(cut: true) } label: {
-                        Label("剪切", systemImage: "scissors")
+                        Label { Text("剪切") } icon: { Image(uiImage: MarkActionIcon.templateUIImage(.cut, size: 18)) }
                     }
                     Button { activeViewModel.copyInk() } label: {
-                        Label("拷贝", systemImage: "doc.on.doc")
+                        Label { Text("拷贝") } icon: { Image(uiImage: MarkActionIcon.templateUIImage(.copy, size: 18)) }
                     }
                     Button { activeViewModel.pasteInk() } label: {
-                        Label("粘贴", systemImage: "doc.on.clipboard")
+                        Label { Text("粘贴") } icon: { Image(uiImage: MarkActionIcon.templateUIImage(.paste, size: 18)) }
                     }
                     Divider()
                     Button { activeViewModel.reorderSelection(.up) } label: {
-                        Label("上移一层", systemImage: "square.3.layers.3d.top.filled")
+                        Label { Text("上移一层") } icon: { Image(uiImage: MarkActionIcon.templateUIImage(.moveUp, size: 18)) }
                     }
                     Button { activeViewModel.reorderSelection(.down) } label: {
-                        Label("下移一层", systemImage: "square.3.layers.3d.bottom.filled")
+                        Label { Text("下移一层") } icon: { Image(uiImage: MarkActionIcon.templateUIImage(.moveDown, size: 18)) }
                     }
                     layerTargets
                     Divider()
@@ -3667,11 +3803,11 @@ private struct EditorWorkspaceView: View {
                         .foregroundStyle(isCropped ? Color.markAccent : .primary)
                         .frame(width: 40, height: 38)
                 }.accessibilityLabel("裁剪")
-                Button { activeViewModel.duplicateSelection() } label: { Image(systemName: "plus.square.on.square").frame(width: 40, height: 38) }.accessibilityLabel("复制")
-                Button { activeViewModel.copyInk(cut: true) } label: { Image(systemName: "scissors").frame(width: 40, height: 38) }.accessibilityLabel("剪切")
-                Button { activeViewModel.copyInk() } label: { Image(systemName: "doc.on.doc").frame(width: 40, height: 38) }.accessibilityLabel("拷贝")
-                Button { activeViewModel.reorderSelection(.up) } label: { Image(systemName: "square.3.layers.3d.top.filled").frame(width: 40, height: 38) }.accessibilityLabel("上移一层")
-                Button { activeViewModel.reorderSelection(.down) } label: { Image(systemName: "square.3.layers.3d.bottom.filled").frame(width: 40, height: 38) }.accessibilityLabel("下移一层")
+                Button { activeViewModel.duplicateSelection() } label: { MarkActionIcon(kind: .duplicate, size: 17).frame(width: 40, height: 38) }.accessibilityLabel("复制")
+                Button { activeViewModel.copyInk(cut: true) } label: { MarkActionIcon(kind: .cut, size: 17).frame(width: 40, height: 38) }.accessibilityLabel("剪切")
+                Button { activeViewModel.copyInk() } label: { MarkActionIcon(kind: .copy, size: 17).frame(width: 40, height: 38) }.accessibilityLabel("拷贝")
+                Button { activeViewModel.reorderSelection(.up) } label: { MarkActionIcon(kind: .moveUp, size: 17).frame(width: 40, height: 38) }.accessibilityLabel("上移一层")
+                Button { activeViewModel.reorderSelection(.down) } label: { MarkActionIcon(kind: .moveDown, size: 17).frame(width: 40, height: 38) }.accessibilityLabel("下移一层")
                 Button { activeViewModel.deleteSelection() } label: {
                     Image(systemName: "trash").foregroundStyle(.red).frame(width: 40, height: 38)
                 }.accessibilityLabel("删除")
@@ -3704,23 +3840,23 @@ private struct EditorWorkspaceView: View {
                     }
                     Divider()
                     Button { activeViewModel.duplicateSelection() } label: {
-                        Label("复制", systemImage: "plus.square.on.square")
+                        Label { Text("复制") } icon: { Image(uiImage: MarkActionIcon.templateUIImage(.duplicate, size: 18)) }
                     }
                     Button { activeViewModel.copyInk(cut: true) } label: {
-                        Label("剪切", systemImage: "scissors")
+                        Label { Text("剪切") } icon: { Image(uiImage: MarkActionIcon.templateUIImage(.cut, size: 18)) }
                     }
                     Button { activeViewModel.copyInk() } label: {
-                        Label("拷贝", systemImage: "doc.on.doc")
+                        Label { Text("拷贝") } icon: { Image(uiImage: MarkActionIcon.templateUIImage(.copy, size: 18)) }
                     }
                     Button { activeViewModel.pasteInk() } label: {
-                        Label("粘贴", systemImage: "doc.on.clipboard")
+                        Label { Text("粘贴") } icon: { Image(uiImage: MarkActionIcon.templateUIImage(.paste, size: 18)) }
                     }
                     Divider()
                     Button { activeViewModel.reorderSelection(.up) } label: {
-                        Label("上移一层", systemImage: "square.3.layers.3d.top.filled")
+                        Label { Text("上移一层") } icon: { Image(uiImage: MarkActionIcon.templateUIImage(.moveUp, size: 18)) }
                     }
                     Button { activeViewModel.reorderSelection(.down) } label: {
-                        Label("下移一层", systemImage: "square.3.layers.3d.bottom.filled")
+                        Label { Text("下移一层") } icon: { Image(uiImage: MarkActionIcon.templateUIImage(.moveDown, size: 18)) }
                     }
                     layerTargets
                     Divider()
@@ -3767,11 +3903,11 @@ private struct EditorWorkspaceView: View {
                         lassoFillColorPopoverContent
                     }
                 }
-                Button { activeViewModel.duplicateSelection() } label: { Image(systemName: "plus.square.on.square").frame(width: 40, height: 38) }.accessibilityLabel("复制")
-                Button { activeViewModel.copyInk(cut: true) } label: { Image(systemName: "scissors").frame(width: 40, height: 38) }.accessibilityLabel("剪切")
-                Button { activeViewModel.copyInk() } label: { Image(systemName: "doc.on.doc").frame(width: 40, height: 38) }.accessibilityLabel("拷贝")
-                Button { activeViewModel.reorderSelection(.up) } label: { Image(systemName: "square.3.layers.3d.top.filled").frame(width: 40, height: 38) }.accessibilityLabel("上移一层")
-                Button { activeViewModel.reorderSelection(.down) } label: { Image(systemName: "square.3.layers.3d.bottom.filled").frame(width: 40, height: 38) }.accessibilityLabel("下移一层")
+                Button { activeViewModel.duplicateSelection() } label: { MarkActionIcon(kind: .duplicate, size: 17).frame(width: 40, height: 38) }.accessibilityLabel("复制")
+                Button { activeViewModel.copyInk(cut: true) } label: { MarkActionIcon(kind: .cut, size: 17).frame(width: 40, height: 38) }.accessibilityLabel("剪切")
+                Button { activeViewModel.copyInk() } label: { MarkActionIcon(kind: .copy, size: 17).frame(width: 40, height: 38) }.accessibilityLabel("拷贝")
+                Button { activeViewModel.reorderSelection(.up) } label: { MarkActionIcon(kind: .moveUp, size: 17).frame(width: 40, height: 38) }.accessibilityLabel("上移一层")
+                Button { activeViewModel.reorderSelection(.down) } label: { MarkActionIcon(kind: .moveDown, size: 17).frame(width: 40, height: 38) }.accessibilityLabel("下移一层")
                 Button { activeViewModel.deleteSelection() } label: {
                     Image(systemName: "trash").foregroundStyle(.red).frame(width: 40, height: 38)
                 }.accessibilityLabel("删除")
@@ -3790,23 +3926,23 @@ private struct EditorWorkspaceView: View {
                     }
                     Divider()
                     Button { activeViewModel.duplicateSelection() } label: {
-                        Label("复制", systemImage: "plus.square.on.square")
+                        Label { Text("复制") } icon: { Image(uiImage: MarkActionIcon.templateUIImage(.duplicate, size: 18)) }
                     }
                     Button { activeViewModel.copyInk(cut: true) } label: {
-                        Label("剪切", systemImage: "scissors")
+                        Label { Text("剪切") } icon: { Image(uiImage: MarkActionIcon.templateUIImage(.cut, size: 18)) }
                     }
                     Button { activeViewModel.copyInk() } label: {
-                        Label("拷贝", systemImage: "doc.on.doc")
+                        Label { Text("拷贝") } icon: { Image(uiImage: MarkActionIcon.templateUIImage(.copy, size: 18)) }
                     }
                     Button { activeViewModel.pasteInk() } label: {
-                        Label("粘贴", systemImage: "doc.on.clipboard")
+                        Label { Text("粘贴") } icon: { Image(uiImage: MarkActionIcon.templateUIImage(.paste, size: 18)) }
                     }
                     Divider()
                     Button { activeViewModel.reorderSelection(.up) } label: {
-                        Label("上移一层", systemImage: "square.3.layers.3d.top.filled")
+                        Label { Text("上移一层") } icon: { Image(uiImage: MarkActionIcon.templateUIImage(.moveUp, size: 18)) }
                     }
                     Button { activeViewModel.reorderSelection(.down) } label: {
-                        Label("下移一层", systemImage: "square.3.layers.3d.bottom.filled")
+                        Label { Text("下移一层") } icon: { Image(uiImage: MarkActionIcon.templateUIImage(.moveDown, size: 18)) }
                     }
                     layerTargets
                     Divider()
@@ -3857,13 +3993,13 @@ private struct EditorWorkspaceView: View {
                 }
             }
             Button { activeViewModel.duplicateSelection() } label: {
-                Image(systemName: "plus.square.on.square").frame(width: 40, height: 38)
+                MarkActionIcon(kind: .duplicate, size: 17).frame(width: 40, height: 38)
             }.accessibilityLabel("复制")
             Button { activeViewModel.copyInk(cut: true) } label: {
-                Image(systemName: "scissors").frame(width: 40, height: 38)
+                MarkActionIcon(kind: .cut, size: 17).frame(width: 40, height: 38)
             }.accessibilityLabel("剪切")
             Button { activeViewModel.copyInk() } label: {
-                Image(systemName: "doc.on.doc").frame(width: 40, height: 38)
+                MarkActionIcon(kind: .copy, size: 17).frame(width: 40, height: 38)
             }.accessibilityLabel("拷贝")
             if activeViewModel.selection?.strokeIDs.isEmpty == false {
                 Button { activeViewModel.isSelectionToolbarVisible = false; convertWriting() } label: {
@@ -3899,23 +4035,23 @@ private struct EditorWorkspaceView: View {
                 }
                 Divider()
                 Button { activeViewModel.duplicateSelection() } label: {
-                    Label("复制", systemImage: "plus.square.on.square")
+                    Label { Text("复制") } icon: { Image(uiImage: MarkActionIcon.templateUIImage(.duplicate, size: 18)) }
                 }
                 Button { activeViewModel.copyInk(cut: true) } label: {
-                    Label("剪切", systemImage: "scissors")
+                    Label { Text("剪切") } icon: { Image(uiImage: MarkActionIcon.templateUIImage(.cut, size: 18)) }
                 }
                 Button { activeViewModel.copyInk() } label: {
-                    Label("拷贝", systemImage: "doc.on.doc")
+                    Label { Text("拷贝") } icon: { Image(uiImage: MarkActionIcon.templateUIImage(.copy, size: 18)) }
                 }
                 Button { activeViewModel.pasteInk() } label: {
-                    Label("粘贴", systemImage: "doc.on.clipboard")
+                    Label { Text("粘贴") } icon: { Image(uiImage: MarkActionIcon.templateUIImage(.paste, size: 18)) }
                 }
                 Divider()
                 Button { activeViewModel.reorderSelection(.up) } label: {
-                    Label("上移一层", systemImage: "square.3.layers.3d.top.filled")
+                    Label { Text("上移一层") } icon: { Image(uiImage: MarkActionIcon.templateUIImage(.moveUp, size: 18)) }
                 }
                 Button { activeViewModel.reorderSelection(.down) } label: {
-                    Label("下移一层", systemImage: "square.3.layers.3d.bottom.filled")
+                    Label { Text("下移一层") } icon: { Image(uiImage: MarkActionIcon.templateUIImage(.moveDown, size: 18)) }
                 }
                 layerTargets
                 if activeViewModel.selectedAlignableCount >= 2 {
@@ -4024,21 +4160,79 @@ private struct EditorWorkspaceView: View {
     private func openOverviewResult() {
         let model = activeViewModel
         guard let result = model.pendingOverview else { return }
-        showingThumbnails = false
         guard result.session == model.pageSession else { model.pendingOverview = nil; return }
         let rects = result.hits.filter { $0.page == result.page }.flatMap(\.rects)
         if rects.isEmpty {
+            showingThumbnails = false
             model.pendingOverview = nil
             model.clearSearchHighlights()
             model.goToPage(result.page)
         } else {
-            showingSearch = true
-            model.showSearchHit(.init(page:result.page,snippet:result.keyword,source:"页面搜索",rects:rects))
+            showingThumbnails = true
+            sidebarTab = 0
+            sidebarSearchQuery = result.keyword
+            sidebarSearchHits = result.hits
+            sidebarSearched = true
+            model.pendingOverview = nil
+            model.showSearchHit(.init(page: result.page, snippet: result.keyword, source: "页面搜索", rects: rects))
+            if !result.complete {
+                runInlineSidebarSearch(keepingHighlight: true)
+            }
         }
     }
 
-    private func thumbnailSidebar(width: CGFloat = 260) -> some View {
-        VStack(spacing: 0) {
+    private var inlineSidebarFilteredHits: [EditorViewModel.SearchHit] {
+        if activeViewModel.item.isWhiteboard || sidebarSearchScope == 0 { return sidebarSearchHits }
+        if sidebarSearchScope == 1 { return sidebarSearchHits.filter { $0.page == activeViewModel.currentPage } }
+        let bookmarked = Set(activeViewModel.ink.bookmarks.map(\.page))
+        return sidebarSearchHits.filter { bookmarked.contains($0.page) }
+    }
+
+    private func runInlineSidebarSearch(keepingHighlight: Bool = false) {
+        let keyword = sidebarSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        sidebarSearchTask?.cancel()
+        if !keepingHighlight { activeViewModel.clearSearchHighlights() }
+        sidebarSearchHits = []
+        sidebarSearched = false
+        sidebarSearchingOCR = false
+        guard !keyword.isEmpty else { return }
+        // If user types while on 大纲 / 图层 / 页签, automatically return to 总页面 (tab 0) to display search results inline!
+        if sidebarTab != 0 {
+            withAnimation(.easeOut(duration: 0.18)) {
+                sidebarTab = 0
+            }
+        }
+        let model = activeViewModel
+        let generation = model.searchGeneration
+        let page = model.currentPage
+        let request = model.trace.add("search", keyword, page)
+        sidebarSearchHits = model.searchText(keyword)
+        sidebarSearched = true
+        sidebarSearchingOCR = true
+        sidebarSearchTask = Task { @MainActor in
+            defer {
+                let stopped = Task.isCancelled || generation != model.searchGeneration
+                let outcome = stopped ? "cancelled" : "hits=\(sidebarSearchHits.count)"
+                model.trace.add("searchResult", "#\(request) \(outcome)", page,
+                                bounds: stopped ? [] : sidebarSearchHits.prefix(50).flatMap { $0.rects })
+                if !Task.isCancelled { sidebarSearchingOCR = false }
+            }
+            try? await Task.sleep(nanoseconds: 240_000_000)
+            guard !Task.isCancelled else { return }
+            let started = CACurrentMediaTime()
+            defer {
+                InkDiagnostics.shared.record("search ms=\(Int((CACurrentMediaTime()-started)*1000)) cancelled=\(Task.isCancelled)")
+            }
+            await SearchView.collectMatches(model, keyword: keyword, generation: generation) { added in
+                sidebarSearchHits += added
+            }
+        }
+    }
+
+    private func thumbnailSidebar(width: CGFloat = 268) -> some View {
+        let trimmedQuery = sidebarSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isInlineSearching = !trimmedQuery.isEmpty
+        return VStack(spacing: 0) {
             HStack(spacing: 8) {
                 if !activeViewModel.item.isWhiteboard {
                     Button { overview = true } label: {
@@ -4053,29 +4247,46 @@ private struct EditorWorkspaceView: View {
                         })
                     }
                 }
-                Button {
-                    withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
-                        showingThumbnails = false
-                        showingTranscriptSidebar = false
-                        showingSearch = true
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    TextField("搜索", text: $sidebarSearchQuery)
+                        .font(.subheadline)
+                        .textFieldStyle(.plain)
+                        .focused($sidebarSearchFocused)
+                        .submitLabel(.search)
+                        .onChange(of: sidebarSearchQuery) { newVal in
+                            if !newVal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && sidebarTab != 0 {
+                                withAnimation(.easeOut(duration: 0.18)) {
+                                    sidebarTab = 0
+                                }
+                            }
+                            runInlineSidebarSearch()
+                        }
+                    if !sidebarSearchQuery.isEmpty {
+                        Button {
+                            sidebarSearchQuery = ""
+                            sidebarSearchHits = []
+                            sidebarSearched = false
+                            sidebarSearchingOCR = false
+                            activeViewModel.clearSearchHighlights()
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 14))
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("清空搜索")
                     }
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "magnifyingglass")
-                            .foregroundStyle(.secondary)
-                        Text("搜索")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .liquidGlass(cornerRadius: 999, interactive: false)
                 }
-                .buttonStyle(.plain)
+                .padding(.horizontal, 11)
+                .padding(.vertical, 8)
+                .liquidGlass(cornerRadius: 999, interactive: false)
 
                 Button {
                     withAnimation(.easeOut(duration: 0.24)) {
+                        sidebarSearchFocused = false
                         showingThumbnails = false
                     }
                 } label: {
@@ -4098,11 +4309,21 @@ private struct EditorWorkspaceView: View {
             .pickerStyle(.segmented)
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
+            .onChange(of: sidebarTab) { newTab in
+                // Leaving 总页面 clears active search filter cleanly so the selected tab shows its full list
+                if newTab != 0 && !sidebarSearchQuery.isEmpty {
+                    sidebarSearchFocused = false
+                }
+            }
 
             Divider()
 
             if sidebarTab == 0 {
-                sidebarPagesTab
+                if isInlineSearching {
+                    inlineSidebarSearchResults
+                } else {
+                    sidebarPagesTab
+                }
             } else if sidebarTab == 1 {
                 bookmarkList
             } else if sidebarTab == 2 {
@@ -4113,6 +4334,83 @@ private struct EditorWorkspaceView: View {
         }
         .frame(width: width)
         .background(Color(uiColor: .secondarySystemGroupedBackground))
+    }
+
+    private var inlineSidebarSearchResults: some View {
+        let visible = inlineSidebarFilteredHits
+        return VStack(spacing: 0) {
+            HStack(spacing: 6) {
+                if !activeViewModel.item.isWhiteboard {
+                    Menu {
+                        Button("所有页面") { sidebarSearchScope = 0 }
+                        Button("当前页面") { sidebarSearchScope = 1 }
+                        Button("书签页面") { sidebarSearchScope = 2 }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(sidebarSearchScope == 0 ? "所有页面" : (sidebarSearchScope == 1 ? "当前页面" : "书签页面"))
+                                .lineLimit(1)
+                            Image(systemName: "chevron.down").font(.caption2)
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Color.markAccent)
+                    }
+                    .onChange(of: sidebarSearchScope) { _ in activeViewModel.clearSearchHighlights() }
+                }
+                Spacer()
+                if !activeViewModel.searchHighlights.isEmpty {
+                    Button("清除高亮") { activeViewModel.clearSearchHighlights() }
+                        .font(.caption)
+                        .foregroundStyle(Color.markAccent)
+                }
+                if sidebarSearchingOCR {
+                    ProgressView().controlSize(.small).frame(width: 15, height: 15)
+                }
+                Text("\(visible.count) 结果")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+
+            if sidebarSearched && visible.isEmpty && !sidebarSearchingOCR {
+                VStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.title3)
+                        .foregroundStyle(.tertiary)
+                    Text("没有找到相关内容")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .padding()
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 14) {
+                        ForEach(visible) { hit in
+                            Button {
+                                sidebarSearchFocused = false
+                                activeViewModel.showSearchHit(hit)
+                            } label: {
+                                VStack(spacing: 3) {
+                                    SearchPreview(viewModel: activeViewModel, hit: hit)
+                                    Text(activeViewModel.item.isWhiteboard ? "白板 · \(hit.source)" : "第 \(hit.page + 1) 页 · \(hit.source)")
+                                        .font(.caption.weight(.medium))
+                                    Text(hit.snippet)
+                                        .lineLimit(1)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                                .padding(.horizontal, 12)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.vertical, 8)
+                }
+                .scrollDismissesKeyboard(.immediately)
+            }
+        }
     }
 
     private var sidebarPagesTab: some View {
@@ -4232,7 +4530,7 @@ private struct EditorWorkspaceView: View {
             Label("在后面添加空白页", systemImage: "doc.badge.plus")
         }
         Button { activeViewModel.duplicatePage(withID: pageID) } label: {
-            Label("复制此页", systemImage: "plus.square.on.square")
+            Label { Text("复制此页") } icon: { Image(uiImage: MarkActionIcon.templateUIImage(.duplicate, size: 18)) }
         }
         if page > 0 {
             Button { activeViewModel.movePage(withID: pageID, offset: -1) } label: {
@@ -4356,9 +4654,13 @@ private struct EditorWorkspaceView: View {
     }
 
     private func switcherFolderTint(_ path: String) -> Color {
+        let _ = appTheme.themeHex
         if path == "未分类" || path.isEmpty { return .secondary }
         if let customHex = store.folderColorHex(for: path), !customHex.isEmpty {
             return Color(hex: customHex)
+        }
+        if !switcherColorfulFolders {
+            return Color.markAccent
         }
         let palette: [Color] = [.teal, .blue, .purple, .orange, .pink, .green, .indigo, .brown]
         return palette[path.utf8.reduce(0) { ($0 * 31 + Int($1)) % palette.count }]
@@ -5960,6 +6262,9 @@ struct EditorSettingsSheet: View {
     @EnvironmentObject private var library: DocumentStore
     @EnvironmentObject private var cloudSync: CloudSyncService
     @EnvironmentObject private var subscription: SubscriptionManager
+    @ObservedObject private var appTheme = AppTheme.shared
+    @State private var themeHexDraft: String = AppTheme.shared.themeHex.replacingOccurrences(of: "#", with: "")
+    @State private var themeHexError: String? = nil
     @AppStorage("autoExtendPages") private var autoExtendPages = true
     @AppStorage("pullExtendPages") private var pullExtendPages = true
     @AppStorage("appearanceMode") private var appearanceMode = 0
@@ -6116,10 +6421,7 @@ struct EditorSettingsSheet: View {
                         }
                     } label: {
                         HStack(spacing: 8) {
-                            Image("PlusBadge")
-                                .resizable()
-                                .scaledToFit()
-                                .frame(height: 18)
+                            PlusBadgeView(height: 18)
                             Text(subscription.isPlusActive ? "Plus 已激活" : "升级 Plus")
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(.primary)
@@ -6240,9 +6542,153 @@ struct EditorSettingsSheet: View {
                             Text("采用统一智能反色，平滑反转纸面、PDF、笔迹与色板明暗并保留色相；拖动灰度条可在纯黑与柔和深灰之间自由调节。切回浅色或导出时恢复原色。")
                         }
                         Section {
+                            let _ = appTheme.themeHex
+                            VStack(alignment: .leading, spacing: 14) {
+                                // Preset theme color circles
+                                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 7), spacing: 10) {
+                                    ForEach(AppTheme.presets) { preset in
+                                        let isSelected = appTheme.themeHex.caseInsensitiveCompare(preset.hex) == .orderedSame
+                                        Button {
+                                            appTheme.apply(hex: preset.hex)
+                                            themeHexDraft = preset.hex.replacingOccurrences(of: "#", with: "")
+                                            themeHexError = nil
+                                        } label: {
+                                            VStack(spacing: 4) {
+                                                ZStack {
+                                                    Circle()
+                                                        .fill(Color(hex: preset.hex))
+                                                        .frame(width: 32, height: 32)
+                                                        .overlay(
+                                                            Circle()
+                                                                .strokeBorder(Color.white, lineWidth: isSelected ? 2.5 : 0)
+                                                        )
+                                                        .overlay(
+                                                            Circle()
+                                                                .stroke(isSelected ? Color(hex: preset.hex) : Color.primary.opacity(0.15),
+                                                                        lineWidth: isSelected ? 2 : 0.8)
+                                                                .padding(isSelected ? -3 : 0)
+                                                        )
+                                                    if isSelected {
+                                                        Image(systemName: "checkmark")
+                                                            .font(.system(size: 12, weight: .bold))
+                                                            .foregroundStyle(.white)
+                                                    }
+                                                }
+                                                Text(preset.name)
+                                                    .font(.system(size: 10, weight: isSelected ? .semibold : .regular))
+                                                    .foregroundStyle(isSelected ? Color.primary : Color.secondary)
+                                                    .lineLimit(1)
+                                            }
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                                .padding(.top, 4)
+
+                                Divider()
+
+                                // Custom ColorPicker
+                                ColorPicker(selection: Binding(
+                                    get: { Color(hex: appTheme.themeHex) },
+                                    set: { newColor in
+                                        let hex = newColor.hexString
+                                        appTheme.apply(hex: hex)
+                                        themeHexDraft = hex.replacingOccurrences(of: "#", with: "")
+                                        themeHexError = nil
+                                    }
+                                ), supportsOpacity: false) {
+                                    HStack(spacing: 8) {
+                                        Image(systemName: "eyedropper")
+                                            .foregroundStyle(Color.markAccent)
+                                        Text("自定义调色盘")
+                                    }
+                                }
+
+                                // HEX code input + Apply + Reset
+                                HStack(spacing: 8) {
+                                    Text("#")
+                                        .font(.subheadline.monospaced().weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                    TextField("0F57AD", text: $themeHexDraft)
+                                        .font(.subheadline.monospaced())
+                                        .textFieldStyle(.roundedBorder)
+                                        .autocorrectionDisabled()
+                                        .textInputAutocapitalization(.characters)
+                                        .onSubmit {
+                                            if let valid = AppTheme.normalizedHex(themeHexDraft) {
+                                                appTheme.apply(hex: valid)
+                                                themeHexDraft = valid.replacingOccurrences(of: "#", with: "")
+                                                themeHexError = nil
+                                            } else {
+                                                themeHexError = "请输入 6 位十六进制色值（如 0F57AD）"
+                                            }
+                                        }
+                                    Button("应用") {
+                                        if let valid = AppTheme.normalizedHex(themeHexDraft) {
+                                            appTheme.apply(hex: valid)
+                                            themeHexDraft = valid.replacingOccurrences(of: "#", with: "")
+                                            themeHexError = nil
+                                        } else {
+                                            themeHexError = "请输入 6 位十六进制色值（如 0F57AD）"
+                                        }
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(Color.markButton)
+
+                                    if appTheme.themeHex.caseInsensitiveCompare(AppTheme.defaultHex) != .orderedSame {
+                                        Button("默认") {
+                                            appTheme.resetDefault()
+                                            themeHexDraft = AppTheme.defaultHex.replacingOccurrences(of: "#", with: "")
+                                            themeHexError = nil
+                                        }
+                                        .buttonStyle(.bordered)
+                                    }
+                                }
+
+                                if let themeHexError {
+                                    Text(themeHexError)
+                                        .font(.caption)
+                                        .foregroundStyle(.red)
+                                }
+
+                                // Live preview strip
+                                HStack(spacing: 12) {
+                                    Label("新建", systemImage: "plus")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 11)
+                                        .padding(.vertical, 6)
+                                        .background(Color.markButton, in: Capsule())
+
+                                    Label("导出", systemImage: "square.and.arrow.up")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 11)
+                                        .padding(.vertical, 6)
+                                        .background(Color.markButton.opacity(0.90), in: Capsule())
+
+                                    HStack(spacing: 5) {
+                                        Image(systemName: "folder.fill")
+                                            .foregroundStyle(Color.markAccent)
+                                        Text("文件夹")
+                                            .font(.caption.weight(.medium))
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(Color.secondary.opacity(0.10), in: Capsule())
+
+                                    Spacer()
+                                }
+                                .padding(.top, 2)
+                            }
+                            .padding(.vertical, 4)
+                        } header: { Text("主题颜色") } footer: {
+                            Text("切换后实时作用于首页「新建」、笔记「导出」按钮、默认文件夹图标与全局强调色。")
+                        }
+                        Section {
                             Toggle("彩色文件夹", isOn: $colorfulFolders)
                         } header: { Text("书架与文件夹") } footer: {
-                            Text("开启后文件夹以主题色卡片高亮显示；长按侧边栏或列表中的文件夹可修改主题颜色。")
+                            Text("关闭时文件夹小图标跟随主题颜色；开启后按各文件夹独立主题色卡片高亮显示。")
                         }
                         Section {
                             Toggle("保持 iPad 活跃",isOn:$keepAwake)
@@ -6966,11 +7412,11 @@ struct LayersPanel: View {
                         renameText = layer.name
                     } label: { Label("重命名", systemImage: "pencil") }
                     Button { viewModel.moveLayer(layer, up: true) } label: {
-                        Label("上移一层", systemImage: "square.3.layers.3d.top.filled")
+                        Label { Text("上移一层") } icon: { Image(uiImage: MarkActionIcon.templateUIImage(.moveUp, size: 18)) }
                     }
                     .disabled(viewModel.ink.layers.last?.id == layer.id)
                     Button { viewModel.moveLayer(layer, up: false) } label: {
-                        Label("下移一层", systemImage: "square.3.layers.3d.bottom.filled")
+                        Label { Text("下移一层") } icon: { Image(uiImage: MarkActionIcon.templateUIImage(.moveDown, size: 18)) }
                     }
                     .disabled(viewModel.ink.layers.first?.id == layer.id)
                     if viewModel.ink.layers.count > 1 {
@@ -7023,6 +7469,7 @@ struct LayersPanel: View {
 
 struct PalettePanel: View {
     @ObservedObject var viewModel: EditorViewModel
+    var editingSlotIndex: Int? = nil
     @State private var pendingHex: String?
     @State private var hexText = ""
 
@@ -7039,8 +7486,13 @@ struct PalettePanel: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text("调色盘")
-                    .font(.headline)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(editingSlotIndex != nil ? "编辑\(tool.title)颜色" : "\(tool.title)调色盘")
+                        .font(.headline)
+                    Text("各工具色板独立保存，可拖拽工具栏圆点排序")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
                 Spacer()
                 Circle()
                     .fill(Color.markSample(viewModel.settings.colorHex(for: tool)))
@@ -7074,8 +7526,13 @@ struct PalettePanel: View {
                 ColorPicker("自定义颜色", selection: Binding(
                     get: { Color(hex: viewModel.settings.colorHex(for: tool)) },
                     set: { color in
-                        pendingHex = color.hexString
-                        viewModel.settings.setColorHex(color.hexString,for:tool)
+                        let hex = color.hexString
+                        pendingHex = hex
+                        if let slot = editingSlotIndex {
+                            viewModel.settings.replaceSwatch(at: slot, with: hex, for: tool)
+                        } else {
+                            viewModel.settings.setColorHex(hex, for: tool)
+                        }
                     }
                 ))
                 .font(.subheadline)
@@ -7122,7 +7579,11 @@ struct PalettePanel: View {
 
     private func pick(_ hex: String) {
         pendingHex = nil
-        viewModel.settings.addSwatch(hex, for: tool)
+        if let slot = editingSlotIndex {
+            viewModel.settings.replaceSwatch(at: slot, with: hex, for: tool)
+        } else {
+            viewModel.settings.addSwatch(hex, for: tool)
+        }
         var recent = viewModel.settings.recentColors
         recent.removeAll { $0.uppercased() == hex.uppercased() }
         recent.insert(hex.uppercased(), at: 0)

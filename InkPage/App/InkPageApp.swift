@@ -9,6 +9,7 @@ struct InkPageApp: App {
     @StateObject private var store = DocumentStore()
     @StateObject private var cloudSync = CloudSyncService()
     @StateObject private var subscription = SubscriptionManager()
+    @ObservedObject private var appTheme = AppTheme.shared
 
     /// Immediately synchronizes UIKit windows and all presented system popups/sheets/alerts/menus
     /// with the selected Light/Dark/System appearance mode.
@@ -60,6 +61,8 @@ struct InkPageApp: App {
                 .environmentObject(store)
                 .environmentObject(cloudSync)
                 .environmentObject(subscription)
+                .tint(Color(uiColor: AppTheme.accentUIColor))
+                .id(appTheme.themeHex.isEmpty ? "default" : "root")
                 .onAppear {
                     Self.applyAppearance(appearanceMode)
                     UIApplication.shared.isIdleTimerDisabled = keepAwake && phase == .active

@@ -3,6 +3,33 @@ import StoreKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// Adaptive Markable Plus badge that inverts luminance in Dark Mode while preserving hue vibrancy.
+struct PlusBadgeView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    var height: CGFloat = 18
+
+    var body: some View {
+        Image("PlusBadge")
+            .resizable()
+            .scaledToFit()
+            .frame(height: height)
+            .modifier(DarkModeInvertModifier(enabled: colorScheme == .dark))
+    }
+}
+
+private struct DarkModeInvertModifier: ViewModifier {
+    let enabled: Bool
+    func body(content: Content) -> some View {
+        if enabled {
+            content
+                .colorInvert()
+                .hueRotation(.degrees(180))
+        } else {
+            content
+        }
+    }
+}
+
 // MARK: - Standalone "备份设置" Pane (iCloud Sync + .mark / PDF Backup & Restore)
 
 struct BackupSettingsPane: View {
@@ -37,10 +64,7 @@ struct BackupSettingsPane: View {
                             Text("iCloud 云同步")
                                 .font(.headline)
                             if subscription.isPlusActive {
-                                Image("PlusBadge")
-                                    .resizable()
-                                    .scaledToFit()
-                                    .frame(height: 16)
+                                PlusBadgeView(height: 16)
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 2)
                                     .background(Color(uiColor: .secondarySystemGroupedBackground), in: Capsule())
@@ -199,9 +223,7 @@ struct SubscriptionManagementPane: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 8)
-                Image("PlusBadge")
-                    .resizable()
-                    .scaledToFit()
+                PlusBadgeView(height: 36)
                     .frame(width: 78, height: 36)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
@@ -315,10 +337,7 @@ struct PlusPlanDetailView: View {
         List {
             Section {
                 VStack(spacing: 12) {
-                    Image("PlusBadge")
-                        .resizable()
-                        .scaledToFit()
-                        .frame(height: 58)
+                    PlusBadgeView(height: 58)
                     Text("Markable Plus")
                         .font(.title2.weight(.bold))
                     Text(subscription.isPlusActive ? "当前已激活 Plus 全部权益" : "升级解锁全部高级功能")
