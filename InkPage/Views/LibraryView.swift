@@ -2362,17 +2362,6 @@ private final class CreationMenuOverlayView: UIView {
     private let selectionFeedback = UISelectionFeedbackGenerator()
     private(set) var highlightedIndex: Int? = nil
 
-    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
-        // Let a second tap directly on "+ 新建" pass through to NewCreationUIButton so double-tap quick-create works!
-        if let anchor = anchorButton {
-            let ptInAnchor = convert(point, to: anchor)
-            if anchor.bounds.insetBy(dx: -4, dy: -4).contains(ptInAnchor) {
-                return nil
-            }
-        }
-        return super.hitTest(point, with: event)
-    }
-
     init(anchorButton: UIView, items: [RowItem], onDismiss: @escaping () -> Void) {
         self.anchorButton = anchorButton
         self.items = items
