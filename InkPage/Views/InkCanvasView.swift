@@ -4025,21 +4025,21 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
     private func rebuildBoxMoreMenu() {
         guard let moreBtn = textMoreButton else { return }
-        let pasteAction = UIAction(title: "粘贴文本") { [weak self] _ in
+        let pasteAction = UIAction(title: "粘贴文本", image: UIImage(systemName: "doc.on.clipboard")) { [weak self] _ in
             guard let self, let ed = self.inlineText as? BoxEditor, !self.textLocked,
                   let str = UIPasteboard.general.string, !str.isEmpty else { return }
             ed.insertText(str)
             self.positionText(ed)
         }
-        let copyPlain = UIAction(title: "拷贝纯文本") { [weak self] _ in
+        let copyPlain = UIAction(title: "拷贝纯文本", image: UIImage(systemName: "doc.on.doc")) { [weak self] _ in
             guard let text = self?.inlineText?.text, !text.isEmpty else { return }
             UIPasteboard.general.string = text
         }
         let stackMenu = UIMenu(title: "层级位置", children: [
-            UIAction(title: "置于顶层") { [weak self] _ in self?.commitTextAction(6) },
-            UIAction(title: "置于底层") { [weak self] _ in self?.commitTextAction(7) }
+            UIAction(title: "置于顶层", image: UIImage(systemName: "square.3.layers.3d.top.filled")) { [weak self] _ in self?.commitTextAction(6) },
+            UIAction(title: "置于底层", image: UIImage(systemName: "square.3.layers.3d.bottom.filled")) { [weak self] _ in self?.commitTextAction(7) }
         ])
-        let autoFit = UIAction(title: "自适应宽度") { [weak self] _ in
+        let autoFit = UIAction(title: "自适应宽度", image: UIImage(systemName: "arrow.left.and.right")) { [weak self] _ in
             guard let self, let ed = self.inlineText as? BoxEditor, !self.textLocked else { return }
             let unit = max(0.001, self.scaleX * max(1, self.zoomRenderScale))
             if ed.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -4051,15 +4051,15 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             self.boxHeight = 0
             self.positionText(ed)
         }
-        let clearFmt = UIAction(title: "清除文字格式") { [weak self] _ in
+        let clearFmt = UIAction(title: "清除文字格式", image: UIImage(systemName: "eraser")) { [weak self] _ in
             guard let self, let ed = self.inlineText as? BoxEditor, !self.textLocked, let model = self.textModel else { return }
             ed.clearFormatting(defaultSize: model.settings.width(for: .text), defaultColor: UIColor(hex: model.settings.colorHex(for: .text)))
             self.syncTextFormattingBar()
         }
-        let speakAction = UIAction(title: "朗读 / 停止朗读") { [weak self] _ in
+        let speakAction = UIAction(title: "朗读 / 停止朗读", image: UIImage(systemName: "speaker.wave.2")) { [weak self] _ in
             (self?.inlineText as? BoxEditor)?.speak()
         }
-        let saveDefault = UIAction(title: "设为新建文本框默认样式") { [weak self] _ in
+        let saveDefault = UIAction(title: "设为新建文本框默认样式", image: UIImage(systemName: "star")) { [weak self] _ in
             guard let self, let ed = self.inlineText as? BoxEditor, let model = self.textModel else { return }
             let d = UserDefaults.standard
             d.set(ed.paper.color ?? "", forKey: "box.fill")
@@ -4495,6 +4495,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 }
             }
             button.isPointerInteractionEnabled = true
+            if #available(iOS 17.0, *) {
+                button.hoverStyle = UIHoverStyle(effect: .highlight, shape: .capsule)
+            }
             button.accessibilityLabel = label
             button.tintColor = tint
             return button
@@ -4543,7 +4546,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
         let material: UIVisualEffectView
         if #available(iOS 26.0, *) {
-            material = UIVisualEffectView(effect: UIGlassEffect(style: .regular))
+            let glass = UIGlassEffect(style: .regular)
+            glass.isInteractive = true
+            material = UIVisualEffectView(effect: glass)
             material.cornerConfiguration = .capsule()
         } else {
             material = UIVisualEffectView(effect: UIBlurEffect(style: .systemMaterial))
@@ -5252,7 +5257,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 x: center.x,
                 y: y > topLimit ? y : editor.frame.maxY + 34 * unit
             )
-            textActions?.frame = panel.bounds.insetBy(dx: 6, dy: 2)
+            textActions?.frame = panel.bounds.insetBy(dx: 5, dy: 3)
             // Always interactive and full opacity immediately upon creating the text box (even when empty)!
             textActions?.isUserInteractionEnabled = true
             textActions?.alpha = 1

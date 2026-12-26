@@ -149,6 +149,28 @@ extension View {
                                      tint: tint,
                                      opacityOverride: opacity))
     }
+
+    /// Native prominent Liquid Glass toolbar confirmation button: fills 100% of the system
+    /// toolbar glass pill/circle edge-to-edge on iOS 26+ (no inner color circle with glass border ring),
+    /// and falls back cleanly to `.borderedProminent` on iOS 17–25.
+    @ViewBuilder
+    func prominentGlassToolbarButton(tint: Color = .markButton) -> some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            self
+                .buttonStyle(.glassProminent)
+                .tint(tint)
+        } else {
+            self
+                .buttonStyle(.borderedProminent)
+                .tint(tint)
+        }
+        #else
+        self
+            .buttonStyle(.borderedProminent)
+            .tint(tint)
+        #endif
+    }
 }
 
 /// Ambient color backdrop so glass surfaces have something to refract.

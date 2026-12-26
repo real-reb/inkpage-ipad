@@ -347,10 +347,6 @@ struct ImportSheetView: View {
                         dismiss()
                     } label: {
                         Image(systemName: "xmark")
-                            .font(.body.weight(.semibold))
-                            .foregroundStyle(.primary)
-                            .frame(width: 34, height: 34)
-                            .background(Color(uiColor: .secondarySystemGroupedBackground), in: Circle())
                     }
                     .accessibilityLabel("取消导入")
                 }
@@ -360,19 +356,12 @@ struct ImportSheetView: View {
                     } label: {
                         if isImporting {
                             ProgressView()
-                                .tint(.white)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 6)
-                                .background(Color.markButton, in: Capsule())
                         } else {
                             Text("导入")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 16)
-                                .padding(.vertical, 7)
-                                .background(canCommit ? Color.markButton : Color.secondary.opacity(0.4), in: Capsule())
+                                .fontWeight(.semibold)
                         }
                     }
+                    .prominentGlassToolbarButton(tint: Color.markButton)
                     .disabled(!canCommit)
                 }
             }
