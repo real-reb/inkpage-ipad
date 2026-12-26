@@ -1046,16 +1046,6 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private var autoScrollVelocityY: CGFloat = 0 // screen pt/sec (smoothed)
     private var autoScrollIsTextBox = false
 
-    private func enclosingPDFScrollView() -> UIScrollView? {
-        guard !isInfiniteWhiteboard else { return nil }
-        var cur = superview
-        while let v = cur {
-            if let sv = v as? UIScrollView { return sv }
-            cur = v.superview
-        }
-        return nil
-    }
-
     private func beginSelectionAutoScrollTracking(windowPoint: CGPoint, isTextBox: Bool = false) {
         stopSelectionAutoScroll()
         autoScrollWindowPoint = windowPoint
