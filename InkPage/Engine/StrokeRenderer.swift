@@ -155,6 +155,7 @@ enum StrokeRenderer {
                          context: CGContext, includeGrain: Bool = true, infiniteBoard: Bool = false,
                          replay: InkReplay? = nil,
                          dimmedStrokeIDs: Set<UUID> = [],
+                         dimmedFillStrokeIDs: Set<UUID> = [],
                          dimmedTapeIDs: Set<UUID> = [],
                          dimmedMarkupIDs: Set<UUID> = [],
                          paperStyle: PaperStyle? = nil,
@@ -186,6 +187,7 @@ enum StrokeRenderer {
             context.setAlpha(CGFloat(layer.opacity))
             func paint(_ stroke: InkStroke) {
                 let dimmed = dimmedStrokeIDs.contains(stroke.id)
+                let dimmedFill = !dimmed && stroke.shapeFilled == true && dimmedFillStrokeIDs.contains(stroke.id)
                 let needsBoundedLayer = dimmed && (stroke.tool == .pencil || stroke.shapeFilled == true)
                 if dimmed {
                     context.saveGState()
@@ -209,7 +211,7 @@ enum StrokeRenderer {
                       replay.elapsed - onset < (stroke.points.last?.time ?? 0) else {
                     if stroke.tool == .pencil, [7,8,9,11].contains(stroke.inkVersion ?? 0) {
                         if stroke.shapeFilled == true {
-                            drawStrokeFill(stroke, context: context)
+                            drawStrokeFill(stroke, context: context, alphaScale: dimmedFill ? 0.20 : 1.0)
                         }
                         if infiniteBoard {
                             drawDust(stroke,context:context,opacity: dimmed ? 1.0 : effOpacity, preferSprites: preferSprites)
@@ -218,7 +220,7 @@ enum StrokeRenderer {
                         }
                         return
                     }
-                    draw(stroke, context: context, includeGrain: includeGrain, preferSprites: preferSprites)
+                    draw(stroke, context: context, includeGrain: includeGrain, preferSprites: preferSprites, fillAlphaScale: dimmedFill ? 0.20 : 1.0)
                     return
                 }
                 let cursor = replay.elapsed - onset
@@ -1880,10 +1882,10 @@ enum StrokeRenderer {
         ribbons.setObject(ribbon, forKey: stroke.id as NSUUID, cost: 1024 + stroke.points.count * (stroke.inkVersion == 4 ? 1280 : 320))
     }
 
-    static func draw(_ stroke: InkStroke, context: CGContext, includeGrain: Bool = true, cacheGeometry: Bool = true, preferSprites: Bool = false) {
+    static func draw(_ stroke: InkStroke, context: CGContext, includeGrain: Bool = true, cacheGeometry: Bool = true, preferSprites: Bool = false, fillAlphaScale: CGFloat = 1.0) {
         guard !stroke.points.isEmpty else { return }
         if stroke.shapeFilled == true {
-            drawStrokeFill(stroke, context: context)
+            drawStrokeFill(stroke, context: context, alphaScale: fillAlphaScale)
         }
         if stroke.tool == .pencil && (stroke.inkVersion == 7 || stroke.inkVersion == 8 || stroke.inkVersion == 9 || stroke.inkVersion == 11) { drawDust(stroke,context:context,preferSprites:preferSprites); return }
 
@@ -2120,14 +2122,14 @@ enum StrokeRenderer {
     /// For translucent outlines (highlighter / pencil / translucent fills), punches out the exact
     /// outline footprint via `.destinationOut` inside an isolated transparency layer so the fill sits
     /// strictly inside the contour with ZERO dark overlap ring!
-    private static func drawStrokeFill(_ stroke: InkStroke, context: CGContext) {
+    private static func drawStrokeFill(_ stroke: InkStroke, context: CGContext, alphaScale: CGFloat = 1.0) {
         let path = closedFillPath(for: stroke)
         let box = path.boundingBoxOfPath
         guard !box.isNull, !box.isEmpty else { return }
         let fillHex = stroke.effectiveFillColorHex
         let baseColor = UIColor(hex: fillHex)
         let fillTool = stroke.effectiveFillTool
-        let fillOp = CGFloat(stroke.effectiveFillOpacity)
+        let fillOp = CGFloat(stroke.effectiveFillOpacity) * alphaScale
         let punchOutline = (stroke.tool == .highlighter || fillTool == .highlighter || stroke.tool == .pencil)
 
         context.saveGState()
@@ -2139,7 +2141,7 @@ enum StrokeRenderer {
 
         switch fillTool {
         case .pencil:
-            let op = CGFloat(BrushMath.clamp(Double(fillOp), 0.15, 1.0))
+            let op = CGFloat(BrushMath.clamp(Double(fillOp), 0.02, 1.0))
             let tileKey = "pencilFill2-\(fillHex.uppercased())-\(Int((op * 100).rounded()))" as NSString
             let patternColor: UIColor
             if let cached = graphiteTiles.object(forKey: tileKey) {

@@ -312,11 +312,13 @@ enum MarkActionIconKind: String {
     case cut
     case moveUp
     case moveDown
+    case bringToFront
+    case sendToBack
 }
 
 struct MarkActionIcon: View {
     let kind: MarkActionIconKind
-    var size: CGFloat = 19
+    var size: CGFloat = 20.5
 
     var body: some View {
         Canvas { ctx, sz in
@@ -341,7 +343,7 @@ struct MarkActionIcon: View {
     }
 
     private static func draw(kind: MarkActionIconKind, in s: CGFloat, stroke: GraphicsContext.Shading, context ctx: inout GraphicsContext) {
-        let lw = max(1.35, s * 0.082)
+        let lw = max(1.5, s * 0.086)
         let style = StrokeStyle(lineWidth: lw, lineCap: .round, lineJoin: .round)
         let dashStyle = StrokeStyle(lineWidth: lw * 0.92, lineCap: .round, lineJoin: .round, dash: [s * 0.12, s * 0.11])
 
@@ -469,11 +471,49 @@ struct MarkActionIcon: View {
                 p.addLine(to: CGPoint(x: s * 0.89, y: s * 0.68))
             }
             ctx.stroke(downArrow, with: stroke, style: style)
+
+        case .bringToFront:
+            let bar = Path { p in
+                p.move(to: CGPoint(x: s * 0.16, y: s * 0.14))
+                p.addLine(to: CGPoint(x: s * 0.84, y: s * 0.14))
+            }
+            ctx.stroke(bar, with: stroke, style: style)
+            let card = Path(roundedRect: CGRect(x: s * 0.16, y: s * 0.30, width: s * 0.42, height: s * 0.28), cornerRadius: s * 0.08)
+            ctx.stroke(card, with: stroke, style: style)
+            let base = Path(roundedRect: CGRect(x: s * 0.16, y: s * 0.66, width: s * 0.42, height: s * 0.20), cornerRadius: s * 0.06)
+            ctx.stroke(base, with: stroke, style: dashStyle)
+            let arrow = Path { p in
+                p.move(to: CGPoint(x: s * 0.78, y: s * 0.86))
+                p.addLine(to: CGPoint(x: s * 0.78, y: s * 0.26))
+                p.move(to: CGPoint(x: s * 0.67, y: s * 0.38))
+                p.addLine(to: CGPoint(x: s * 0.78, y: s * 0.25))
+                p.addLine(to: CGPoint(x: s * 0.89, y: s * 0.38))
+            }
+            ctx.stroke(arrow, with: stroke, style: style)
+
+        case .sendToBack:
+            let bar = Path { p in
+                p.move(to: CGPoint(x: s * 0.16, y: s * 0.86))
+                p.addLine(to: CGPoint(x: s * 0.84, y: s * 0.86))
+            }
+            ctx.stroke(bar, with: stroke, style: style)
+            let top = Path(roundedRect: CGRect(x: s * 0.16, y: s * 0.14, width: s * 0.42, height: s * 0.20), cornerRadius: s * 0.06)
+            ctx.stroke(top, with: stroke, style: dashStyle)
+            let card = Path(roundedRect: CGRect(x: s * 0.16, y: s * 0.42, width: s * 0.42, height: s * 0.28), cornerRadius: s * 0.08)
+            ctx.stroke(card, with: stroke, style: style)
+            let arrow = Path { p in
+                p.move(to: CGPoint(x: s * 0.78, y: s * 0.14))
+                p.addLine(to: CGPoint(x: s * 0.78, y: s * 0.74))
+                p.move(to: CGPoint(x: s * 0.67, y: s * 0.62))
+                p.addLine(to: CGPoint(x: s * 0.78, y: s * 0.75))
+                p.addLine(to: CGPoint(x: s * 0.89, y: s * 0.62))
+            }
+            ctx.stroke(arrow, with: stroke, style: style)
         }
     }
 
     private static func drawCG(kind: MarkActionIconKind, in s: CGFloat, color: UIColor, cg: CGContext) {
-        let lw = max(1.35, s * 0.082)
+        let lw = max(1.5, s * 0.086)
         cg.setStrokeColor(color.cgColor)
         cg.setFillColor(color.cgColor)
         cg.setLineWidth(lw)
@@ -590,6 +630,36 @@ struct MarkActionIcon: View {
             down.addLine(to: CGPoint(x: s * 0.78, y: s * 0.81))
             down.addLine(to: CGPoint(x: s * 0.89, y: s * 0.68))
             strokeSolid(down)
+
+        case .bringToFront:
+            let bar = CGMutablePath()
+            bar.move(to: CGPoint(x: s * 0.16, y: s * 0.14))
+            bar.addLine(to: CGPoint(x: s * 0.84, y: s * 0.14))
+            strokeSolid(bar)
+            strokeSolid(UIBezierPath(roundedRect: CGRect(x: s * 0.16, y: s * 0.30, width: s * 0.42, height: s * 0.28), cornerRadius: s * 0.08).cgPath)
+            strokeDashed(UIBezierPath(roundedRect: CGRect(x: s * 0.16, y: s * 0.66, width: s * 0.42, height: s * 0.20), cornerRadius: s * 0.06).cgPath)
+            let arrow = CGMutablePath()
+            arrow.move(to: CGPoint(x: s * 0.78, y: s * 0.86))
+            arrow.addLine(to: CGPoint(x: s * 0.78, y: s * 0.26))
+            arrow.move(to: CGPoint(x: s * 0.67, y: s * 0.38))
+            arrow.addLine(to: CGPoint(x: s * 0.78, y: s * 0.25))
+            arrow.addLine(to: CGPoint(x: s * 0.89, y: s * 0.38))
+            strokeSolid(arrow)
+
+        case .sendToBack:
+            let bar = CGMutablePath()
+            bar.move(to: CGPoint(x: s * 0.16, y: s * 0.86))
+            bar.addLine(to: CGPoint(x: s * 0.84, y: s * 0.86))
+            strokeSolid(bar)
+            strokeDashed(UIBezierPath(roundedRect: CGRect(x: s * 0.16, y: s * 0.14, width: s * 0.42, height: s * 0.20), cornerRadius: s * 0.06).cgPath)
+            strokeSolid(UIBezierPath(roundedRect: CGRect(x: s * 0.16, y: s * 0.42, width: s * 0.42, height: s * 0.28), cornerRadius: s * 0.08).cgPath)
+            let arrow = CGMutablePath()
+            arrow.move(to: CGPoint(x: s * 0.78, y: s * 0.14))
+            arrow.addLine(to: CGPoint(x: s * 0.78, y: s * 0.74))
+            arrow.move(to: CGPoint(x: s * 0.67, y: s * 0.62))
+            arrow.addLine(to: CGPoint(x: s * 0.78, y: s * 0.75))
+            arrow.addLine(to: CGPoint(x: s * 0.89, y: s * 0.62))
+            strokeSolid(arrow)
         }
     }
 }

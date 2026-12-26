@@ -391,13 +391,13 @@ final class MetalLiveInkView: UIView {
 
     private func configureGeometry(area: CGRect, density: CGFloat, origin: CGPoint, sx: CGFloat, sy: CGFloat, device: MTLDevice) -> Bool {
         guard !area.isEmpty, area.width > 0.5, area.height > 0.5 else { return false }
-        let clampedDensity = min(density, 2048.0 / max(area.width, area.height, 1.0))
+        let clampedDensity = min(density, 4096.0 / max(area.width, area.height, 1.0))
         guard clampedDensity > 0.1 else { return false }
 
         if metal.device == nil {
             metal.device = device
             metal.isOpaque = false
-            metal.maximumDrawableCount = 2
+            metal.maximumDrawableCount = 3
             metal.presentsWithTransaction = false
             metal.framebufferOnly = true
             metal.pixelFormat = .bgra8Unorm
@@ -430,7 +430,7 @@ final class MetalLiveInkView: UIView {
     private func buildActiveVertices(_ stroke: InkStroke, predictions: [InkPoint], area: CGRect, density: CGFloat,
                                      origin: CGPoint, sx: CGFloat, sy: CGFloat, layerOpacity: CGFloat, device: MTLDevice) -> Bool {
         guard configureGeometry(area: area, density: density, origin: origin, sx: sx, sy: sy, device: device) else { return false }
-        let clampedDensity = min(density, 2048.0 / max(area.width, area.height, 1.0))
+        let clampedDensity = min(density, 4096.0 / max(area.width, area.height, 1.0))
 
         let rgba = Self.resolvedRGBA(for: stroke, layerOpacity: layerOpacity)
         isPencilStroke = (stroke.tool == .pencil)
@@ -1235,13 +1235,13 @@ final class MetalLaserView: UIView {
         guard let (device, _, _) = MetalLiveInkView.sharedResources,
               MetalLiveInkView.laserPipeline != nil,
               !area.isEmpty, area.width > 0.5, area.height > 0.5 else { return nil }
-        let clampedDensity = min(density, 2048.0 / max(area.width, area.height, 1.0))
+        let clampedDensity = min(density, 4096.0 / max(area.width, area.height, 1.0))
         guard clampedDensity > 0.1 else { return nil }
 
         if metal.device == nil {
             metal.device = device
             metal.isOpaque = false
-            metal.maximumDrawableCount = 2
+            metal.maximumDrawableCount = 3
             metal.presentsWithTransaction = !hasPresented
             metal.framebufferOnly = true
             metal.pixelFormat = .bgra8Unorm

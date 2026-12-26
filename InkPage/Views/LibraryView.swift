@@ -1416,44 +1416,29 @@ struct LibraryView: View {
                     .buttonStyle(LiquidGlassCircleButtonStyle())
                     .accessibilityLabel(showingSidebar ? "收起侧栏" : "展开侧栏")
 
-                    // Direct 1-tap Grid / List switcher pill (replaces burying layout toggle inside `...`)
+                    // Native Liquid Glass segmented tabs for 1-tap Grid / List switching
                     if showInlineViewToggle {
-                        HStack(spacing: 2) {
-                            Button {
+                        Picker("视图模式", selection: Binding(
+                            get: { isListMode },
+                            set: { next in
                                 withAnimation(.easeOut(duration: 0.20)) {
                                     isHome = false
-                                    isListMode = false
+                                    isListMode = next
                                 }
-                                InkDiagnostics.shared.recordAction("toggle_view_mode", detail: "grid")
-                            } label: {
-                                Image(systemName: "square.grid.2x2")
-                                    .font(.system(size: 14, weight: .semibold))
-                                    .foregroundStyle(!isListMode ? Color.markAccent : Color.secondary)
-                                    .frame(width: 34, height: 32)
-                                    .background(!isListMode ? Color.markAccent.opacity(0.14) : Color.clear, in: Capsule())
+                                InkDiagnostics.shared.recordAction("toggle_view_mode", detail: next ? "list" : "grid")
                             }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("网格视图")
-
-                            Button {
-                                withAnimation(.easeOut(duration: 0.20)) {
-                                    isHome = false
-                                    isListMode = true
-                                }
-                                InkDiagnostics.shared.recordAction("toggle_view_mode", detail: "list")
-                            } label: {
-                                Image(systemName: "list.bullet")
-                                    .font(.system(size: 14, weight: .semibold))
-                                    .foregroundStyle(isListMode ? Color.markAccent : Color.secondary)
-                                    .frame(width: 34, height: 32)
-                                    .background(isListMode ? Color.markAccent.opacity(0.14) : Color.clear, in: Capsule())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("列表视图")
+                        )) {
+                            Image(systemName: "square.grid.2x2")
+                                .accessibilityLabel("网格视图")
+                                .tag(false)
+                            Image(systemName: "list.bullet")
+                                .accessibilityLabel("列表视图")
+                                .tag(true)
                         }
-                        .padding(4)
-                        .frame(height: 40)
-                        .liquidGlass(cornerRadius: 999, interactive: false)
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .frame(width: 86, height: 36)
+                        .tint(Color.markAccent)
                     }
                 }
 
@@ -2377,6 +2362,17 @@ private final class CreationMenuOverlayView: UIView {
     private let selectionFeedback = UISelectionFeedbackGenerator()
     private(set) var highlightedIndex: Int? = nil
 
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        // Let a second tap directly on "+ 新建" pass through to NewCreationUIButton so double-tap quick-create works!
+        if let anchor = anchorButton {
+            let ptInAnchor = convert(point, to: anchor)
+            if anchor.bounds.insetBy(dx: -4, dy: -4).contains(ptInAnchor) {
+                return nil
+            }
+        }
+        return super.hitTest(point, with: event)
+    }
+
     init(anchorButton: UIView, items: [RowItem], onDismiss: @escaping () -> Void) {
         self.anchorButton = anchorButton
         self.items = items
@@ -2649,7 +2645,17 @@ private final class NewCreationUIButton: UIButton {
     }
 
     func configureStyle(iconOnly: Bool, compact: Bool) {
-        var cfg = UIButton.Configuration.filled()
+        var cfg: UIButton.Configuration
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            cfg = UIButton.Configuration.prominentGlass()
+            layer.shadowOpacity = 0
+        } else {
+            cfg = UIButton.Configuration.filled()
+        }
+        #else
+        cfg = UIButton.Configuration.filled()
+        #endif
         cfg.baseBackgroundColor = AppTheme.buttonUIColor
         cfg.baseForegroundColor = .white
         cfg.cornerStyle = .capsule

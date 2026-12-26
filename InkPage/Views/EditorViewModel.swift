@@ -1252,7 +1252,19 @@ final class EditorViewModel: ObservableObject {
         }
     }
 
+    /// IDs of freshly inserted media/shape items still in their initial selection session.
+    /// Overlaid content does NOT follow them until the user deselects and re-selects them.
+    var newlyInsertedSelectionIDs: Set<UUID> = []
+
+    func shouldSuppressOverlaidCompanions(for sel: LassoSelection) -> Bool {
+        guard !newlyInsertedSelectionIDs.isEmpty else { return false }
+        let mediaIDs = sel.imageIDs.union(sel.strokeIDs)
+        guard !mediaIDs.isEmpty else { return false }
+        return mediaIDs.isSubset(of: newlyInsertedSelectionIDs)
+    }
+
     func clearSelection() {
+        newlyInsertedSelectionIDs.removeAll()
         selection = nil
         isSelectionToolbarVisible = false
         selectionClearToken += 1
@@ -1410,7 +1422,7 @@ final class EditorViewModel: ObservableObject {
             guard let idx = content.strokes.firstIndex(where: { $0.id == strokeID }) else { return }
             let oldBox = InkGeometry.bounds(of: content.strokes[idx].points.map(\.cgPoint))
             let baseSel = LassoSelection(pageIndex: page, strokeIDs: [strokeID], bounds: oldBox)
-            let companions = content.overlaidCompanions(for: baseSel, editableLayerIDs: editableLayers)
+            let companions = self.shouldSuppressOverlaidCompanions(for: baseSel) ? LassoSelection(pageIndex: page) : content.overlaidCompanions(for: baseSel, editableLayerIDs: editableLayers)
 
             content.strokes[idx].points = newPoints
             content.strokes[idx].shapeRotation = nil
@@ -1437,7 +1449,7 @@ final class EditorViewModel: ObservableObject {
         defer { finishTrace() }
         let editableLayers = editableLayerIDSet
         mutateContent(page: page) { content in
-            let effective = content.selectionWithOverlaidContent(for: moved, editableLayerIDs: editableLayers)
+            let effective = self.shouldSuppressOverlaidCompanions(for: moved) ? moved : content.selectionWithOverlaidContent(for: moved, editableLayerIDs: editableLayers)
             content.strokes = content.strokes.map { stroke in
                 guard effective.strokeIDs.contains(stroke.id) else { return stroke }
                 var copy = stroke
@@ -1489,7 +1501,7 @@ final class EditorViewModel: ObservableObject {
 
         var src = ink.content(for: sourcePage)
         var dst = ink.content(for: targetPage)
-        let effectiveMoved = src.selectionWithOverlaidContent(for: moved, editableLayerIDs: editableLayerIDSet)
+        let effectiveMoved = self.shouldSuppressOverlaidCompanions(for: moved) ? moved : src.selectionWithOverlaidContent(for: moved, editableLayerIDs: editableLayerIDSet)
 
         var movedStrokes: [InkStroke] = []
         src.strokes.removeAll { stroke in
@@ -1571,7 +1583,7 @@ final class EditorViewModel: ObservableObject {
         for entry in neighborEntries where entry.sourcePage != targetPage && !entry.selection.isEmpty {
             var src = ink.content(for: entry.sourcePage)
             let dx = entry.dx, dy = entry.dy
-            let eff = src.selectionWithOverlaidContent(for: entry.selection, editableLayerIDs: editableLayerIDSet)
+            let eff = self.shouldSuppressOverlaidCompanions(for: entry.selection) ? entry.selection : src.selectionWithOverlaidContent(for: entry.selection, editableLayerIDs: editableLayerIDSet)
 
             var movedStrokes: [InkStroke] = []
             src.strokes.removeAll { stroke in
@@ -1873,7 +1885,15 @@ final class EditorViewModel: ObservableObject {
     // A direct object tap expands to its editable group. Clipboard items already
     // contain the exact set to select, even when the destination layer changes.
     func selectObjects(in items: PageContent, page: Int, id: UUID? = nil,
-                       group: UUID? = nil, showTools: Bool = true) {
+                       group: UUID? = nil, showTools: Bool = true,
+                       isFreshlyInserted: Bool = false) {
+        if isFreshlyInserted {
+            let freshImages = Set(items.images.map(\.id))
+            let freshShapes = Set(items.strokes.filter { $0.tool == .shape || $0.shapeKind != nil }.map(\.id))
+            newlyInsertedSelectionIDs = freshImages.union(freshShapes)
+        } else {
+            newlyInsertedSelectionIDs.removeAll()
+        }
         func matches(_ itemID: UUID, _ groupID: UUID?, _ layer: UUID?) -> Bool {
             id == nil || ((id == itemID || (group != nil && group == groupID)) && ink.isEditable(layerID: layer))
         }
@@ -1951,7 +1971,7 @@ final class EditorViewModel: ObservableObject {
                         x: origin.x, y: origin.y, width: width, height: height,
                         layerID: ink.activeLayer.id)
                 mutateContent(page: destination) { $0.images.append(annotation) }
-                selectObjects(in: PageContent(images: [annotation]), page: destination, showTools: false)
+                selectObjects(in: PageContent(images: [annotation]), page: destination, showTools: false, isFreshlyInserted: true)
             } else if let text = UIPasteboard.general.string, !text.isEmpty {
                 let label = TextAnnotation(text: text,x: target.x,y: target.y,width: 320,
                     fontSize: settings.width(for: .text),colorHex: settings.colorHex(for: .text),
@@ -1981,7 +2001,7 @@ final class EditorViewModel: ObservableObject {
             content.texts += items.texts
             content.tapes += items.tapes
         }
-        selectObjects(in: items, page: destination, showTools: false)
+        selectObjects(in: items, page: destination, showTools: false, isFreshlyInserted: true)
     }
 
     enum StackMove { case front, up, down, back }
@@ -2098,7 +2118,7 @@ final class EditorViewModel: ObservableObject {
         defer { finishTrace() }
         let editableLayers = editableLayerIDSet
         mutateContent(page: sel.pageIndex) { content in
-            let effective = content.selectionWithOverlaidContent(for: sel, editableLayerIDs: editableLayers)
+            let effective = self.shouldSuppressOverlaidCompanions(for: sel) ? sel : content.selectionWithOverlaidContent(for: sel, editableLayerIDs: editableLayers)
             content.transformAll(by: transform, scale: scale, angle: angle, selection: effective)
         }
         selection = sel
@@ -2208,7 +2228,7 @@ final class EditorViewModel: ObservableObject {
         }
         let editableLayers = editableLayerIDSet
         mutateContent(page: currentSelection.pageIndex) { content in
-            let effective = content.selectionWithOverlaidContent(for: currentSelection, editableLayerIDs: editableLayers)
+            let effective = self.shouldSuppressOverlaidCompanions(for: currentSelection) ? currentSelection : content.selectionWithOverlaidContent(for: currentSelection, editableLayerIDs: editableLayers)
             content.strokes = content.strokes.map { stroke in
                 guard effective.strokeIDs.contains(stroke.id) else { return stroke }
                 var copy = stroke
@@ -2646,7 +2666,7 @@ final class EditorViewModel: ObservableObject {
         }
         let editableLayers = editableLayerIDSet
         mutateContent(page: page) { content in
-            let companions = content.overlaidCompanions(for: selection, editableLayerIDs: editableLayers)
+            let companions = self.shouldSuppressOverlaidCompanions(for: selection) ? LassoSelection(pageIndex: page) : content.overlaidCompanions(for: selection, editableLayerIDs: editableLayers)
             content.images.remove(at: index)
             switch action {
             case .front: content.images.append(image)
@@ -2754,7 +2774,7 @@ final class EditorViewModel: ObservableObject {
         mutateContent(page: insertPage) { content in
             content.images.append(annotation)
         }
-        selectObjects(in: PageContent(images: [annotation]), page: insertPage)
+        selectObjects(in: PageContent(images: [annotation]), page: insertPage, isFreshlyInserted: true)
     }
 
     // MARK: Layers

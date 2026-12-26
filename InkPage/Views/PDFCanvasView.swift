@@ -168,6 +168,11 @@ struct PDFCanvasView: UIViewRepresentable {
         pdfView.autoScales = true
         context.coordinator.applyDisplayLayout(to: pdfView, singlePage: effectiveSinglePage, narrowMargins: narrowMargins)
         pdfView.backgroundColor = .secondarySystemBackground
+        for sub in pdfView.subviews {
+            if let sv = sub as? UIScrollView {
+                sv.contentInsetAdjustmentBehavior = .never
+            }
+        }
         pdfView.minScaleFactor = 0.4
         pdfView.maxScaleFactor = 6.0
         let usesIndependentDoc = viewModel.linkedPDFs.allObjects.contains { $0.window != nil && $0.document === viewModel.document }
@@ -810,10 +815,10 @@ struct PDFCanvasView: UIViewRepresentable {
                 guard let self, self.pdfView?.displayDirection != .horizontal else { return [] }
                 return self.canvases.values.filter { $0.window != nil && $0.pageIndex != sourceCanvas.pageIndex }
             }
-            canvas.onHoverErasePreviewChanged = { [weak self] strokeIDs, tapeIDs in
+            canvas.onHoverErasePreviewChanged = { [weak self] strokeIDs, fillIDs, tapeIDs in
                 guard let self else { return }
                 for (_, otherCanvas) in self.canvases where otherCanvas.window != nil {
-                    otherCanvas.setExternalHoveredErasePreview(strokes: strokeIDs, tapes: tapeIDs)
+                    otherCanvas.setExternalHoveredErasePreview(strokes: strokeIDs, fills: fillIDs, tapes: tapeIDs)
                 }
             }
             canvas.onCrossPageErasePoint = { [weak self] targetPage, prevPoint, targetPoint, settings in

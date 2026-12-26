@@ -24,6 +24,7 @@ final class MetalWhiteboardView: UIView {
         var excludedSelection: LassoSelection?
         var searchHighlights: [CGRect]
         var dimmedStrokeIDs: Set<UUID> = []
+        var dimmedFillStrokeIDs: Set<UUID> = []
         var dimmedTapeIDs: Set<UUID> = []
         var replay: InkReplay? = nil
         var highlighterStacking: Bool = true
@@ -949,7 +950,13 @@ final class MetalWhiteboardView: UIView {
                     }
                 }
             } else {
-                let item = RasterItem.stroke(rawStroke)
+                var strokeForRaster = rawStroke
+                if !scene.dimmedStrokeIDs.contains(rawStroke.id),
+                   scene.dimmedFillStrokeIDs.contains(rawStroke.id),
+                   rawStroke.shapeFilled == true {
+                    strokeForRaster.shapeFillOpacity = rawStroke.effectiveFillOpacity * 0.20
+                }
+                let item = RasterItem.stroke(strokeForRaster)
                 let rect = item.worldRect
                 let allowSync = handoff
                 guard rect.intersects(visibleWorld),

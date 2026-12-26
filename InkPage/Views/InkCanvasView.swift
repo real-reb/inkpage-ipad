@@ -448,7 +448,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     var onCrossPageLookup: ((CGPoint, InkCanvasView) -> (pageIndex: Int, pagePoint: CGPoint, canvas: InkCanvasView)?)?
     var onCrossPageNeighbors: ((InkCanvasView) -> [InkCanvasView])?
     var onConsolidateCrossPageLasso: ((Int, LassoSelection, [(sourcePage: Int, selection: LassoSelection, dx: Double, dy: Double)]) -> LassoSelection)?
-    var onHoverErasePreviewChanged: ((Set<UUID>, Set<UUID>) -> Void)?
+    var onHoverErasePreviewChanged: ((Set<UUID>, Set<UUID>, Set<UUID>) -> Void)?
     var onCrossPageStrokesFinished: (([(Int, InkStroke)]) -> Void)?
     var onCrossPageErasePoint: ((Int, CGPoint?, CGPoint, ToolSettings) -> Void)?
     var onLocalEraseModified: ((Int) -> Void)?
@@ -731,12 +731,14 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         layers: [InkLayer],
         night: Bool,
         dimmedStrokeIDs: Set<UUID> = [],
+        dimmedFillStrokeIDs: Set<UUID> = [],
         dimmedTapeIDs: Set<UUID> = [],
         highlighterStacking: Bool = true,
         context: CGContext
     ) {
         guard !slices.isEmpty else { return }
         let dimStrokes = dimmedStrokeIDs
+        let dimFills = dimmedFillStrokeIDs
         let dimTapes = dimmedTapeIDs
         let effectiveLayers = layers.isEmpty ? [InkLayer(name: "图层 1")] : layers
         let layerMap = Dictionary(uniqueKeysWithValues: effectiveLayers.map { ($0.id, $0) })
@@ -800,7 +802,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                             let pad: CGFloat = max(12.0, s.baseWidth * 2.0)
                             context.beginTransparencyLayer(in: InkGeometry.strokeBounds(s).insetBy(dx: -pad, dy: -pad), auxiliaryInfo: nil)
                         }
-                        StrokeRenderer.draw(s, context: context, includeGrain: false, preferSprites: true)
+                        let dimmedFill = !dimmed && s.shapeFilled == true && dimFills.contains(s.id)
+                        StrokeRenderer.draw(s, context: context, includeGrain: false, preferSprites: true, fillAlphaScale: dimmedFill ? 0.20 : 1.0)
                         if needsLayer { context.endTransparencyLayer() }
                         context.restoreGState()
                     }
@@ -818,7 +821,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                         let pad: CGFloat = max(12.0, s.baseWidth * 2.0)
                         context.beginTransparencyLayer(in: InkGeometry.strokeBounds(s).insetBy(dx: -pad, dy: -pad), auxiliaryInfo: nil)
                     }
-                    StrokeRenderer.draw(s, context: context, includeGrain: false, preferSprites: true)
+                    let dimmedFill = !dimmed && s.shapeFilled == true && dimFills.contains(s.id)
+                    StrokeRenderer.draw(s, context: context, includeGrain: false, preferSprites: true, fillAlphaScale: dimmedFill ? 0.20 : 1.0)
                     if needsLayer { context.endTransparencyLayer() }
                     context.restoreGState()
                 }
@@ -838,10 +842,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 } else {
                     context.setAlpha(CGFloat(lyr.opacity))
                 }
+                let dimmedFill = !dimmed && s.shapeFilled == true && dimFills.contains(s.id)
                 if s.tool == .pencil, [7, 8, 9, 11].contains(s.inkVersion ?? 0) {
                     StrokeRenderer.drawDust(s, context: context, opacity: dimmed ? 1.0 : CGFloat(lyr.opacity), preferSprites: true)
                 } else {
-                    StrokeRenderer.draw(s, context: context, includeGrain: true, preferSprites: true)
+                    StrokeRenderer.draw(s, context: context, includeGrain: true, preferSprites: true, fillAlphaScale: dimmedFill ? 0.20 : 1.0)
                 }
                 if needsLayer { context.endTransparencyLayer() }
                 context.restoreGState()
@@ -935,7 +940,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
 
     private func effectiveSelection(for sel: LassoSelection) -> LassoSelection {
-        content.selectionWithOverlaidContent(for: sel, editableLayerIDs: editableLayerIDSet)
+        if textModel?.shouldSuppressOverlaidCompanions(for: sel) == true { return sel }
+        return content.selectionWithOverlaidContent(for: sel, editableLayerIDs: editableLayerIDSet)
     }
 
     private var currentExcludedSelection: LassoSelection? {
@@ -1507,9 +1513,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         return abs(entry.scale - max(scale, 1.0)) < 0.35
     }
     private var hoveredWholeEraseStrokeIDs: Set<UUID> = []
+    private var hoveredWholeEraseFillIDs: Set<UUID> = []
     private var hoveredWholeEraseTapeIDs: Set<UUID> = []
     private var hoveredWholeEraseMarkupIDs: Set<UUID> = []
     private var externalHoveredEraseStrokeIDs: Set<UUID> = []
+    private var externalHoveredEraseFillIDs: Set<UUID> = []
     private var externalHoveredEraseTapeIDs: Set<UUID> = []
     private var pendingHoverPDFRedraw = false
     private var lastHoverEraseCheckPoint: CGPoint?
@@ -1517,30 +1525,175 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private var effectiveHoveredEraseStrokeIDs: Set<UUID> {
         externalHoveredEraseStrokeIDs.isEmpty ? hoveredWholeEraseStrokeIDs : hoveredWholeEraseStrokeIDs.union(externalHoveredEraseStrokeIDs)
     }
+    private var effectiveHoveredEraseFillIDs: Set<UUID> {
+        externalHoveredEraseFillIDs.isEmpty ? hoveredWholeEraseFillIDs : hoveredWholeEraseFillIDs.union(externalHoveredEraseFillIDs)
+    }
     private var effectiveHoveredEraseTapeIDs: Set<UUID> {
         externalHoveredEraseTapeIDs.isEmpty ? hoveredWholeEraseTapeIDs : hoveredWholeEraseTapeIDs.union(externalHoveredEraseTapeIDs)
     }
-    private func requestHoverEraseRedraw() {
+    private func requestHoverEraseRedraw(changedStrokes: Set<UUID> = [], changedTapes: Set<UUID> = [], changedMarkups: Set<UUID> = []) {
         if usesMetalWhiteboard {
             renderMetalWhiteboard()
         } else if !isInfiniteWhiteboard {
-            // Coalesce rapid 120Hz hover changes: never abort an in-flight render (which would cause
-            // multi-second starvation when sweeping over dense stroke clusters); instead schedule one
-            // follow-up pass as soon as the active frame commits!
             if pdfAsyncRenderInFlight {
                 pendingHoverPDFRedraw = true
-            } else {
-                scheduleAsyncPDFInkRender()
+                return
             }
+            if (!changedStrokes.isEmpty || !changedTapes.isEmpty || !changedMarkups.isEmpty),
+               patchPDFStaticInkForHover(changedStrokes: changedStrokes, changedTapes: changedTapes, changedMarkups: changedMarkups) {
+                return
+            }
+            scheduleAsyncPDFInkRender()
         } else {
             invalidateCache()
         }
     }
-    func setExternalHoveredErasePreview(strokes: Set<UUID>, tapes: Set<UUID>) {
-        guard externalHoveredEraseStrokeIDs != strokes || externalHoveredEraseTapeIDs != tapes else { return }
+
+    /// Fast ~2ms dirty-rect partial patch on `staticInkLayer` when only whole-stroke eraser hover dimming changes,
+    /// avoiding a 50-200ms full-page redraw of hundreds of strokes on every Pencil hover movement.
+    private func patchPDFStaticInkForHover(changedStrokes: Set<UUID>, changedTapes: Set<UUID>, changedMarkups: Set<UUID>) -> Bool {
+        guard !isInfiniteWhiteboard, window != nil, !bounds.isEmpty,
+              staticInkReady, !staticInkLayer.isHidden,
+              let rawContents = staticInkLayer.contents,
+              CFGetTypeID(rawContents as CFTypeRef) == CGImage.typeID else { return false }
+        let baseCG = rawContents as! CGImage
+        let area = staticInkLayer.frame
+        guard !area.isEmpty, area.width > 1, area.height > 1 else { return false }
+
+        var dirtyPage = CGRect.null
+        for s in content.strokes where changedStrokes.contains(s.id) {
+            let pad = max(12.0, s.baseWidth * 2.2)
+            dirtyPage = dirtyPage.union(InkGeometry.strokeBounds(s).insetBy(dx: -pad, dy: -pad))
+        }
+        for t in content.tapes where changedTapes.contains(t.id) {
+            let pad = max(14.0, t.width * 1.6)
+            dirtyPage = dirtyPage.union(InkGeometry.bounds(of: t.points.map(\.cgPoint)).insetBy(dx: -pad, dy: -pad))
+        }
+        for m in content.pdfMarkups where changedMarkups.contains(m.id) {
+            for r in m.rects {
+                dirtyPage = dirtyPage.union(r.insetBy(dx: -8, dy: -8))
+            }
+        }
+        for slice in crossPageOverflow {
+            for s in slice.strokes where changedStrokes.contains(s.id) {
+                let pad = max(12.0, s.baseWidth * 2.2)
+                dirtyPage = dirtyPage.union(InkGeometry.strokeBounds(s).offsetBy(dx: slice.offset.x, dy: slice.offset.y).insetBy(dx: -pad, dy: -pad))
+            }
+            for t in slice.tapes where changedTapes.contains(t.id) {
+                let pad = max(14.0, t.width * 1.6)
+                dirtyPage = dirtyPage.union(InkGeometry.bounds(of: t.points.map(\.cgPoint)).offsetBy(dx: slice.offset.x, dy: slice.offset.y).insetBy(dx: -pad, dy: -pad))
+            }
+        }
+        guard !dirtyPage.isNull, !dirtyPage.isEmpty else { return false }
+        let worldRect = CGRect(origin: .zero, size: pageSize)
+        dirtyPage = dirtyPage.intersection(worldRect)
+        guard !dirtyPage.isEmpty else { return false }
+        // If dirty area covers most of the page, fall back to standard async render.
+        if dirtyPage.width * dirtyPage.height > worldRect.width * worldRect.height * 0.65 { return false }
+
+        let pxW = baseCG.width
+        let pxH = baseCG.height
+        guard pxW > 0, pxH > 0 else { return false }
+        let effX = CGFloat(pxW) / area.width
+        let effY = CGFloat(pxH) / area.height
+        let ox = offsetX, oy = offsetY, sx = scaleX, sy = scaleY
+        let tpl = paperStyle.template
+        let pStyle = paperStyle
+        let isNight = night
+        let lyr = layers
+        let dimStrokes = effectiveHoveredEraseStrokeIDs
+        let dimFills = effectiveHoveredEraseFillIDs
+        let dimTapes = effectiveHoveredEraseTapeIDs
+        let dimMarkups = hoveredWholeEraseMarkupIDs
+        let overflowSlices = crossPageOverflow
+        let hlStack = settingsProvider().highlighterStacking
+        var visible = content
+        if inlineText != nil, let id = textModel?.editingText?.id {
+            visible.texts = visible.texts.filter { $0.id != id }
+        }
+        if let excludedSel = currentExcludedSelection {
+            visible.strokes.removeAll { excludedSel.strokeIDs.contains($0.id) }
+            visible.texts.removeAll { excludedSel.textIDs.contains($0.id) }
+            visible.images.removeAll { excludedSel.imageIDs.contains($0.id) }
+            visible.tapes.removeAll { excludedSel.tapeIDs.contains($0.id) }
+        }
+
+        let gen = bumpPDFRenderGeneration()
+        pdfAsyncRenderInFlight = true
+        pendingHoverPDFRedraw = false
+        pageRenderQueue.async { [weak self] in
+            guard let self, self.isPDFRenderGenerationCurrent(gen) else { return }
+            let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+            guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+                  let ctx = CGContext(data: nil, width: pxW, height: pxH, bitsPerComponent: 8,
+                                      bytesPerRow: pxW * 4, space: space, bitmapInfo: bitmapInfo) else {
+                DispatchQueue.main.async { [weak self] in
+                    if let self, self.pdfRenderGeneration == gen { self.pdfAsyncRenderInFlight = false }
+                }
+                return
+            }
+            ctx.setBlendMode(.copy)
+            ctx.draw(baseCG, in: CGRect(x: 0, y: 0, width: pxW, height: pxH))
+            ctx.setBlendMode(.normal)
+            ctx.setAllowsAntialiasing(true)
+            ctx.setShouldAntialias(true)
+            ctx.translateBy(x: 0, y: CGFloat(pxH))
+            ctx.scaleBy(x: effX, y: -effY)
+            ctx.translateBy(x: -area.minX, y: -area.minY)
+            ctx.translateBy(x: ox, y: oy)
+            ctx.scaleBy(x: sx, y: sy)
+            ctx.clip(to: dirtyPage)
+            ctx.clear(dirtyPage)
+            UIGraphicsPushContext(ctx)
+            StrokeRenderer.drawPage(
+                template: tpl,
+                content: NightPaper.page(visible, isNight),
+                layers: lyr,
+                in: worldRect,
+                cullRect: dirtyPage,
+                context: ctx,
+                includeGrain: true,
+                infiniteBoard: false,
+                dimmedStrokeIDs: dimStrokes,
+                dimmedFillStrokeIDs: dimFills,
+                dimmedTapeIDs: dimTapes,
+                dimmedMarkupIDs: dimMarkups,
+                paperStyle: pStyle,
+                nightPaper: isNight,
+                preferSprites: true,
+                highlighterStacking: hlStack
+            )
+            if !overflowSlices.isEmpty {
+                self.drawCrossPageOverflow(overflowSlices, layers: lyr, night: isNight, dimmedStrokeIDs: dimStrokes, dimmedFillStrokeIDs: dimFills, dimmedTapeIDs: dimTapes, highlighterStacking: hlStack, context: ctx)
+            }
+            UIGraphicsPopContext()
+            guard self.isPDFRenderGenerationCurrent(gen) else { return }
+            let patched = ctx.makeImage()
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.pdfRenderGeneration == gen else { return }
+                self.pdfAsyncRenderInFlight = false
+                if let patched {
+                    CATransaction.begin()
+                    CATransaction.setDisableActions(true)
+                    self.staticInkLayer.contents = patched
+                    CATransaction.commit()
+                }
+                if self.pendingHoverPDFRedraw {
+                    self.pendingHoverPDFRedraw = false
+                    self.scheduleAsyncPDFInkRender()
+                }
+            }
+        }
+        return true
+    }
+    func setExternalHoveredErasePreview(strokes: Set<UUID>, fills: Set<UUID> = [], tapes: Set<UUID>) {
+        guard externalHoveredEraseStrokeIDs != strokes || externalHoveredEraseFillIDs != fills || externalHoveredEraseTapeIDs != tapes else { return }
+        let changedS = externalHoveredEraseStrokeIDs.symmetricDifference(strokes).union(externalHoveredEraseFillIDs.symmetricDifference(fills))
+        let changedT = externalHoveredEraseTapeIDs.symmetricDifference(tapes)
         externalHoveredEraseStrokeIDs = strokes
+        externalHoveredEraseFillIDs = fills
         externalHoveredEraseTapeIDs = tapes
-        requestHoverEraseRedraw()
+        requestHoverEraseRedraw(changedStrokes: changedS, changedTapes: changedT)
     }
     private var usingGPU = false
     private var cpuOnly = false
@@ -1601,6 +1754,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             excludedSelection: excluded,
             searchHighlights: searchHighlightRects,
             dimmedStrokeIDs: hoveredWholeEraseStrokeIDs,
+            dimmedFillStrokeIDs: hoveredWholeEraseFillIDs,
             dimmedTapeIDs: hoveredWholeEraseTapeIDs,
             replay: replayFrame,
             highlighterStacking: settingsProvider().highlighterStacking
@@ -1717,6 +1871,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let effectiveScaleY = CGFloat(pxH) / area.height
 
         let dimStrokes = effectiveHoveredEraseStrokeIDs
+        let dimFills = effectiveHoveredEraseFillIDs
         let dimTapes = effectiveHoveredEraseTapeIDs
         let dimMarkups = hoveredWholeEraseMarkupIDs
         let overflowSlices = crossPageOverflow
@@ -1763,6 +1918,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 includeGrain: true,
                 infiniteBoard: false,
                 dimmedStrokeIDs: dimStrokes,
+                dimmedFillStrokeIDs: dimFills,
                 dimmedTapeIDs: dimTapes,
                 dimmedMarkupIDs: dimMarkups,
                 paperStyle: pStyle,
@@ -1771,7 +1927,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 highlighterStacking: hlStack
             )
             if !overflowSlices.isEmpty {
-                self.drawCrossPageOverflow(overflowSlices, layers: lyr, night: isNight, dimmedStrokeIDs: dimStrokes, dimmedTapeIDs: dimTapes, highlighterStacking: hlStack, context: ctx)
+                self.drawCrossPageOverflow(overflowSlices, layers: lyr, night: isNight, dimmedStrokeIDs: dimStrokes, dimmedFillStrokeIDs: dimFills, dimmedTapeIDs: dimTapes, highlighterStacking: hlStack, context: ctx)
             }
             UIGraphicsPopContext()
             guard self.isPDFRenderGenerationCurrent(gen) else { return }
@@ -1819,6 +1975,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                                 includeGrain: false,
                                 infiniteBoard: false,
                                 dimmedStrokeIDs: dimStrokes,
+                                dimmedFillStrokeIDs: dimFills,
                                 dimmedTapeIDs: dimTapes,
                                 paperStyle: PaperStyle(template: .none),
                                 nightPaper: isNight,
@@ -1827,7 +1984,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                             )
                         }
                         if !belowOverflow.isEmpty {
-                            self.drawCrossPageOverflow(belowOverflow, layers: lyr, night: isNight, dimmedStrokeIDs: dimStrokes, dimmedTapeIDs: dimTapes, highlighterStacking: hlStack, context: bCtx)
+                            self.drawCrossPageOverflow(belowOverflow, layers: lyr, night: isNight, dimmedStrokeIDs: dimStrokes, dimmedFillStrokeIDs: dimFills, dimmedTapeIDs: dimTapes, highlighterStacking: hlStack, context: bCtx)
                         }
                         UIGraphicsPopContext()
                         bridgeImage = bCtx.makeImage()
@@ -3314,18 +3471,41 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         return shapeCorners(stroke)
     }
 
+    private var orientedSelectionCorners: [CGPoint]? = nil
+    private var selectionCumulativeAngle: CGFloat = 0
     private var imageSelected: Bool { selection?.count == 1 && selection?.imageIDs.count == 1 }
     private var rotatableSingleSelected: Bool { imageSelected || selectedSingleShape != nil }
+    private var hasOrientedFrame: Bool {
+        if rotatableSingleSelected && lassoPolygon.count >= 4 { return true }
+        return orientedSelectionCorners?.count == 4
+    }
     private var imageAngle: CGFloat {
-        guard rotatableSingleSelected, lassoPolygon.count >= 4 else { return 0 }
-        return atan2(lassoPolygon[1].y - lassoPolygon[0].y, lassoPolygon[1].x - lassoPolygon[0].x)
+        if rotatableSingleSelected, lassoPolygon.count >= 4 {
+            return atan2(lassoPolygon[1].y - lassoPolygon[0].y, lassoPolygon[1].x - lassoPolygon[0].x)
+        }
+        if let corners = orientedSelectionCorners, corners.count == 4 {
+            return selectionCumulativeAngle
+        }
+        return 0
     }
     private func frameCorners(_ box: CGRect) -> [CGPoint] {
-        guard rotatableSingleSelected, lassoPolygon.count >= 4 else { return controls(box) }
-        return lassoPolygon.prefix(4).map { viewPoint(fromPage: $0) }
+        if rotatableSingleSelected, lassoPolygon.count >= 4 {
+            return lassoPolygon.prefix(4).map { viewPoint(fromPage: $0) }
+        }
+        if let corners = orientedSelectionCorners, corners.count == 4 {
+            return corners.map { viewPoint(fromPage: $0) }
+        }
+        return controls(box)
     }
     private func oppositeCorner(_ point: CGPoint, box: CGRect) -> CGPoint {
-        let corners = rotatableSingleSelected ? Array(lassoPolygon.prefix(4)) : controls(box)
+        let corners: [CGPoint]
+        if rotatableSingleSelected, lassoPolygon.count >= 4 {
+            corners = Array(lassoPolygon.prefix(4))
+        } else if let oriented = orientedSelectionCorners, oriented.count == 4 {
+            corners = oriented
+        } else {
+            corners = controls(box)
+        }
         return corners.max { hypot($0.x-point.x, $0.y-point.y) < hypot($1.x-point.x, $1.y-point.y) } ?? box.origin
     }
     private var selectionBox: CGRect { viewRect(fromPage: InkGeometry.bounds(of: lassoPolygon)) }
@@ -3335,7 +3515,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
     private func rotationPoint(_ box: CGRect) -> CGPoint {
         let gap = 74 / zoomRenderScale
-        if rotatableSingleSelected {
+        if hasOrientedFrame {
             let c = frameCorners(box)
             let dx = c[2].x - c[1].x, dy = c[2].y - c[1].y
             let len = hypot(dx, dy)
@@ -5595,22 +5775,27 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private func clearHoveredWholeErasePreview(redraw: Bool = true) {
         lastHoverEraseCheckPoint = nil
         let hadLocal = !hoveredWholeEraseStrokeIDs.isEmpty
+            || !hoveredWholeEraseFillIDs.isEmpty
             || !hoveredWholeEraseTapeIDs.isEmpty
             || !hoveredWholeEraseMarkupIDs.isEmpty
         guard hadLocal else { return }
+        let oldS = hoveredWholeEraseStrokeIDs.union(hoveredWholeEraseFillIDs)
+        let oldT = hoveredWholeEraseTapeIDs
+        let oldM = hoveredWholeEraseMarkupIDs
         hoveredWholeEraseStrokeIDs.removeAll()
+        hoveredWholeEraseFillIDs.removeAll()
         hoveredWholeEraseTapeIDs.removeAll()
         hoveredWholeEraseMarkupIDs.removeAll()
-        onHoverErasePreviewChanged?([], [])
+        onHoverErasePreviewChanged?([], [], [])
         guard redraw else { return }
-        requestHoverEraseRedraw()
+        requestHoverEraseRedraw(changedStrokes: oldS, changedTapes: oldT, changedMarkups: oldM)
     }
 
     private func updateHoveredWholeErasePreview(at viewPoint: CGPoint, settings: ToolSettings) {
         let now = CACurrentMediaTime()
         if let prev = lastHoverEraseCheckPoint,
-           hypot(viewPoint.x - prev.x, viewPoint.y - prev.y) < 1.5,
-           now - lastHoverEraseCheckTime < 0.016 {
+           hypot(viewPoint.x - prev.x, viewPoint.y - prev.y) < 0.8,
+           now - lastHoverEraseCheckTime < 0.008 {
             return
         }
         lastHoverEraseCheckPoint = viewPoint
@@ -5621,15 +5806,21 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let hitBox = CGRect(origin: center, size: .zero).insetBy(dx: -radius - 4, dy: -radius - 4)
 
         var nextStrokes = Set<UUID>()
+        var nextFillStrokes = Set<UUID>()
         if !content.strokes.isEmpty {
             if viewportIndex == nil { viewportIndex = EraseGrid(content.strokes) }
             let candidates = viewportIndex?.visible(in: hitBox) ?? content.strokes
             for stroke in candidates {
                 guard isEditable(stroke.layerID),
-                      !settings.eraserHighlighterOnly || stroke.tool == .highlighter,
-                      InkGeometry.strokeBounds(stroke).intersects(hitBox),
-                      BrushMath.strokeHit(stroke, center: center, radius: radius) else { continue }
-                nextStrokes.insert(stroke.id)
+                      InkGeometry.strokeBounds(stroke).intersects(hitBox) else { continue }
+                if (!settings.eraserHighlighterOnly || stroke.tool == .highlighter),
+                   BrushMath.strokeHit(stroke, center: center, radius: radius) {
+                    nextStrokes.insert(stroke.id)
+                } else if stroke.shapeFilled == true,
+                          (!settings.eraserHighlighterOnly || stroke.effectiveFillTool == .highlighter),
+                          StrokeRenderer.closedFillPath(for: stroke).contains(center, using: .winding) {
+                    nextFillStrokes.insert(stroke.id)
+                }
             }
         }
 
@@ -5653,10 +5844,15 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             let npBox = CGRect(origin: np, size: .zero).insetBy(dx: -radius - 4, dy: -radius - 4)
             for stroke in slice.strokes {
                 guard isEditable(stroke.layerID),
-                      !settings.eraserHighlighterOnly || stroke.tool == .highlighter,
-                      InkGeometry.strokeBounds(stroke).intersects(npBox),
-                      BrushMath.strokeHit(stroke, center: np, radius: radius) else { continue }
-                nextStrokes.insert(stroke.id)
+                      InkGeometry.strokeBounds(stroke).intersects(npBox) else { continue }
+                if (!settings.eraserHighlighterOnly || stroke.tool == .highlighter),
+                   BrushMath.strokeHit(stroke, center: np, radius: radius) {
+                    nextStrokes.insert(stroke.id)
+                } else if stroke.shapeFilled == true,
+                          (!settings.eraserHighlighterOnly || stroke.effectiveFillTool == .highlighter),
+                          StrokeRenderer.closedFillPath(for: stroke).contains(np, using: .winding) {
+                    nextFillStrokes.insert(stroke.id)
+                }
             }
             if !settings.eraserHighlighterOnly {
                 for tape in slice.tapes where isEditable(tape.layerID) {
@@ -5683,13 +5879,18 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }
 
         guard nextStrokes != hoveredWholeEraseStrokeIDs
+                || nextFillStrokes != hoveredWholeEraseFillIDs
                 || nextTapes != hoveredWholeEraseTapeIDs
                 || nextMarkups != hoveredWholeEraseMarkupIDs else { return }
+        let changedS = hoveredWholeEraseStrokeIDs.symmetricDifference(nextStrokes).union(hoveredWholeEraseFillIDs.symmetricDifference(nextFillStrokes))
+        let changedT = hoveredWholeEraseTapeIDs.symmetricDifference(nextTapes)
+        let changedM = hoveredWholeEraseMarkupIDs.symmetricDifference(nextMarkups)
         hoveredWholeEraseStrokeIDs = nextStrokes
+        hoveredWholeEraseFillIDs = nextFillStrokes
         hoveredWholeEraseTapeIDs = nextTapes
         hoveredWholeEraseMarkupIDs = nextMarkups
-        onHoverErasePreviewChanged?(nextStrokes, nextTapes)
-        requestHoverEraseRedraw()
+        onHoverErasePreviewChanged?(nextStrokes, nextFillStrokes, nextTapes)
+        requestHoverEraseRedraw(changedStrokes: changedS, changedTapes: changedT, changedMarkups: changedM)
     }
 
     @objc private func trackHover(_ gesture: UIHoverGestureRecognizer) {
@@ -6080,6 +6281,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             CATransaction.setDisableActions(true)
             selection = nil
             lassoPolygon = []
+            orientedSelectionCorners = nil
+            selectionCumulativeAngle = 0
             dragLayer.removeAllAnimations()
             dragLayer.isHidden = true
             dragLayer.contents = nil
@@ -6122,9 +6325,18 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             if let newSelection {
                 textModel?.selectionCanvas = self
                 rectangleOutline = true
-                lassoPolygon = rotatableSelectionCorners(newSelection) ?? controls(newSelection.bounds)
+                let exact = rotatableSelectionCorners(newSelection) ?? controls(newSelection.bounds)
+                lassoPolygon = exact
+                orientedSelectionCorners = exact.count >= 4 ? Array(exact.prefix(4)) : controls(newSelection.bounds)
+                if exact.count >= 2 {
+                    selectionCumulativeAngle = atan2(exact[1].y - exact[0].y, exact[1].x - exact[0].x)
+                } else {
+                    selectionCumulativeAngle = 0
+                }
             } else {
                 lassoPolygon = []
+                orientedSelectionCorners = nil
+                selectionCumulativeAngle = 0
             }
             updateOutline()
             invalidateCache()
@@ -6812,6 +7024,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     context: context,
                     includeGrain: true, infiniteBoard:isInfiniteWhiteboard, replay: replayFrame,
                     dimmedStrokeIDs: effectiveHoveredEraseStrokeIDs,
+                    dimmedFillStrokeIDs: effectiveHoveredEraseFillIDs,
                     dimmedTapeIDs: effectiveHoveredEraseTapeIDs,
                     dimmedMarkupIDs: hoveredWholeEraseMarkupIDs,
                     paperStyle: paperStyle,
@@ -6820,7 +7033,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     highlighterStacking: settingsProvider().highlighterStacking
                 )
                 if !isInfiniteWhiteboard && !crossPageOverflow.isEmpty {
-                    drawCrossPageOverflow(crossPageOverflow, layers: layers, night: night, dimmedStrokeIDs: effectiveHoveredEraseStrokeIDs, dimmedTapeIDs: effectiveHoveredEraseTapeIDs, highlighterStacking: settingsProvider().highlighterStacking, context: context)
+                    drawCrossPageOverflow(crossPageOverflow, layers: layers, night: night, dimmedStrokeIDs: effectiveHoveredEraseStrokeIDs, dimmedFillStrokeIDs: effectiveHoveredEraseFillIDs, dimmedTapeIDs: effectiveHoveredEraseTapeIDs, highlighterStacking: settingsProvider().highlighterStacking, context: context)
                 }
             }
             context.restoreGState()
@@ -7533,6 +7746,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 knobs.lineWidth = 1.4 / zoomRenderScale
                 rotationIcon.bounds = CGRect(x: 0, y: 0, width: 6 * r, height: 6 * r)
                 rotationIcon.position = rotationPoint(box)
+                rotationIcon.setAffineTransform(CGAffineTransform(rotationAngle: imageAngle))
                 return
             }
             if !rotatableSingleSelected {
@@ -7552,6 +7766,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             knobs.lineWidth = 1.4 / zoomRenderScale
             rotationIcon.bounds = CGRect(x:0,y:0,width:6*r,height:6*r)
             rotationIcon.position = rotationPoint(box)
+            rotationIcon.setAffineTransform(CGAffineTransform(rotationAngle: imageAngle))
         }
         guard lassoPolygon.count > 1 else {
             outline.path = nil
@@ -8534,7 +8749,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     if let sel = selection {
                         let effective = effectiveSelection(for: sel)
                         activeDragEffectiveSelection = effective
-                        let companions = content.overlaidCompanions(for: sel, editableLayerIDs: editableLayerIDSet)
+                        let companions = (textModel?.shouldSuppressOverlaidCompanions(for: sel) == true) ? LassoSelection(pageIndex: pageIndex) : content.overlaidCompanions(for: sel, editableLayerIDs: editableLayerIDSet)
                         if !companions.isEmpty {
                             var compSel = companions
                             compSel.bounds = editingShapeInitialBounds
@@ -9326,7 +9541,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 }
                 let oldBox = editingShapeInitialBounds
                 let newBox = InkGeometry.bounds(of: editingShapePoints.map(\.cgPoint))
-                let companions = selection.map { content.overlaidCompanions(for: $0, editableLayerIDs: editableLayerIDSet) }
+                let companions = selection.map { (textModel?.shouldSuppressOverlaidCompanions(for: $0) == true) ? LassoSelection(pageIndex: pageIndex) : content.overlaidCompanions(for: $0, editableLayerIDs: editableLayerIDSet) }
                 var updatedContent = content
                 if let idx = updatedContent.strokes.firstIndex(where: { $0.id == base.id }) {
                     updatedContent.strokes[idx].points = editingShapePoints
@@ -9387,8 +9602,13 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     let isNoOpTransform = abs(t.a - 1) < 1e-6 && abs(t.b) < 1e-6
                         && abs(t.c) < 1e-6 && abs(t.d - 1) < 1e-6
                         && abs(t.tx) < 1e-4 && abs(t.ty) < 1e-4
+                    let baseCorners = orientedSelectionCorners ?? controls(InkGeometry.bounds(of: lassoPolygon))
                     lassoPolygon = lassoPolygon.map { $0.applying(t) }
-                    currentSelection.bounds = rotatableSingleSelected ? InkGeometry.bounds(of: lassoPolygon) : currentSelection.bounds.applying(t)
+                    orientedSelectionCorners = baseCorners.map { $0.applying(t) }
+                    if handle == .rotate {
+                        selectionCumulativeAngle += dragAngle
+                    }
+                    currentSelection.bounds = InkGeometry.bounds(of: orientedSelectionCorners ?? lassoPolygon)
                     selection = currentSelection
                     if canDeferDragClear {
                         selectionCommitState = .awaitingCurrentRender
@@ -9398,6 +9618,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                         applyLocalSelectionTransform(effective, by: t, scale: dragScale, angle: dragAngle)
                         if let exactCorners = rotatableSelectionCorners(currentSelection) {
                             lassoPolygon = exactCorners
+                            orientedSelectionCorners = Array(exactCorners.prefix(4))
+                            if exactCorners.count >= 2 {
+                                selectionCumulativeAngle = atan2(exactCorners[1].y - exactCorners[0].y, exactCorners[1].x - exactCorners[0].x)
+                            }
                             currentSelection.bounds = InkGeometry.bounds(of: exactCorners)
                             selection = currentSelection
                         } else if currentSelection.count == 1, let tid = currentSelection.textIDs.first,
@@ -9405,6 +9629,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                             let exactRect = StrokeRenderer.actualTextRect(updatedText)
                             currentSelection.bounds = exactRect
                             lassoPolygon = controls(exactRect)
+                            orientedSelectionCorners = lassoPolygon
                             selection = currentSelection
                         }
                         textModel?.transformSelection(currentSelection, by: t, scale: dragScale, angle: dragAngle)
@@ -9467,6 +9692,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                             setCrossPageElevation(needsPersistentCrossPageElevation)
                         } else {
                             lassoPolygon = lassoPolygon.map { CGPoint(x: $0.x + dx, y: $0.y + dy) }
+                            orientedSelectionCorners = orientedSelectionCorners?.map { CGPoint(x: $0.x + dx, y: $0.y + dy) }
                             currentSelection.bounds = movedBounds
                             selection = currentSelection
                             if canDeferDragClear {
@@ -9666,9 +9892,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                         // Grain positions depend on the original sample distances.
                         stroke.points = livePoints
                     } else {
-                        // Freeze exact live ribbon geometry into BOTH persisted `stroke.bakedSpine`
-                        // and in-memory ribbon cache from the exact live GPU stream (zero width shift/shrink on lift!).
-                        let liveStream = usingGPU ? (gpuInk?.activeStream ?? inkStream) : inkStream
+                        // Freeze full stroke ribbon geometry into BOTH persisted `stroke.bakedSpine`
+                        // and in-memory ribbon cache. Never pass `gpuInk.activeStream` here because
+                        // `InkStream.mesh(...)` advances `cursor` without populating `prefix`, which caused
+                        // `bake()` to drop all points `0..<cursor` on longer ballpoint/fountain/highlighter strokes!
+                        let liveStream = usingGPU ? InkStream() : inkStream
                         StrokeRenderer.freeze(&stroke, stream: liveStream)
                     }
                 }
@@ -10037,9 +10265,15 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             if !boxes.isEmpty {
                 result.bounds = boxes.reduce(CGRect.null) { $0.union($1) }
             }
+            textModel?.newlyInsertedSelectionIDs.removeAll()
             if let corners = rotatableSelectionCorners(result) {
                 rectangleOutline = true
                 lassoPolygon = corners
+                orientedSelectionCorners = Array(corners.prefix(4))
+                selectionCumulativeAngle = corners.count >= 2 ? atan2(corners[1].y - corners[0].y, corners[1].x - corners[0].x) : 0
+            } else {
+                orientedSelectionCorners = controls(InkGeometry.bounds(of: lassoPolygon))
+                selectionCumulativeAngle = 0
             }
             textModel?.selectionCanvas = self
             selection = result
