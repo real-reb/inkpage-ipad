@@ -704,10 +704,14 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     func setCrossPageOverflow(_ slices: [CrossPageOverflowSlice], immediateEraseRefresh: Bool = false) {
         guard crossPageOverflow != slices else { return }
         crossPageOverflow = slices
-        if immediateEraseRefresh && !isInfiniteWhiteboard && window != nil && isErasing {
+        if immediateEraseRefresh && !isInfiniteWhiteboard && window != nil {
             let worldRect = CGRect(origin: .zero, size: pageSize)
-            _ = patchPDFEraseBitmap(damagePageRect: worldRect, fullRedraw: true)
-            return
+            let wasErasing = isErasing
+            let patched = patchPDFEraseBitmap(damagePageRect: worldRect, fullRedraw: true)
+            if !wasErasing {
+                eraseBitmapContext = nil
+            }
+            if patched { return }
         }
         invalidateCache()
     }

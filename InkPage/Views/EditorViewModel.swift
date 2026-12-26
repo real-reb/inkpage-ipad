@@ -1067,26 +1067,54 @@ final class EditorViewModel: ObservableObject {
             errorMessage = "至少保留一页。"
             return
         }
-        guard index >= 0, index < pageCount, index < (document?.pageCount ?? pageCount) else { return }
+        guard let liveDoc = document, index >= 0, index < pageCount, index < liveDoc.pageCount else { return }
         trace.add("deletePageTarget", "index=\(index) total=\(pageCount)", index)
-        snapshotPageOperationForUndo(targetPage: index)
-        guard let newDocument = store.deletePage(in: item, at: index) else {
-            _ = undoStack.popLast()
-            updateUndoFlags()
-            errorMessage = store.errorMessage ?? "删除页面失败。"
-            return
-        }
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+
+        // Optimistic undo entry (heavy PDF bytes backfilled asynchronously on pdfIOQueue before disk write,
+        // avoiding 500ms+ main-thread stall on large PDFs).
+        let undoEntry = UndoEntry(ink: ink, pdfData: nil, pageIDs: pageIDs, targetPage: index)
+        let undoID = undoEntry.id
+        undoStack.append(undoEntry)
+        if undoStack.count > 60 { undoStack.removeFirst() }
+        redoStack.removeAll()
+        updateUndoFlags()
+
+        // 1. Instant in-memory PDFDocument removal (<1ms, zero main-thread disk I/O)
+        liveDoc.removePage(at: index)
         ink.removePage(at: index)
-        document = newDocument
-        pageCount = newDocument.pageCount
-        item.pageCount = newDocument.pageCount
-        if index < pageIDs.count { pageIDs.remove(at: index) }
-        syncPageIDs(to: pageCount)
+        pageCount = liveDoc.pageCount
+        item.pageCount = liveDoc.pageCount
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+            if index < pageIDs.count { pageIDs.remove(at: index) }
+            syncPageIDs(to: pageCount)
+        }
         clearSelection()
-        bumpAllPageRevisions()
+        clearSearchHighlights()
+        // Keep unaffected page thumbnails warm while refreshing PDFCanvas overlays
+        bumpAllPageRevisions(preservePreviewRevisions: true)
         inkVersion += 1
         persistInk()
-        goToPage(min(index, pageCount - 1))
+        goToPage(min(index, max(0, pageCount - 1)))
+
+        // 2. Capture undo PDF snapshot & persist deleted page on background serial IO queue
+        let capturedItem = item
+        let capturedStore = store
+        let pdfURL = store.pdfURL(for: item)
+        pdfIOQueue.async { [weak self] in
+            let beforeData = try? Data(contentsOf: pdfURL)
+            let written = capturedStore.deletePage(in: capturedItem, at: index)
+            PDFThumbnailDocumentCache.shared.invalidate(url: pdfURL)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if let beforeData, let idx = self.undoStack.lastIndex(where: { $0.id == undoID }) {
+                    self.undoStack[idx].pdfData = beforeData
+                }
+                if written == nil {
+                    self.errorMessage = capturedStore.errorMessage ?? "后台保存删除页面失败。"
+                }
+            }
+        }
     }
 
     func duplicateCurrentPage() {

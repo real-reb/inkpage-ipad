@@ -402,6 +402,7 @@ private struct EditorWorkspaceView: View {
     @State private var sidebarSearchTask: Task<Void, Never>?
     @FocusState private var sidebarSearchFocused: Bool
     @State private var showingExportOptions = false
+    @State private var exportInitialPages: [Int]? = nil
     @State private var showingPhotoPicker = false
     @State private var showingLayers = false
     @State private var showingPalette = false
@@ -879,9 +880,10 @@ private struct EditorWorkspaceView: View {
         .sheet(isPresented: $showingGlobalSettings) {
             EditorSettingsSheet(settings: $activeViewModel.settings)
         }
-        .sheet(isPresented: $showingExportOptions) {
-            ExportOptionsView(viewModel: activeViewModel) { urls in
+        .sheet(isPresented: $showingExportOptions, onDismiss: { exportInitialPages = nil }) {
+            ExportOptionsView(viewModel: activeViewModel, initialPages: exportInitialPages) { urls in
                 showingExportOptions = false
+                exportInitialPages = nil
                 if !urls.isEmpty {
                     exportPayload = ExportActivityPayload(urls: urls)
                 }
@@ -1188,7 +1190,7 @@ private struct EditorWorkspaceView: View {
                 UIPasteboard.general.string = pdfSel.text
                 activeViewModel.clearPDFTextOverlays()
             } label: {
-                MarkActionIcon(kind: .copy, size: 20.5)
+                MarkActionIcon(kind: .copy, size: 20)
                     .frame(width: 42, height: 42)
             }
             .accessibilityLabel("拷贝")
@@ -1274,7 +1276,7 @@ private struct EditorWorkspaceView: View {
                     UIPasteboard.general.string = markup.text
                     activeViewModel.selectedPDFMarkup = nil
                 } label: {
-                    MarkActionIcon(kind: .copy, size: 20.5)
+                    MarkActionIcon(kind: .copy, size: 20)
                         .frame(width: 42, height: 42)
                 }
                 .accessibilityLabel("拷贝文字")
@@ -2203,8 +2205,10 @@ private struct EditorWorkspaceView: View {
                     } label: {
                         Label("编辑颜色…", systemImage: "paintpalette")
                     }
-                    Button("删除颜色", role: .destructive) {
+                    Button(role: .destructive) {
                         activeViewModel.settings.removeSwatch(hex, for: tool)
+                    } label: {
+                        Label("删除颜色", systemImage: "trash")
                     }.disabled(hexes.count == 1)
                 }
                 .accessibilityLabel("颜色 \(hex)")
@@ -3064,8 +3068,10 @@ private struct EditorWorkspaceView: View {
                     } label: {
                         Label("编辑颜色…", systemImage: "paintpalette")
                     }
-                    Button("删除颜色", role: .destructive) {
+                    Button(role: .destructive) {
                         activeViewModel.settings.removeSwatch(hex, for: tool)
+                    } label: {
+                        Label("删除颜色", systemImage: "trash")
                     }.disabled(hexes.count == 1)
                 }
                 .accessibilityLabel("颜色 \(hex)")
@@ -3425,16 +3431,16 @@ private struct EditorWorkspaceView: View {
 
     @ViewBuilder private var editButtons: some View {
         Button { activeViewModel.duplicateSelection() } label: {
-            MarkActionIcon(kind: .duplicate, size: 20.5).frame(width: 42, height: 44)
+            MarkActionIcon(kind: .duplicate, size: 20).frame(width: 42, height: 44)
         }.accessibilityLabel("复制")
         Button { activeViewModel.copyInk(cut: true) } label: {
-            MarkActionIcon(kind: .cut, size: 20.5).frame(width: 42, height: 44)
+            MarkActionIcon(kind: .cut, size: 20).frame(width: 42, height: 44)
         }.accessibilityLabel("剪切")
         Button { activeViewModel.copyInk() } label: {
-            MarkActionIcon(kind: .copy, size: 20.5).frame(width: 42, height: 44)
+            MarkActionIcon(kind: .copy, size: 20).frame(width: 42, height: 44)
         }.accessibilityLabel("拷贝")
         Button { activeViewModel.pasteInk() } label: {
-            MarkActionIcon(kind: .paste, size: 20.5).frame(width: 42, height: 44)
+            MarkActionIcon(kind: .paste, size: 20).frame(width: 42, height: 44)
         }.accessibilityLabel("粘贴")
         Button { activeViewModel.deleteSelection() } label: {
             Image(systemName: "trash").foregroundStyle(.red).frame(width: 42, height: 44)
@@ -3462,10 +3468,10 @@ private struct EditorWorkspaceView: View {
 
     @ViewBuilder private var stepButtons: some View {
         Button { activeViewModel.reorderSelection(.up) } label: {
-            MarkActionIcon(kind: .moveUp, size: 20.5).frame(width: 42, height: 44).contentShape(Rectangle())
+            MarkActionIcon(kind: .moveUp, size: 20).frame(width: 42, height: 44).contentShape(Rectangle())
         }.accessibilityLabel("上移一层")
         Button { activeViewModel.reorderSelection(.down) } label: {
-            MarkActionIcon(kind: .moveDown, size: 20.5).frame(width: 42, height: 44).contentShape(Rectangle())
+            MarkActionIcon(kind: .moveDown, size: 20).frame(width: 42, height: 44).contentShape(Rectangle())
         }.accessibilityLabel("下移一层")
     }
 
@@ -3714,7 +3720,7 @@ private struct EditorWorkspaceView: View {
                         case .paste: activeViewModel.pasteInk()
                         }
                     } label: {
-                        MarkActionIcon(kind: action == .copy ? .copy : .paste, size: 20.5)
+                        MarkActionIcon(kind: action == .copy ? .copy : .paste, size: 20)
                             .frame(width: 42, height: 42)
                     }
                     .accessibilityLabel(action.rawValue)
@@ -3743,13 +3749,13 @@ private struct EditorWorkspaceView: View {
                         }
                     }.padding()
                 }.accessibilityLabel("文字颜色")
-                Button { activeViewModel.duplicateSelection() } label: { MarkActionIcon(kind: .duplicate, size: 20.5).frame(width: 42, height: 42) }.accessibilityLabel("复制")
-                Button { activeViewModel.copyInk(cut: true) } label: { MarkActionIcon(kind: .cut, size: 20.5).frame(width: 42, height: 42) }.accessibilityLabel("剪切")
-                Button { activeViewModel.copyInk() } label: { MarkActionIcon(kind: .copy, size: 20.5).frame(width: 42, height: 42) }.accessibilityLabel("拷贝")
-                Button { activeViewModel.reorderSelection(.up) } label: { MarkActionIcon(kind: .moveUp, size: 20.5).frame(width: 42, height: 42) }.accessibilityLabel("上移一层")
-                Button { activeViewModel.reorderSelection(.down) } label: { MarkActionIcon(kind: .moveDown, size: 20.5).frame(width: 42, height: 42) }.accessibilityLabel("下移一层")
+                Button { activeViewModel.duplicateSelection() } label: { MarkActionIcon(kind: .duplicate, size: 20).frame(width: 42, height: 42) }.accessibilityLabel("复制")
+                Button { activeViewModel.copyInk(cut: true) } label: { MarkActionIcon(kind: .cut, size: 20).frame(width: 42, height: 42) }.accessibilityLabel("剪切")
+                Button { activeViewModel.copyInk() } label: { MarkActionIcon(kind: .copy, size: 20).frame(width: 42, height: 42) }.accessibilityLabel("拷贝")
+                Button { activeViewModel.reorderSelection(.up) } label: { MarkActionIcon(kind: .moveUp, size: 20).frame(width: 42, height: 42) }.accessibilityLabel("上移一层")
+                Button { activeViewModel.reorderSelection(.down) } label: { MarkActionIcon(kind: .moveDown, size: 20).frame(width: 42, height: 42) }.accessibilityLabel("下移一层")
                 Button { activeViewModel.deleteSelection() } label: {
-                    Image(systemName: "trash").font(.system(size: 19, weight: .medium)).foregroundStyle(.red).frame(width: 42, height: 42)
+                    Image(systemName: "trash").font(.system(size: 18.5, weight: .regular)).foregroundStyle(.red).frame(width: 42, height: 42)
                 }.accessibilityLabel("删除")
                 Menu {
                     Button { activeViewModel.selectionCanvas?.editSelectedText() } label: {
@@ -3791,7 +3797,7 @@ private struct EditorWorkspaceView: View {
                         Label("删除", systemImage: "trash")
                     }
                 } label: {
-                    Image(systemName: "ellipsis.circle").font(.system(size: 19, weight: .medium)).frame(width: 42, height: 42)
+                    Image(systemName: "ellipsis.circle").font(.system(size: 18.5, weight: .regular)).frame(width: 42, height: 42)
                 }
                 .contentShape(Capsule())
                 .contentShape(.hoverEffect, Capsule())
@@ -3817,13 +3823,13 @@ private struct EditorWorkspaceView: View {
                         .foregroundStyle(isCropped ? Color.markAccent : .primary)
                         .frame(width: 42, height: 42)
                 }.accessibilityLabel("裁剪")
-                Button { activeViewModel.duplicateSelection() } label: { MarkActionIcon(kind: .duplicate, size: 20.5).frame(width: 42, height: 42) }.accessibilityLabel("复制")
-                Button { activeViewModel.copyInk(cut: true) } label: { MarkActionIcon(kind: .cut, size: 20.5).frame(width: 42, height: 42) }.accessibilityLabel("剪切")
-                Button { activeViewModel.copyInk() } label: { MarkActionIcon(kind: .copy, size: 20.5).frame(width: 42, height: 42) }.accessibilityLabel("拷贝")
-                Button { activeViewModel.reorderSelection(.up) } label: { MarkActionIcon(kind: .moveUp, size: 20.5).frame(width: 42, height: 42) }.accessibilityLabel("上移一层")
-                Button { activeViewModel.reorderSelection(.down) } label: { MarkActionIcon(kind: .moveDown, size: 20.5).frame(width: 42, height: 42) }.accessibilityLabel("下移一层")
+                Button { activeViewModel.duplicateSelection() } label: { MarkActionIcon(kind: .duplicate, size: 20).frame(width: 42, height: 42) }.accessibilityLabel("复制")
+                Button { activeViewModel.copyInk(cut: true) } label: { MarkActionIcon(kind: .cut, size: 20).frame(width: 42, height: 42) }.accessibilityLabel("剪切")
+                Button { activeViewModel.copyInk() } label: { MarkActionIcon(kind: .copy, size: 20).frame(width: 42, height: 42) }.accessibilityLabel("拷贝")
+                Button { activeViewModel.reorderSelection(.up) } label: { MarkActionIcon(kind: .moveUp, size: 20).frame(width: 42, height: 42) }.accessibilityLabel("上移一层")
+                Button { activeViewModel.reorderSelection(.down) } label: { MarkActionIcon(kind: .moveDown, size: 20).frame(width: 42, height: 42) }.accessibilityLabel("下移一层")
                 Button { activeViewModel.deleteSelection() } label: {
-                    Image(systemName: "trash").font(.system(size: 19, weight: .medium)).foregroundStyle(.red).frame(width: 42, height: 42)
+                    Image(systemName: "trash").font(.system(size: 18.5, weight: .regular)).foregroundStyle(.red).frame(width: 42, height: 42)
                 }.accessibilityLabel("删除")
                 Menu {
                     Button {
@@ -3885,7 +3891,7 @@ private struct EditorWorkspaceView: View {
                         Label("删除", systemImage: "trash")
                     }
                 } label: {
-                    Image(systemName: "ellipsis.circle").font(.system(size: 19, weight: .medium)).frame(width: 42, height: 42)
+                    Image(systemName: "ellipsis.circle").font(.system(size: 18.5, weight: .regular)).frame(width: 42, height: 42)
                 }
                 .contentShape(Capsule())
                 .contentShape(.hoverEffect, Capsule())
@@ -3917,13 +3923,13 @@ private struct EditorWorkspaceView: View {
                         lassoFillColorPopoverContent
                     }
                 }
-                Button { activeViewModel.duplicateSelection() } label: { MarkActionIcon(kind: .duplicate, size: 20.5).frame(width: 42, height: 42) }.accessibilityLabel("复制")
-                Button { activeViewModel.copyInk(cut: true) } label: { MarkActionIcon(kind: .cut, size: 20.5).frame(width: 42, height: 42) }.accessibilityLabel("剪切")
-                Button { activeViewModel.copyInk() } label: { MarkActionIcon(kind: .copy, size: 20.5).frame(width: 42, height: 42) }.accessibilityLabel("拷贝")
-                Button { activeViewModel.reorderSelection(.up) } label: { MarkActionIcon(kind: .moveUp, size: 20.5).frame(width: 42, height: 42) }.accessibilityLabel("上移一层")
-                Button { activeViewModel.reorderSelection(.down) } label: { MarkActionIcon(kind: .moveDown, size: 20.5).frame(width: 42, height: 42) }.accessibilityLabel("下移一层")
+                Button { activeViewModel.duplicateSelection() } label: { MarkActionIcon(kind: .duplicate, size: 20).frame(width: 42, height: 42) }.accessibilityLabel("复制")
+                Button { activeViewModel.copyInk(cut: true) } label: { MarkActionIcon(kind: .cut, size: 20).frame(width: 42, height: 42) }.accessibilityLabel("剪切")
+                Button { activeViewModel.copyInk() } label: { MarkActionIcon(kind: .copy, size: 20).frame(width: 42, height: 42) }.accessibilityLabel("拷贝")
+                Button { activeViewModel.reorderSelection(.up) } label: { MarkActionIcon(kind: .moveUp, size: 20).frame(width: 42, height: 42) }.accessibilityLabel("上移一层")
+                Button { activeViewModel.reorderSelection(.down) } label: { MarkActionIcon(kind: .moveDown, size: 20).frame(width: 42, height: 42) }.accessibilityLabel("下移一层")
                 Button { activeViewModel.deleteSelection() } label: {
-                    Image(systemName: "trash").font(.system(size: 19, weight: .medium)).foregroundStyle(.red).frame(width: 42, height: 42)
+                    Image(systemName: "trash").font(.system(size: 18.5, weight: .regular)).foregroundStyle(.red).frame(width: 42, height: 42)
                 }.accessibilityLabel("删除")
                 Menu {
                     Button { showingLassoColorPopover = true } label: {
@@ -3971,7 +3977,7 @@ private struct EditorWorkspaceView: View {
                         Label("删除", systemImage: "trash")
                     }
                 } label: {
-                    Image(systemName: "ellipsis.circle").font(.system(size: 19, weight: .medium)).frame(width: 42, height: 42)
+                    Image(systemName: "ellipsis.circle").font(.system(size: 18.5, weight: .regular)).frame(width: 42, height: 42)
                 }
                 .contentShape(Capsule())
                 .contentShape(.hoverEffect, Capsule())
@@ -4007,13 +4013,13 @@ private struct EditorWorkspaceView: View {
                 }
             }
             Button { activeViewModel.duplicateSelection() } label: {
-                MarkActionIcon(kind: .duplicate, size: 20.5).frame(width: 42, height: 42)
+                MarkActionIcon(kind: .duplicate, size: 20).frame(width: 42, height: 42)
             }.accessibilityLabel("复制")
             Button { activeViewModel.copyInk(cut: true) } label: {
-                MarkActionIcon(kind: .cut, size: 20.5).frame(width: 42, height: 42)
+                MarkActionIcon(kind: .cut, size: 20).frame(width: 42, height: 42)
             }.accessibilityLabel("剪切")
             Button { activeViewModel.copyInk() } label: {
-                MarkActionIcon(kind: .copy, size: 20.5).frame(width: 42, height: 42)
+                MarkActionIcon(kind: .copy, size: 20).frame(width: 42, height: 42)
             }.accessibilityLabel("拷贝")
             if activeViewModel.selection?.strokeIDs.isEmpty == false {
                 Button { activeViewModel.isSelectionToolbarVisible = false; convertWriting() } label: {
@@ -4023,7 +4029,7 @@ private struct EditorWorkspaceView: View {
                 .accessibilityLabel("转换")
             }
             Button { activeViewModel.deleteSelection() } label: {
-                Image(systemName: "trash").font(.system(size: 19, weight: .medium)).foregroundStyle(.red).frame(width: 42, height: 42)
+                Image(systemName: "trash").font(.system(size: 18.5, weight: .regular)).foregroundStyle(.red).frame(width: 42, height: 42)
             }.accessibilityLabel("删除")
             Menu {
                 Button { showingLassoColorPopover = true } label: {
@@ -4118,7 +4124,7 @@ private struct EditorWorkspaceView: View {
                     Label("删除", systemImage: "trash")
                 }
             } label: {
-                Image(systemName: "ellipsis.circle").font(.system(size: 19, weight: .medium)).frame(width: 42, height: 42)
+                Image(systemName: "ellipsis.circle").font(.system(size: 18.5, weight: .regular)).frame(width: 42, height: 42)
             }
             .contentShape(Capsule())
             .contentShape(.hoverEffect, Capsule())
@@ -4136,7 +4142,7 @@ private struct EditorWorkspaceView: View {
     private struct SelectionIconStyle: ButtonStyle {
         func makeBody(configuration: Configuration) -> some View {
             configuration.label
-                .font(.system(size: 19, weight: .medium))
+                .font(.system(size: 18.5, weight: .regular))
                 .contentShape(Capsule())
                 .contentShape(.hoverEffect, Capsule())
                 .background {
@@ -4248,6 +4254,7 @@ private struct EditorWorkspaceView: View {
         let trimmedQuery = sidebarSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         let isInlineSearching = !trimmedQuery.isEmpty
         return VStack(spacing: 0) {
+            Color.clear.frame(height: windowStatusBarTopInset)
             HStack(spacing: 8) {
                 if !activeViewModel.item.isWhiteboard {
                     Button { overview = true } label: {
@@ -4559,6 +4566,12 @@ private struct EditorWorkspaceView: View {
         }
         Button { activeViewModel.toggleBookmark(pageID: pageID) } label: {
             Label(isBookmarked ? "移除书签" : "添加书签", systemImage: isBookmarked ? "bookmark.slash" : "bookmark")
+        }
+        Button {
+            exportInitialPages = [page]
+            showingExportOptions = true
+        } label: {
+            Label { Text("导出此页") } icon: { Image(uiImage: MarkActionIcon.templateUIImage(.exportPage, size: 18)) }
         }
         Divider()
         Button(role: .destructive) { activeViewModel.clearPage(withID: pageID) } label: {
@@ -8026,6 +8039,7 @@ private struct PagePreview: View {
 
 struct ExportOptionsView: View {
     @ObservedObject var viewModel: EditorViewModel
+    var initialPages: [Int]? = nil
     var onExport: ([URL]) -> Void
     @Environment(\.dismiss) private var dismiss
 
@@ -8101,7 +8115,12 @@ struct ExportOptionsView: View {
         .onAppear {
             guard !initialized else { return }
             initialized = true
-            applySelection(viewModel.item.isWhiteboard ? [0] : allPages)
+            if let initialPages, !initialPages.isEmpty {
+                let valid = Set(initialPages.filter { $0 >= 0 && $0 < viewModel.pageCount })
+                applySelection(valid.isEmpty ? (viewModel.item.isWhiteboard ? [0] : allPages) : valid)
+            } else {
+                applySelection(viewModel.item.isWhiteboard ? [0] : allPages)
+            }
         }
     }
 

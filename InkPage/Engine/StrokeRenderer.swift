@@ -2142,60 +2142,89 @@ enum StrokeRenderer {
         switch fillTool {
         case .pencil:
             let op = CGFloat(BrushMath.clamp(Double(fillOp), 0.02, 1.0))
-            let tileKey = "pencilFill2-\(fillHex.uppercased())-\(Int((op * 100).rounded()))" as NSString
-            let patternColor: UIColor
-            if let cached = graphiteTiles.object(forKey: tileKey) {
-                patternColor = cached
+            let tileSize: CGFloat = 64
+            let tileKey = "pencilFillPage-\(fillHex.uppercased())-\(Int((op * 100).rounded()))" as NSString
+            let tileCG: CGImage?
+            if let cached = graphiteFillImages.object(forKey: tileKey) {
+                tileCG = cached
             } else {
                 let format = UIGraphicsImageRendererFormat()
                 format.scale = 3
                 format.opaque = false
-                let tileSize: CGFloat = 96
                 let tile = UIGraphicsImageRenderer(size: CGSize(width: tileSize, height: tileSize), format: format).image { render in
                     let c = render.cgContext
-                    // Soft base graphite tint so the fill reads cohesively with pencil strokes
-                    c.setFillColor(baseColor.withAlphaComponent(0.24 * op).cgColor)
+                    // Match outer DustAtlas pencil optical density & fine paper-tooth grain
+                    c.setFillColor(baseColor.withAlphaComponent(0.38 * op).cgColor)
                     c.fill(CGRect(x: 0, y: 0, width: tileSize, height: tileSize))
                     var rng = SplitMix64(seed: 0x5EED_64A9)
-                    // Fine paper-tooth diagonal hatching + organic graphite mineral speckles
                     c.setLineCap(.round)
-                    for _ in 0..<220 {
+                    for _ in 0..<240 {
                         let x = rng.nextDouble() * Double(tileSize)
                         let y = rng.nextDouble() * Double(tileSize)
-                        let len = 3.0 + rng.nextDouble() * 9.0
-                        let ang = -0.62 + (rng.nextDouble() - 0.5) * 0.24
-                        let a = (0.12 + rng.nextDouble() * 0.18) * Double(op)
+                        let len = 2.0 + rng.nextDouble() * 5.2
+                        let ang = -0.60 + (rng.nextDouble() - 0.5) * 0.28
+                        let dx = cos(ang) * len
+                        let dy = sin(ang) * len
+                        let a = (0.16 + rng.nextDouble() * 0.22) * Double(op)
                         c.setStrokeColor(baseColor.withAlphaComponent(CGFloat(a)).cgColor)
-                        c.setLineWidth(CGFloat(0.65 + rng.nextDouble() * 0.85))
-                        c.move(to: CGPoint(x: x, y: y))
-                        c.addLine(to: CGPoint(x: x + cos(ang) * len, y: y + sin(ang) * len))
-                        c.strokePath()
+                        c.setLineWidth(CGFloat(0.45 + rng.nextDouble() * 0.55))
+                        for ox in [-Double(tileSize), 0.0, Double(tileSize)] {
+                            for oy in [-Double(tileSize), 0.0, Double(tileSize)] {
+                                let sx = x + ox, sy = y + oy
+                                if sx + len < -2 || sx - len > Double(tileSize) + 2 || sy + len < -2 || sy - len > Double(tileSize) + 2 { continue }
+                                c.move(to: CGPoint(x: sx, y: sy))
+                                c.addLine(to: CGPoint(x: sx + dx, y: sy + dy))
+                                c.strokePath()
+                            }
+                        }
                     }
-                    for _ in 0..<480 {
+                    // High-density fine graphite mineral speckles matching DustAtlas particle scale
+                    for _ in 0..<920 {
                         let x = rng.nextDouble() * Double(tileSize)
                         let y = rng.nextDouble() * Double(tileSize)
-                        let r = 0.42 + rng.nextDouble() * 1.15
-                        let a = (0.14 + rng.nextDouble() * 0.28) * Double(op)
+                        let r = 0.26 + rng.nextDouble() * 0.62
+                        let a = (0.20 + rng.nextDouble() * 0.34) * Double(op)
                         c.setFillColor(baseColor.withAlphaComponent(CGFloat(a)).cgColor)
                         c.fillEllipse(in: CGRect(x: x - r, y: y - r, width: r * 2, height: r * 2))
                     }
-                    // Subtle paper-pore lift so graphite grain breathes against the page
                     c.setBlendMode(.destinationOut)
-                    for _ in 0..<190 {
+                    for _ in 0..<180 {
                         let x = rng.nextDouble() * Double(tileSize)
                         let y = rng.nextDouble() * Double(tileSize)
-                        let r = 0.35 + rng.nextDouble() * 0.85
-                        c.setFillColor(UIColor.black.withAlphaComponent(CGFloat(0.28 + rng.nextDouble() * 0.42)).cgColor)
+                        let r = 0.24 + rng.nextDouble() * 0.52
+                        c.setFillColor(UIColor.black.withAlphaComponent(CGFloat(0.22 + rng.nextDouble() * 0.32)).cgColor)
                         c.fillEllipse(in: CGRect(x: x - r, y: y - r, width: r * 2, height: r * 2))
                     }
                 }
-                let built = UIColor(patternImage: tile)
-                graphiteTiles.setObject(built, forKey: tileKey)
-                patternColor = built
+                if let built = tile.cgImage {
+                    graphiteFillImages.setObject(built, forKey: tileKey)
+                    tileCG = built
+                } else {
+                    tileCG = nil
+                }
             }
-            context.addPath(path)
-            context.setFillColor(patternColor.cgColor)
-            context.fillPath(using: .winding)
+            if let tileCG {
+                // Draw tiled CGImage directly in PAGE coordinates so grain stays 100% locked to paper at any zoom!
+                context.saveGState()
+                context.addPath(path)
+                context.clip(using: .winding)
+                let minCol = Int(floor(box.minX / tileSize))
+                let maxCol = Int(floor(box.maxX / tileSize))
+                let minRow = Int(floor(box.minY / tileSize))
+                let maxRow = Int(floor(box.maxY / tileSize))
+                for row in minRow...maxRow {
+                    let ty = CGFloat(row) * tileSize
+                    for col in minCol...maxCol {
+                        let tx = CGFloat(col) * tileSize
+                        context.draw(tileCG, in: CGRect(x: tx, y: ty, width: tileSize, height: tileSize))
+                    }
+                }
+                context.restoreGState()
+            } else {
+                context.addPath(path)
+                context.setFillColor(baseColor.withAlphaComponent(0.5 * op).cgColor)
+                context.fillPath(using: .winding)
+            }
 
         case .highlighter:
             context.addPath(path)
@@ -2306,6 +2335,11 @@ enum StrokeRenderer {
     }
 
     // A fixed paper-space tile keeps graphite stable across redraws and new stroke IDs.
+    private static let graphiteFillImages: NSCache<NSString, CGImage> = {
+        let c = NSCache<NSString, CGImage>()
+        c.countLimit = 48
+        return c
+    }()
     private static let graphiteTiles: NSCache<NSString, UIColor> = {
         let cache = NSCache<NSString, UIColor>()
         cache.countLimit = 32

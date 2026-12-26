@@ -314,11 +314,12 @@ enum MarkActionIconKind: String {
     case moveDown
     case bringToFront
     case sendToBack
+    case exportPage
 }
 
 struct MarkActionIcon: View {
     let kind: MarkActionIconKind
-    var size: CGFloat = 20.5
+    var size: CGFloat = 20
 
     var body: some View {
         Canvas { ctx, sz in
@@ -343,7 +344,7 @@ struct MarkActionIcon: View {
     }
 
     private static func draw(kind: MarkActionIconKind, in s: CGFloat, stroke: GraphicsContext.Shading, context ctx: inout GraphicsContext) {
-        let lw = max(1.5, s * 0.086)
+        let lw = max(1.2, s * 0.064)
         let style = StrokeStyle(lineWidth: lw, lineCap: .round, lineJoin: .round)
         let dashStyle = StrokeStyle(lineWidth: lw * 0.92, lineCap: .round, lineJoin: .round, dash: [s * 0.12, s * 0.11])
 
@@ -509,11 +510,35 @@ struct MarkActionIcon: View {
                 p.addLine(to: CGPoint(x: s * 0.89, y: s * 0.62))
             }
             ctx.stroke(arrow, with: stroke, style: style)
+
+        case .exportPage:
+            // Rounded page sheet with crisp upward export arrow
+            let sheet = Path { p in
+                p.move(to: CGPoint(x: s * 0.34, y: s * 0.24))
+                p.addLine(to: CGPoint(x: s * 0.22, y: s * 0.24))
+                p.addQuadCurve(to: CGPoint(x: s * 0.16, y: s * 0.30), control: CGPoint(x: s * 0.16, y: s * 0.24))
+                p.addLine(to: CGPoint(x: s * 0.16, y: s * 0.80))
+                p.addQuadCurve(to: CGPoint(x: s * 0.22, y: s * 0.86), control: CGPoint(x: s * 0.16, y: s * 0.86))
+                p.addLine(to: CGPoint(x: s * 0.78, y: s * 0.86))
+                p.addQuadCurve(to: CGPoint(x: s * 0.84, y: s * 0.80), control: CGPoint(x: s * 0.84, y: s * 0.86))
+                p.addLine(to: CGPoint(x: s * 0.84, y: s * 0.30))
+                p.addQuadCurve(to: CGPoint(x: s * 0.78, y: s * 0.24), control: CGPoint(x: s * 0.84, y: s * 0.24))
+                p.addLine(to: CGPoint(x: s * 0.66, y: s * 0.24))
+            }
+            ctx.stroke(sheet, with: stroke, style: style)
+            let arrow = Path { p in
+                p.move(to: CGPoint(x: s * 0.50, y: s * 0.62))
+                p.addLine(to: CGPoint(x: s * 0.50, y: s * 0.14))
+                p.move(to: CGPoint(x: s * 0.36, y: s * 0.28))
+                p.addLine(to: CGPoint(x: s * 0.50, y: s * 0.13))
+                p.addLine(to: CGPoint(x: s * 0.64, y: s * 0.28))
+            }
+            ctx.stroke(arrow, with: stroke, style: style)
         }
     }
 
     private static func drawCG(kind: MarkActionIconKind, in s: CGFloat, color: UIColor, cg: CGContext) {
-        let lw = max(1.5, s * 0.086)
+        let lw = max(1.2, s * 0.064)
         cg.setStrokeColor(color.cgColor)
         cg.setFillColor(color.cgColor)
         cg.setLineWidth(lw)
@@ -659,6 +684,27 @@ struct MarkActionIcon: View {
             arrow.move(to: CGPoint(x: s * 0.67, y: s * 0.62))
             arrow.addLine(to: CGPoint(x: s * 0.78, y: s * 0.75))
             arrow.addLine(to: CGPoint(x: s * 0.89, y: s * 0.62))
+            strokeSolid(arrow)
+
+        case .exportPage:
+            let sheet = CGMutablePath()
+            sheet.move(to: CGPoint(x: s * 0.34, y: s * 0.24))
+            sheet.addLine(to: CGPoint(x: s * 0.22, y: s * 0.24))
+            sheet.addQuadCurve(to: CGPoint(x: s * 0.16, y: s * 0.30), control: CGPoint(x: s * 0.16, y: s * 0.24))
+            sheet.addLine(to: CGPoint(x: s * 0.16, y: s * 0.80))
+            sheet.addQuadCurve(to: CGPoint(x: s * 0.22, y: s * 0.86), control: CGPoint(x: s * 0.16, y: s * 0.86))
+            sheet.addLine(to: CGPoint(x: s * 0.78, y: s * 0.86))
+            sheet.addQuadCurve(to: CGPoint(x: s * 0.84, y: s * 0.80), control: CGPoint(x: s * 0.84, y: s * 0.86))
+            sheet.addLine(to: CGPoint(x: s * 0.84, y: s * 0.30))
+            sheet.addQuadCurve(to: CGPoint(x: s * 0.78, y: s * 0.24), control: CGPoint(x: s * 0.84, y: s * 0.24))
+            sheet.addLine(to: CGPoint(x: s * 0.66, y: s * 0.24))
+            strokeSolid(sheet)
+            let arrow = CGMutablePath()
+            arrow.move(to: CGPoint(x: s * 0.50, y: s * 0.62))
+            arrow.addLine(to: CGPoint(x: s * 0.50, y: s * 0.14))
+            arrow.move(to: CGPoint(x: s * 0.36, y: s * 0.28))
+            arrow.addLine(to: CGPoint(x: s * 0.50, y: s * 0.13))
+            arrow.addLine(to: CGPoint(x: s * 0.64, y: s * 0.28))
             strokeSolid(arrow)
         }
     }

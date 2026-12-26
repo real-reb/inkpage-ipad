@@ -2142,6 +2142,7 @@ struct LibraryView: View {
             }
         )
         .frame(width: targetWidth, height: targetHeight)
+        .modifier(LibraryNewButtonGlassModifier())
         .accessibilityLabel("新建")
     }
 
@@ -2599,7 +2600,25 @@ private final class CreationMenuOverlayView: UIView {
     }
 }
 
-private final class NewCreationUIButton: UIButton {
+private struct LibraryNewButtonGlassModifier: ViewModifier {
+    func body(content: Content) -> some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            content
+                .glassEffect(.regular.tint(Color.markAccent).interactive(), in: Capsule())
+        } else {
+            content
+        }
+        #else
+        content
+        #endif
+    }
+}
+
+/// Pure UIView-backed "+ 新建" trigger so UIButton.Configuration tracking never cancels fast double-taps,
+/// while letting iPadOS 26's native SwiftUI `.glassEffect(.regular.tint(...).interactive(), in: Capsule())`
+/// render the authentic Liquid Glass surface underneath.
+private final class NewCreationUIButton: UIView {
     var onQuickCreateNotebook: (() -> Void)?
     var onCreateWhiteboard: (() -> Void)?
     var onCreateNotebookPicker: (() -> Void)?
@@ -2608,8 +2627,16 @@ private final class NewCreationUIButton: UIButton {
     var onScanDocument: (() -> Void)?
     var onCreateFolder: (() -> Void)?
 
+    private let stack = UIStackView()
+    private let iconView = UIImageView()
+    private let titleLabel = UILabel()
+    private var lastIconOnly: Bool?
+    private var lastCompact: Bool?
+    private var lastThemeHex: String = ""
+
     private var activeMenuOverlay: CreationMenuOverlayView?
     private var menuOpenedByTapAt: CFTimeInterval = 0
+    private var lastTapUpAt: CFTimeInterval = 0
     private var touchDownPoint: CGPoint = .zero
     private var wasMenuOpenOnTouchDown = false
     private var openedByHoldOrDrag = false
@@ -2617,13 +2644,46 @@ private final class NewCreationUIButton: UIButton {
     private var holdWorkItem: DispatchWorkItem?
     private let impactFeedback = UIImpactFeedbackGenerator(style: .light)
 
+    private var usesNativeSwiftUIGlass: Bool {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) { return true }
+        #endif
+        return false
+    }
+
     override init(frame: CGRect) {
         super.init(frame: frame)
-        isPointerInteractionEnabled = true
-        layer.shadowColor = UIColor.black.cgColor
-        layer.shadowOpacity = 0.16
-        layer.shadowRadius = 8
-        layer.shadowOffset = CGSize(width: 0, height: 3)
+        isUserInteractionEnabled = true
+        isMultipleTouchEnabled = false
+
+        stack.axis = .horizontal
+        stack.alignment = .center
+        stack.spacing = 5
+        stack.isUserInteractionEnabled = false
+        stack.translatesAutoresizingMaskIntoConstraints = false
+
+        iconView.contentMode = .scaleAspectFit
+        iconView.tintColor = .white
+        iconView.isUserInteractionEnabled = false
+
+        titleLabel.text = "新建"
+        titleLabel.textColor = .white
+        titleLabel.isUserInteractionEnabled = false
+
+        stack.addArrangedSubview(iconView)
+        stack.addArrangedSubview(titleLabel)
+        addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.centerXAnchor.constraint(equalTo: centerXAnchor),
+            stack.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+
+        if !usesNativeSwiftUIGlass {
+            layer.shadowColor = UIColor.black.cgColor
+            layer.shadowOpacity = 0.16
+            layer.shadowRadius = 8
+            layer.shadowOffset = CGSize(width: 0, height: 3)
+        }
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -2633,44 +2693,34 @@ private final class NewCreationUIButton: UIButton {
         activeMenuOverlay?.removeFromSuperview()
     }
 
-    func configureStyle(iconOnly: Bool, compact: Bool) {
-        var cfg: UIButton.Configuration
-        #if compiler(>=6.2)
-        if #available(iOS 26.0, *) {
-            cfg = UIButton.Configuration.prominentGlass()
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        layer.cornerRadius = bounds.height * 0.5
+    }
+
+    func configureStyle(iconOnly: Bool, compact: Bool, themeHex: String = "") {
+        guard lastIconOnly != iconOnly || lastCompact != compact || lastThemeHex != themeHex else { return }
+        lastIconOnly = iconOnly
+        lastCompact = compact
+        lastThemeHex = themeHex
+
+        if usesNativeSwiftUIGlass {
+            backgroundColor = .clear
             layer.shadowOpacity = 0
         } else {
-            cfg = UIButton.Configuration.filled()
+            backgroundColor = AppTheme.buttonUIColor
         }
-        #else
-        cfg = UIButton.Configuration.filled()
-        #endif
-        cfg.baseBackgroundColor = AppTheme.buttonUIColor
-        cfg.baseForegroundColor = .white
-        cfg.cornerStyle = .capsule
+
         if iconOnly {
-            cfg.title = nil
-            cfg.image = UIImage(systemName: "plus", withConfiguration: UIImage.SymbolConfiguration(pointSize: 16, weight: .bold))
-            cfg.contentInsets = .zero
+            titleLabel.isHidden = true
+            iconView.image = UIImage(systemName: "plus", withConfiguration: UIImage.SymbolConfiguration(pointSize: 16, weight: .bold))
         } else {
-            cfg.title = "新建"
-            cfg.image = UIImage(systemName: "plus", withConfiguration: UIImage.SymbolConfiguration(pointSize: compact ? 13 : 15, weight: .semibold))
-            cfg.imagePadding = 6
-            cfg.contentInsets = NSDirectionalEdgeInsets(
-                top: compact ? 8 : 9,
-                leading: compact ? 12 : 16,
-                bottom: compact ? 8 : 9,
-                trailing: compact ? 14 : 18
-            )
-            cfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attrs in
-                var out = attrs
-                out.uiKit.font = compact
-                    ? UIFont.preferredFont(forTextStyle: .subheadline).withWeight(.semibold)
-                    : UIFont.preferredFont(forTextStyle: .headline)
-                return out
-            }
+            titleLabel.isHidden = false
+            iconView.image = UIImage(systemName: "plus", withConfiguration: UIImage.SymbolConfiguration(pointSize: compact ? 13 : 15, weight: .semibold))
+            titleLabel.font = compact
+                ? UIFont.preferredFont(forTextStyle: .subheadline).withWeight(.semibold)
+                : UIFont.preferredFont(forTextStyle: .headline)
         }
-        configuration = cfg
     }
 
     private func makeRowItems() -> [CreationMenuOverlayView.RowItem] {
@@ -2721,7 +2771,6 @@ private final class NewCreationUIButton: UIButton {
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-        super.touchesBegan(touches, with: event)
         guard let touch = touches.first, let win = window else { return }
         touchDownPoint = touch.location(in: win)
         wasMenuOpenOnTouchDown = (activeMenuOverlay != nil)
@@ -2742,19 +2791,17 @@ private final class NewCreationUIButton: UIButton {
                 self.presentMenuOverlay(fromHold: true)
             }
             holdWorkItem = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18, execute: work)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.22, execute: work)
         }
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
-        super.touchesMoved(touches, with: event)
         guard let touch = touches.first, let win = window else { return }
         let pt = touch.location(in: win)
         let dy = pt.y - touchDownPoint.y
         let dist = hypot(pt.x - touchDownPoint.x, dy)
 
-        // Immediate downward drag with Apple Pencil or finger opens the menu right away
-        if activeMenuOverlay == nil && dy > 10 {
+        if activeMenuOverlay == nil && dy > 12 {
             holdWorkItem?.cancel()
             holdWorkItem = nil
             openedByHoldOrDrag = true
@@ -2763,14 +2810,13 @@ private final class NewCreationUIButton: UIButton {
 
         if let overlay = activeMenuOverlay {
             overlay.updateHighlight(forWindowPoint: pt)
-            if overlay.highlightedIndex != nil || dist > 14 {
+            if overlay.highlightedIndex != nil || dist > 16 {
                 didDragIntoMenu = true
             }
         }
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
-        super.touchesEnded(touches, with: event)
         holdWorkItem?.cancel()
         holdWorkItem = nil
         UIView.animate(withDuration: 0.14) {
@@ -2778,23 +2824,26 @@ private final class NewCreationUIButton: UIButton {
             self.alpha = 1.0
         }
 
-        if let touch = touches.first, let win = window, let overlay = activeMenuOverlay {
+        let touch = touches.first
+        if let touch, let win = window, let overlay = activeMenuOverlay {
             let pt = touch.location(in: win)
             overlay.updateHighlight(forWindowPoint: pt)
         }
 
         if openedByHoldOrDrag {
-            // User long-pressed or dragged downward to open the menu
             if let overlay = activeMenuOverlay, overlay.triggerHighlightedItem() {
                 return
             }
             if didDragIntoMenu {
-                // Dragged out and released outside all menu items -> dismiss without creating anything
                 dismissMenuOverlay()
             }
-            // Otherwise: held briefly and released right over the button -> keep menu open for tapping
             return
         }
+
+        let now = CACurrentMediaTime()
+        let isRapidDoubleTap = (touch?.tapCount ?? 1) >= 2
+            || (wasMenuOpenOnTouchDown && (now - menuOpenedByTapAt) < 0.65)
+            || (now - lastTapUpAt) < 0.48
 
         if wasMenuOpenOnTouchDown {
             if didDragIntoMenu {
@@ -2804,22 +2853,28 @@ private final class NewCreationUIButton: UIButton {
                 dismissMenuOverlay()
                 return
             }
-            // Clean second tap on "+ 新建" itself!
-            let elapsed = CACurrentMediaTime() - menuOpenedByTapAt
             dismissMenuOverlay()
-            if elapsed < 0.45 {
+            if isRapidDoubleTap {
+                lastTapUpAt = 0
                 DispatchQueue.main.async { [weak self] in
                     self?.onQuickCreateNotebook?()
                 }
+            } else {
+                lastTapUpAt = now
+            }
+        } else if isRapidDoubleTap {
+            dismissMenuOverlay()
+            lastTapUpAt = 0
+            DispatchQueue.main.async { [weak self] in
+                self?.onQuickCreateNotebook?()
             }
         } else {
-            // Clean single tap on "+ 新建" -> present menu and leave it open
+            lastTapUpAt = now
             presentMenuOverlay(fromHold: false)
         }
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
-        super.touchesCancelled(touches, with: event)
         holdWorkItem?.cancel()
         holdWorkItem = nil
         UIView.animate(withDuration: 0.12) {
@@ -2853,14 +2908,14 @@ private struct LibraryNewButton: UIViewRepresentable {
     func makeUIView(context: Context) -> NewCreationUIButton {
         let btn = NewCreationUIButton(frame: .zero)
         updateCallbacks(btn)
-        btn.configureStyle(iconOnly: iconOnly, compact: compact)
+        btn.configureStyle(iconOnly: iconOnly, compact: compact, themeHex: themeHex)
         return btn
     }
 
     func updateUIView(_ uiView: NewCreationUIButton, context: Context) {
         let _ = themeHex
         updateCallbacks(uiView)
-        uiView.configureStyle(iconOnly: iconOnly, compact: compact)
+        uiView.configureStyle(iconOnly: iconOnly, compact: compact, themeHex: themeHex)
     }
 
     private func updateCallbacks(_ btn: NewCreationUIButton) {
