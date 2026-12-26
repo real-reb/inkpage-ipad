@@ -714,14 +714,14 @@ final class MetalLiveInkView: UIView {
         }
 
         var rentedTailBuffer: MTLBuffer?
-        let activeTranslucent = hasActive && !isPencilStroke && activeAlpha < 0.995
+        let activeNeedsUnion = hasActive && !isPencilStroke
         var scratchSlotByQueuedIndex = [Int: Int]()
         var activeScratchSlot: Int?
         var nextScratchSlot = 0
         let targetSize = CGSize(width: drawable.texture.width, height: drawable.texture.height)
 
         if hasContent, Self.quadPipeline != nil {
-            for (idx, q) in queuedStrokes.enumerated() where q.isTranslucent {
+            for (idx, q) in queuedStrokes.enumerated() where !q.isPencil && (q.isTranslucent || nextScratchSlot < 4) {
                 guard let tex = scratchTexture(at: nextScratchSlot, size: targetSize, device: device) else { continue }
                 let sPass = MTLRenderPassDescriptor()
                 sPass.colorAttachments[0].texture = tex
@@ -744,7 +744,7 @@ final class MetalLiveInkView: UIView {
                     nextScratchSlot += 1
                 }
             }
-            if activeTranslucent, let tex = scratchTexture(at: nextScratchSlot, size: targetSize, device: device) {
+            if activeNeedsUnion, let tex = scratchTexture(at: nextScratchSlot, size: targetSize, device: device) {
                 let sPass = MTLRenderPassDescriptor()
                 sPass.colorAttachments[0].texture = tex
                 sPass.colorAttachments[0].loadAction = .clear
@@ -981,7 +981,7 @@ static inline float sdUnevenCapsuleLive(float2 p, float h, float r1, float r2) {
 fragment float4 inkFragment(Raster in [[stage_in]], constant Uniforms &u [[buffer(1)]]) {
     float d = sdUnevenCapsuleLive(in.uv, in.shape.x, in.shape.y, in.shape.z);
     float fw = max(length(float2(dfdx(d), dfdy(d))), 0.00001f);
-    float a = smoothstep(0.75f * fw, -0.75f * fw, d);
+    float a = smoothstep(0.50f * fw, -0.50f * fw, d);
     if (a <= 0.001f) { discard_fragment(); }
     if (u.style.x > 0.02f) {
         float2 cell = floor(in.page * float2(3.0f, 7.0f));
@@ -993,7 +993,7 @@ fragment float4 inkFragment(Raster in [[stage_in]], constant Uniforms &u [[buffe
 fragment float4 inkAlphaFragment(Raster in [[stage_in]], constant Uniforms &u [[buffer(1)]]) {
     float d = sdUnevenCapsuleLive(in.uv, in.shape.x, in.shape.y, in.shape.z);
     float fw = max(length(float2(dfdx(d), dfdy(d))), 0.00001f);
-    float a = smoothstep(0.75f * fw, -0.75f * fw, d);
+    float a = smoothstep(0.50f * fw, -0.50f * fw, d);
     if (a <= 0.001f) { discard_fragment(); }
     if (u.style.x > 0.02f) {
         float2 cell = floor(in.page * float2(3.0f, 7.0f));

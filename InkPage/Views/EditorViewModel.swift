@@ -3,6 +3,7 @@ import PDFKit
 import QuartzCore
 import Vision
 import SwiftUI
+import UIKit
 
 /// Thread-safe cache of `CGPDFDocument` handles keyed by file URL + modification date
 /// so thumbnail workers avoid re-opening and re-parsing the entire PDF for every page.
@@ -240,12 +241,7 @@ final class EditorViewModel: ObservableObject {
     }
 
     var shouldShowQuickTemplateStrip: Bool {
-        guard item.isQuickCreated == true, item.isNotebook, !item.isWhiteboard, !hasStartedWritingOnCanvas else { return false }
-        let pages = max(1, pageCount)
-        for p in 0..<pages {
-            if !ink.content(for: p).isEmpty { return false }
-        }
-        return true
+        false
     }
 
     @discardableResult
@@ -267,6 +263,7 @@ final class EditorViewModel: ObservableObject {
     @Published var requestedFocusPage: Int?
     @Published var requestedFocusRect: CGRect?
     @Published var errorMessage: String?
+    @Published var noticeMessage: String?
     @Published var canUndo = false
     @Published var canRedo = false
     @Published var selection: LassoSelection?
@@ -1307,7 +1304,8 @@ final class EditorViewModel: ObservableObject {
         fillOpacity: Double? = nil
     ) {
         mutateContent(page: page) { content in
-            guard let i = content.strokes.firstIndex(where: { $0.id == id }) else { return }
+            guard let i = content.strokes.firstIndex(where: { $0.id == id }),
+                  ink.isEditable(layerID: content.strokes[i].layerID) else { return }
             let filled = content.strokes[i].shapeFilled == true
             if filled {
                 content.strokes[i].shapeFilled = false
@@ -1439,18 +1437,22 @@ final class EditorViewModel: ObservableObject {
     }
 
     private var editableLayerIDSet: Set<UUID> {
-        Set(ink.layers.filter { $0.visible && !$0.locked }.map(\.id))
+        let active = ink.activeLayer
+        guard active.visible && !active.locked else { return [] }
+        return [active.id]
     }
 
     func updateShapePoints(page: Int, strokeID: UUID, newPoints: [InkPoint]) {
         let finishTrace = traceMutation()
         defer { finishTrace() }
         let editableLayers = editableLayerIDSet
+        let defaultLayerID = ink.layers.first?.id
         mutateContent(page: page) { content in
-            guard let idx = content.strokes.firstIndex(where: { $0.id == strokeID }) else { return }
+            guard let idx = content.strokes.firstIndex(where: { $0.id == strokeID }),
+                  ink.isEditable(layerID: content.strokes[idx].layerID) else { return }
             let oldBox = InkGeometry.bounds(of: content.strokes[idx].points.map(\.cgPoint))
             let baseSel = LassoSelection(pageIndex: page, strokeIDs: [strokeID], bounds: oldBox)
-            let companions = self.shouldSuppressOverlaidCompanions(for: baseSel) ? LassoSelection(pageIndex: page) : content.overlaidCompanions(for: baseSel, editableLayerIDs: editableLayers)
+            let companions = self.shouldSuppressOverlaidCompanions(for: baseSel) ? LassoSelection(pageIndex: page) : content.overlaidCompanions(for: baseSel, editableLayerIDs: editableLayers, defaultLayerID: defaultLayerID)
 
             content.strokes[idx].points = newPoints
             content.strokes[idx].shapeRotation = nil
@@ -1477,7 +1479,7 @@ final class EditorViewModel: ObservableObject {
         defer { finishTrace() }
         let editableLayers = editableLayerIDSet
         mutateContent(page: page) { content in
-            let effective = self.shouldSuppressOverlaidCompanions(for: moved) ? moved : content.selectionWithOverlaidContent(for: moved, editableLayerIDs: editableLayers)
+            let effective = self.shouldSuppressOverlaidCompanions(for: moved) ? moved : content.selectionWithOverlaidContent(for: moved, editableLayerIDs: editableLayers, defaultLayerID: ink.layers.first?.id)
             content.strokes = content.strokes.map { stroke in
                 guard effective.strokeIDs.contains(stroke.id) else { return stroke }
                 var copy = stroke
@@ -1529,7 +1531,7 @@ final class EditorViewModel: ObservableObject {
 
         var src = ink.content(for: sourcePage)
         var dst = ink.content(for: targetPage)
-        let effectiveMoved = self.shouldSuppressOverlaidCompanions(for: moved) ? moved : src.selectionWithOverlaidContent(for: moved, editableLayerIDs: editableLayerIDSet)
+        let effectiveMoved = self.shouldSuppressOverlaidCompanions(for: moved) ? moved : src.selectionWithOverlaidContent(for: moved, editableLayerIDs: editableLayerIDSet, defaultLayerID: ink.layers.first?.id)
 
         var movedStrokes: [InkStroke] = []
         src.strokes.removeAll { stroke in
@@ -1611,7 +1613,7 @@ final class EditorViewModel: ObservableObject {
         for entry in neighborEntries where entry.sourcePage != targetPage && !entry.selection.isEmpty {
             var src = ink.content(for: entry.sourcePage)
             let dx = entry.dx, dy = entry.dy
-            let eff = self.shouldSuppressOverlaidCompanions(for: entry.selection) ? entry.selection : src.selectionWithOverlaidContent(for: entry.selection, editableLayerIDs: editableLayerIDSet)
+            let eff = self.shouldSuppressOverlaidCompanions(for: entry.selection) ? entry.selection : src.selectionWithOverlaidContent(for: entry.selection, editableLayerIDs: editableLayerIDSet, defaultLayerID: ink.layers.first?.id)
 
             var movedStrokes: [InkStroke] = []
             src.strokes.removeAll { stroke in
@@ -2169,7 +2171,7 @@ final class EditorViewModel: ObservableObject {
         defer { finishTrace() }
         let editableLayers = editableLayerIDSet
         mutateContent(page: sel.pageIndex) { content in
-            let effective = self.shouldSuppressOverlaidCompanions(for: sel) ? sel : content.selectionWithOverlaidContent(for: sel, editableLayerIDs: editableLayers)
+            let effective = self.shouldSuppressOverlaidCompanions(for: sel) ? sel : content.selectionWithOverlaidContent(for: sel, editableLayerIDs: editableLayers, defaultLayerID: ink.layers.first?.id)
             content.transformAll(by: transform, scale: scale, angle: angle, selection: effective)
         }
         selection = sel
@@ -2279,7 +2281,7 @@ final class EditorViewModel: ObservableObject {
         }
         let editableLayers = editableLayerIDSet
         mutateContent(page: currentSelection.pageIndex) { content in
-            let effective = self.shouldSuppressOverlaidCompanions(for: currentSelection) ? currentSelection : content.selectionWithOverlaidContent(for: currentSelection, editableLayerIDs: editableLayers)
+            let effective = self.shouldSuppressOverlaidCompanions(for: currentSelection) ? currentSelection : content.selectionWithOverlaidContent(for: currentSelection, editableLayerIDs: editableLayers, defaultLayerID: ink.layers.first?.id)
             content.strokes = content.strokes.map { stroke in
                 guard effective.strokeIDs.contains(stroke.id) else { return stroke }
                 var copy = stroke
@@ -2346,14 +2348,19 @@ final class EditorViewModel: ObservableObject {
 
     func textTap(page: Int, point: CGPoint, target: UUID? = nil, create: Bool = false) {
         let texts = ink.texts(for: page)
-        if !create, let hit = texts.last(where: { text in
-            if let target { return text.id == target }
-            return StrokeRenderer.actualTextRect(text).insetBy(dx: -8, dy: -6).contains(point)
+        if !create, let target {
+            guard let hit = texts.last(where: { $0.id == target }),
+                  ink.isEditable(layerID: hit.layerID) else { return }
+            editingText = hit
+            pendingTextPoint = nil
+        } else if !create, let hit = texts.last(where: { text in
+            ink.isEditable(layerID: text.layerID)
+                && StrokeRenderer.actualTextRect(text).insetBy(dx: -8, dy: -6).contains(point)
         }) {
-            guard ink.isEditable(layerID: hit.layerID) else { return }
             editingText = hit
             pendingTextPoint = nil
         } else {
+            guard ink.isEditable(layerID: ink.activeLayer.id) else { return }
             editingText = nil
             pendingTextPoint = point
         }
@@ -2454,7 +2461,8 @@ final class EditorViewModel: ObservableObject {
         let finishTrace = traceMutation()
         defer { finishTrace() }
         mutateContent(page: page) { content in
-            if let index = content.tapes.firstIndex(where: { $0.id == tapeID }) {
+            if let index = content.tapes.firstIndex(where: { $0.id == tapeID }),
+               ink.isEditable(layerID: content.tapes[index].layerID) {
                 content.tapes[index].revealed.toggle()
             }
         }
@@ -2717,7 +2725,7 @@ final class EditorViewModel: ObservableObject {
         }
         let editableLayers = editableLayerIDSet
         mutateContent(page: page) { content in
-            let companions = self.shouldSuppressOverlaidCompanions(for: selection) ? LassoSelection(pageIndex: page) : content.overlaidCompanions(for: selection, editableLayerIDs: editableLayers)
+            let companions = self.shouldSuppressOverlaidCompanions(for: selection) ? LassoSelection(pageIndex: page) : content.overlaidCompanions(for: selection, editableLayerIDs: editableLayers, defaultLayerID: ink.layers.first?.id)
             content.images.remove(at: index)
             switch action {
             case .front: content.images.append(image)
@@ -2830,10 +2838,34 @@ final class EditorViewModel: ObservableObject {
 
     // MARK: Layers
 
+    private func clearActiveLayerInteraction() {
+        if showTextEditor {
+            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        }
+        if selection != nil {
+            clearSelection()
+        }
+        if selectedPDFMarkup != nil {
+            selectedPDFMarkup = nil
+        }
+    }
+
+    private func syncLayerLocksForActiveLayer(_ activeID: UUID?) {
+        guard let activeID else { return }
+        for i in ink.layers.indices {
+            ink.layers[i].locked = (ink.layers[i].id != activeID)
+        }
+    }
+
     func selectLayer(_ layer: InkLayer) {
         let finishTrace = traceMutation()
         defer { finishTrace() }
+        if ink.activeLayerID != layer.id {
+            clearActiveLayerInteraction()
+        }
         ink.activeLayerID = layer.id
+        syncLayerLocksForActiveLayer(layer.id)
+        bumpAllPageRevisions()
         inkVersion += 1
         scheduleSave()
     }
@@ -2841,10 +2873,13 @@ final class EditorViewModel: ObservableObject {
     func addLayer() {
         let finishTrace = traceMutation()
         defer { finishTrace() }
+        clearActiveLayerInteraction()
         snapshotForUndo()
         let layer = InkLayer(name: "图层 \(ink.layers.count + 1)")
         ink.layers.append(layer)
         ink.activeLayerID = layer.id
+        syncLayerLocksForActiveLayer(layer.id)
+        bumpAllPageRevisions()
         inkVersion += 1
         persistInk()
     }
@@ -2853,6 +2888,9 @@ final class EditorViewModel: ObservableObject {
         let finishTrace = traceMutation()
         defer { finishTrace() }
         guard let index = ink.layers.firstIndex(where: { $0.id == layer.id }) else { return }
+        if layer.id == ink.activeLayer.id && (!layer.visible || layer.locked) {
+            clearActiveLayerInteraction()
+        }
         ink.layers[index] = layer
         bumpAllPageRevisions()
         inkVersion += 1
@@ -2873,26 +2911,237 @@ final class EditorViewModel: ObservableObject {
         scheduleSave()
     }
 
-    func deleteLayer(_ layer: InkLayer) {
+    func moveLayers(fromReversedOffsets source: IndexSet, toReversedOffset destination: Int) {
         let finishTrace = traceMutation()
         defer { finishTrace() }
         guard ink.layers.count > 1 else { return }
         snapshotForUndo()
-        ink.layers.removeAll { $0.id == layer.id }
-        for page in 0..<pageCount {
-            var content = ink.content(for: page)
-            content.strokes.removeAll { ($0.layerID ?? ink.layers.first?.id) == layer.id }
-            content.texts.removeAll { ($0.layerID ?? ink.layers.first?.id) == layer.id }
-            content.images.removeAll { ($0.layerID ?? ink.layers.first?.id) == layer.id }
-            content.tapes.removeAll { ($0.layerID ?? ink.layers.first?.id) == layer.id }
-            ink.setContent(content, for: page)
+        preserveBottomLayer()
+        var reversed = Array(ink.layers.reversed())
+        reversed.move(fromOffsets: source, toOffset: destination)
+        ink.layers = Array(reversed.reversed())
+        bumpAllPageRevisions()
+        inkVersion += 1
+        scheduleSave()
+    }
+
+    private func allExistingPageIndices() -> [Int] {
+        var indices = Set(0..<max(pageCount, 1))
+        for key in ink.pages.keys { if let p = Int(key) { indices.insert(p) } }
+        for key in ink.textPages.keys { if let p = Int(key) { indices.insert(p) } }
+        for key in ink.imagePages.keys { if let p = Int(key) { indices.insert(p) } }
+        for key in ink.tapePages.keys { if let p = Int(key) { indices.insert(p) } }
+        for key in ink.markupPages.keys { if let p = Int(key) { indices.insert(p) } }
+        return indices.sorted()
+    }
+
+    func clearLayerOnCurrentPage(_ layer: InkLayer) {
+        let finishTrace = traceMutation()
+        defer { finishTrace() }
+        let page = currentPage
+        let bottomID = ink.layers.first?.id
+        var content = ink.content(for: page)
+        let original = content
+        content.strokes.removeAll { ($0.layerID ?? bottomID) == layer.id }
+        content.texts.removeAll { ($0.layerID ?? bottomID) == layer.id }
+        content.images.removeAll { ($0.layerID ?? bottomID) == layer.id }
+        content.tapes.removeAll { ($0.layerID ?? bottomID) == layer.id }
+        content.pdfMarkups.removeAll { ($0.layerID ?? bottomID) == layer.id }
+        guard content != original else { return }
+        if layer.id == ink.activeLayer.id {
+            clearActiveLayerInteraction()
         }
-        if ink.activeLayerID == layer.id {
-            ink.activeLayerID = ink.layers.last?.id
+        snapshotForUndo()
+        ink.setContent(content, for: page)
+        bumpPageRevision(page)
+        inkVersion += 1
+        persistInk()
+    }
+
+    func clearLayerOnAllPages(_ layer: InkLayer) {
+        let finishTrace = traceMutation()
+        defer { finishTrace() }
+        let bottomID = ink.layers.first?.id
+        var anyChanged = false
+        for page in allExistingPageIndices() {
+            let content = ink.content(for: page)
+            let hasMatch = content.strokes.contains { ($0.layerID ?? bottomID) == layer.id }
+                || content.texts.contains { ($0.layerID ?? bottomID) == layer.id }
+                || content.images.contains { ($0.layerID ?? bottomID) == layer.id }
+                || content.tapes.contains { ($0.layerID ?? bottomID) == layer.id }
+                || content.pdfMarkups.contains { ($0.layerID ?? bottomID) == layer.id }
+            if hasMatch { anyChanged = true; break }
+        }
+        guard anyChanged else { return }
+        if layer.id == ink.activeLayer.id {
+            clearActiveLayerInteraction()
+        }
+        snapshotForUndo()
+        for page in allExistingPageIndices() {
+            var content = ink.content(for: page)
+            content.strokes.removeAll { ($0.layerID ?? bottomID) == layer.id }
+            content.texts.removeAll { ($0.layerID ?? bottomID) == layer.id }
+            content.images.removeAll { ($0.layerID ?? bottomID) == layer.id }
+            content.tapes.removeAll { ($0.layerID ?? bottomID) == layer.id }
+            content.pdfMarkups.removeAll { ($0.layerID ?? bottomID) == layer.id }
+            ink.setContent(content, for: page)
         }
         bumpAllPageRevisions()
         inkVersion += 1
         persistInk()
+    }
+
+    func duplicateLayer(_ layer: InkLayer) {
+        let finishTrace = traceMutation()
+        defer { finishTrace() }
+        guard let index = ink.layers.firstIndex(where: { $0.id == layer.id }) else { return }
+        clearActiveLayerInteraction()
+        snapshotForUndo()
+        preserveBottomLayer()
+        let copiedLayer = InkLayer(
+            name: "\(layer.name) 副本",
+            visible: layer.visible,
+            locked: false,
+            opacity: layer.opacity
+        )
+        ink.layers.insert(copiedLayer, at: index + 1)
+        for page in allExistingPageIndices() {
+            var content = ink.content(for: page)
+            var groupMap: [UUID: UUID] = [:]
+            func mappedGroup(_ gid: UUID?) -> UUID? {
+                guard let gid else { return nil }
+                if let existing = groupMap[gid] { return existing }
+                let fresh = UUID()
+                groupMap[gid] = fresh
+                return fresh
+            }
+            var newStrokes: [InkStroke] = []
+            for s in content.strokes where s.layerID == layer.id {
+                var c = s; c.id = UUID(); c.layerID = copiedLayer.id; c.groupID = mappedGroup(s.groupID)
+                newStrokes.append(c)
+            }
+            var newTexts: [TextAnnotation] = []
+            for t in content.texts where t.layerID == layer.id {
+                var c = t; c.id = UUID(); c.layerID = copiedLayer.id; c.groupID = mappedGroup(t.groupID)
+                newTexts.append(c)
+            }
+            var newImages: [ImageAnnotation] = []
+            for img in content.images where img.layerID == layer.id {
+                var c = img; c.id = UUID(); c.layerID = copiedLayer.id; c.groupID = mappedGroup(img.groupID)
+                newImages.append(c)
+            }
+            var newTapes: [TapeAnnotation] = []
+            for tape in content.tapes where tape.layerID == layer.id {
+                var c = tape; c.id = UUID(); c.layerID = copiedLayer.id; c.groupID = mappedGroup(tape.groupID)
+                newTapes.append(c)
+            }
+            var newMarkups: [PDFTextMarkup] = []
+            for m in content.pdfMarkups where m.layerID == layer.id {
+                var c = m; c.id = UUID(); c.layerID = copiedLayer.id
+                newMarkups.append(c)
+            }
+            if !newStrokes.isEmpty || !newTexts.isEmpty || !newImages.isEmpty || !newTapes.isEmpty || !newMarkups.isEmpty {
+                content.strokes.append(contentsOf: newStrokes)
+                content.texts.append(contentsOf: newTexts)
+                content.images.append(contentsOf: newImages)
+                content.tapes.append(contentsOf: newTapes)
+                content.pdfMarkups.append(contentsOf: newMarkups)
+                ink.setContent(content, for: page)
+            }
+        }
+        ink.activeLayerID = copiedLayer.id
+        syncLayerLocksForActiveLayer(copiedLayer.id)
+        bumpAllPageRevisions()
+        inkVersion += 1
+        persistInk()
+    }
+
+    func mergeLayers(_ layerIDs: Set<UUID>) {
+        let finishTrace = traceMutation()
+        defer { finishTrace() }
+        let orderedSelected = ink.layers.filter { layerIDs.contains($0.id) }
+        guard orderedSelected.count >= 2, let target = orderedSelected.first else { return }
+        let mergedSet = Set(orderedSelected.map(\.id))
+        clearActiveLayerInteraction()
+        snapshotForUndo()
+        preserveBottomLayer()
+        for page in allExistingPageIndices() {
+            var content = ink.content(for: page)
+            var nextRank = 0
+            var rankByID: [UUID: Int] = [:]
+            for layer in orderedSelected {
+                let ids = content.stackOrder { $0 == layer.id }
+                for id in ids {
+                    rankByID[id] = nextRank
+                    nextRank += 1
+                }
+            }
+            var changed = false
+            for i in content.strokes.indices where mergedSet.contains(content.strokes[i].layerID ?? UUID()) {
+                content.strokes[i].layerID = target.id
+                if let r = rankByID[content.strokes[i].id] { content.strokes[i].stackRank = r }
+                changed = true
+            }
+            for i in content.texts.indices where mergedSet.contains(content.texts[i].layerID ?? UUID()) {
+                content.texts[i].layerID = target.id
+                if let r = rankByID[content.texts[i].id] { content.texts[i].stackRank = r }
+                changed = true
+            }
+            for i in content.images.indices where mergedSet.contains(content.images[i].layerID ?? UUID()) {
+                content.images[i].layerID = target.id
+                if let r = rankByID[content.images[i].id] { content.images[i].stackRank = r }
+                changed = true
+            }
+            for i in content.tapes.indices where mergedSet.contains(content.tapes[i].layerID ?? UUID()) {
+                content.tapes[i].layerID = target.id
+                if let r = rankByID[content.tapes[i].id] { content.tapes[i].stackRank = r }
+                changed = true
+            }
+            for i in content.pdfMarkups.indices where mergedSet.contains(content.pdfMarkups[i].layerID ?? UUID()) {
+                content.pdfMarkups[i].layerID = target.id
+                changed = true
+            }
+            if changed {
+                ink.setContent(content, for: page)
+            }
+        }
+        ink.layers.removeAll { mergedSet.contains($0.id) && $0.id != target.id }
+        ink.activeLayerID = target.id
+        syncLayerLocksForActiveLayer(target.id)
+        bumpAllPageRevisions()
+        inkVersion += 1
+        persistInk()
+    }
+
+    func deleteLayers(_ layerIDs: Set<UUID>) {
+        let finishTrace = traceMutation()
+        defer { finishTrace() }
+        let removable = layerIDs.intersection(Set(ink.layers.map(\.id)))
+        guard !removable.isEmpty, ink.layers.count - removable.count >= 1 else { return }
+        clearActiveLayerInteraction()
+        snapshotForUndo()
+        preserveBottomLayer()
+        ink.layers.removeAll { removable.contains($0.id) }
+        for page in allExistingPageIndices() {
+            var content = ink.content(for: page)
+            content.strokes.removeAll { $0.layerID.map(removable.contains) == true }
+            content.texts.removeAll { $0.layerID.map(removable.contains) == true }
+            content.images.removeAll { $0.layerID.map(removable.contains) == true }
+            content.tapes.removeAll { $0.layerID.map(removable.contains) == true }
+            content.pdfMarkups.removeAll { $0.layerID.map(removable.contains) == true }
+            ink.setContent(content, for: page)
+        }
+        if let activeID = ink.activeLayerID, removable.contains(activeID) {
+            ink.activeLayerID = ink.layers.last?.id
+        }
+        syncLayerLocksForActiveLayer(ink.activeLayer.id)
+        bumpAllPageRevisions()
+        inkVersion += 1
+        persistInk()
+    }
+
+    func deleteLayer(_ layer: InkLayer) {
+        deleteLayers([layer.id])
     }
 
     func layerContentCount(_ layer: InkLayer) -> Int {
@@ -3474,7 +3723,8 @@ final class EditorViewModel: ObservableObject {
         settings.setColorHex(colorHex, for: .highlighter)
         let opacity = settings.highlighterOpacity
         mutateContent(page: sel.pageIndex) { content in
-            guard let idx = content.pdfMarkups.firstIndex(where: { $0.id == sel.markupID }) else { return }
+            guard let idx = content.pdfMarkups.firstIndex(where: { $0.id == sel.markupID }),
+                  ink.isEditable(layerID: content.pdfMarkups[idx].layerID) else { return }
             content.pdfMarkups[idx].colorHex = colorHex
             if content.pdfMarkups[idx].kind == .highlight {
                 content.pdfMarkups[idx].opacity = opacity
@@ -3488,7 +3738,8 @@ final class EditorViewModel: ObservableObject {
         defer { finishTrace() }
         let opacity = kind == .highlight ? settings.highlighterOpacity : 0.92
         mutateContent(page: sel.pageIndex) { content in
-            guard let idx = content.pdfMarkups.firstIndex(where: { $0.id == sel.markupID }) else { return }
+            guard let idx = content.pdfMarkups.firstIndex(where: { $0.id == sel.markupID }),
+                  ink.isEditable(layerID: content.pdfMarkups[idx].layerID) else { return }
             content.pdfMarkups[idx].kind = kind
             content.pdfMarkups[idx].opacity = opacity
         }
@@ -3499,7 +3750,7 @@ final class EditorViewModel: ObservableObject {
         let finishTrace = traceMutation()
         defer { finishTrace() }
         mutateContent(page: sel.pageIndex) { content in
-            content.pdfMarkups.removeAll { $0.id == sel.markupID }
+            content.pdfMarkups.removeAll { $0.id == sel.markupID && ink.isEditable(layerID: $0.layerID) }
         }
         selectedPDFMarkup = nil
     }

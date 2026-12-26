@@ -175,14 +175,16 @@ extension PageContent {
     /// get left behind. Does NOT include objects already in `base`.
     func overlaidCompanions(
         for base: LassoSelection,
-        editableLayerIDs: Set<UUID>? = nil
+        editableLayerIDs: Set<UUID>? = nil,
+        defaultLayerID: UUID? = nil
     ) -> LassoSelection {
         var result = LassoSelection(pageIndex: base.pageIndex)
         guard !base.imageIDs.isEmpty || !base.strokeIDs.isEmpty else { return result }
 
         func isLayerEditable(_ layerID: UUID?) -> Bool {
-            guard let editableLayerIDs, let layerID else { return true }
-            return editableLayerIDs.contains(layerID)
+            guard let editableLayerIDs else { return true }
+            guard let resolved = layerID ?? defaultLayerID else { return false }
+            return editableLayerIDs.contains(resolved)
         }
 
         // Case 1: All selected images
@@ -312,9 +314,10 @@ extension PageContent {
     /// Returns `base` merged with any overlaid editable companions (strokes/texts/tapes on top of a single image/shape).
     func selectionWithOverlaidContent(
         for base: LassoSelection,
-        editableLayerIDs: Set<UUID>? = nil
+        editableLayerIDs: Set<UUID>? = nil,
+        defaultLayerID: UUID? = nil
     ) -> LassoSelection {
-        let companions = overlaidCompanions(for: base, editableLayerIDs: editableLayerIDs)
+        let companions = overlaidCompanions(for: base, editableLayerIDs: editableLayerIDs, defaultLayerID: defaultLayerID)
         guard !companions.isEmpty else { return base }
         var merged = base
         merged.strokeIDs.formUnion(companions.strokeIDs)

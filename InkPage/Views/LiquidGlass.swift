@@ -316,6 +316,9 @@ enum MarkActionIconKind: String {
     case sendToBack
     case exportPage
     case screenshot
+    case clearPage
+    case clearAllPages
+    case mergeLayers
 }
 
 struct MarkActionIcon: View {
@@ -566,6 +569,71 @@ struct MarkActionIcon: View {
             let lens = Path(ellipseIn: CGRect(x: s * 0.41, y: s * 0.41, width: s * 0.18, height: s * 0.18))
             ctx.stroke(lens, with: stroke, style: StrokeStyle(lineWidth: lw * 0.92, lineCap: .round, lineJoin: .round))
             ctx.fill(Path(ellipseIn: CGRect(x: s * 0.60, y: s * 0.37, width: s * 0.06, height: s * 0.06)), with: stroke)
+
+        case .clearPage:
+            // Single rounded page silhouette with clean '×' clear mark
+            let page = Path(roundedRect: CGRect(x: s * 0.21, y: s * 0.13, width: s * 0.58, height: s * 0.74), cornerRadius: s * 0.10)
+            ctx.stroke(page, with: stroke, style: style)
+            let marks = Path { p in
+                p.move(to: CGPoint(x: s * 0.34, y: s * 0.28))
+                p.addLine(to: CGPoint(x: s * 0.56, y: s * 0.28))
+                p.move(to: CGPoint(x: s * 0.38, y: s * 0.46))
+                p.addLine(to: CGPoint(x: s * 0.62, y: s * 0.70))
+                p.move(to: CGPoint(x: s * 0.62, y: s * 0.46))
+                p.addLine(to: CGPoint(x: s * 0.38, y: s * 0.70))
+            }
+            ctx.stroke(marks, with: stroke, style: style)
+
+        case .clearAllPages:
+            // Stacked dual pages with clean '×' clear mark on front sheet
+            let back = Path { p in
+                p.move(to: CGPoint(x: s * 0.34, y: s * 0.27))
+                p.addLine(to: CGPoint(x: s * 0.34, y: s * 0.18))
+                p.addQuadCurve(to: CGPoint(x: s * 0.43, y: s * 0.12), control: CGPoint(x: s * 0.34, y: s * 0.12))
+                p.addLine(to: CGPoint(x: s * 0.77, y: s * 0.12))
+                p.addQuadCurve(to: CGPoint(x: s * 0.86, y: s * 0.21), control: CGPoint(x: s * 0.86, y: s * 0.12))
+                p.addLine(to: CGPoint(x: s * 0.86, y: s * 0.63))
+                p.addQuadCurve(to: CGPoint(x: s * 0.77, y: s * 0.72), control: CGPoint(x: s * 0.86, y: s * 0.72))
+                p.addLine(to: CGPoint(x: s * 0.69, y: s * 0.72))
+            }
+            ctx.stroke(back, with: stroke, style: style)
+            let front = Path(roundedRect: CGRect(x: s * 0.14, y: s * 0.27, width: s * 0.55, height: s * 0.61), cornerRadius: s * 0.10)
+            ctx.stroke(front, with: stroke, style: style)
+            let cross = Path { p in
+                p.move(to: CGPoint(x: s * 0.30, y: s * 0.47))
+                p.addLine(to: CGPoint(x: s * 0.53, y: s * 0.70))
+                p.move(to: CGPoint(x: s * 0.53, y: s * 0.47))
+                p.addLine(to: CGPoint(x: s * 0.30, y: s * 0.70))
+            }
+            ctx.stroke(cross, with: stroke, style: style)
+
+        case .mergeLayers:
+            // Symmetrical top/bottom inward arrows merging into opposing horizontal brackets
+            let p = Path { p in
+                // Top bracket
+                p.move(to: CGPoint(x: s * 0.18, y: s * 0.27))
+                p.addLine(to: CGPoint(x: s * 0.18, y: s * 0.42))
+                p.addLine(to: CGPoint(x: s * 0.82, y: s * 0.42))
+                p.addLine(to: CGPoint(x: s * 0.82, y: s * 0.27))
+                // Top inward arrow
+                p.move(to: CGPoint(x: s * 0.50, y: s * 0.13))
+                p.addLine(to: CGPoint(x: s * 0.50, y: s * 0.33))
+                p.move(to: CGPoint(x: s * 0.39, y: s * 0.24))
+                p.addLine(to: CGPoint(x: s * 0.50, y: s * 0.34))
+                p.addLine(to: CGPoint(x: s * 0.61, y: s * 0.24))
+                // Bottom bracket
+                p.move(to: CGPoint(x: s * 0.18, y: s * 0.73))
+                p.addLine(to: CGPoint(x: s * 0.18, y: s * 0.58))
+                p.addLine(to: CGPoint(x: s * 0.82, y: s * 0.58))
+                p.addLine(to: CGPoint(x: s * 0.82, y: s * 0.73))
+                // Bottom inward arrow
+                p.move(to: CGPoint(x: s * 0.50, y: s * 0.87))
+                p.addLine(to: CGPoint(x: s * 0.50, y: s * 0.67))
+                p.move(to: CGPoint(x: s * 0.39, y: s * 0.76))
+                p.addLine(to: CGPoint(x: s * 0.50, y: s * 0.66))
+                p.addLine(to: CGPoint(x: s * 0.61, y: s * 0.76))
+            }
+            ctx.stroke(p, with: stroke, style: style)
         }
     }
 
@@ -764,6 +832,62 @@ struct MarkActionIcon: View {
             cg.setLineWidth(lw * 0.92)
             cg.strokeEllipse(in: CGRect(x: s * 0.41, y: s * 0.41, width: s * 0.18, height: s * 0.18))
             cg.fillEllipse(in: CGRect(x: s * 0.60, y: s * 0.37, width: s * 0.06, height: s * 0.06))
+
+        case .clearPage:
+            cg.setLineWidth(lw)
+            cg.addPath(UIBezierPath(roundedRect: CGRect(x: s * 0.21, y: s * 0.13, width: s * 0.58, height: s * 0.74), cornerRadius: s * 0.10).cgPath)
+            cg.strokePath()
+            let marks = CGMutablePath()
+            marks.move(to: CGPoint(x: s * 0.34, y: s * 0.28))
+            marks.addLine(to: CGPoint(x: s * 0.56, y: s * 0.28))
+            marks.move(to: CGPoint(x: s * 0.38, y: s * 0.46))
+            marks.addLine(to: CGPoint(x: s * 0.62, y: s * 0.70))
+            marks.move(to: CGPoint(x: s * 0.62, y: s * 0.46))
+            marks.addLine(to: CGPoint(x: s * 0.38, y: s * 0.70))
+            strokeSolid(marks)
+
+        case .clearAllPages:
+            let back = CGMutablePath()
+            back.move(to: CGPoint(x: s * 0.34, y: s * 0.27))
+            back.addLine(to: CGPoint(x: s * 0.34, y: s * 0.18))
+            back.addQuadCurve(to: CGPoint(x: s * 0.43, y: s * 0.12), control: CGPoint(x: s * 0.34, y: s * 0.12))
+            back.addLine(to: CGPoint(x: s * 0.77, y: s * 0.12))
+            back.addQuadCurve(to: CGPoint(x: s * 0.86, y: s * 0.21), control: CGPoint(x: s * 0.86, y: s * 0.12))
+            back.addLine(to: CGPoint(x: s * 0.86, y: s * 0.63))
+            back.addQuadCurve(to: CGPoint(x: s * 0.77, y: s * 0.72), control: CGPoint(x: s * 0.86, y: s * 0.72))
+            back.addLine(to: CGPoint(x: s * 0.69, y: s * 0.72))
+            strokeSolid(back)
+            cg.setLineWidth(lw)
+            cg.addPath(UIBezierPath(roundedRect: CGRect(x: s * 0.14, y: s * 0.27, width: s * 0.55, height: s * 0.61), cornerRadius: s * 0.10).cgPath)
+            cg.strokePath()
+            let cross = CGMutablePath()
+            cross.move(to: CGPoint(x: s * 0.30, y: s * 0.47))
+            cross.addLine(to: CGPoint(x: s * 0.53, y: s * 0.70))
+            cross.move(to: CGPoint(x: s * 0.53, y: s * 0.47))
+            cross.addLine(to: CGPoint(x: s * 0.30, y: s * 0.70))
+            strokeSolid(cross)
+
+        case .mergeLayers:
+            let p = CGMutablePath()
+            p.move(to: CGPoint(x: s * 0.18, y: s * 0.27))
+            p.addLine(to: CGPoint(x: s * 0.18, y: s * 0.42))
+            p.addLine(to: CGPoint(x: s * 0.82, y: s * 0.42))
+            p.addLine(to: CGPoint(x: s * 0.82, y: s * 0.27))
+            p.move(to: CGPoint(x: s * 0.50, y: s * 0.13))
+            p.addLine(to: CGPoint(x: s * 0.50, y: s * 0.33))
+            p.move(to: CGPoint(x: s * 0.39, y: s * 0.24))
+            p.addLine(to: CGPoint(x: s * 0.50, y: s * 0.34))
+            p.addLine(to: CGPoint(x: s * 0.61, y: s * 0.24))
+            p.move(to: CGPoint(x: s * 0.18, y: s * 0.73))
+            p.addLine(to: CGPoint(x: s * 0.18, y: s * 0.58))
+            p.addLine(to: CGPoint(x: s * 0.82, y: s * 0.58))
+            p.addLine(to: CGPoint(x: s * 0.82, y: s * 0.73))
+            p.move(to: CGPoint(x: s * 0.50, y: s * 0.87))
+            p.addLine(to: CGPoint(x: s * 0.50, y: s * 0.67))
+            p.move(to: CGPoint(x: s * 0.39, y: s * 0.76))
+            p.addLine(to: CGPoint(x: s * 0.50, y: s * 0.66))
+            p.addLine(to: CGPoint(x: s * 0.61, y: s * 0.76))
+            strokeSolid(p)
         }
     }
 }

@@ -908,8 +908,11 @@ struct DocumentInkData: Codable, Equatable {
     }
 
     func isEditable(layerID: UUID?) -> Bool {
-        guard let layer = layer(for: layerID) else { return true }
-        return layer.visible && !layer.locked
+        guard !layers.isEmpty else { return true }
+        let active = activeLayer
+        guard active.visible && !active.locked else { return false }
+        guard let resolved = layer(for: layerID) else { return false }
+        return resolved.id == active.id
     }
 
     func strokes(for page: Int) -> [InkStroke] { pages[String(page)] ?? [] }

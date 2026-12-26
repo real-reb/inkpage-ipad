@@ -982,6 +982,14 @@ private struct EditorWorkspaceView: View {
         } message: {
             Text(activeViewModel.errorMessage ?? "")
         }
+        .alert("提示", isPresented: Binding(
+            get: { activeViewModel.noticeMessage != nil },
+            set: { if !$0 { activeViewModel.noticeMessage = nil } }
+        )) {
+            Button("好", role: .cancel) { activeViewModel.noticeMessage = nil }
+        } message: {
+            Text(activeViewModel.noticeMessage ?? "")
+        }
         .confirmationDialog("清空本页所有批注？", isPresented: $confirmingClearPage,
                             titleVisibility: .visible) {
             Button("清空本页", role: .destructive) { activeViewModel.clearCurrentPage() }
@@ -7362,37 +7370,93 @@ struct SearchView: View {
 
 // MARK: - Layers Panel (Freenotes-style)
 
+private struct LayerRowFramesKey: PreferenceKey {
+    static var defaultValue: [UUID: CGRect] = [:]
+    static func reduce(value: inout [UUID: CGRect], nextValue: () -> [UUID: CGRect]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, new in new })
+    }
+}
+
 struct LayersPanel: View {
     @ObservedObject var viewModel: EditorViewModel
     @State private var renamingLayer: InkLayer?
     @State private var renameText = ""
     @State private var deletingLayer: InkLayer?
+    @State private var clearingPageLayer: InkLayer?
+    @State private var clearingAllLayer: InkLayer?
+    @State private var isSelecting = false
+    @State private var selectedLayerIDs: Set<UUID> = []
+    @State private var confirmingBatchDelete = false
+    @State private var rowFrames: [UUID: CGRect] = [:]
+    @State private var swipeAnchorID: UUID?
+    @State private var swipeTargetState: Bool?
+    @State private var preSwipeSelection: Set<UUID>?
+
+    private var reversedLayers: [InkLayer] {
+        Array(viewModel.ink.layers.reversed())
+    }
+
+    private var canMergeSelected: Bool {
+        selectedLayerIDs.count >= 2
+    }
+
+    private var canDeleteSelected: Bool {
+        !selectedLayerIDs.isEmpty && selectedLayerIDs.count < viewModel.ink.layers.count
+    }
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                Text("图层")
-                    .font(.headline)
-                Spacer()
-                Button {
-                    viewModel.addLayer()
-                } label: {
-                    Label("新建图层", systemImage: "plus")
-                        .font(.subheadline.weight(.semibold))
+            headerBar
+                .padding(.horizontal, 14)
+                .padding(.vertical, 12)
+            Divider()
+            List {
+                ForEach(reversedLayers) { layer in
+                    layerRow(layer)
+                        .background(
+                            GeometryReader { geo in
+                                Color.clear.preference(
+                                    key: LayerRowFramesKey.self,
+                                    value: [layer.id: geo.frame(in: .named("layerListSpace"))]
+                                )
+                            }
+                        )
+                        .listRowInsets(EdgeInsets(top: 4, leading: 12, bottom: 4, trailing: 12))
+                        .listRowSeparator(.hidden)
+                        .listRowBackground(Color.clear)
+                }
+                .onMove { source, destination in
+                    viewModel.moveLayers(fromReversedOffsets: source, toReversedOffset: destination)
+                }
+                .deleteDisabled(true)
+            }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .environment(\.editMode, .constant(isSelecting ? .active : .inactive))
+            .coordinateSpace(name: "layerListSpace")
+            .onPreferenceChange(LayerRowFramesKey.self) { frames in
+                rowFrames = frames
+            }
+            .overlay(alignment: .leading) {
+                if isSelecting {
+                    Color.clear
+                        .frame(width: 56)
+                        .contentShape(Rectangle())
+                        .gesture(
+                            DragGesture(minimumDistance: 0, coordinateSpace: .named("layerListSpace"))
+                                .onChanged { value in
+                                    handleSwipeSelect(atY: value.location.y)
+                                }
+                                .onEnded { _ in
+                                    swipeAnchorID = nil
+                                    swipeTargetState = nil
+                                    preSwipeSelection = nil
+                                }
+                        )
                 }
             }
-            .padding(16)
             Divider()
-            ScrollView {
-                VStack(spacing: 8) {
-                    ForEach(Array(viewModel.ink.layers.reversed())) { layer in
-                        layerRow(layer)
-                    }
-                }
-                .padding(12)
-            }
-            Divider()
-            Text("新内容画在选中图层上。隐藏图层不导出，锁定图层不会被橡皮擦和套索动到。")
+            Text(isSelecting ? "点击或在左侧勾选栏上下滑动快速多选，点击右上角合并，拖拽右侧三条杠排序。" : "仅当前选中且未锁定的图层可编辑。长按或点右上角选择按钮可拖拽排序与合并。")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
                 .padding(12)
@@ -7422,66 +7486,276 @@ struct LayersPanel: View {
             }
             Button("取消", role: .cancel) { deletingLayer = nil }
         }
+        .confirmationDialog(
+            "清除「\(clearingPageLayer?.name ?? "")」的本页内容？",
+            isPresented: Binding(
+                get: { clearingPageLayer != nil },
+                set: { if !$0 { clearingPageLayer = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button("清除本页", role: .destructive) {
+                if let layer = clearingPageLayer { viewModel.clearLayerOnCurrentPage(layer) }
+                clearingPageLayer = nil
+            }
+            Button("取消", role: .cancel) { clearingPageLayer = nil }
+        }
+        .confirmationDialog(
+            "清除「\(clearingAllLayer?.name ?? "")」的全部页面内容？",
+            isPresented: Binding(
+                get: { clearingAllLayer != nil },
+                set: { if !$0 { clearingAllLayer = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button("清除全部页面", role: .destructive) {
+                if let layer = clearingAllLayer { viewModel.clearLayerOnAllPages(layer) }
+                clearingAllLayer = nil
+            }
+            Button("取消", role: .cancel) { clearingAllLayer = nil }
+        }
+        .confirmationDialog(
+            "删除已选中的 \(selectedLayerIDs.count) 个图层及其全部内容？",
+            isPresented: $confirmingBatchDelete,
+            titleVisibility: .visible
+        ) {
+            Button("删除选中图层", role: .destructive) {
+                viewModel.deleteLayers(selectedLayerIDs)
+                selectedLayerIDs.removeAll()
+                isSelecting = false
+            }
+            Button("取消", role: .cancel) {}
+        }
+    }
+
+    private func handleSwipeSelect(atY y: CGFloat) {
+        let ordered = reversedLayers
+        guard !ordered.isEmpty else { return }
+        let hitID: UUID? = rowFrames.first(where: { y >= $0.value.minY - 4 && y <= $0.value.maxY + 4 })?.key
+            ?? rowFrames.min(by: { abs($0.value.midY - y) < abs($1.value.midY - y) })?.key
+        guard let hitID else { return }
+
+        if swipeAnchorID == nil {
+            swipeAnchorID = hitID
+            preSwipeSelection = selectedLayerIDs
+            swipeTargetState = !selectedLayerIDs.contains(hitID)
+        }
+        guard let anchorID = swipeAnchorID,
+              let target = swipeTargetState,
+              let base = preSwipeSelection,
+              let anchorIdx = ordered.firstIndex(where: { $0.id == anchorID }),
+              let hitIdx = ordered.firstIndex(where: { $0.id == hitID }) else { return }
+
+        let lo = min(anchorIdx, hitIdx)
+        let hi = max(anchorIdx, hitIdx)
+        var next = base
+        for idx in lo...hi {
+            let id = ordered[idx].id
+            if target {
+                next.insert(id)
+            } else {
+                next.remove(id)
+            }
+        }
+        if next != selectedLayerIDs {
+            selectedLayerIDs = next
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        }
+    }
+
+    private var headerBar: some View {
+        ZStack {
+            Text("图层")
+                .font(.headline)
+            HStack(spacing: 8) {
+                if isSelecting {
+                    Button {
+                        withAnimation(.snappy(duration: 0.2)) {
+                            isSelecting = false
+                            selectedLayerIDs.removeAll()
+                        }
+                    } label: {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 15, weight: .regular))
+                            .foregroundStyle(.primary)
+                            .frame(width: 34, height: 34)
+                            .background(Circle().fill(Color.secondary.opacity(0.10)))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("返回")
+                }
+                Spacer()
+                if isSelecting {
+                    Button {
+                        viewModel.mergeLayers(selectedLayerIDs)
+                        withAnimation(.snappy(duration: 0.2)) {
+                            selectedLayerIDs.removeAll()
+                            isSelecting = false
+                        }
+                    } label: {
+                        MarkActionIcon(kind: .mergeLayers, size: 17)
+                            .foregroundStyle(canMergeSelected ? Color.primary : Color.secondary.opacity(0.45))
+                            .frame(width: 34, height: 34)
+                            .background(Circle().fill(Color.secondary.opacity(0.10)))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canMergeSelected)
+                    .accessibilityLabel("合并选中图层")
+
+                    Button {
+                        confirmingBatchDelete = true
+                    } label: {
+                        Image(systemName: "trash")
+                            .font(.system(size: 15, weight: .regular))
+                            .foregroundStyle(canDeleteSelected ? Color.red : Color.secondary.opacity(0.45))
+                            .frame(width: 34, height: 34)
+                            .background(Circle().fill(Color.secondary.opacity(0.10)))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canDeleteSelected)
+                    .accessibilityLabel("删除选中图层")
+                } else {
+                    Button {
+                        withAnimation(.snappy(duration: 0.2)) {
+                            selectedLayerIDs.removeAll()
+                            isSelecting = true
+                        }
+                    } label: {
+                        Image(systemName: "pencil.line")
+                            .font(.system(size: 15, weight: .regular))
+                            .foregroundStyle(.primary)
+                            .frame(width: 34, height: 34)
+                            .background(Circle().fill(Color.secondary.opacity(0.10)))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("选择图层")
+
+                    Button {
+                        viewModel.addLayer()
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.system(size: 16, weight: .regular))
+                            .foregroundStyle(.primary)
+                            .frame(width: 34, height: 34)
+                            .background(Circle().fill(Color.secondary.opacity(0.10)))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("新建图层")
+                }
+            }
+        }
     }
 
     private func layerRow(_ layer: InkLayer) -> some View {
-        let active = viewModel.ink.activeLayer.id == layer.id
+        let active = !isSelecting && viewModel.ink.activeLayer.id == layer.id
+        let isPicked = selectedLayerIDs.contains(layer.id)
+        let primaryFG: Color = active ? .white : .primary
+        let secondaryFG: Color = active ? Color.white.opacity(0.85) : .secondary
+
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
+                if isSelecting {
+                    Image(systemName: isPicked ? "checkmark.circle.fill" : "circle")
+                        .font(.system(size: 20, weight: .regular))
+                        .foregroundStyle(isPicked ? Color.markAccent : Color.primary)
+                        .frame(width: 24, height: 24)
+                }
+
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(Color.white)
+                    .frame(width: 36, height: 36)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(Color.black.opacity(0.08), lineWidth: 0.7)
+                    )
+                    .shadow(color: .black.opacity(0.05), radius: 2, y: 1)
+
+                Text(layer.name)
+                    .font(.body.weight(active ? .medium : .regular))
+                    .foregroundStyle(primaryFG)
+                    .lineLimit(1)
+
+                Spacer(minLength: 4)
+
+                if !isSelecting {
+                    Button {
+                        var copy = layer
+                        copy.locked.toggle()
+                        viewModel.updateLayer(copy)
+                    } label: {
+                        Image(systemName: layer.locked ? "lock.fill" : "lock.open")
+                            .font(.system(size: 14, weight: .regular))
+                            .foregroundStyle(active ? (layer.locked ? Color.yellow : Color.white.opacity(0.85)) : (layer.locked ? Color.orange : Color.secondary))
+                            .frame(width: 28, height: 28)
+                    }
+                    .buttonStyle(.plain)
+                }
+
                 Button {
                     var copy = layer
                     copy.visible.toggle()
                     viewModel.updateLayer(copy)
                 } label: {
                     Image(systemName: layer.visible ? "eye" : "eye.slash")
-                        .foregroundStyle(layer.visible ? Color.primary : Color.secondary)
-                        .frame(width: 30, height: 30)
+                        .font(.system(size: 15, weight: .regular))
+                        .foregroundStyle(layer.visible ? primaryFG : secondaryFG)
+                        .frame(width: 28, height: 28)
                 }
                 .buttonStyle(.plain)
 
-                Text(layer.name)
-                    .font(.body.weight(active ? .semibold : .regular))
-                    .lineLimit(1)
-                Spacer()
-                Button {
-                    var copy = layer
-                    copy.locked.toggle()
-                    viewModel.updateLayer(copy)
-                } label: {
-                    Image(systemName: layer.locked ? "lock.fill" : "lock.open")
-                        .foregroundStyle(layer.locked ? Color.orange : Color.secondary)
-                        .frame(width: 30, height: 30)
-                }
-                .buttonStyle(.plain)
-
-                Menu {
-                    Button {
-                        renamingLayer = layer
-                        renameText = layer.name
-                    } label: { Label("重命名", systemImage: "pencil") }
-                    Button { viewModel.moveLayer(layer, up: true) } label: {
-                        Label { Text("上移一层") } icon: { Image(uiImage: MarkActionIcon.templateUIImage(.moveUp, size: 18)) }
-                    }
-                    .disabled(viewModel.ink.layers.last?.id == layer.id)
-                    Button { viewModel.moveLayer(layer, up: false) } label: {
-                        Label { Text("下移一层") } icon: { Image(uiImage: MarkActionIcon.templateUIImage(.moveDown, size: 18)) }
-                    }
-                    .disabled(viewModel.ink.layers.first?.id == layer.id)
-                    if viewModel.ink.layers.count > 1 {
+                if !isSelecting {
+                    Menu {
+                        Button {
+                            renamingLayer = layer
+                            renameText = layer.name
+                        } label: {
+                            Label("重命名", systemImage: "pencil")
+                        }
+                        Button {
+                            viewModel.duplicateLayer(layer)
+                        } label: {
+                            Label { Text("复制") } icon: { Image(uiImage: MarkActionIcon.templateUIImage(.duplicate, size: 18)) }
+                        }
+                        Button { viewModel.moveLayer(layer, up: true) } label: {
+                            Label { Text("上移一层") } icon: { Image(uiImage: MarkActionIcon.templateUIImage(.moveUp, size: 18)) }
+                        }
+                        .disabled(viewModel.ink.layers.last?.id == layer.id)
+                        Button { viewModel.moveLayer(layer, up: false) } label: {
+                            Label { Text("下移一层") } icon: { Image(uiImage: MarkActionIcon.templateUIImage(.moveDown, size: 18)) }
+                        }
+                        .disabled(viewModel.ink.layers.first?.id == layer.id)
+                        Divider()
                         Button(role: .destructive) {
-                            deletingLayer = layer
-                        } label: { Label("删除图层", systemImage: "trash") }
+                            clearingPageLayer = layer
+                        } label: {
+                            Label { Text("清除本页") } icon: { Image(uiImage: MarkActionIcon.templateUIImage(.clearPage, size: 18)) }
+                        }
+                        Button(role: .destructive) {
+                            clearingAllLayer = layer
+                        } label: {
+                            Label { Text("清除全部页面") } icon: { Image(uiImage: MarkActionIcon.templateUIImage(.clearAllPages, size: 18)) }
+                        }
+                        if viewModel.ink.layers.count > 1 {
+                            Button(role: .destructive) {
+                                deletingLayer = layer
+                            } label: {
+                                Label("删除图层", systemImage: "trash")
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 15, weight: .regular))
+                            .foregroundStyle(primaryFG)
+                            .frame(width: 28, height: 28)
                     }
-                } label: {
-                    Image(systemName: "ellipsis.circle")
-                        .frame(width: 30, height: 30)
+                    .buttonStyle(.plain)
                 }
             }
             if active {
                 HStack(spacing: 8) {
                     Text("不透明度")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Color.white.opacity(0.88))
                     Slider(value: Binding(
                         get: { layer.opacity },
                         set: { value in
@@ -7490,26 +7764,32 @@ struct LayersPanel: View {
                             viewModel.updateLayer(copy)
                         }
                     ), in: 0.1...1)
+                    .tint(.white)
                     Text("\(Int(layer.opacity * 100))%")
                         .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Color.white.opacity(0.88))
                         .frame(width: 40, alignment: .trailing)
                 }
             }
         }
-        .padding(12)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
         .background {
             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(active ? Color.markAccent.opacity(0.12)
-                             : Color.secondary.opacity(0.08))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .strokeBorder(active ? Color.markAccent.opacity(0.55)
-                                             : Color.clear, lineWidth: 1)
-                }
+                .fill(active ? Color.markAccent : Color.secondary.opacity(0.06))
         }
         .contentShape(Rectangle())
-        .onTapGesture { viewModel.selectLayer(layer) }
+        .onTapGesture {
+            if isSelecting {
+                if selectedLayerIDs.contains(layer.id) {
+                    selectedLayerIDs.remove(layer.id)
+                } else {
+                    selectedLayerIDs.insert(layer.id)
+                }
+            } else {
+                viewModel.selectLayer(layer)
+            }
+        }
     }
 }
 

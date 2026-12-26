@@ -940,12 +940,41 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private var editingShapeInitialBounds: CGRect = .zero
 
     private var editableLayerIDSet: Set<UUID> {
-        Set(layers.filter { $0.visible && !$0.locked }.map(\.id))
+        guard let active = layers.first(where: { $0.id == activeLayerID }) ?? layers.last,
+              active.visible && !active.locked else {
+            return []
+        }
+        return [active.id]
+    }
+
+    private var suppressedEmptyLayerErase = false
+
+    private func hasErasableContentOnActiveLayer(settings: ToolSettings) -> Bool {
+        let strokeErasable: (InkStroke) -> Bool = { s in
+            self.isEditable(s.layerID)
+                && (!settings.eraserHighlighterOnly
+                    || s.tool == .highlighter
+                    || (s.shapeFilled == true && s.effectiveFillTool == .highlighter))
+        }
+        if content.strokes.contains(where: strokeErasable) { return true }
+        if !settings.eraserHighlighterOnly && content.tapes.contains(where: { isEditable($0.layerID) }) {
+            return true
+        }
+        if content.pdfMarkups.contains(where: { isEditable($0.layerID) && (!settings.eraserHighlighterOnly || $0.kind == .highlight) }) {
+            return true
+        }
+        for slice in crossPageOverflow {
+            if slice.strokes.contains(where: strokeErasable) { return true }
+            if !settings.eraserHighlighterOnly && slice.tapes.contains(where: { isEditable($0.layerID) }) {
+                return true
+            }
+        }
+        return false
     }
 
     private func effectiveSelection(for sel: LassoSelection) -> LassoSelection {
         if textModel?.shouldSuppressOverlaidCompanions(for: sel) == true { return sel }
-        return content.selectionWithOverlaidContent(for: sel, editableLayerIDs: editableLayerIDSet)
+        return content.selectionWithOverlaidContent(for: sel, editableLayerIDs: editableLayerIDSet, defaultLayerID: layers.first?.id)
     }
 
     private var currentExcludedSelection: LassoSelection? {
@@ -8365,9 +8394,14 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
 
     func isEditable(_ layerID: UUID?) -> Bool {
-        let layer = layers.first { $0.id == layerID } ?? layers.first
-        guard let layer else { return true }
-        return layer.visible && !layer.locked
+        guard let active = layers.first(where: { $0.id == activeLayerID }) ?? layers.last else {
+            return true
+        }
+        guard active.visible && !active.locked else { return false }
+        guard let resolved = layers.first(where: { $0.id == layerID }) ?? layers.first else {
+            return false
+        }
+        return resolved.id == active.id
     }
 
     // MARK: Touch handling
@@ -8762,7 +8796,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     if let sel = selection {
                         let effective = effectiveSelection(for: sel)
                         activeDragEffectiveSelection = effective
-                        let companions = (textModel?.shouldSuppressOverlaidCompanions(for: sel) == true) ? LassoSelection(pageIndex: pageIndex) : content.overlaidCompanions(for: sel, editableLayerIDs: editableLayerIDSet)
+                        let companions = (textModel?.shouldSuppressOverlaidCompanions(for: sel) == true) ? LassoSelection(pageIndex: pageIndex) : content.overlaidCompanions(for: sel, editableLayerIDs: editableLayerIDSet, defaultLayerID: layers.first?.id)
                         if !companions.isEmpty {
                             var compSel = companions
                             compSel.bounds = editingShapeInitialBounds
@@ -8943,8 +8977,21 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let point = pagePoint(from: touch.location(in: self))
         textModel?.trace.add(currentTool.rawValue, "begin", pageIndex, path: [point])
 
+        if currentTool != .hand && currentTool != .laser && currentTool != .eraser && currentTool != .lasso && !isEditable(activeLayerID) {
+            textModel?.showGestureToast("当前图层已锁定或隐藏")
+            finishTouchSession()
+            return
+        }
+
         switch currentTool {
         case .eraser:
+            suppressedEmptyLayerErase = false
+            if !hasErasableContentOnActiveLayer(settings: settings) {
+                suppressedEmptyLayerErase = true
+                isErasing = false
+                textModel?.noticeMessage = "当前图层没有可擦除的内容"
+                return
+            }
             isErasing = true
             // Cancel any in-flight async PDF render so it cannot overwrite live erasures,
             // and flush pending surface ink so just-written strokes erase IMMEDIATELY without waiting for pen-up!
@@ -9092,6 +9139,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         if currentTool == .lasso && isDrawingLasso { pencilPulse(moving:true) }
         switch currentTool {
         case .eraser:
+            if suppressedEmptyLayerErase { return }
             let coalesced = event?.coalescedTouches(for: active) ?? [active]
             var batchDamage = CGRect.null
             var batchModified = false
@@ -9517,6 +9565,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
         switch currentTool {
         case .eraser:
+            if suppressedEmptyLayerErase {
+                suppressedEmptyLayerErase = false
+                break
+            }
             let coalesced = event?.coalescedTouches(for: active) ?? [active]
             var batchDamage = CGRect.null
             var batchModified = false
@@ -9554,7 +9606,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 }
                 let oldBox = editingShapeInitialBounds
                 let newBox = InkGeometry.bounds(of: editingShapePoints.map(\.cgPoint))
-                let companions = selection.map { (textModel?.shouldSuppressOverlaidCompanions(for: $0) == true) ? LassoSelection(pageIndex: pageIndex) : content.overlaidCompanions(for: $0, editableLayerIDs: editableLayerIDSet) }
+                let companions = selection.map { (textModel?.shouldSuppressOverlaidCompanions(for: $0) == true) ? LassoSelection(pageIndex: pageIndex) : content.overlaidCompanions(for: $0, editableLayerIDs: editableLayerIDSet, defaultLayerID: layers.first?.id) }
                 var updatedContent = content
                 if let idx = updatedContent.strokes.firstIndex(where: { $0.id == base.id }) {
                     updatedContent.strokes[idx].points = editingShapePoints
@@ -9962,6 +10014,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             cacheExcludingSelection = false
         }
         onSelectionDragActiveChanged?(false)
+        suppressedEmptyLayerErase = false
         eraseBitmapContext = nil
         highlightGlyphs.removeAll(keepingCapacity:true)
         highlightIndex = nil

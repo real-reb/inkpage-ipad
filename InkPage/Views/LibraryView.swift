@@ -1411,10 +1411,29 @@ struct LibraryView: View {
                             .frame(width: 40, height: 40)
                             .liquidGlass(cornerRadius: 999, interactive: true)
                             .contentShape(Circle())
+                            .contentShape(.hoverEffect, Circle())
                             .hoverEffect(.lift)
                     }
                     .buttonStyle(LiquidGlassCircleButtonStyle())
                     .accessibilityLabel(showingSidebar ? "收起侧栏" : "展开侧栏")
+
+                    if !showingSidebar {
+                        Button {
+                            InkDiagnostics.shared.recordAction("open_settings", detail: "header_sidebar_collapsed")
+                            showingSettings = true
+                        } label: {
+                            Image(systemName: "gearshape")
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundStyle(.primary)
+                                .frame(width: 40, height: 40)
+                                .liquidGlass(cornerRadius: 999, interactive: true)
+                                .contentShape(Circle())
+                                .contentShape(.hoverEffect, Circle())
+                                .hoverEffect(.lift)
+                        }
+                        .buttonStyle(LiquidGlassCircleButtonStyle())
+                        .accessibilityLabel("设置")
+                    }
 
                     // Native Liquid Glass segmented tabs for 1-tap Grid / List switching
                     if showInlineViewToggle {
@@ -1518,8 +1537,10 @@ struct LibraryView: View {
                                 .frame(width: 40, height: 40)
                                 .liquidGlass(cornerRadius: 999, interactive: true)
                                 .contentShape(Circle())
-                                .hoverEffect(.lift)
                         }
+                        .contentShape(Circle())
+                        .contentShape(.hoverEffect, Circle())
+                        .hoverEffect(.lift)
                         .buttonStyle(LiquidGlassCircleButtonStyle())
                         .accessibilityLabel("排序与管理")
                     }
@@ -2122,7 +2143,7 @@ struct LibraryView: View {
                     template: defaultStyle.template,
                     folder: selectedFolder ?? "未分类",
                     paper: defaultStyle,
-                    isQuickCreated: true
+                    isQuickCreated: false
                 ))
             },
             onCreateWhiteboard: {
@@ -2370,17 +2391,18 @@ private final class CreationMenuOverlayView: UIView {
         #if compiler(>=6.2)
         if #available(iOS 26.0, *) {
             let effect = UIGlassEffect(style: .regular)
+            effect.isInteractive = true
             self.glassView = UIVisualEffectView(effect: effect)
-            self.glassView.cornerConfiguration = .corners(radius: 20)
+            self.glassView.cornerConfiguration = .corners(radius: 22)
         } else {
             self.glassView = UIVisualEffectView(effect: UIBlurEffect(style: .systemMaterial))
-            self.glassView.layer.cornerRadius = 20
+            self.glassView.layer.cornerRadius = 22
             self.glassView.layer.cornerCurve = .continuous
             self.glassView.clipsToBounds = true
         }
         #else
         self.glassView = UIVisualEffectView(effect: UIBlurEffect(style: .systemMaterial))
-        self.glassView.layer.cornerRadius = 20
+        self.glassView.layer.cornerRadius = 22
         self.glassView.layer.cornerCurve = .continuous
         self.glassView.clipsToBounds = true
         #endif
@@ -2393,15 +2415,29 @@ private final class CreationMenuOverlayView: UIView {
 
     private func buildMenuCard() {
         cardContainer.backgroundColor = .clear
-        cardContainer.layer.shadowColor = UIColor.black.cgColor
-        cardContainer.layer.shadowOpacity = 0.18
-        cardContainer.layer.shadowRadius = 22
-        cardContainer.layer.shadowOffset = CGSize(width: 0, height: 10)
+        let usesNativeGlass: Bool = {
+            #if compiler(>=6.2)
+            if #available(iOS 26.0, *) { return true }
+            #endif
+            return false
+        }()
+        if !usesNativeGlass {
+            cardContainer.layer.shadowColor = UIColor.black.cgColor
+            cardContainer.layer.shadowOpacity = 0.14
+            cardContainer.layer.shadowRadius = 20
+            cardContainer.layer.shadowOffset = CGSize(width: 0, height: 8)
+            glassView.layer.borderWidth = 0.5
+            glassView.layer.borderColor = UIColor.separator.withAlphaComponent(0.28).cgColor
+        } else {
+            // Native iOS 26 UIGlassEffect renders its own specular glass rim and depth;
+            // adding a CALayer border creates an unwanted dark outline.
+            cardContainer.layer.shadowOpacity = 0
+            glassView.layer.borderWidth = 0
+            glassView.layer.borderColor = nil
+        }
         addSubview(cardContainer)
 
         glassView.translatesAutoresizingMaskIntoConstraints = false
-        glassView.layer.borderWidth = 0.6
-        glassView.layer.borderColor = UIColor.separator.withAlphaComponent(0.35).cgColor
         cardContainer.addSubview(glassView)
         NSLayoutConstraint.activate([
             glassView.leadingAnchor.constraint(equalTo: cardContainer.leadingAnchor),
@@ -2439,7 +2475,7 @@ private final class CreationMenuOverlayView: UIView {
 
             let label = UILabel()
             label.text = item.title
-            label.font = UIFont.systemFont(ofSize: 15.5, weight: .medium)
+            label.font = UIFont.systemFont(ofSize: 15.5, weight: .regular)
             label.textColor = .label
             label.translatesAutoresizingMaskIntoConstraints = false
             label.isUserInteractionEnabled = false
@@ -2459,6 +2495,9 @@ private final class CreationMenuOverlayView: UIView {
             row.addTarget(self, action: #selector(handleRowTap(_:)), for: .touchUpInside)
             row.addTarget(self, action: #selector(handleRowDown(_:)), for: [.touchDown, .touchDragEnter])
             row.addTarget(self, action: #selector(handleRowCancel(_:)), for: [.touchDragExit, .touchCancel])
+            if #available(iOS 17.0, *) {
+                row.hoverStyle = UIHoverStyle(effect: .highlight, shape: .rect(cornerRadius: 12))
+            }
             let hover = UIHoverGestureRecognizer(target: self, action: #selector(handleRowHover(_:)))
             row.addGestureRecognizer(hover)
 
@@ -2584,7 +2623,7 @@ private final class CreationMenuOverlayView: UIView {
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
         // Allow tapping directly on anchorButton again so fast double-tap quick-create always reaches it!
         if let anchorButton, anchorButton.window != nil {
-            let btnRect = anchorButton.convert(anchorButton.bounds, to: self).insetBy(dx: -6, dy: -6)
+            let btnRect = anchorButton.convert(anchorButton.bounds, to: self).insetBy(dx: -12, dy: -12)
             if btnRect.contains(point) {
                 return nil
             }
@@ -2641,6 +2680,7 @@ private final class NewCreationUIButton: UIView {
     private var wasMenuOpenOnTouchDown = false
     private var openedByHoldOrDrag = false
     private var didDragIntoMenu = false
+    private var handledDoubleTapOnDown = false
     private var holdWorkItem: DispatchWorkItem?
     private let impactFeedback = UIImpactFeedbackGenerator(style: .light)
 
@@ -2724,24 +2764,25 @@ private final class NewCreationUIButton: UIView {
     }
 
     private func makeRowItems() -> [CreationMenuOverlayView.RowItem] {
-        [
+        let symCfg = UIImage.SymbolConfiguration(pointSize: 16, weight: .regular)
+        return [
             .init(title: "无限白板",
-                  icon: UIImage(named: "CreationMenuWhiteboard") ?? UIImage(systemName: "rectangle.dashed"),
+                  icon: UIImage(systemName: "rectangle.dashed", withConfiguration: symCfg),
                   hasDividerAfter: false) { [weak self] in self?.onCreateWhiteboard?() },
             .init(title: "新建笔记（选纸张）",
-                  icon: UIImage(named: "CreationMenuNewNote") ?? UIImage(systemName: "doc.badge.plus"),
+                  icon: UIImage(systemName: "doc.badge.plus", withConfiguration: symCfg),
                   hasDividerAfter: true) { [weak self] in self?.onCreateNotebookPicker?() },
             .init(title: "导入文件",
-                  icon: UIImage(named: "CreationMenuPDF") ?? UIImage(systemName: "square.and.arrow.down"),
+                  icon: UIImage(systemName: "square.and.arrow.down", withConfiguration: symCfg),
                   hasDividerAfter: false) { [weak self] in self?.onImportFile?() },
             .init(title: "从相册导入图片",
-                  icon: UIImage(named: "CreationMenuPhotos") ?? UIImage(systemName: "photo.on.rectangle"),
+                  icon: UIImage(systemName: "photo.on.rectangle", withConfiguration: symCfg),
                   hasDividerAfter: false) { [weak self] in self?.onImportPhoto?() },
             .init(title: "相机扫描文档",
-                  icon: UIImage(named: "CreationMenuScan") ?? UIImage(systemName: "doc.viewfinder"),
+                  icon: UIImage(systemName: "doc.viewfinder", withConfiguration: symCfg),
                   hasDividerAfter: true) { [weak self] in self?.onScanDocument?() },
             .init(title: "新建文件夹",
-                  icon: UIImage(named: "CreationMenuFolder") ?? UIImage(systemName: "folder.badge.plus"),
+                  icon: UIImage(systemName: "folder.badge.plus", withConfiguration: symCfg),
                   hasDividerAfter: false) { [weak self] in self?.onCreateFolder?() }
         ]
     }
@@ -2772,12 +2813,35 @@ private final class NewCreationUIButton: UIView {
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard let touch = touches.first, let win = window else { return }
+        let now = CACurrentMediaTime()
         touchDownPoint = touch.location(in: win)
         wasMenuOpenOnTouchDown = (activeMenuOverlay != nil)
         openedByHoldOrDrag = false
         didDragIntoMenu = false
+        handledDoubleTapOnDown = false
         holdWorkItem?.cancel()
+        holdWorkItem = nil
         impactFeedback.prepare()
+
+        // Fire quick-create immediately on rapid 2nd tap down so Apple Pencil's
+        // fast double-tap is never dropped by micro-jitter or system gesture cancellation.
+        let isRapidSecondDown = touch.tapCount >= 2
+            || (wasMenuOpenOnTouchDown && (now - menuOpenedByTapAt) < 0.65)
+            || (now - lastTapUpAt) < 0.55
+        if isRapidSecondDown {
+            handledDoubleTapOnDown = true
+            dismissMenuOverlay()
+            lastTapUpAt = 0
+            menuOpenedByTapAt = 0
+            UIView.animate(withDuration: 0.10) {
+                self.transform = .identity
+                self.alpha = 1.0
+            }
+            DispatchQueue.main.async { [weak self] in
+                self?.onQuickCreateNotebook?()
+            }
+            return
+        }
 
         UIView.animate(withDuration: 0.10) {
             self.transform = CGAffineTransform(scaleX: 0.96, y: 0.96)
@@ -2791,17 +2855,17 @@ private final class NewCreationUIButton: UIView {
                 self.presentMenuOverlay(fromHold: true)
             }
             holdWorkItem = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.22, execute: work)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.24, execute: work)
         }
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard let touch = touches.first, let win = window else { return }
+        guard !handledDoubleTapOnDown, let touch = touches.first, let win = window else { return }
         let pt = touch.location(in: win)
         let dy = pt.y - touchDownPoint.y
         let dist = hypot(pt.x - touchDownPoint.x, dy)
 
-        if activeMenuOverlay == nil && dy > 12 {
+        if activeMenuOverlay == nil && dy > 16 {
             holdWorkItem?.cancel()
             holdWorkItem = nil
             openedByHoldOrDrag = true
@@ -2810,7 +2874,7 @@ private final class NewCreationUIButton: UIView {
 
         if let overlay = activeMenuOverlay {
             overlay.updateHighlight(forWindowPoint: pt)
-            if overlay.highlightedIndex != nil || dist > 16 {
+            if overlay.highlightedIndex != nil || dist > 18 {
                 didDragIntoMenu = true
             }
         }
@@ -2822,6 +2886,10 @@ private final class NewCreationUIButton: UIView {
         UIView.animate(withDuration: 0.14) {
             self.transform = .identity
             self.alpha = 1.0
+        }
+        if handledDoubleTapOnDown {
+            handledDoubleTapOnDown = false
+            return
         }
 
         let touch = touches.first
