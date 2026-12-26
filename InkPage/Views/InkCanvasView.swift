@@ -464,6 +464,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private var spilloverActiveFirstPoint: CGPoint?
     private var spilloverActiveStroke: InkStroke?
     private var spilloverCompletedCount = 0
+    private var sealedSpilloverStrokeIDs = Set<UUID>()
     func setSpilloverPreview(active: InkStroke?, completed: [InkStroke]) {
         let hadCPU = !spilloverStrokes.isEmpty
         var cpuList = completed
@@ -538,6 +539,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         spilloverActiveFirstPoint = nil
         spilloverActiveStroke = nil
         spilloverCompletedCount = 0
+        if !sealedSpilloverStrokeIDs.isEmpty {
+            gpuInk?.retireStrokes(sealedSpilloverStrokeIDs)
+            sealedSpilloverStrokeIDs.removeAll()
+        }
         if spilloverUsesGPU {
             gpuInk?.cancelActiveStroke()
             spilloverUsesGPU = false
@@ -652,7 +657,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             let area = usesMetalWhiteboard ? bounds : (surface.bounds.isEmpty ? bounds : surface.bounds)
             let density = usesMetalWhiteboard ? (window?.screen.scale ?? UIScreen.main.scale) : surface.contentScaleFactor
             let activeOpacity = CGFloat(layers.first(where: { $0.id == active.layerID })?.opacity ?? 1.0)
-            _ = gpu.sealActiveStroke(
+            if gpu.sealActiveStroke(
                 id: active.id,
                 finalStroke: NightPaper.stroke(active, night),
                 area: area,
@@ -661,7 +666,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 sx: scaleX,
                 sy: scaleY,
                 layerOpacity: activeOpacity
-            )
+            ) {
+                sealedSpilloverStrokeIDs.insert(active.id)
+            }
             spilloverUsesGPU = false
             spilloverActiveStroke = nil
         }
@@ -725,6 +732,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         night: Bool,
         dimmedStrokeIDs: Set<UUID> = [],
         dimmedTapeIDs: Set<UUID> = [],
+        highlighterStacking: Bool = true,
         context: CGContext
     ) {
         guard !slices.isEmpty else { return }
@@ -752,16 +760,60 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 StrokeRenderer.drawImage(img, context: context)
                 context.restoreGState()
             }
-            for s in nightSlice.strokes where s.tool == .highlighter {
-                let lyr = layerFor(s.layerID)
-                guard lyr.visible else { continue }
-                let dimmed = dimStrokes.contains(s.id)
-                context.saveGState()
-                context.setAlpha(CGFloat(lyr.opacity) * (dimmed ? 0.20 : 1.0))
-                if dimmed { context.beginTransparencyLayer(auxiliaryInfo: nil) }
-                StrokeRenderer.draw(s, context: context, includeGrain: false, preferSprites: true)
-                if dimmed { context.endTransparencyLayer() }
-                context.restoreGState()
+            if !highlighterStacking {
+                var hlRun: [(InkStroke, CGFloat)] = []
+                var hlHex = ""
+                var hlOp = 0.0
+                func flushOverflowHL() {
+                    guard !hlRun.isEmpty else { return }
+                    let lyrOp = hlRun[0].1
+                    context.saveGState()
+                    context.setAlpha(lyrOp * CGFloat(hlOp))
+                    context.beginTransparencyLayer(auxiliaryInfo: nil)
+                    for (raw, _) in hlRun {
+                        var opaque = raw
+                        opaque.highlighterOpacity = 1.0
+                        StrokeRenderer.draw(opaque, context: context, includeGrain: false, cacheGeometry: false, preferSprites: true)
+                    }
+                    context.endTransparencyLayer()
+                    context.restoreGState()
+                    hlRun.removeAll(keepingCapacity: true)
+                }
+                for s in nightSlice.strokes where s.tool == .highlighter {
+                    let lyr = layerFor(s.layerID)
+                    guard lyr.visible else { continue }
+                    let dimmed = dimStrokes.contains(s.id)
+                    let op = BrushMath.clamp(s.highlighterOpacity ?? 0.38, 0.05, 1.0)
+                    if !dimmed && s.shapeFilled != true {
+                        let keyHex = s.colorHex.uppercased()
+                        if !hlRun.isEmpty && (keyHex != hlHex || abs(op - hlOp) > 0.005 || abs(CGFloat(lyr.opacity) - hlRun[0].1) > 0.005) {
+                            flushOverflowHL()
+                        }
+                        if hlRun.isEmpty { hlHex = keyHex; hlOp = op }
+                        hlRun.append((s, CGFloat(lyr.opacity)))
+                    } else {
+                        flushOverflowHL()
+                        context.saveGState()
+                        context.setAlpha(CGFloat(lyr.opacity) * (dimmed ? 0.20 : 1.0))
+                        if dimmed { context.beginTransparencyLayer(auxiliaryInfo: nil) }
+                        StrokeRenderer.draw(s, context: context, includeGrain: false, preferSprites: true)
+                        if dimmed { context.endTransparencyLayer() }
+                        context.restoreGState()
+                    }
+                }
+                flushOverflowHL()
+            } else {
+                for s in nightSlice.strokes where s.tool == .highlighter {
+                    let lyr = layerFor(s.layerID)
+                    guard lyr.visible else { continue }
+                    let dimmed = dimStrokes.contains(s.id)
+                    context.saveGState()
+                    context.setAlpha(CGFloat(lyr.opacity) * (dimmed ? 0.20 : 1.0))
+                    if dimmed { context.beginTransparencyLayer(auxiliaryInfo: nil) }
+                    StrokeRenderer.draw(s, context: context, includeGrain: false, preferSprites: true)
+                    if dimmed { context.endTransparencyLayer() }
+                    context.restoreGState()
+                }
             }
             for s in nightSlice.strokes where s.tool != .highlighter {
                 let lyr = layerFor(s.layerID)
@@ -1518,7 +1570,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             excludedSelection: excluded,
             searchHighlights: searchHighlightRects,
             dimmedStrokeIDs: hoveredWholeEraseStrokeIDs,
-            dimmedTapeIDs: hoveredWholeEraseTapeIDs, replay: replayFrame
+            dimmedTapeIDs: hoveredWholeEraseTapeIDs,
+            replay: replayFrame,
+            highlighterStacking: settingsProvider().highlighterStacking
         ), onPresented: onPresented)
     }
 
@@ -1640,6 +1694,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let curPageIdx = pageIndex
         let viewBoundsW = bounds.width
         let viewBoundsH = bounds.height
+        let hlStack = settingsProvider().highlighterStacking
         pageRenderQueue.async { [weak self] in
             guard let self, self.isPDFRenderGenerationCurrent(gen) else { return }
             let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
@@ -1680,10 +1735,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 dimmedMarkupIDs: dimMarkups,
                 paperStyle: pStyle,
                 nightPaper: isNight,
-                preferSprites: true
+                preferSprites: true,
+                highlighterStacking: hlStack
             )
             if !overflowSlices.isEmpty {
-                self.drawCrossPageOverflow(overflowSlices, layers: lyr, night: isNight, dimmedStrokeIDs: dimStrokes, dimmedTapeIDs: dimTapes, context: ctx)
+                self.drawCrossPageOverflow(overflowSlices, layers: lyr, night: isNight, dimmedStrokeIDs: dimStrokes, dimmedTapeIDs: dimTapes, highlighterStacking: hlStack, context: ctx)
             }
             UIGraphicsPopContext()
             guard self.isPDFRenderGenerationCurrent(gen) else { return }
@@ -1703,8 +1759,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 let seamTapes = visible.tapes.filter { InkGeometry.bounds(of: $0.points.map(\.cgPoint)).maxY > thresholdY - $0.width }
                 let belowOverflow = overflowSlices.filter { $0.sourcePage > curPageIdx }
                 if !seamImages.isEmpty || !seamTexts.isEmpty || !seamStrokes.isEmpty || !seamTapes.isEmpty || !belowOverflow.isEmpty {
-                    let stripPageY = pgSize.height - 0.5
-                    let stripPageH = bridgeH + 1.0
+                    let stripPageY = pgSize.height
+                    let stripPageH = bridgeH
                     let bW = max(1, min(4096, Int(ceil(viewBoundsW * effectiveScaleX))))
                     let bH = max(2, min(256, Int(ceil(stripPageH * sy * effectiveScaleY))))
                     let bScaleX = CGFloat(bW) / max(pgSize.width, 0.0001)
@@ -1734,11 +1790,12 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                                 dimmedTapeIDs: dimTapes,
                                 paperStyle: PaperStyle(template: .none),
                                 nightPaper: isNight,
-                                preferSprites: true
+                                preferSprites: true,
+                                highlighterStacking: hlStack
                             )
                         }
                         if !belowOverflow.isEmpty {
-                            self.drawCrossPageOverflow(belowOverflow, layers: lyr, night: isNight, dimmedStrokeIDs: dimStrokes, dimmedTapeIDs: dimTapes, context: bCtx)
+                            self.drawCrossPageOverflow(belowOverflow, layers: lyr, night: isNight, dimmedStrokeIDs: dimStrokes, dimmedTapeIDs: dimTapes, highlighterStacking: hlStack, context: bCtx)
                         }
                         UIGraphicsPopContext()
                         bridgeImage = bCtx.makeImage()
@@ -1791,7 +1848,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     }
                     self.seamBridgeLayer.zPosition = 5
                     self.seamBridgeLayer.contents = bridgeImage
-                    self.seamBridgeLayer.frame = CGRect(x: 0, y: viewBoundsH - 0.5 * sy, width: viewBoundsW, height: (bridgeH + 1.0) * sy)
+                    self.seamBridgeLayer.frame = CGRect(x: 0, y: viewBoundsH, width: viewBoundsW, height: bridgeH * sy)
                     self.seamBridgeLayer.contentsScale = effectiveScaleX
                     self.seamBridgeLayer.isHidden = self.isErasing || self.replayFrame != nil
                 } else {
@@ -1828,9 +1885,13 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     self.gpuInk?.cancelActiveStroke()
                     self.usingGPU = false
                 }
-                self.gpuInk?.retireStrokes(bakedStrokeIDs)
+                let retireIDs = self.clearSpilloverOnNextStaticRender
+                    ? bakedStrokeIDs.union(self.sealedSpilloverStrokeIDs)
+                    : bakedStrokeIDs
+                self.gpuInk?.retireStrokes(retireIDs)
                 if self.clearSpilloverOnNextStaticRender {
                     self.clearSpilloverOnNextStaticRender = false
+                    self.sealedSpilloverStrokeIDs.removeAll()
                     self.spilloverActiveFirstPoint = nil
                     self.spilloverActiveStroke = nil
                     self.spilloverCompletedCount = 0
@@ -2229,6 +2290,20 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     /// Computes once per PDF page the unified vertical `[top, bottom]` max-height envelope for every
     /// visual line across its full horizontal width, so highlighting any character, digit, Latin word,
     /// punctuation, or CJK glyph at any position on the same line ALWAYS produces identical highlight height!
+    private func pdfCharacterRect(at index: Int, on pdfPage: PDFPage) -> CGRect? {
+        if let direct = pageCoordRect(fromPDF: pdfPage.characterBounds(at: index)),
+           direct.width > 0.15, direct.height > 0.15, direct.width.isFinite, direct.height.isFinite {
+            return direct
+        }
+        // Fallback for PDFKit subsetted CJK glyphs / punctuation whose `characterBounds(at:)` returns zero/empty.
+        if let sel = pdfPage.selection(for: NSRange(location: index, length: 1)),
+           let fallback = pageCoordRect(fromPDF: sel.bounds(for: pdfPage)),
+           fallback.width > 0.15, fallback.height > 0.15, fallback.width.isFinite, fallback.height.isFinite {
+            return fallback
+        }
+        return nil
+    }
+
     private func visualLineEnvelopes(for pdfPage: PDFPage) -> [VisualLineEnvelope] {
         if let cached = cachedVisualLineEnvelopes { return cached }
         let count = pdfPage.numberOfCharacters
@@ -2241,9 +2316,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         for idx in 0..<limit {
             let ch = string.substring(with: NSRange(location: idx, length: 1))
             if ch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
-            guard let glyph = pageCoordRect(fromPDF: pdfPage.characterBounds(at: idx)),
-                  glyph.width > 0, glyph.height > 0.5, glyph.height < 72,
-                  glyph.width.isFinite, glyph.height.isFinite else { continue }
+            guard let glyph = pdfCharacterRect(at: idx, on: pdfPage),
+                  glyph.height > 0.5, glyph.height < 72 else { continue }
             var matchedIndex: Int?
             var bestScore: CGFloat = -CGFloat.greatestFiniteMagnitude
             for li in lines.indices {
@@ -2316,7 +2390,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         if token.range(of:"^[a-zA-Z0-9]$",options:.regularExpression) != nil,
            let word = extractPDFSelection(pdfPage.selectionForWord(at:p)), word.rects.count == 1,
            word.text.range(of:"^[a-zA-Z0-9’'-]+$",options:.regularExpression) != nil { return word }
-        guard let rawRect = pageCoordRect(fromPDF:pdfPage.characterBounds(at:i)),
+        guard let rawRect = pdfCharacterRect(at: i, on: pdfPage),
               !token.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else { return nil }
         let rect = normalizeRectToFullLineHeight(rawRect, on: pdfPage)
         let center = CGPoint(x:rect.midX,y:rect.midY)
@@ -2423,6 +2497,25 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             var typicalTop: CGFloat
             var typicalBottom: CGFloat
             var hasFullGlyph: Bool
+            var lineIdx: Int?
+        }
+        let lineEnvelopes = visualLineEnvelopes(for: pdfPage)
+        func visualLineIndex(for glyph: CGRect) -> Int? {
+            var bestIdx: Int?
+            var bestScore: CGFloat = -CGFloat.greatestFiniteMagnitude
+            for (li, line) in lineEnvelopes.enumerated() {
+                let minH = max(2.0, min(line.height, glyph.height))
+                let vOverlap = min(line.bottom, glyph.maxY) - max(line.top, glyph.minY)
+                let midDiff = abs(line.midY - glyph.midY)
+                if vOverlap > minH * 0.15 || midDiff < max(line.height, glyph.height) * 0.62 {
+                    let score = vOverlap - midDiff * 0.5
+                    if score > bestScore {
+                        bestScore = score
+                        bestIdx = li
+                    }
+                }
+            }
+            return bestIdx
         }
         var groups: [LineGroup] = []
         var forceNewLine = false
@@ -2432,10 +2525,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 forceNewLine = true
                 continue
             }
-            guard let glyph = highlightGlyphs[index] ?? pageCoordRect(fromPDF: pdfPage.characterBounds(at: index)),
+            guard let glyph = highlightGlyphs[index] ?? pdfCharacterRect(at: index, on: pdfPage),
                   glyph.width > 0, glyph.height > 0, glyph.width.isFinite, glyph.height.isFinite else { continue }
             if isSmartHighlightingPDF { highlightGlyphs[index] = glyph }
             let isPunct = ch.trimmingCharacters(in: .punctuationCharacters.union(.whitespacesAndNewlines)).isEmpty
+            let curLineIdx = visualLineIndex(for: glyph)
             if !forceNewLine, var last = groups.last {
                 let minH = max(2.0, min(last.maxGlyphH, glyph.height))
                 let refH = max(last.maxGlyphH, glyph.height)
@@ -2443,9 +2537,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 let baseBot = last.hasFullGlyph ? last.typicalBottom : last.rect.maxY
                 let baseMid = (baseTop + baseBot) * 0.5
                 let vOverlap = min(baseBot, glyph.maxY) - max(baseTop, glyph.minY)
-                // Distinct lines with tight leading (even 1.5pt gap!) must NEVER fuse into one double-height block!
-                let sameLineY = vOverlap > minH * 0.25 || abs(baseMid - glyph.midY) < minH * 0.45
-                let horizClose = glyph.minX <= last.rect.maxX + refH * 2.4 && glyph.maxX >= last.rect.minX - refH * 2.4
+                // Keep punctuation (e.g. "、", "，") & mixed Latin/CJK on the same visual line together!
+                let sameVisualLine = (curLineIdx != nil && curLineIdx == last.lineIdx)
+                let sameLineY = sameVisualLine || vOverlap > minH * 0.20 || abs(baseMid - glyph.midY) < (isPunct ? refH * 0.68 : minH * 0.48)
+                let horizClose = glyph.minX <= last.rect.maxX + refH * 3.2 && glyph.maxX >= last.rect.minX - refH * 3.2
                 if sameLineY && horizClose {
                     last.rect = last.rect.union(glyph)
                     if !isPunct && glyph.height >= last.maxGlyphH * 0.65 {
@@ -2459,6 +2554,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                         }
                         last.maxGlyphH = max(last.maxGlyphH, glyph.height)
                     }
+                    if last.lineIdx == nil { last.lineIdx = curLineIdx }
                     groups[groups.count - 1] = last
                     continue
                 }
@@ -2469,7 +2565,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 maxGlyphH: glyph.height,
                 typicalTop: glyph.minY,
                 typicalBottom: glyph.maxY,
-                hasFullGlyph: !isPunct
+                hasFullGlyph: !isPunct,
+                lineIdx: curLineIdx
             ))
         }
         let fallbackH = groups.first(where: { $0.hasFullGlyph }).map { $0.typicalBottom - $0.typicalTop }
@@ -2488,6 +2585,29 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             // Unify height across the ENTIRE visual line (left to right) so highlighting any position
             // on the same line ALWAYS uses that line's full maximum glyph height!
             return normalizeRectToFullLineHeight(rawBand, on: pdfPage)
+        }
+        // Coalesce any fragmented same-line bands (e.g. when PDFKit omits bounds for a subsetted CJK glyph
+        // or punctuation like "、" / "本" mid-line) so NO character inside a highlighted line is ever skipped!
+        if bands.count > 1 {
+            let sorted = bands.sorted { a, b in
+                let tol = min(a.height, b.height) * 0.45
+                if abs(a.midY - b.midY) < tol { return a.minX < b.minX }
+                return a.midY < b.midY
+            }
+            var merged: [CGRect] = []
+            for r in sorted {
+                if var prev = merged.last,
+                   abs(prev.midY - r.midY) < min(prev.height, r.height) * 0.45,
+                   r.minX <= prev.maxX + max(prev.height, r.height) * 3.2 {
+                    let top = min(prev.minY, r.minY)
+                    let bot = max(prev.maxY, r.maxY)
+                    prev = CGRect(x: min(prev.minX, r.minX), y: top, width: max(prev.maxX, r.maxX) - min(prev.minX, r.minX), height: bot - top)
+                    merged[merged.count - 1] = prev
+                } else {
+                    merged.append(r)
+                }
+            }
+            bands = merged
         }
         // Guarantee a crisp visible whitespace gap between distinct lines so multi-line highlights NEVER glue together!
         if bands.count > 1 {
@@ -2704,7 +2824,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
               fillableStroke(containing: point) != nil else { return }
         smartFillStartPage = point
         smartFillStartView = viewLoc
-        let fillHex = settings.colorHex(for: tool)
+        let selectedTool = tool
+        let selectedHex = settings.colorHex(for: tool)
+        let selectedHlOpacity = settings.highlighterOpacity
+        let selectedPencilOpacity = settings.pencilOpacity
         let timer = Timer(timeInterval: 0.42, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, self.activeTouch != nil, !self.isSmartHighlightingPDF,
@@ -2726,7 +2849,25 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     self.surface.isHidden = true
                     self.surface.layer.contents = nil
                 }
-                self.textModel?.toggleShapeFill(page: self.pageIndex, id: target.id, defaultFillColorHex: fillHex)
+                let effFillTool: ToolKind = (selectedTool == .shape) ? target.tool : selectedTool
+                let effFillHex: String = (selectedTool == .shape) ? target.colorHex : selectedHex
+                let effFillOpacity: Double = {
+                    switch effFillTool {
+                    case .highlighter:
+                        return (selectedTool == .shape) ? (target.highlighterOpacity ?? selectedHlOpacity) : selectedHlOpacity
+                    case .pencil:
+                        return (selectedTool == .shape) ? (target.pencilOpacity ?? selectedPencilOpacity) : selectedPencilOpacity
+                    default:
+                        return 1.0
+                    }
+                }()
+                self.textModel?.toggleShapeFill(
+                    page: self.pageIndex,
+                    id: target.id,
+                    defaultFillColorHex: effFillHex,
+                    fillTool: effFillTool,
+                    fillOpacity: effFillOpacity
+                )
                 if let model = self.textModel {
                     self.appliedContentRevision = model.pageRevision(for: self.pageIndex)
                     self.content = model.ink.content(for: self.pageIndex)
@@ -4828,8 +4969,23 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             let point = pagePoint(from:loc)
             if !UserDefaults.standard.bool(forKey:"noFill"),
                let shape = fillableStroke(containing: point) {
-                let defaultHex: String? = tool.isDrawingTool ? settingsProvider().colorHex(for: tool) : nil
-                textModel?.toggleShapeFill(page: pageIndex, id: shape.id, defaultFillColorHex: defaultHex)
+                let s = settingsProvider()
+                let fillTool: ToolKind = tool.isDrawingTool ? tool : shape.tool
+                let defaultHex: String = tool.isDrawingTool ? s.colorHex(for: tool) : shape.colorHex
+                let fillOpacity: Double = {
+                    switch fillTool {
+                    case .highlighter: return tool.isDrawingTool ? s.highlighterOpacity : (shape.highlighterOpacity ?? s.highlighterOpacity)
+                    case .pencil: return tool.isDrawingTool ? s.pencilOpacity : (shape.pencilOpacity ?? s.pencilOpacity)
+                    default: return 1.0
+                    }
+                }()
+                textModel?.toggleShapeFill(
+                    page: pageIndex,
+                    id: shape.id,
+                    defaultFillColorHex: defaultHex,
+                    fillTool: fillTool,
+                    fillOpacity: fillOpacity
+                )
                 if let model = textModel {
                     appliedContentRevision = model.pageRevision(for: pageIndex)
                     content = model.ink.content(for: pageIndex)
@@ -6621,10 +6777,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     dimmedMarkupIDs: hoveredWholeEraseMarkupIDs,
                     paperStyle: paperStyle,
                     nightPaper: night,
-                    preferSprites: true
+                    preferSprites: true,
+                    highlighterStacking: settingsProvider().highlighterStacking
                 )
                 if !isInfiniteWhiteboard && !crossPageOverflow.isEmpty {
-                    drawCrossPageOverflow(crossPageOverflow, layers: layers, night: night, dimmedStrokeIDs: effectiveHoveredEraseStrokeIDs, dimmedTapeIDs: effectiveHoveredEraseTapeIDs, context: context)
+                    drawCrossPageOverflow(crossPageOverflow, layers: layers, night: night, dimmedStrokeIDs: effectiveHoveredEraseStrokeIDs, dimmedTapeIDs: effectiveHoveredEraseTapeIDs, highlighterStacking: settingsProvider().highlighterStacking, context: context)
                 }
             }
             context.restoreGState()
@@ -6796,6 +6953,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             view.isHidden = true
             view.isOpaque = false
             view.isUserInteractionEnabled = false
+            view.onDidClear = { [weak self, weak view] in
+                guard let self, let view, self.gpuLaser === view, self.beam == nil else { return }
+                view.removeFromSuperview()
+                self.gpuLaser = nil
+            }
             addSubview(view)
             gpuLaser = view
         } else if gpuLaser?.superview === self {
@@ -6864,7 +7026,17 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             beam.samples.append(point)
         } else {
             if let prev = beam.samples.last {
-                if hypot(point.x - prev.x, point.y - prev.y) * scaleX * zoomRenderScale < minStepScreen { return }
+                let distView = hypot(point.x - prev.x, point.y - prev.y) * scaleX * zoomRenderScale
+                if distView < minStepScreen { return }
+                // Prevent laser sticking/teleport bridges between disconnected strokes or re-entries.
+                if point.time + 0.05 < prev.time || distView > 180.0 {
+                    endLaserTouch()
+                    let fresh = Beam()
+                    fresh.samples.append(point)
+                    self.beam = fresh
+                    renderCurrentBeam(isPencil: isPencil, settings: settings)
+                    return
+                }
                 var next = point
                 if next.time <= prev.time { next.time = prev.time + 0.001 }
                 beam.samples.append(next)
@@ -7015,9 +7187,15 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                         let q = InkPoint(x: 0.25 * m1.x + 0.5 * b.x + 0.25 * m2.x, y: 0.25 * m1.y + 0.5 * b.y + 0.25 * m2.y, pressure: b.pressure, altitude: b.altitude, azimuth: b.azimuth, time: b.time)
                         tailPts.append(q)
                         tailWidths.append(0.25 * wa + 0.5 * wb + 0.25 * wc)
+                        if k == rawLockSegs {
+                            // Lock strictly at `rawPts[rawLockSegs]` (NOT `m2` past it) so the next
+                            // incremental `start = newStable` joins continuously with zero stick/backtrack!
+                            tailPts.append(b)
+                            tailWidths.append(wb)
+                            subdividedLockSegs = tailPts.count - 1
+                        }
                         tailPts.append(m2)
                         tailWidths.append(0.5 * wb + 0.5 * wc)
-                        if k == rawLockSegs { subdividedLockSegs = tailPts.count - 1 }
                     }
                     tailPts.append(rawPts.last!)
                     tailWidths.append(rawWidths.last!)
@@ -8596,6 +8774,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 time: 0
             )]
         case .laserPointer:
+            // Finish any orphaned beam / peer laser before starting a brand-new stroke so strokes never stick together.
+            if beam != nil {
+                endLaserTouch()
+            }
             if settings.laserMode != .dot && !fadingCrossPageLaserCanvases.isEmpty {
                 for other in fadingCrossPageLaserCanvases.values {
                     other.holdExternalLaserFade()
@@ -9446,8 +9628,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                         stroke.points = livePoints
                     } else {
                         // Freeze exact live ribbon geometry into BOTH persisted `stroke.bakedSpine`
-                        // and in-memory ribbon cache so lifting, cache eviction, and app restart NEVER alter the stroke.
-                        StrokeRenderer.freeze(&stroke, stream: inkStream)
+                        // and in-memory ribbon cache from the exact live GPU stream (zero width shift/shrink on lift!).
+                        let liveStream = usingGPU ? (gpuInk?.activeStream ?? inkStream) : inkStream
+                        StrokeRenderer.freeze(&stroke, stream: liveStream)
                     }
                 }
                 // Always commit ONE unified InkStroke on the starting page; adjacent pages render its
@@ -10237,10 +10420,17 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 let np = CGPoint(x: center.x - slice.offset.x, y: center.y - slice.offset.y)
                 let prevNP = CGPoint(x: sweepStart.x - slice.offset.x, y: sweepStart.y - slice.offset.y)
                 let hitsStroke = slice.strokes.contains { s in
-                    isEditable(s.layerID) && (!settings.eraserHighlighterOnly || s.tool == .highlighter)
-                        && (BrushMath.strokeHit(s, center: np, radius: radius + 2)
-                            || BrushMath.strokeHit(s, center: prevNP, radius: radius + 2)
-                            || !EraserEngine.erasePath(strokes: [s], from: prevNP, to: np, radius: radius, mode: settings.eraserMode, highlighterOnly: settings.eraserHighlighterOnly).elementsEqual([s], by: { $0.id == $1.id }))
+                    guard isEditable(s.layerID) && (!settings.eraserHighlighterOnly || s.tool == .highlighter || (s.shapeFilled == true && s.effectiveFillTool == .highlighter)) else { return false }
+                    if BrushMath.strokeHit(s, center: np, radius: radius + 2)
+                        || BrushMath.strokeHit(s, center: prevNP, radius: radius + 2)
+                        || !EraserEngine.erasePath(strokes: [s], from: prevNP, to: np, radius: radius, mode: settings.eraserMode, highlighterOnly: settings.eraserHighlighterOnly).elementsEqual([s], by: { $0.id == $1.id }) {
+                        return true
+                    }
+                    if s.shapeFilled == true {
+                        let fp = StrokeRenderer.closedFillPath(for: s)
+                        if fp.contains(np, using: .winding) || fp.contains(prevNP, using: .winding) { return true }
+                    }
+                    return false
                 }
                 let hitsTape = !settings.eraserHighlighterOnly && slice.tapes.contains { t in
                     isEditable(t.layerID) && tapeIntersectsEraser(t, from: prevNP, to: np, radius: radius)
@@ -10259,16 +10449,45 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         if let eraseGrid {
             for index in eraseGrid.candidates(in: sweep) {
                 let source = eraseGrid.original[index]
+                let fillIsHighlighter = source.shapeFilled == true && source.effectiveFillTool == .highlighter
                 guard isEditable(source.layerID),
-                      !settings.eraserHighlighterOnly || source.tool == .highlighter else { continue }
+                      !settings.eraserHighlighterOnly || source.tool == .highlighter || fillIsHighlighter else { continue }
                 let before = eraseGrid.pieces(index)
-                let after = EraserEngine.erasePath(strokes: before, from: prev, to: center,
-                                                    radius: radius, mode: settings.eraserMode,
-                                                    highlighterOnly: settings.eraserHighlighterOnly)
-                if before.count != after.count || !zip(before, after).allSatisfy({ $0.0.id == $0.1.id }) {
-                    eraseGrid.replace(index, with: after)
+                let afterOutline = EraserEngine.erasePath(strokes: before, from: prev, to: center,
+                                                          radius: radius, mode: settings.eraserMode,
+                                                          highlighterOnly: settings.eraserHighlighterOnly)
+                let outlineChanged = before.count != afterOutline.count || !zip(before, afterOutline).allSatisfy({ $0.0.id == $0.1.id })
+                if outlineChanged {
+                    eraseGrid.replace(index, with: afterOutline)
                     damage = damage.union(eraseGrid.boxes[index])
                     strokeModified = true
+                } else {
+                    // Eraser touched interior color fill without hitting the outer stroke:
+                    // independently erase ONLY the color fill while preserving the contour!
+                    var fillStripped = false
+                    var updatedPieces = before
+                    let checkStart = prev ?? center
+                    let checkMid = CGPoint(x: (checkStart.x + center.x) * 0.5, y: (checkStart.y + center.y) * 0.5)
+                    for pi in updatedPieces.indices {
+                        let st = updatedPieces[pi]
+                        guard st.shapeFilled == true else { continue }
+                        if settings.eraserHighlighterOnly && st.effectiveFillTool != .highlighter { continue }
+                        let fillPath = StrokeRenderer.closedFillPath(for: st)
+                        if fillPath.contains(center, using: .winding)
+                            || fillPath.contains(checkStart, using: .winding)
+                            || fillPath.contains(checkMid, using: .winding) {
+                            updatedPieces[pi].shapeFilled = false
+                            updatedPieces[pi].shapeFillColorHex = nil
+                            updatedPieces[pi].shapeFillTool = nil
+                            updatedPieces[pi].shapeFillOpacity = nil
+                            fillStripped = true
+                        }
+                    }
+                    if fillStripped {
+                        eraseGrid.replace(index, with: updatedPieces)
+                        damage = damage.union(eraseGrid.boxes[index])
+                        strokeModified = true
+                    }
                 }
             }
         }

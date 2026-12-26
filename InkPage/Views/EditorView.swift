@@ -427,7 +427,7 @@ private struct EditorWorkspaceView: View {
                                 Spacer()
                             }
                         } else {
-                            unifiedTopBar(windowControlsLeading: chrome.windowControlsLeadingInset)
+                            unifiedTopBar(windowControlsLeading: chrome.windowControlsLeadingInset, availableWidth: chrome.size.width)
                         }
                         if activeAudio.isRecording || activeAudio.playingURL != nil {
                             floatingAudioBar
@@ -488,6 +488,7 @@ private struct EditorWorkspaceView: View {
                     .onChange(of: chrome.windowControlsLeadingInset) { switcherWindowControlsLeading = $0 }
                     if !focused { movablePalette(in: chrome) }
                 }
+                .ignoresSafeArea(.keyboard)
                 .coordinateSpace(name: "editorChrome")
 
                 // Full-screen edge-to-edge Note Switcher layer (truly ignores safe area so neither
@@ -565,6 +566,8 @@ private struct EditorWorkspaceView: View {
                     .transaction { $0.disablesAnimations = true }
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .clipped()
 
             if showingTranscriptSidebar {
                 Divider()
@@ -1249,17 +1252,19 @@ private struct EditorWorkspaceView: View {
         }
     }
 
-    private func unifiedTopBar(windowControlsLeading: CGFloat) -> some View {
+    private func unifiedTopBar(windowControlsLeading: CGFloat, availableWidth: CGFloat? = nil) -> some View {
         let effEdge = effectiveToolbarDockEdge
+        let measuredWidth = (availableWidth ?? containerWidth) > 0 ? (availableWidth ?? containerWidth) : containerWidth
         // Clear iPadOS 26 top-leading traffic light pill (outer VStack already has 12pt horizontal padding)
         let leadingAvoidance: CGFloat = windowControlsLeading > 0 ? max(0, windowControlsLeading - 12 + 8) : 0
-        let availableBarWidth = max(200, containerWidth - leadingAvoidance)
-        let showTitleInCapsule = availableBarWidth >= 560 && (containerWidth >= 1180 || effEdge != .top)
+        let availableBarWidth = max(160, measuredWidth - leadingAvoidance)
+        let showTitleInCapsule = availableBarWidth >= 560 && (measuredWidth >= 1180 || effEdge != .top)
         let compactExport = availableBarWidth < 1100
         let hideStandaloneSettings = availableBarWidth < 1080
-        let ultraCompactRight = availableBarWidth < 430
-        return HStack(alignment: .top, spacing: 8) {
-            leftNavCapsule(showTitle: showTitleInCapsule)
+        let ultraCompactRight = availableBarWidth < 460
+        let ultraNarrow = availableBarWidth < 360
+        return HStack(alignment: .top, spacing: ultraNarrow ? 4 : 8) {
+            leftNavCapsule(showTitle: showTitleInCapsule, compact: ultraNarrow)
                 .padding(.leading, leadingAvoidance)
             Spacer(minLength: 0)
             rightNavCapsule(compactExport: compactExport, hideStandaloneSettings: hideStandaloneSettings, ultraCompact: ultraCompactRight)
@@ -1303,12 +1308,13 @@ private struct EditorWorkspaceView: View {
         activeViewModel.setPageJumpEditing(false)
     }
 
-    private func leftNavCapsule(showTitle: Bool) -> some View {
-        HStack(spacing: 4) {
+    private func leftNavCapsule(showTitle: Bool, compact: Bool = false) -> some View {
+        let btnW: CGFloat = compact ? 28 : 32
+        return HStack(spacing: compact ? 2 : 4) {
             Button { dismiss() } label: {
                 Image(systemName: "chevron.left")
                     .font(.headline)
-                    .frame(width: 32, height: 36)
+                    .frame(width: btnW, height: 36)
             }
             .accessibilityLabel("返回")
 
@@ -1353,19 +1359,19 @@ private struct EditorWorkspaceView: View {
 
             Button { activeViewModel.undo() } label: {
                 Image(systemName: "arrow.uturn.backward")
-                    .frame(width: 32, height: 36)
+                    .frame(width: btnW, height: 36)
             }
             .disabled(!activeViewModel.canUndo)
             .accessibilityLabel("撤销")
 
             Button { activeViewModel.redo() } label: {
                 Image(systemName: "arrow.uturn.forward")
-                    .frame(width: 32, height: 36)
+                    .frame(width: btnW, height: 36)
             }
             .disabled(!activeViewModel.canRedo)
             .accessibilityLabel("重做")
         }
-        .padding(.horizontal, 10)
+        .padding(.horizontal, compact ? 6 : 10)
         .padding(.vertical, 5)
         .liquidGlass(cornerRadius: 999, interactive: false)
     }
@@ -1796,10 +1802,10 @@ private struct EditorWorkspaceView: View {
         let leftReserve: CGFloat = showTitle ? 276 : 132
         let rightReserve: CGFloat = (hideStandaloneSettings ? 192 : 232) + (compactExport ? 0 : 42)
         let sideReserve: CGFloat = leftReserve + rightReserve + 28 + trafficLightReserve
-        let maxTopBarWidth = max(220, width - sideReserve)
-        let bottomReserve: CGFloat = width < 700 ? 32 : 120
+        let maxTopBarWidth = max(200, width - sideReserve)
+        let bottomReserve: CGFloat = width < 500 ? 20 : (width < 700 ? 32 : 120)
         let maxHorizontalBarWidth = edge == .top ? maxTopBarWidth
-            : max(240, width - bottomReserve)
+            : max(180, width - bottomReserve)
         let maxSecondaryWidth = maxHorizontalBarWidth
         let maxVerticalHeight = max(240, chrome.size.height - verticalSafeTop - bottomMargin - 12)
 
@@ -2630,7 +2636,7 @@ private struct EditorWorkspaceView: View {
         let slotStride: CGFloat = 38
         let fullWidth = CGFloat(allEntries.count) * slotStride + 32
         let needsPaging = fullWidth > maxPrimaryWidth
-        let perPage = max(4, Int(floor((maxPrimaryWidth - 54) / slotStride)))
+        let perPage = max(3, Int(floor((maxPrimaryWidth - 56) / slotStride)))
         let pageCount = needsPaging ? max(1, Int(ceil(Double(allEntries.count) / Double(perPage)))) : 1
         let safePage = min(max(0, toolbarPageIndex), pageCount - 1)
         // Fixed-width paging viewport: every entry stays in one continuous row
@@ -2638,7 +2644,7 @@ private struct EditorWorkspaceView: View {
         // row scrolls smoothly instead of swapping slices, and the arrow —
         // pinned in its own fixed slot after the viewport — never moves,
         // even on the last page where fewer entries remain.
-        let pageViewportWidth = CGFloat(perPage) * slotStride - 3
+        let pageViewportWidth = min(max(slotStride * 3 - 3, maxPrimaryWidth - 56), CGFloat(perPage) * slotStride - 3)
 
         let mainRow = AnyView(Group {
             if needsPaging {
@@ -2717,9 +2723,9 @@ private struct EditorWorkspaceView: View {
         .simultaneousGesture(dragGesture))
 
         let compactPrimaryWidth = needsPaging
-            ? (pageViewportWidth + 46 + 20)
+            ? (pageViewportWidth + 56)
             : (CGFloat(allEntries.count) * slotStride + 26)
-        let effectiveCapWidth = min(max(maxPrimaryWidth, maxSecondaryWidth), max(compactPrimaryWidth, 240))
+        let effectiveCapWidth = min(maxPrimaryWidth, max(compactPrimaryWidth, 180))
 
         let erasedHorizontalSecondary = AnyView(VStack(spacing: 6) {
             horizontalSecondaryRows
@@ -3291,11 +3297,12 @@ private struct EditorWorkspaceView: View {
     }
 
     @ViewBuilder private var lassoStylePopoverContent: some View {
+        let swatches = activeViewModel.settings.swatches.isEmpty
+            ? ToolSettings.initialSwatches
+            : Array(activeViewModel.settings.swatches.prefix(6))
         VStack(spacing: 12) {
             HStack(spacing: 11) {
-                ForEach(["#1C1C1E", "#0A5CFF", "#FF3B30", "#34C759",
-                         "#FF9500", "#AF52DE", "#00C7BE", "#7D4A21", "#FF375F"],
-                        id: \.self) { hex in
+                ForEach(swatches, id: \.self) { hex in
                     Button {
                         activeViewModel.recolorSelection(hex: hex)
                         showingLassoColorPopover = false
@@ -3311,6 +3318,20 @@ private struct EditorWorkspaceView: View {
                     }
                     .buttonStyle(.plain)
                 }
+
+                Divider().frame(height: 22)
+
+                ColorPicker(
+                    "",
+                    selection: Binding(
+                        get: { Color(hex: activeViewModel.settings.colorHex(for: activeViewModel.settings.selectedTool)) },
+                        set: { activeViewModel.recolorSelection(hex: $0.hexString) }
+                    ),
+                    supportsOpacity: false
+                )
+                .labelsHidden()
+                .frame(width: 28, height: 28)
+                .accessibilityLabel("自定义颜色")
             }
 
             if let sel = activeViewModel.selection, !sel.strokeIDs.isEmpty {
@@ -3356,6 +3377,11 @@ private struct EditorWorkspaceView: View {
     }
 
     @ViewBuilder private var lassoFillColorPopoverContent: some View {
+        let swatches = activeViewModel.settings.swatches.isEmpty
+            ? ToolSettings.initialSwatches
+            : Array(activeViewModel.settings.swatches.prefix(6))
+        let curFillTool = activeViewModel.selectedFillTool
+        let isFilled = activeViewModel.selectedFillColorHex != nil
         VStack(spacing: 12) {
             HStack(spacing: 10) {
                 Button {
@@ -3373,17 +3399,15 @@ private struct EditorWorkspaceView: View {
                         .overlay(
                             Circle()
                                 .strokeBorder(
-                                    activeViewModel.selectedFillColorHex == nil ? Color.markAccent : Color.primary.opacity(0.18),
-                                    lineWidth: activeViewModel.selectedFillColorHex == nil ? 2 : 1
+                                    !isFilled ? Color.markAccent : Color.primary.opacity(0.18),
+                                    lineWidth: !isFilled ? 2 : 1
                                 )
                         )
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("无填充")
 
-                ForEach(["#1C1C1E", "#0A5CFF", "#FF3B30", "#34C759",
-                         "#FF9500", "#AF52DE", "#00C7BE", "#FFD60A", "#FF375F"],
-                        id: \.self) { hex in
+                ForEach(swatches, id: \.self) { hex in
                     let isSelected = activeViewModel.selectedFillColorHex?.caseInsensitiveCompare(hex) == .orderedSame
                     Button {
                         activeViewModel.setSelectionFillColor(hex: hex)
@@ -3407,6 +3431,59 @@ private struct EditorWorkspaceView: View {
 
             Divider()
 
+            HStack(spacing: 8) {
+                let styles: [(title: String, tool: ToolKind)] = [
+                    ("纯色", .aeroPen),
+                    ("荧光", .highlighter),
+                    ("石墨", .pencil)
+                ]
+                ForEach(styles, id: \.title) { entry in
+                    let activeStyle: Bool = {
+                        guard isFilled else { return false }
+                        if entry.tool == .aeroPen {
+                            return curFillTool != .highlighter && curFillTool != .pencil
+                        }
+                        return curFillTool == entry.tool
+                    }()
+                    Button {
+                        activeViewModel.setSelectionFillStyle(tool: entry.tool)
+                    } label: {
+                        Text(entry.title)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(activeStyle ? Color.markAccent : .primary)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(
+                                Capsule().fill(activeStyle ? Color.markAccent.opacity(0.16) : Color.secondary.opacity(0.11))
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            if isFilled {
+                HStack(spacing: 8) {
+                    Text("不透明度")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Slider(
+                        value: Binding(
+                            get: { activeViewModel.selectedFillOpacity },
+                            set: { activeViewModel.setSelectionFillOpacity($0) }
+                        ),
+                        in: 0.08...1.0,
+                        step: 0.02
+                    )
+                    .tint(Color.markAccent)
+                    Text("\(Int((activeViewModel.selectedFillOpacity * 100).rounded()))%")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .frame(width: 36, alignment: .trailing)
+                }
+            }
+
+            Divider()
+
             ColorPicker(
                 "自定义填充颜色",
                 selection: Binding(
@@ -3419,6 +3496,7 @@ private struct EditorWorkspaceView: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
+        .frame(width: 268)
     }
 
     @ViewBuilder private var selectionBar: some View {
@@ -4372,51 +4450,68 @@ private struct EditorWorkspaceView: View {
             && activeViewModel.selection == nil
             && !activeViewModel.showTextEditor
         let activeTemplate = activeViewModel.ink.documentPaperStyle.template
-        VStack {
-            Spacer(minLength: 0)
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 4) {
-                    quickStripButton(title: "空白", icon: "doc", active: activeTemplate == .none) {
-                        activeViewModel.setTemplate(.none)
-                    }
-                    quickStripButton(title: "横线", icon: "doc.plaintext", active: activeTemplate == .lined) {
-                        activeViewModel.setTemplate(.lined)
-                    }
-                    quickStripButton(title: "网格", icon: "grid", active: activeTemplate == .grid) {
-                        activeViewModel.setTemplate(.grid)
-                    }
-                    quickStripButton(title: "点阵", icon: "circle.grid.3x3", active: activeTemplate == .dotted) {
-                        activeViewModel.setTemplate(.dotted)
-                    }
-
-                    Divider()
-                        .frame(height: 16)
-                        .padding(.horizontal, 6)
-
-                    quickStripButton(title: "导入", icon: "square.and.arrow.down", active: false) {
-                        showingInNoteImporter = true
-                    }
-                    quickStripButton(title: "扫描", icon: "doc.viewfinder", active: false) {
-                        showingInNoteScanner = true
-                    }
-                    quickStripButton(title: "模板", icon: "rectangle.grid.2x2", active: false) {
-                        templatePickerSingleDefault = false
-                        templatePickerPage = activeViewModel.currentPage
-                    }
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 7)
+        let stripRow = HStack(spacing: 4) {
+            quickStripButton(title: "白板", icon: "rectangle.dashed", active: false) {
+                _ = activeViewModel.convertQuickNoteToWhiteboard()
             }
-            .fixedSize(horizontal: true, vertical: true)
-            .background(.ultraThinMaterial, in: Capsule())
-            .overlay(
-                Capsule()
-                    .stroke(Color.primary.opacity(0.08), lineWidth: 0.6)
-            )
-            .shadow(color: .black.opacity(0.06), radius: 10, y: 3)
-            .padding(.horizontal, 16)
-            .padding(.bottom, max(20, switcherSafeBottom + 10))
+            Divider()
+                .frame(height: 16)
+                .padding(.horizontal, 4)
+            quickStripButton(title: "空白", icon: "doc", active: activeTemplate == .none) {
+                activeViewModel.setTemplate(.none)
+            }
+            quickStripButton(title: "横线", icon: "doc.plaintext", active: activeTemplate == .lined) {
+                activeViewModel.setTemplate(.lined)
+            }
+            quickStripButton(title: "网格", icon: "grid", active: activeTemplate == .grid) {
+                activeViewModel.setTemplate(.grid)
+            }
+            quickStripButton(title: "点阵", icon: "circle.grid.3x3", active: activeTemplate == .dotted) {
+                activeViewModel.setTemplate(.dotted)
+            }
+
+            Divider()
+                .frame(height: 16)
+                .padding(.horizontal, 6)
+
+            quickStripButton(title: "导入", icon: "square.and.arrow.down", active: false) {
+                showingInNoteImporter = true
+            }
+            quickStripButton(title: "扫描", icon: "doc.viewfinder", active: false) {
+                showingInNoteScanner = true
+            }
+            quickStripButton(title: "模板", icon: "rectangle.grid.2x2", active: false) {
+                templatePickerSingleDefault = false
+                templatePickerPage = activeViewModel.currentPage
+            }
         }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+
+        // Wrap in GeometryReader so this strip NEVER stretches the root ZStack wider than narrow Split View windows!
+        GeometryReader { stripGeo in
+            let maxStripW = max(180, stripGeo.size.width - 24)
+            VStack {
+                Spacer(minLength: 0)
+                ViewThatFits(in: .horizontal) {
+                    stripRow
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        stripRow
+                    }
+                    .frame(maxWidth: maxStripW)
+                }
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(
+                    Capsule()
+                        .stroke(Color.primary.opacity(0.08), lineWidth: 0.6)
+                )
+                .shadow(color: .black.opacity(0.06), radius: 10, y: 3)
+                .padding(.horizontal, 12)
+                .padding(.bottom, max(20, switcherSafeBottom + 10))
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .ignoresSafeArea(.keyboard)
         .opacity(visible ? 1 : 0)
         .scaleEffect(visible ? 1 : 0.97)
         .allowsHitTesting(visible)
@@ -5524,7 +5619,25 @@ struct NotabilityBrushPopover: View {
                 }
             }
 
-            // 3) Expandable advanced fountain-pen parameters
+            // 3) Highlighter stacking toggle
+            if tool == .highlighter {
+                Divider()
+                Toggle(isOn: Binding(
+                    get: { viewModel.settings.highlighterStacking },
+                    set: { viewModel.settings.highlighterStacking = $0 }
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("荧光笔叠加")
+                            .font(.subheadline.weight(.semibold))
+                        Text("开启后重复涂抹会自然叠加加深")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .tint(tealAccent)
+            }
+
+            // 4) Expandable advanced fountain-pen parameters
             if tool == .fountainPen {
                 Divider()
                     VStack(alignment: .leading, spacing: 10) {

@@ -1049,7 +1049,7 @@ final class DocumentStore: ObservableObject {
     }
 
     @discardableResult
-    func createNotebook(template: PageTemplate, folder: String = "未分类", paper: PaperStyle? = nil) -> LibraryItem? {
+    func createNotebook(template: PageTemplate, folder: String = "未分类", paper: PaperStyle? = nil, isQuickCreated: Bool = false) -> LibraryItem? {
         var style = paper ?? CustomTemplateStore.defaultPaperStyle(board: false)
         if style.template != template { style.template = template; style.customTemplateID = nil }
         let count = style.cover == true ? 2 : 1
@@ -1059,6 +1059,7 @@ final class DocumentStore: ObservableObject {
             pageCount: count,
             isNotebook: true,
             isWhiteboard: false,
+            isQuickCreated: isQuickCreated ? true : nil,
             folder: folder
         )
         do {
@@ -1085,6 +1086,32 @@ final class DocumentStore: ObservableObject {
         item.modifiedAt = Date()
         upsert(item)
         return item
+    }
+
+    @discardableResult
+    func convertEmptyNoteToWhiteboard(_ item: LibraryItem) -> LibraryItem? {
+        var updated = item
+        updated.isWhiteboard = true
+        updated.isNotebook = false
+        updated.isQuickCreated = nil
+        updated.pageCount = 1
+        updated.title = EditorDefaults.title(board: true)
+        updated.modifiedAt = Date()
+        let style = CustomTemplateStore.defaultPaperStyle(board: true)
+        let ink = DocumentInkData(template: style.template, paperStyle: style)
+        do {
+            try fileManager.createDirectory(at: folderURL(for: updated), withIntermediateDirectories: true)
+            let oldPDF = pdfURL(for: updated)
+            if fileManager.fileExists(atPath: oldPDF.path) {
+                try? fileManager.removeItem(at: oldPDF)
+            }
+            try saveInk(ink, for: updated)
+        } catch {
+            errorMessage = "切换白板失败：\(error.localizedDescription)"
+            return nil
+        }
+        upsert(updated)
+        return updated
     }
 
     @Published private(set) var recentlyDeleted: [LibraryItem] = []
@@ -1357,22 +1384,26 @@ final class DocumentStore: ObservableObject {
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         format.opaque = includeBackground
+        let hlStack = ToolSettings.loadFromDefaults().highlighterStacking
+        let wbStyle = ink.effectivePaperStyle(for: 0)
         return UIGraphicsImageRenderer(size: size, format: format).image { ctx in
             let cg = ctx.cgContext
             if includeBackground {
-                UIColor.white.setFill()
+                let bg = wbStyle.isDefaultWhiteBackground ? UIColor.white : UIColor(hex: wbStyle.backgroundHex)
+                bg.setFill()
                 cg.fill(CGRect(origin: .zero, size: size))
             }
             cg.scaleBy(x: scale, y: scale)
             cg.translateBy(x: -worldRect.minX, y: -worldRect.minY)
             StrokeRenderer.drawPage(
-                template: includeBackground ? ink.effectivePaperStyle(for: 0).template : .none,
+                template: includeBackground ? wbStyle.template : .none,
                 content: ink.content(for: 0),
                 layers: ink.layers,
                 in: worldRect,
                 context: cg,
                 infiniteBoard: true,
-                paperStyle: includeBackground ? ink.effectivePaperStyle(for: 0) : PaperStyle(template: .none)
+                paperStyle: includeBackground ? wbStyle : PaperStyle(template: .none),
+                highlighterStacking: hlStack
             )
         }
     }
@@ -1386,22 +1417,26 @@ final class DocumentStore: ObservableObject {
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         format.opaque = includeBackground
+        let hlStack = ToolSettings.loadFromDefaults().highlighterStacking
+        let wbStyle = ink.effectivePaperStyle(for: 0)
         return UIGraphicsImageRenderer(size: size, format: format).image { ctx in
             let cg = ctx.cgContext
             if includeBackground {
-                UIColor.white.setFill()
+                let bg = wbStyle.isDefaultWhiteBackground ? UIColor.white : UIColor(hex: wbStyle.backgroundHex)
+                bg.setFill()
                 cg.fill(CGRect(origin: .zero, size: size))
             }
             cg.scaleBy(x: scale, y: scale)
             cg.translateBy(x: -worldRect.minX, y: -worldRect.minY)
             StrokeRenderer.drawPage(
-                template: includeBackground ? ink.effectivePaperStyle(for: 0).template : .none,
+                template: includeBackground ? wbStyle.template : .none,
                 content: ink.content(for: 0),
                 layers: ink.layers,
                 in: worldRect,
                 context: cg,
                 infiniteBoard: true,
-                paperStyle: includeBackground ? ink.effectivePaperStyle(for: 0) : PaperStyle(template: .none)
+                paperStyle: includeBackground ? wbStyle : PaperStyle(template: .none),
+                highlighterStacking: hlStack
             )
         }
     }
@@ -1502,12 +1537,35 @@ final class DocumentStore: ObservableObject {
     /// Caller must have the context already scaled to page points.
     private func drawCrossPageOverflowForExport(
         ink: DocumentInkData, document: PDFDocument, index: Int,
-        pageSize: CGSize, context cg: CGContext
+        pageSize: CGSize, highlighterStacking: Bool, context cg: CGContext
     ) {
+        let totalPages = document.pageCount
+        guard totalPages > 1 else { return }
         let pageRect = CGRect(origin: .zero, size: pageSize)
-        func drawNeighbour(_ neighbour: Int, dy: CGFloat) {
+        var pageOriginY: [CGFloat] = []
+        pageOriginY.reserveCapacity(totalPages)
+        var accY: CGFloat = 0
+        for p in 0..<totalPages {
+            pageOriginY.append(accY)
+            let h = document.page(at: p)?.bounds(for: .cropBox).height ?? pageSize.height
+            accY += h
+        }
+        let targetY = pageOriginY[index]
+        for neighbour in 0..<totalPages where neighbour != index {
             let content = ink.content(for: neighbour)
-            guard !content.isEmpty else { return }
+            guard !content.isEmpty else { continue }
+            let dy = pageOriginY[neighbour] - targetY
+            let shiftedRect = pageRect.offsetBy(dx: 0, dy: -dy)
+            let hasOverflow =
+                content.strokes.contains { InkGeometry.strokeBounds($0).intersects(shiftedRect) }
+                || content.images.contains {
+                    StrokeRenderer.rotatedBounds(CGRect(x: $0.x, y: $0.y, width: $0.width, height: $0.height), $0.rotation).intersects(shiftedRect)
+                }
+                || content.texts.contains { StrokeRenderer.actualTextRect($0).intersects(shiftedRect) }
+                || content.tapes.contains {
+                    InkGeometry.bounds(of: $0.points.map(\.cgPoint)).insetBy(dx: -$0.width, dy: -$0.width).intersects(shiftedRect)
+                }
+            guard hasOverflow else { continue }
             cg.saveGState()
             cg.clip(to: pageRect)
             cg.translateBy(x: 0, y: dy)
@@ -1515,17 +1573,13 @@ final class DocumentStore: ObservableObject {
                 template: .none,
                 content: content,
                 layers: ink.layers,
-                in: CGRect(x: 0, y: -dy, width: pageSize.width, height: pageSize.height),
+                in: shiftedRect,
+                cullRect: shiftedRect,
                 context: cg,
-                paperStyle: PaperStyle(template: .none)
+                paperStyle: PaperStyle(template: .none),
+                highlighterStacking: highlighterStacking
             )
             cg.restoreGState()
-        }
-        if index > 0, let prev = document.page(at: index - 1) {
-            drawNeighbour(index - 1, dy: -prev.bounds(for: .cropBox).height)
-        }
-        if index + 1 < document.pageCount {
-            drawNeighbour(index + 1, dy: pageSize.height)
         }
     }
 
@@ -1543,6 +1597,7 @@ final class DocumentStore: ObservableObject {
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         format.opaque = includeBackground
+        let hlStack = ToolSettings.loadFromDefaults().highlighterStacking
         let renderer = UIGraphicsImageRenderer(size: size, format: format)
         return renderer.image { rendererContext in
             let cg = rendererContext.cgContext
@@ -1565,11 +1620,12 @@ final class DocumentStore: ObservableObject {
                 layers: ink.layers,
                 in: CGRect(origin: .zero, size: bounds.size),
                 context: cg,
-                paperStyle: includeBackground ? ink.effectivePaperStyle(for: index) : PaperStyle(template: .none)
+                paperStyle: includeBackground ? ink.effectivePaperStyle(for: index) : PaperStyle(template: .none),
+                highlighterStacking: hlStack
             )
             drawCrossPageOverflowForExport(
                 ink: ink, document: document, index: index,
-                pageSize: bounds.size, context: cg)
+                pageSize: bounds.size, highlighterStacking: hlStack, context: cg)
             cg.restoreGState()
         }
     }
@@ -1703,7 +1759,12 @@ final class DocumentStore: ObservableObject {
                 }
             }
         }
-        if !options.includeBackground { filtered.template = .none }
+        if !options.includeBackground {
+            filtered.template = .none
+            filtered.paperStyle = nil
+            filtered.pagePaperStyles = [:]
+        }
+        let hlStack = ToolSettings.loadFromDefaults().highlighterStacking
 
         let safeTitle = item.title.replacingOccurrences(of: "/", with: "-")
 
@@ -1720,23 +1781,27 @@ final class DocumentStore: ObservableObject {
             }
             let worldRect = Self.whiteboardWorldRect(ink: filtered, padding: 56)
             let pageBounds = CGRect(origin: .zero, size: worldRect.size)
+            let wbStyle = filtered.effectivePaperStyle(for: 0)
             let renderer = UIGraphicsPDFRenderer(
                 bounds: pageBounds, format: AuthorInfo.pdfFormat(title: item.title))
             let data = renderer.pdfData { context in
                 context.beginPage(withBounds: pageBounds, pageInfo: [:])
                 let cg = context.cgContext
                 if options.includeBackground {
-                    UIColor.white.setFill()
+                    let bg = wbStyle.isDefaultWhiteBackground ? UIColor.white : UIColor(hex: wbStyle.backgroundHex)
+                    bg.setFill()
                     cg.fill(pageBounds)
                 }
                 cg.translateBy(x: -worldRect.minX, y: -worldRect.minY)
                 StrokeRenderer.drawPage(
-                    template: options.includeBackground ? filtered.effectivePaperStyle(for: 0).template : .none,
+                    template: options.includeBackground ? wbStyle.template : .none,
                     content: filtered.content(for: 0),
                     layers: filtered.layers,
                     in: worldRect,
                     context: cg,
-                    paperStyle: options.includeBackground ? filtered.effectivePaperStyle(for: 0) : PaperStyle(template: .none)
+                    infiniteBoard: true,
+                    paperStyle: options.includeBackground ? wbStyle : PaperStyle(template: .none),
+                    highlighterStacking: hlStack
                 )
             }
             let url = fileManager.temporaryDirectory
@@ -1793,12 +1858,13 @@ final class DocumentStore: ObservableObject {
                     layers: filtered.layers,
                     in: CGRect(origin: .zero, size: bounds.size),
                     context: cg,
-                    paperStyle: options.includeBackground ? filtered.effectivePaperStyle(for: index) : PaperStyle(template: .none)
+                    paperStyle: options.includeBackground ? filtered.effectivePaperStyle(for: index) : PaperStyle(template: .none),
+                    highlighterStacking: hlStack
                 )
                 if options.includeNotes || options.includeTape {
                     drawCrossPageOverflowForExport(
                         ink: filtered, document: document, index: index,
-                        pageSize: bounds.size, context: cg)
+                        pageSize: bounds.size, highlighterStacking: hlStack, context: cg)
                 }
             }
         }

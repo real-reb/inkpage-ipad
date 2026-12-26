@@ -515,6 +515,8 @@ struct InkStroke: Codable, Identifiable, Equatable {
     var centeredPressure: Bool? = nil
     var shapeFilled: Bool? = nil
     var shapeFillColorHex: String? = nil
+    var shapeFillTool: ToolKind? = nil
+    var shapeFillOpacity: Double? = nil
     var shapeRoundedCorners: Bool?
     var shapeRotation: Double? = nil
     var lineStyle: StrokeLineStyle?
@@ -539,6 +541,24 @@ struct InkStroke: Codable, Identifiable, Equatable {
 
     var effectiveFillColorHex: String {
         shapeFillColorHex ?? colorHex
+    }
+
+    var effectiveFillTool: ToolKind {
+        shapeFillTool ?? tool
+    }
+
+    var effectiveFillOpacity: Double {
+        if let explicit = shapeFillOpacity {
+            return BrushMath.clamp(explicit, 0.05, 1.0)
+        }
+        switch effectiveFillTool {
+        case .highlighter:
+            return BrushMath.clamp(highlighterOpacity ?? 0.38, 0.05, 1.0)
+        case .pencil:
+            return BrushMath.clamp(pencilOpacity ?? 0.82, 0.15, 1.0)
+        default:
+            return 1.0
+        }
     }
 
     /// True when this stroke is a closed geometric shape or a closed freehand loop
@@ -1045,6 +1065,7 @@ struct ToolSettings: Codable, Equatable {
     var pressureSensitivity: Double = 0.85 // 0...1, Notability-matched natural flex
     var followsPencil = false
     var highlighterOpacity = 0.38
+    var highlighterStacking = true
     var rectangularLasso = false
     var tipSharpness: Double = 0.38
     var velocityThinning: Bool = true
@@ -1138,7 +1159,7 @@ struct ToolSettings: Codable, Equatable {
     private enum CodingKeys: String, CodingKey {
         case selectedTool, colors, widths, widthPresets, activeWidthSlot, lineStyles
         case stabilization, pressureSensitivity
-        case highlighterOpacity, followsPencil, rectangularLasso, tipSharpness, velocityThinning, eraserMode
+        case highlighterOpacity, highlighterStacking, followsPencil, rectangularLasso, tipSharpness, velocityThinning, eraserMode
         case excludedKinds, eraserHighlighterOnly, laserMode, fingerDrawing, palmRejection, twoFingerUndoEnabled
         case shapeKind, shapeRoundedCorners, shapeSnapEnabled
         case textBold, favorites, tiltShading, minWidthFactor, recentColors, swatches
@@ -1160,6 +1181,7 @@ struct ToolSettings: Codable, Equatable {
         pressureSensitivity = try c.decodeIfPresent(Double.self, forKey: .pressureSensitivity) ?? 0.85
         followsPencil = try c.decodeIfPresent(Bool.self, forKey: .followsPencil) ?? false
         highlighterOpacity = try c.decodeIfPresent(Double.self, forKey: .highlighterOpacity) ?? 0.38
+        highlighterStacking = try c.decodeIfPresent(Bool.self, forKey: .highlighterStacking) ?? true
         rectangularLasso = try c.decodeIfPresent(Bool.self, forKey: .rectangularLasso) ?? false
         tipSharpness = try c.decodeIfPresent(Double.self, forKey: .tipSharpness) ?? 0.38
         velocityThinning = try c.decodeIfPresent(Bool.self, forKey: .velocityThinning) ?? true
@@ -1353,6 +1375,7 @@ struct ToolSettings: Codable, Equatable {
             tiltShading = true
         case .highlighter:
             highlighterOpacity = 0.38
+            highlighterStacking = true
         default:
             stabilization = 0.22
         }
@@ -1372,12 +1395,14 @@ struct LibraryItem: Codable, Identifiable, Equatable {
     var pageCount: Int = 1
     var isNotebook: Bool = false
     var isWhiteboard: Bool = false
+    var isQuickCreated: Bool? = nil
     /// Subject folder path, e.g. "电机学/电机学II".
     var folder: String = "未分类"
 
     init(id: UUID = UUID(), title: String, createdAt: Date = Date(),
          modifiedAt: Date = Date(), pageCount: Int = 1,
          isNotebook: Bool = false, isWhiteboard: Bool = false,
+         isQuickCreated: Bool? = nil,
          folder: String = "未分类") {
         self.id = id
         self.title = title
@@ -1386,11 +1411,12 @@ struct LibraryItem: Codable, Identifiable, Equatable {
         self.pageCount = pageCount
         self.isNotebook = isNotebook
         self.isWhiteboard = isWhiteboard
+        self.isQuickCreated = isQuickCreated
         self.folder = folder
     }
 
     private enum CodingKeys: String, CodingKey {
-        case author, deletedAt, id, title, createdAt, modifiedAt, pageCount, isNotebook, isWhiteboard, folder
+        case author, deletedAt, id, title, createdAt, modifiedAt, pageCount, isNotebook, isWhiteboard, isQuickCreated, folder
     }
 
     init(from decoder: Decoder) throws {
@@ -1404,6 +1430,7 @@ struct LibraryItem: Codable, Identifiable, Equatable {
         isNotebook = try container.decodeIfPresent(Bool.self, forKey: .isNotebook) ?? false
         isWhiteboard = try container.decodeIfPresent(Bool.self, forKey: .isWhiteboard)
             ?? (title.hasPrefix("白板"))
+        isQuickCreated = try container.decodeIfPresent(Bool.self, forKey: .isQuickCreated)
         folder = try container.decodeIfPresent(String.self, forKey: .folder) ?? "未分类"
         author = try container.decodeIfPresent(String.self, forKey: .author) ?? AuthorInfo.fileStamp
     }

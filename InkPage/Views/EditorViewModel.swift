@@ -165,6 +165,10 @@ final class EditorViewModel: ObservableObject {
                 }
                 trace.add("tool", settings.selectedTool.rawValue, currentPage)
             }
+            if oldValue.highlighterStacking != settings.highlighterStacking {
+                bumpAllPageRevisions()
+                inkVersion += 1
+            }
             if !isSyncingSettings {
                 settings.saveToDefaults()
                 onSettingsChanged?(settings)
@@ -236,11 +240,27 @@ final class EditorViewModel: ObservableObject {
     }
 
     var shouldShowQuickTemplateStrip: Bool {
-        guard item.isNotebook, !item.isWhiteboard, !hasStartedWritingOnCanvas else { return false }
+        guard item.isQuickCreated == true, item.isNotebook, !item.isWhiteboard, !hasStartedWritingOnCanvas else { return false }
         let pages = max(1, pageCount)
         for p in 0..<pages {
             if !ink.content(for: p).isEmpty { return false }
         }
+        return true
+    }
+
+    @discardableResult
+    func convertQuickNoteToWhiteboard() -> Bool {
+        guard item.isNotebook, !item.isWhiteboard else { return false }
+        guard let converted = store.convertEmptyNoteToWhiteboard(item) else { return false }
+        clearSelection()
+        document = nil
+        item = converted
+        pageCount = 1
+        currentPage = 0
+        ink = store.loadInk(for: converted)
+        hasStartedWritingOnCanvas = true
+        bumpAllPageRevisions()
+        inkVersion += 1
         return true
     }
     @Published var requestedPage: Int?
@@ -1239,7 +1259,13 @@ final class EditorViewModel: ObservableObject {
         selectionCanvas?.clearSelection(notify: false)
     }
 
-    func toggleShapeFill(page: Int, id: UUID, defaultFillColorHex: String? = nil) {
+    func toggleShapeFill(
+        page: Int,
+        id: UUID,
+        defaultFillColorHex: String? = nil,
+        fillTool: ToolKind? = nil,
+        fillOpacity: Double? = nil
+    ) {
         mutateContent(page: page) { content in
             guard let i = content.strokes.firstIndex(where: { $0.id == id }) else { return }
             let filled = content.strokes[i].shapeFilled == true
@@ -1247,8 +1273,14 @@ final class EditorViewModel: ObservableObject {
                 content.strokes[i].shapeFilled = false
             } else {
                 content.strokes[i].shapeFilled = true
-                if content.strokes[i].shapeFillColorHex == nil, let hex = defaultFillColorHex {
+                if let hex = defaultFillColorHex {
                     content.strokes[i].shapeFillColorHex = hex
+                }
+                if let fillTool {
+                    content.strokes[i].shapeFillTool = fillTool
+                }
+                if let fillOpacity {
+                    content.strokes[i].shapeFillOpacity = fillOpacity
                 }
             }
         }
@@ -1275,18 +1307,79 @@ final class EditorViewModel: ObservableObject {
         return nil
     }
 
+    var selectedFillTool: ToolKind {
+        guard let sel = selection, !sel.strokeIDs.isEmpty else { return .aeroPen }
+        let content = ink.content(for: sel.pageIndex)
+        if let firstFilled = content.strokes.first(where: { sel.strokeIDs.contains($0.id) && $0.shapeFilled == true }) {
+            return firstFilled.effectiveFillTool
+        }
+        if let first = content.strokes.first(where: { sel.strokeIDs.contains($0.id) }) {
+            return first.tool
+        }
+        return .aeroPen
+    }
+
+    var selectedFillOpacity: Double {
+        guard let sel = selection, !sel.strokeIDs.isEmpty else { return 1.0 }
+        let content = ink.content(for: sel.pageIndex)
+        if let firstFilled = content.strokes.first(where: { sel.strokeIDs.contains($0.id) && $0.shapeFilled == true }) {
+            return firstFilled.effectiveFillOpacity
+        }
+        return 1.0
+    }
+
     func setSelectionFillColor(hex: String?) {
         guard let sel = selection, !sel.strokeIDs.isEmpty else { return }
         mutateContent(page: sel.pageIndex) { content in
             for i in content.strokes.indices where sel.strokeIDs.contains(content.strokes[i].id) {
                 guard content.strokes[i].shapeFilled == true || content.strokes[i].isClosedFillable else { continue }
                 if let hex, !hex.isEmpty {
+                    let wasFilled = content.strokes[i].shapeFilled == true
                     content.strokes[i].shapeFilled = true
                     content.strokes[i].shapeFillColorHex = hex
+                    if !wasFilled && content.strokes[i].shapeFillTool == nil {
+                        content.strokes[i].shapeFillTool = content.strokes[i].tool
+                    }
                 } else {
                     content.strokes[i].shapeFilled = false
                     content.strokes[i].shapeFillColorHex = nil
+                    content.strokes[i].shapeFillTool = nil
+                    content.strokes[i].shapeFillOpacity = nil
                 }
+            }
+        }
+    }
+
+    func setSelectionFillStyle(tool: ToolKind, opacity: Double? = nil) {
+        guard let sel = selection, !sel.strokeIDs.isEmpty else { return }
+        mutateContent(page: sel.pageIndex) { content in
+            for i in content.strokes.indices where sel.strokeIDs.contains(content.strokes[i].id) {
+                guard content.strokes[i].shapeFilled == true || content.strokes[i].isClosedFillable else { continue }
+                content.strokes[i].shapeFilled = true
+                content.strokes[i].shapeFillTool = tool
+                if let opacity {
+                    content.strokes[i].shapeFillOpacity = BrushMath.clamp(opacity, 0.05, 1.0)
+                } else {
+                    switch tool {
+                    case .highlighter:
+                        content.strokes[i].shapeFillOpacity = settings.highlighterOpacity
+                    case .pencil:
+                        content.strokes[i].shapeFillOpacity = settings.pencilOpacity
+                    default:
+                        content.strokes[i].shapeFillOpacity = 1.0
+                    }
+                }
+            }
+        }
+    }
+
+    func setSelectionFillOpacity(_ opacity: Double) {
+        guard let sel = selection, !sel.strokeIDs.isEmpty else { return }
+        let clamped = BrushMath.clamp(opacity, 0.05, 1.0)
+        mutateContent(page: sel.pageIndex) { content in
+            for i in content.strokes.indices where sel.strokeIDs.contains(content.strokes[i].id) {
+                guard content.strokes[i].shapeFilled == true else { continue }
+                content.strokes[i].shapeFillOpacity = clamped
             }
         }
     }

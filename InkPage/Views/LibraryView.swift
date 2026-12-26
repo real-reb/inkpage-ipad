@@ -2053,7 +2053,8 @@ struct LibraryView: View {
                 openNew(store.createNotebook(
                     template: defaultStyle.template,
                     folder: selectedFolder ?? "未分类",
-                    paper: defaultStyle
+                    paper: defaultStyle,
+                    isQuickCreated: true
                 ))
             },
             onCreateWhiteboard: {

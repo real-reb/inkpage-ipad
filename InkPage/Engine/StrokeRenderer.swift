@@ -37,7 +37,9 @@ enum StrokeRenderer {
                   source.shapeKind == stroke.shapeKind,
                   source.centeredPressure == stroke.centeredPressure,
                   source.shapeFilled == stroke.shapeFilled,
-                source.shapeFillColorHex == stroke.shapeFillColorHex,
+                  source.shapeFillColorHex == stroke.shapeFillColorHex,
+                  source.shapeFillTool == stroke.shapeFillTool,
+                  source.shapeFillOpacity == stroke.shapeFillOpacity,
                   source.shapeRoundedCorners == stroke.shapeRoundedCorners,
                   source.lineStyle == stroke.lineStyle,
                   source.highlighterOpacity == stroke.highlighterOpacity,
@@ -158,7 +160,8 @@ enum StrokeRenderer {
                          paperStyle: PaperStyle? = nil,
                          nightPaper: Bool = false,
                          preferSprites: Bool = false,
-                         spatialIndex: EraseGrid? = nil) {
+                         spatialIndex: EraseGrid? = nil,
+                         highlighterStacking: Bool = true) {
         let effectiveStyle = paperStyle ?? PaperStyle(template: template)
         drawTemplate(effectiveStyle, in: rect, context: context, infiniteBoard: infiniteBoard, nightPaper: nightPaper)
         let effectiveLayers = layers.isEmpty ? [InkLayer(name: "图层 1")] : layers
@@ -198,6 +201,9 @@ enum StrokeRenderer {
                 guard let replay, let onset = replay.offset(stroke),
                       replay.elapsed - onset < (stroke.points.last?.time ?? 0) else {
                     if stroke.tool == .pencil, [7,8,9,11].contains(stroke.inkVersion ?? 0) {
+                        if stroke.shapeFilled == true {
+                            drawStrokeFill(stroke, context: context)
+                        }
                         if infiniteBoard {
                             drawDust(stroke,context:context,opacity: dimmed ? 1.0 : effOpacity, preferSprites: preferSprites)
                         } else {
@@ -344,10 +350,49 @@ enum StrokeRenderer {
                 if let visibleRect, !imgRect.intersects(visibleRect) { continue }
                 drawImage(image, context: context)
             }
-            for stroke in strokes
-            where stroke.tool == .highlighter {
-                if let visibleRect, !InkGeometry.strokeBounds(stroke).intersects(visibleRect) { continue }
-                paint(stroke)
+            if !highlighterStacking && replay == nil {
+                var hlRun: [InkStroke] = []
+                var hlHex = ""
+                var hlOp = 0.0
+                func flushHighlighterRun() {
+                    guard !hlRun.isEmpty else { return }
+                    context.saveGState()
+                    context.setAlpha(CGFloat(layer.opacity) * CGFloat(hlOp))
+                    context.beginTransparencyLayer(auxiliaryInfo: nil)
+                    for var hs in hlRun {
+                        hs.highlighterOpacity = 1.0
+                        draw(hs, context: context, includeGrain: includeGrain, cacheGeometry: false, preferSprites: preferSprites)
+                    }
+                    context.endTransparencyLayer()
+                    context.restoreGState()
+                    hlRun.removeAll(keepingCapacity: true)
+                }
+                for stroke in strokes where stroke.tool == .highlighter {
+                    if let visibleRect, !InkGeometry.strokeBounds(stroke).intersects(visibleRect) { continue }
+                    let op = BrushMath.clamp(stroke.highlighterOpacity ?? 0.38, 0.05, 1.0)
+                    let canBatch = !dimmedStrokeIDs.contains(stroke.id) && stroke.shapeFilled != true
+                    if canBatch {
+                        let keyHex = stroke.colorHex.uppercased()
+                        if !hlRun.isEmpty && (keyHex != hlHex || abs(op - hlOp) > 0.005) {
+                            flushHighlighterRun()
+                        }
+                        if hlRun.isEmpty {
+                            hlHex = keyHex
+                            hlOp = op
+                        }
+                        hlRun.append(stroke)
+                    } else {
+                        flushHighlighterRun()
+                        paint(stroke)
+                    }
+                }
+                flushHighlighterRun()
+            } else {
+                for stroke in strokes
+                where stroke.tool == .highlighter {
+                    if let visibleRect, !InkGeometry.strokeBounds(stroke).intersects(visibleRect) { continue }
+                    paint(stroke)
+                }
             }
             // Batched uniform-ballpoint fast path for dense vectorized ink (20k–50k strokes/page):
             // merges consecutive same-color, same-width strokes into one CGContext path draw.
@@ -508,7 +553,7 @@ enum StrokeRenderer {
             context.setAllowsAntialiasing(true)
             context.setShouldAntialias(true)
             context.addPath(maskPath)
-            context.clip()
+            context.clip(using: .evenOdd)
         } else if annotation.roundedMedia == true {
             let box = CGRect(x:-rect.width/2,y:-rect.height/2,width:rect.width,height:rect.height)
             context.addPath(UIBezierPath(roundedRect:box,cornerRadius:min(12,min(rect.width,rect.height)*0.08)).cgPath)
@@ -936,7 +981,7 @@ enum StrokeRenderer {
             var v: CGPoint
             if usesPencilAngle {
                 let az = nodes[i].az
-                v = CGPoint(x: -sin(az), y: cos(az))
+                v = CGPoint(x: sin(az), y: cos(az))
             } else {
                 v = pn
             }
@@ -2061,25 +2106,34 @@ enum StrokeRenderer {
         return path
     }
 
-    /// Paper-space textured interior fill that matches the outline brush:
+    /// Paper-space textured interior fill that matches the selected brush used to fill:
     /// - Pencil: organic graphite paper-tooth grain tile
-    /// - Highlighter: uniform translucent wash
-    /// - Feather Pen: fibrous ink-grain wash
-    /// - Pen / Ballpoint / Shape: clean translucent ink wash
+    /// - Highlighter: uniform translucent wash at the exact highlighter opacity
+    /// - Pen / Ballpoint / InkFeather / Shape: 100% solid opaque fill (or custom fill opacity)
+    /// For translucent outlines (highlighter / pencil / translucent fills), punches out the exact
+    /// outline footprint via `.destinationOut` inside an isolated transparency layer so the fill sits
+    /// strictly inside the contour with ZERO dark overlap ring!
     private static func drawStrokeFill(_ stroke: InkStroke, context: CGContext) {
         let path = closedFillPath(for: stroke)
         let box = path.boundingBoxOfPath
         guard !box.isNull, !box.isEmpty else { return }
         let fillHex = stroke.effectiveFillColorHex
         let baseColor = UIColor(hex: fillHex)
+        let fillTool = stroke.effectiveFillTool
+        let fillOp = CGFloat(stroke.effectiveFillOpacity)
+        let punchOutline = (stroke.tool == .highlighter || fillTool == .highlighter || stroke.tool == .pencil)
 
         context.saveGState()
         defer { context.restoreGState() }
 
-        switch stroke.tool {
+        if punchOutline {
+            context.beginTransparencyLayer(auxiliaryInfo: nil)
+        }
+
+        switch fillTool {
         case .pencil:
-            let op = CGFloat(BrushMath.clamp(stroke.pencilOpacity ?? 1.0, 0.15, 1.0))
-            let tileKey = "pencilFill-\(fillHex.uppercased())-\(Int((op * 100).rounded()))" as NSString
+            let op = CGFloat(BrushMath.clamp(Double(fillOp), 0.15, 1.0))
+            let tileKey = "pencilFill2-\(fillHex.uppercased())-\(Int((op * 100).rounded()))" as NSString
             let patternColor: UIColor
             if let cached = graphiteTiles.object(forKey: tileKey) {
                 patternColor = cached
@@ -2090,29 +2144,29 @@ enum StrokeRenderer {
                 let tileSize: CGFloat = 96
                 let tile = UIGraphicsImageRenderer(size: CGSize(width: tileSize, height: tileSize), format: format).image { render in
                     let c = render.cgContext
-                    // Soft base graphite tint so the fill reads cohesively
-                    c.setFillColor(baseColor.withAlphaComponent(0.14 * op).cgColor)
+                    // Soft base graphite tint so the fill reads cohesively with pencil strokes
+                    c.setFillColor(baseColor.withAlphaComponent(0.24 * op).cgColor)
                     c.fill(CGRect(x: 0, y: 0, width: tileSize, height: tileSize))
                     var rng = SplitMix64(seed: 0x5EED_64A9)
                     // Fine paper-tooth diagonal hatching + organic graphite mineral speckles
                     c.setLineCap(.round)
-                    for _ in 0..<180 {
+                    for _ in 0..<220 {
                         let x = rng.nextDouble() * Double(tileSize)
                         let y = rng.nextDouble() * Double(tileSize)
                         let len = 3.0 + rng.nextDouble() * 9.0
                         let ang = -0.62 + (rng.nextDouble() - 0.5) * 0.24
-                        let a = (0.08 + rng.nextDouble() * 0.14) * Double(op)
+                        let a = (0.12 + rng.nextDouble() * 0.18) * Double(op)
                         c.setStrokeColor(baseColor.withAlphaComponent(CGFloat(a)).cgColor)
                         c.setLineWidth(CGFloat(0.65 + rng.nextDouble() * 0.85))
                         c.move(to: CGPoint(x: x, y: y))
                         c.addLine(to: CGPoint(x: x + cos(ang) * len, y: y + sin(ang) * len))
                         c.strokePath()
                     }
-                    for _ in 0..<420 {
+                    for _ in 0..<480 {
                         let x = rng.nextDouble() * Double(tileSize)
                         let y = rng.nextDouble() * Double(tileSize)
                         let r = 0.42 + rng.nextDouble() * 1.15
-                        let a = (0.10 + rng.nextDouble() * 0.24) * Double(op)
+                        let a = (0.14 + rng.nextDouble() * 0.28) * Double(op)
                         c.setFillColor(baseColor.withAlphaComponent(CGFloat(a)).cgColor)
                         c.fillEllipse(in: CGRect(x: x - r, y: y - r, width: r * 2, height: r * 2))
                     }
@@ -2135,23 +2189,60 @@ enum StrokeRenderer {
             context.fillPath(using: .winding)
 
         case .highlighter:
-            let alpha = CGFloat(BrushMath.clamp(stroke.highlighterOpacity ?? 0.38, 0.08, 0.85))
             context.addPath(path)
-            context.setFillColor(baseColor.withAlphaComponent(alpha).cgColor)
+            context.setFillColor(baseColor.withAlphaComponent(fillOp).cgColor)
             context.fillPath(using: .winding)
 
         case .inkFeather:
             var temp = stroke
             temp.colorHex = fillHex
-            let featherColor = inkColor(temp, alpha: 0.34)
+            let featherColor = inkColor(temp, alpha: fillOp)
             context.addPath(path)
             context.setFillColor(featherColor.cgColor)
             context.fillPath(using: .winding)
 
         default:
+            // Pen / Ballpoint / Shape default: 100% solid opaque fill (or custom fill opacity)
             context.addPath(path)
-            context.setFillColor(baseColor.withAlphaComponent(0.30).cgColor)
+            context.setFillColor(baseColor.withAlphaComponent(fillOp).cgColor)
             context.fillPath(using: .winding)
+        }
+
+        if punchOutline {
+            context.saveGState()
+            context.setBlendMode(.destinationOut)
+            context.setFillColor(UIColor.black.cgColor)
+            context.setStrokeColor(UIColor.black.cgColor)
+            if stroke.tool == .shape || stroke.shapeKind != nil {
+                let pts = stroke.points.map(\.cgPoint)
+                let isClosed = pts.count >= 4 && hypot(pts.first!.x - pts.last!.x, pts.first!.y - pts.last!.y) < 0.5
+                let rounded = stroke.shapeRoundedCorners ?? false
+                context.setLineWidth(CGFloat(stroke.baseWidth))
+                context.setLineCap(.round)
+                if isClosed && !rounded && (stroke.shapeKind == .rectangle || stroke.shapeKind == .triangle || pts.count <= 6) {
+                    context.setLineJoin(.miter)
+                    context.setMiterLimit(8)
+                } else {
+                    context.setLineJoin(.round)
+                }
+                context.beginPath()
+                context.addPath(shapeCGPath(for: stroke))
+                context.drawPath(using: .stroke)
+            } else if let spine = stroke.bakedSpine, spine.count >= 2 {
+                let ribbon = InkStream.ribbonPath(from: spine)
+                context.beginPath()
+                context.addPath(ribbon)
+                context.fillPath(using: .winding)
+            } else {
+                context.setLineWidth(CGFloat(stroke.baseWidth))
+                context.setLineCap(.round)
+                context.setLineJoin(.round)
+                context.beginPath()
+                context.addPath(path)
+                context.drawPath(using: .stroke)
+            }
+            context.restoreGState()
+            context.endTransparencyLayer()
         }
     }
 
@@ -2389,45 +2480,37 @@ enum StrokeRenderer {
 
         case .lined, .grid:
             let narrow = UserDefaults.standard.bool(forKey: "narrowMargins")
-            if !infiniteBoard && isPagedOrigin {
-                if style.template == .lined {
-                    // Balanced stationery header & footer margins (Notability / GoodNotes / Rhodia A4 standard):
-                    // generous header space above line 1 for title/date and clean bottom margin above page seam.
-                    let topMargin = narrow ? max(38, round(rect.height * 0.048)) : max(58, round(rect.height * 0.072))
-                    let bottomMargin = narrow ? max(28, round(rect.height * 0.036)) : max(42, round(rect.height * 0.050))
-                    let inset = rect.width * (narrow ? 0.028 : 0.058)
-                    var y = rect.minY + topMargin
-                    let maxY = rect.maxY - bottomMargin + 0.5
-                    while y <= maxY {
-                        context.move(to: CGPoint(x: rect.minX + inset, y: y))
-                        context.addLine(to: CGPoint(x: rect.maxX - inset, y: y))
-                        y += spacing
-                    }
-                    context.strokePath()
-                } else {
-                    // Symmetrically centered bounded squared-grid lattice with equal top/bottom & left/right margins.
-                    let vMin = narrow ? max(22, rect.height * 0.028) : max(36, rect.height * 0.045)
-                    let hMin = narrow ? max(16, rect.width * 0.028) : max(28, rect.width * 0.048)
-                    let cols = max(1, Int(floor(max(spacing, rect.width - 2 * hMin) / spacing)))
-                    let rows = max(1, Int(floor(max(spacing, rect.height - 2 * vMin) / spacing)))
-                    let gridW = CGFloat(cols) * spacing
-                    let gridH = CGFloat(rows) * spacing
-                    let startX = rect.minX + (rect.width - gridW) * 0.5
-                    let endX = startX + gridW
-                    let startY = rect.minY + (rect.height - gridH) * 0.5
-                    let endY = startY + gridH
-                    for r in 0...rows {
-                        let y = startY + CGFloat(r) * spacing
-                        context.move(to: CGPoint(x: startX, y: y))
-                        context.addLine(to: CGPoint(x: endX, y: y))
-                    }
-                    for c in 0...cols {
-                        let x = startX + CGFloat(c) * spacing
-                        context.move(to: CGPoint(x: x, y: startY))
-                        context.addLine(to: CGPoint(x: x, y: endY))
-                    }
-                    context.strokePath()
+            if style.template == .lined && !infiniteBoard && isPagedOrigin {
+                // Balanced stationery header & footer margins (Notability / GoodNotes / Rhodia A4 standard):
+                // generous header space above line 1 for title/date and clean bottom margin above page seam.
+                let topMargin = narrow ? max(38, round(rect.height * 0.048)) : max(58, round(rect.height * 0.072))
+                let bottomMargin = narrow ? max(28, round(rect.height * 0.036)) : max(42, round(rect.height * 0.050))
+                let inset = rect.width * (narrow ? 0.028 : 0.058)
+                var y = rect.minY + topMargin
+                let maxY = rect.maxY - bottomMargin + 0.5
+                while y <= maxY {
+                    context.move(to: CGPoint(x: rect.minX + inset, y: y))
+                    context.addLine(to: CGPoint(x: rect.maxX - inset, y: y))
+                    y += spacing
                 }
+                context.strokePath()
+            } else if style.template == .grid && !infiniteBoard && isPagedOrigin {
+                // Edge-to-edge full-paper grid (unaffected by wide/narrow margins), centered cleanly on paper.
+                let ox = rect.minX + ((rect.width.truncatingRemainder(dividingBy: spacing)) * 0.5)
+                let oy = rect.minY + ((rect.height.truncatingRemainder(dividingBy: spacing)) * 0.5)
+                var y = oy
+                while y <= rect.maxY + 0.5 {
+                    context.move(to: CGPoint(x: rect.minX, y: y))
+                    context.addLine(to: CGPoint(x: rect.maxX, y: y))
+                    y += spacing
+                }
+                var x = ox
+                while x <= rect.maxX + 0.5 {
+                    context.move(to: CGPoint(x: x, y: rect.minY))
+                    context.addLine(to: CGPoint(x: x, y: rect.maxY))
+                    x += spacing
+                }
+                context.strokePath()
             } else {
                 let startY = floor(rect.minY / spacing) * spacing
                 let endY = rect.maxY
@@ -2487,17 +2570,13 @@ enum StrokeRenderer {
             let startY: CGFloat
             let endY: CGFloat
             if !infiniteBoard && isPagedOrigin {
-                let narrow = UserDefaults.standard.bool(forKey: "narrowMargins")
-                let vMin = narrow ? max(22, rect.height * 0.028) : max(36, rect.height * 0.045)
-                let hMin = narrow ? max(16, rect.width * 0.028) : max(28, rect.width * 0.048)
-                let cols = max(1, Int(floor(max(spacing, rect.width - 2 * hMin) / spacing)))
-                let rows = max(1, Int(floor(max(spacing, rect.height - 2 * vMin) / spacing)))
-                let gridW = CGFloat(cols) * spacing
-                let gridH = CGFloat(rows) * spacing
-                startX = rect.minX + (rect.width - gridW) * 0.5
-                endX = startX + gridW + 0.5
-                startY = rect.minY + (rect.height - gridH) * 0.5
-                endY = startY + gridH + 0.5
+                // Edge-to-edge full-paper dot lattice (unaffected by wide/narrow margins), centered symmetrically.
+                let ox = rect.minX + max(spacing * 0.5, (rect.width.truncatingRemainder(dividingBy: spacing)) * 0.5)
+                let oy = rect.minY + max(spacing * 0.5, (rect.height.truncatingRemainder(dividingBy: spacing)) * 0.5)
+                startX = ox
+                endX = rect.maxX - 2.0
+                startY = oy
+                endY = rect.maxY - 2.0
             } else {
                 startY = floor(rect.minY / spacing) * spacing
                 endY = rect.maxY

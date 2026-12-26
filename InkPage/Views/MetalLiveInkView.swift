@@ -94,6 +94,8 @@ final class MetalLiveInkView: UIView {
     private let frameSemaphore = DispatchSemaphore(value: 3)
     var fallback: (() -> Void)?
 
+    var activeStream: InkStream { stream }
+
     var hasQueuedOrActiveStrokes: Bool {
         !queuedStrokes.isEmpty || count > 0 || !tail.isEmpty
     }
@@ -128,12 +130,14 @@ final class MetalLiveInkView: UIView {
         guard hadActive else { return }
         if !queuedStrokes.isEmpty {
             presentFrame(allowEmptyClear: false)
-        } else if window != nil && hasPresented && !frontDrawableIsClean {
-            needsEmptyClearPass = true
-            presentFrame(allowEmptyClear: true)
         } else {
             stopScheduling()
+            needsEmptyClearPass = false
             isHidden = true
+            hasPresented = false
+            frontDrawableIsClean = true
+            scratchTextures.removeAll()
+            scratchTextureSize = .zero
         }
     }
 
@@ -141,14 +145,12 @@ final class MetalLiveInkView: UIView {
         stopScheduling()
         queuedStrokes.removeAll()
         resetUnsealedActiveStroke()
-        if window != nil && hasPresented && !frontDrawableIsClean {
-            needsEmptyClearPass = true
-            presentFrame(allowEmptyClear: true)
-        } else {
-            needsEmptyClearPass = false
-            isHidden = true
-            hasPresented = false
-        }
+        needsEmptyClearPass = false
+        isHidden = true
+        hasPresented = false
+        frontDrawableIsClean = true
+        scratchTextures.removeAll()
+        scratchTextureSize = .zero
     }
 
     /// 64-tile (8x8 x 128x128 = 1024x1024 r8Unorm, 1 MB) GPU sprite atlas baked directly from
@@ -389,13 +391,13 @@ final class MetalLiveInkView: UIView {
 
     private func configureGeometry(area: CGRect, density: CGFloat, origin: CGPoint, sx: CGFloat, sy: CGFloat, device: MTLDevice) -> Bool {
         guard !area.isEmpty, area.width > 0.5, area.height > 0.5 else { return false }
-        let clampedDensity = min(density, 4096.0 / max(area.width, area.height, 1.0))
+        let clampedDensity = min(density, 2048.0 / max(area.width, area.height, 1.0))
         guard clampedDensity > 0.1 else { return false }
 
         if metal.device == nil {
             metal.device = device
             metal.isOpaque = false
-            metal.maximumDrawableCount = 3
+            metal.maximumDrawableCount = 2
             metal.presentsWithTransaction = false
             metal.framebufferOnly = true
             metal.pixelFormat = .bgra8Unorm
@@ -428,7 +430,7 @@ final class MetalLiveInkView: UIView {
     private func buildActiveVertices(_ stroke: InkStroke, predictions: [InkPoint], area: CGRect, density: CGFloat,
                                      origin: CGPoint, sx: CGFloat, sy: CGFloat, layerOpacity: CGFloat, device: MTLDevice) -> Bool {
         guard configureGeometry(area: area, density: density, origin: origin, sx: sx, sy: sy, device: device) else { return false }
-        let clampedDensity = min(density, 4096.0 / max(area.width, area.height, 1.0))
+        let clampedDensity = min(density, 2048.0 / max(area.width, area.height, 1.0))
 
         let rgba = Self.resolvedRGBA(for: stroke, layerOpacity: layerOpacity)
         isPencilStroke = (stroke.tool == .pencil)
@@ -614,12 +616,16 @@ final class MetalLiveInkView: UIView {
         if hasQueuedOrActiveStrokes {
             needsEmptyClearPass = false
             presentFrame(allowEmptyClear: false)
-        } else if window != nil && hasPresented && !frontDrawableIsClean {
-            needsEmptyClearPass = true
-            presentFrame(allowEmptyClear: true)
         } else {
+            // Synchronously hide inside the caller's CATransaction (zero 1-2 frame double-alpha flash
+            // against staticInkLayer / MetalWhiteboardView, and release private scratch textures immediately).
+            stopScheduling()
             needsEmptyClearPass = false
             isHidden = true
+            hasPresented = false
+            frontDrawableIsClean = true
+            scratchTextures.removeAll()
+            scratchTextureSize = .zero
             let cbs = pendingPresentCallbacks
             pendingPresentCallbacks.removeAll()
             cbs.forEach { $0() }
@@ -1186,6 +1192,7 @@ final class MetalLaserView: UIView {
     private var fadeGeneration = 0
     private var expires: CFTimeInterval = 0
     private var isFading = false
+    var onDidClear: (() -> Void)?
 
     static var isSupported: Bool {
         MetalLiveInkView.sharedResources != nil && MetalLiveInkView.laserPipeline != nil
@@ -1214,21 +1221,27 @@ final class MetalLaserView: UIView {
         expires = 0
         isHidden = true
         hasPresented = false
-        committedStrokes.removeAll(keepingCapacity: true)
-        activeVertices.removeAll(keepingCapacity: true)
+        committedStrokes.removeAll(keepingCapacity: false)
+        activeVertices.removeAll(keepingCapacity: false)
+        activeVertexBuffer = nil
+        activeVertexBufferCapacity = 0
+        if metal.device != nil {
+            metal.drawableSize = CGSize(width: 1, height: 1)
+        }
+        onDidClear?()
     }
 
     private func configureSurface(area: CGRect, density: CGFloat, origin: CGPoint, sx: CGFloat, sy: CGFloat) -> CGFloat? {
         guard let (device, _, _) = MetalLiveInkView.sharedResources,
               MetalLiveInkView.laserPipeline != nil,
               !area.isEmpty, area.width > 0.5, area.height > 0.5 else { return nil }
-        let clampedDensity = min(density, 4096.0 / max(area.width, area.height, 1.0))
+        let clampedDensity = min(density, 2048.0 / max(area.width, area.height, 1.0))
         guard clampedDensity > 0.1 else { return nil }
 
         if metal.device == nil {
             metal.device = device
             metal.isOpaque = false
-            metal.maximumDrawableCount = 3
+            metal.maximumDrawableCount = 2
             metal.presentsWithTransaction = !hasPresented
             metal.framebufferOnly = true
             metal.pixelFormat = .bgra8Unorm

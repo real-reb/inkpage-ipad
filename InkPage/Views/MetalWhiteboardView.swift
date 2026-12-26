@@ -26,6 +26,7 @@ final class MetalWhiteboardView: UIView {
         var dimmedStrokeIDs: Set<UUID> = []
         var dimmedTapeIDs: Set<UUID> = []
         var replay: InkReplay? = nil
+        var highlighterStacking: Bool = true
     }
 
     private struct TemplateUniforms {
@@ -471,8 +472,8 @@ final class MetalWhiteboardView: UIView {
             return hit
         }
         var vertices = [InkGPUVertex]()
-        // Tight AA padding eliminates 4x-6x wasted empty-quad overdraw while keeping crisp SDF edges across all zooms.
-        let padding = max(1.25, min(2.4, stroke.baseWidth * 0.35))
+        // Generous AA padding prevents outer SDF fringe clipping at low zoom while keeping overdraw tight.
+        let padding = max(2.2, min(4.2, stroke.baseWidth * 0.45))
         var times = [Float]()
         let isPencil = (stroke.tool == .pencil)
         if isPencil {
@@ -485,9 +486,10 @@ final class MetalWhiteboardView: UIView {
                          time: totalDur * Double(idx) / Double(denom))
             }
             let rawW = spine.map(\.w)
-            let (pts, widths) = Self.simplifyCapsules(rawPts, rawW, baseWidth: stroke.baseWidth, isPencil: false)
-            MetalLiveInkView.appendCapsules(pts, widths, padding: padding, into: &vertices)
-            for point in pts.dropFirst(pts.count == 1 ? 0 : 1) { times.append(Float(point.time)) }
+            // Use `bakedSpine` verbatim (already losslessly compressed by InkStream.compressSpine)
+            // so lifting from MetalLiveInkView to MetalWhiteboardView has ZERO width contraction!
+            MetalLiveInkView.appendCapsules(rawPts, rawW, padding: padding, into: &vertices)
+            for point in rawPts.dropFirst(rawPts.count == 1 ? 0 : 1) { times.append(Float(point.time)) }
         } else {
             let stream = InkStream()
             let collect: InkStream.MeshSink = { rawPts, rawW in
@@ -564,7 +566,8 @@ final class MetalWhiteboardView: UIView {
             switch self {
             case .stroke(let s):
                 h.combine(1); h.combine(s.colorHex); h.combine(s.baseWidth); h.combine(s.points.count)
-                h.combine(s.shapeKind); h.combine(s.shapeFilled); h.combine(s.shapeFillColorHex); h.combine(s.shapeRoundedCorners)
+                h.combine(s.shapeKind); h.combine(s.shapeFilled); h.combine(s.shapeFillColorHex)
+                h.combine(s.shapeFillTool); h.combine(s.shapeFillOpacity); h.combine(s.shapeRoundedCorners)
                 h.combine(s.shapeRotation); h.combine(s.lineStyle); h.combine(s.highlighterOpacity); h.combine(s.graphiteSeed)
                 if let f = s.points.first {
                     let count = s.points.count
@@ -921,7 +924,8 @@ final class MetalWhiteboardView: UIView {
                 let drawAlpha = isPencil ? pencilLayerAlpha : Float(rgba.a)
                 let wantsUnion = isPencil ? (pencilLayerAlpha < 0.995) : (mesh.isTranslucent || rgba.a < 0.995)
                 if wantsUnion && unionJobs.count < maxScratchSlots {
-                    if !isPencil,
+                    let allowMerge = !isPencil && !(rawStroke.tool == .highlighter && scene.highlighterStacking)
+                    if allowMerge,
                        let lastCmd = commands.last,
                        case .unionScratch(let slot, let existingAlpha) = lastCmd,
                        abs(existingAlpha - drawAlpha) < 0.005,
@@ -1235,9 +1239,10 @@ final class MetalWhiteboardView: UIView {
         let sem = frameSemaphore
         let callbacks = pendingPresentedCallbacks
         pendingPresentedCallbacks.removeAll(keepingCapacity: true)
-        command.addCompletedHandler { _ in
-            sem.signal()
-            if !callbacks.isEmpty {
+        if !callbacks.isEmpty {
+            // Retire MetalLiveInkView as soon as the MetalWhiteboardView frame is scheduled
+            // (aligned with scanout, BEFORE 1-frame post-completion delay that caused translucent pencil/highlighter flash!).
+            command.addScheduledHandler { _ in
                 DispatchQueue.main.async {
                     CATransaction.begin()
                     CATransaction.setDisableActions(true)
@@ -1245,6 +1250,9 @@ final class MetalWhiteboardView: UIView {
                     CATransaction.commit()
                 }
             }
+        }
+        command.addCompletedHandler { _ in
+            sem.signal()
         }
         command.present(drawable)
         command.commit()
