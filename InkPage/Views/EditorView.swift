@@ -6368,6 +6368,200 @@ struct EditorSettingsSheet: View {
         }
     }
 
+    @ViewBuilder
+    private var themeColorSettingsSection: some View {
+        let _ = appTheme.themeHex
+        Section {
+            VStack(alignment: .leading, spacing: 14) {
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 7), spacing: 10) {
+                    ForEach(AppTheme.presets) { preset in
+                        let isSelected = appTheme.themeHex.caseInsensitiveCompare(preset.hex) == .orderedSame
+                        Button {
+                            appTheme.apply(hex: preset.hex)
+                            themeHexDraft = preset.hex.replacingOccurrences(of: "#", with: "")
+                            themeHexError = nil
+                        } label: {
+                            VStack(spacing: 4) {
+                                ZStack {
+                                    Circle()
+                                        .fill(Color(hex: preset.hex))
+                                        .frame(width: 32, height: 32)
+                                        .overlay(
+                                            Circle()
+                                                .strokeBorder(Color.white, lineWidth: isSelected ? 2.5 : 0)
+                                        )
+                                        .overlay(
+                                            Circle()
+                                                .stroke(isSelected ? Color(hex: preset.hex) : Color.primary.opacity(0.15),
+                                                        lineWidth: isSelected ? 2 : 0.8)
+                                                .padding(isSelected ? -3 : 0)
+                                        )
+                                    if isSelected {
+                                        Image(systemName: "checkmark")
+                                            .font(.system(size: 12, weight: .bold))
+                                            .foregroundStyle(.white)
+                                    }
+                                }
+                                Text(preset.name)
+                                    .font(.system(size: 10, weight: isSelected ? .semibold : .regular))
+                                    .foregroundStyle(isSelected ? Color.primary : Color.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.top, 4)
+
+                Divider()
+
+                ColorPicker(selection: Binding(
+                    get: { Color(hex: appTheme.themeHex) },
+                    set: { newColor in
+                        let hex = newColor.hexString
+                        appTheme.apply(hex: hex)
+                        themeHexDraft = hex.replacingOccurrences(of: "#", with: "")
+                        themeHexError = nil
+                    }
+                ), supportsOpacity: false) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "eyedropper")
+                            .foregroundStyle(Color.markAccent)
+                        Text("自定义调色盘")
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    Text("#")
+                        .font(.subheadline.monospaced().weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    TextField("0F57AD", text: $themeHexDraft)
+                        .font(.subheadline.monospaced())
+                        .textFieldStyle(.roundedBorder)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.characters)
+                        .onSubmit { applyThemeHexDraft() }
+                    Button("应用") { applyThemeHexDraft() }
+                        .buttonStyle(.borderedProminent)
+                        .tint(Color.markButton)
+
+                    if appTheme.themeHex.caseInsensitiveCompare(AppTheme.defaultHex) != .orderedSame {
+                        Button("默认") {
+                            appTheme.resetDefault()
+                            themeHexDraft = AppTheme.defaultHex.replacingOccurrences(of: "#", with: "")
+                            themeHexError = nil
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+
+                if let themeHexError {
+                    Text(themeHexError)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+
+                HStack(spacing: 12) {
+                    Label("新建", systemImage: "plus")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 6)
+                        .background(Color.markButton, in: Capsule())
+
+                    Label("导出", systemImage: "square.and.arrow.up")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 6)
+                        .background(Color.markButton.opacity(0.90), in: Capsule())
+
+                    HStack(spacing: 5) {
+                        Image(systemName: "folder.fill")
+                            .foregroundStyle(Color.markAccent)
+                        Text("文件夹")
+                            .font(.caption.weight(.medium))
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Color.secondary.opacity(0.10), in: Capsule())
+
+                    Spacer()
+                }
+                .padding(.top, 2)
+            }
+            .padding(.vertical, 4)
+        } header: { Text("主题颜色") } footer: {
+            Text("切换后实时作用于首页「新建」、笔记「导出」按钮、默认文件夹图标与全局强调色。")
+        }
+    }
+
+    private func applyThemeHexDraft() {
+        if let valid = AppTheme.normalizedHex(themeHexDraft) {
+            appTheme.apply(hex: valid)
+            themeHexDraft = valid.replacingOccurrences(of: "#", with: "")
+            themeHexError = nil
+        } else {
+            themeHexError = "请输入 6 位十六进制色值（如 0F57AD）"
+        }
+    }
+
+    @ViewBuilder
+    private var appearanceSettingsPane: some View {
+        Section {
+            Picker("外观", selection: $appearanceMode) {
+                Text("跟随系统").tag(0)
+                Text("浅色").tag(1)
+                Text("深色").tag(2)
+            }
+            .pickerStyle(.segmented)
+            .onChange(of: appearanceMode) { mode in
+                InkPageApp.applyAppearance(mode)
+            }
+            Toggle("深色模式下使用深色纸张", isOn: $nightPaper)
+            if nightPaper {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("深色纸张灰度")
+                        Spacer()
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .fill(Color(white: nightPaperGray))
+                            .frame(width: 24, height: 16)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                    .strokeBorder(Color.primary.opacity(0.22), lineWidth: 0.8)
+                            )
+                        Text(nightPaperGray <= 0.005 ? "纯黑" : "\(Int((nightPaperGray / NightPaper.maxGray * 100).rounded()))%")
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .frame(minWidth: 40, alignment: .trailing)
+                    }
+                    Slider(value: $nightPaperGray, in: 0.0...NightPaper.maxGray, step: 0.01)
+                        .accessibilityLabel("深色纸张灰度")
+                }
+                .padding(.vertical, 2)
+            }
+            Toggle("隐藏状态栏", isOn: $hideStatusBar)
+        } header: { Text("显示") } footer: {
+            Text("采用统一智能反色，平滑反转纸面、PDF、笔迹与色板明暗并保留色相；拖动灰度条可在纯黑与柔和深灰之间自由调节。切回浅色或导出时恢复原色。")
+        }
+        themeColorSettingsSection
+        Section {
+            Toggle("彩色文件夹", isOn: $colorfulFolders)
+        } header: { Text("书架与文件夹") } footer: {
+            Text("关闭时文件夹小图标跟随主题颜色；开启后按各文件夹独立主题色卡片高亮显示。")
+        }
+        Section {
+            Toggle("保持 iPad 活跃", isOn: $keepAwake)
+        } footer: {
+            Text("使用 Markable 时保持屏幕常亮，切到后台后恢复系统自动锁定。")
+        }
+        Section("液态玻璃") {
+            LabeledContent("导航栏与工具栏不透明度", value: "\(Int(settings.glassOpacity * 100))%")
+            Slider(value: $settings.glassOpacity, in: 0.14...0.85).accessibilityLabel("不透明度")
+        }
+    }
+
     private var panel: some View {
         GeometryReader { geometry in
             let wide = geometry.size.width >= 700
@@ -6505,200 +6699,7 @@ struct EditorSettingsSheet: View {
                             Toggle("滑动添加页面",isOn:$pullExtendPages)
                         }
                     case .appearance:
-                        Section {
-                            Picker("外观",selection:$appearanceMode) {
-                                Text("跟随系统").tag(0)
-                                Text("浅色").tag(1)
-                                Text("深色").tag(2)
-                            }.pickerStyle(.segmented)
-                            .onChange(of: appearanceMode) { mode in
-                                InkPageApp.applyAppearance(mode)
-                            }
-                            Toggle("深色模式下使用深色纸张",isOn:$nightPaper)
-                            if nightPaper {
-                                VStack(alignment: .leading, spacing: 6) {
-                                    HStack {
-                                        Text("深色纸张灰度")
-                                        Spacer()
-                                        RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                            .fill(Color(white: nightPaperGray))
-                                            .frame(width: 24, height: 16)
-                                            .overlay(
-                                                RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                                    .strokeBorder(Color.primary.opacity(0.22), lineWidth: 0.8)
-                                            )
-                                        Text(nightPaperGray <= 0.005 ? "纯黑" : "\(Int((nightPaperGray / NightPaper.maxGray * 100).rounded()))%")
-                                            .font(.subheadline.monospacedDigit())
-                                            .foregroundStyle(.secondary)
-                                            .frame(minWidth: 40, alignment: .trailing)
-                                    }
-                                    Slider(value: $nightPaperGray, in: 0.0...NightPaper.maxGray, step: 0.01)
-                                        .accessibilityLabel("深色纸张灰度")
-                                }
-                                .padding(.vertical, 2)
-                            }
-                            Toggle("隐藏状态栏", isOn: $hideStatusBar)
-                        } header: { Text("显示") } footer: {
-                            Text("采用统一智能反色，平滑反转纸面、PDF、笔迹与色板明暗并保留色相；拖动灰度条可在纯黑与柔和深灰之间自由调节。切回浅色或导出时恢复原色。")
-                        }
-                        Section {
-                            let _ = appTheme.themeHex
-                            VStack(alignment: .leading, spacing: 14) {
-                                // Preset theme color circles
-                                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 7), spacing: 10) {
-                                    ForEach(AppTheme.presets) { preset in
-                                        let isSelected = appTheme.themeHex.caseInsensitiveCompare(preset.hex) == .orderedSame
-                                        Button {
-                                            appTheme.apply(hex: preset.hex)
-                                            themeHexDraft = preset.hex.replacingOccurrences(of: "#", with: "")
-                                            themeHexError = nil
-                                        } label: {
-                                            VStack(spacing: 4) {
-                                                ZStack {
-                                                    Circle()
-                                                        .fill(Color(hex: preset.hex))
-                                                        .frame(width: 32, height: 32)
-                                                        .overlay(
-                                                            Circle()
-                                                                .strokeBorder(Color.white, lineWidth: isSelected ? 2.5 : 0)
-                                                        )
-                                                        .overlay(
-                                                            Circle()
-                                                                .stroke(isSelected ? Color(hex: preset.hex) : Color.primary.opacity(0.15),
-                                                                        lineWidth: isSelected ? 2 : 0.8)
-                                                                .padding(isSelected ? -3 : 0)
-                                                        )
-                                                    if isSelected {
-                                                        Image(systemName: "checkmark")
-                                                            .font(.system(size: 12, weight: .bold))
-                                                            .foregroundStyle(.white)
-                                                    }
-                                                }
-                                                Text(preset.name)
-                                                    .font(.system(size: 10, weight: isSelected ? .semibold : .regular))
-                                                    .foregroundStyle(isSelected ? Color.primary : Color.secondary)
-                                                    .lineLimit(1)
-                                            }
-                                        }
-                                        .buttonStyle(.plain)
-                                    }
-                                }
-                                .padding(.top, 4)
-
-                                Divider()
-
-                                // Custom ColorPicker
-                                ColorPicker(selection: Binding(
-                                    get: { Color(hex: appTheme.themeHex) },
-                                    set: { newColor in
-                                        let hex = newColor.hexString
-                                        appTheme.apply(hex: hex)
-                                        themeHexDraft = hex.replacingOccurrences(of: "#", with: "")
-                                        themeHexError = nil
-                                    }
-                                ), supportsOpacity: false) {
-                                    HStack(spacing: 8) {
-                                        Image(systemName: "eyedropper")
-                                            .foregroundStyle(Color.markAccent)
-                                        Text("自定义调色盘")
-                                    }
-                                }
-
-                                // HEX code input + Apply + Reset
-                                HStack(spacing: 8) {
-                                    Text("#")
-                                        .font(.subheadline.monospaced().weight(.semibold))
-                                        .foregroundStyle(.secondary)
-                                    TextField("0F57AD", text: $themeHexDraft)
-                                        .font(.subheadline.monospaced())
-                                        .textFieldStyle(.roundedBorder)
-                                        .autocorrectionDisabled()
-                                        .textInputAutocapitalization(.characters)
-                                        .onSubmit {
-                                            if let valid = AppTheme.normalizedHex(themeHexDraft) {
-                                                appTheme.apply(hex: valid)
-                                                themeHexDraft = valid.replacingOccurrences(of: "#", with: "")
-                                                themeHexError = nil
-                                            } else {
-                                                themeHexError = "请输入 6 位十六进制色值（如 0F57AD）"
-                                            }
-                                        }
-                                    Button("应用") {
-                                        if let valid = AppTheme.normalizedHex(themeHexDraft) {
-                                            appTheme.apply(hex: valid)
-                                            themeHexDraft = valid.replacingOccurrences(of: "#", with: "")
-                                            themeHexError = nil
-                                        } else {
-                                            themeHexError = "请输入 6 位十六进制色值（如 0F57AD）"
-                                        }
-                                    }
-                                    .buttonStyle(.borderedProminent)
-                                    .tint(Color.markButton)
-
-                                    if appTheme.themeHex.caseInsensitiveCompare(AppTheme.defaultHex) != .orderedSame {
-                                        Button("默认") {
-                                            appTheme.resetDefault()
-                                            themeHexDraft = AppTheme.defaultHex.replacingOccurrences(of: "#", with: "")
-                                            themeHexError = nil
-                                        }
-                                        .buttonStyle(.bordered)
-                                    }
-                                }
-
-                                if let themeHexError {
-                                    Text(themeHexError)
-                                        .font(.caption)
-                                        .foregroundStyle(.red)
-                                }
-
-                                // Live preview strip
-                                HStack(spacing: 12) {
-                                    Label("新建", systemImage: "plus")
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(.white)
-                                        .padding(.horizontal, 11)
-                                        .padding(.vertical, 6)
-                                        .background(Color.markButton, in: Capsule())
-
-                                    Label("导出", systemImage: "square.and.arrow.up")
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(.white)
-                                        .padding(.horizontal, 11)
-                                        .padding(.vertical, 6)
-                                        .background(Color.markButton.opacity(0.90), in: Capsule())
-
-                                    HStack(spacing: 5) {
-                                        Image(systemName: "folder.fill")
-                                            .foregroundStyle(Color.markAccent)
-                                        Text("文件夹")
-                                            .font(.caption.weight(.medium))
-                                    }
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 6)
-                                    .background(Color.secondary.opacity(0.10), in: Capsule())
-
-                                    Spacer()
-                                }
-                                .padding(.top, 2)
-                            }
-                            .padding(.vertical, 4)
-                        } header: { Text("主题颜色") } footer: {
-                            Text("切换后实时作用于首页「新建」、笔记「导出」按钮、默认文件夹图标与全局强调色。")
-                        }
-                        Section {
-                            Toggle("彩色文件夹", isOn: $colorfulFolders)
-                        } header: { Text("书架与文件夹") } footer: {
-                            Text("关闭时文件夹小图标跟随主题颜色；开启后按各文件夹独立主题色卡片高亮显示。")
-                        }
-                        Section {
-                            Toggle("保持 iPad 活跃",isOn:$keepAwake)
-                        } footer: {
-                            Text("使用 Markable 时保持屏幕常亮，切到后台后恢复系统自动锁定。")
-                        }
-                        Section("液态玻璃") {
-                            LabeledContent("导航栏与工具栏不透明度", value: "\(Int(settings.glassOpacity*100))%")
-                            Slider(value: $settings.glassOpacity, in: 0.14...0.85).accessibilityLabel("不透明度")
-                        }
+                        appearanceSettingsPane
                     case .backup:
                         BackupSettingsPane(
                             backupExportPayload: $backupExportPayload,

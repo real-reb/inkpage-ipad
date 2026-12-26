@@ -797,7 +797,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                         context.saveGState()
                         context.setAlpha(CGFloat(lyr.opacity) * (dimmed ? 0.20 : 1.0))
                         if needsLayer {
-                            let pad = max(12.0, s.width * 2.0)
+                            let pad: CGFloat = max(12.0, s.baseWidth * 2.0)
                             context.beginTransparencyLayer(in: InkGeometry.strokeBounds(s).insetBy(dx: -pad, dy: -pad), auxiliaryInfo: nil)
                         }
                         StrokeRenderer.draw(s, context: context, includeGrain: false, preferSprites: true)
@@ -815,7 +815,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     context.saveGState()
                     context.setAlpha(CGFloat(lyr.opacity) * (dimmed ? 0.20 : 1.0))
                     if needsLayer {
-                        let pad = max(12.0, s.width * 2.0)
+                        let pad: CGFloat = max(12.0, s.baseWidth * 2.0)
                         context.beginTransparencyLayer(in: InkGeometry.strokeBounds(s).insetBy(dx: -pad, dy: -pad), auxiliaryInfo: nil)
                     }
                     StrokeRenderer.draw(s, context: context, includeGrain: false, preferSprites: true)
@@ -832,7 +832,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 if dimmed {
                     context.setAlpha(CGFloat(lyr.opacity) * 0.20)
                     if needsLayer {
-                        let pad = max(12.0, s.width * 2.0)
+                        let pad: CGFloat = max(12.0, s.baseWidth * 2.0)
                         context.beginTransparencyLayer(in: InkGeometry.strokeBounds(s).insetBy(dx: -pad, dy: -pad), auxiliaryInfo: nil)
                     }
                 } else {

@@ -322,7 +322,7 @@ struct MarkActionIcon: View {
             let ox = (sz.width - s) * 0.5
             let oy = (sz.height - s) * 0.5
             ctx.translateBy(x: ox, y: oy)
-            Self.draw(kind: kind, in: s, stroke: .primary, context: &ctx)
+            Self.draw(kind: kind, in: s, stroke: .foreground, context: &ctx)
         }
         .frame(width: size, height: size)
     }

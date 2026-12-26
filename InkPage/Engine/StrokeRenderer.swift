@@ -191,7 +191,7 @@ enum StrokeRenderer {
                     context.saveGState()
                     context.setAlpha(CGFloat(layer.opacity) * 0.20)
                     if needsBoundedLayer {
-                        let pad = max(12.0, stroke.width * 2.0)
+                        let pad: CGFloat = max(12.0, stroke.baseWidth * 2.0)
                         let layerRect = InkGeometry.strokeBounds(stroke).insetBy(dx: -pad, dy: -pad)
                         context.beginTransparencyLayer(in: layerRect, auxiliaryInfo: nil)
                     }
