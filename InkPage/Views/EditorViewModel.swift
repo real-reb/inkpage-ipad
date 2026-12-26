@@ -2953,7 +2953,7 @@ final class EditorViewModel: ObservableObject {
         }
         snapshotForUndo()
         ink.setContent(content, for: page)
-        bumpPageRevision(page)
+        _ = bumpPageRevision(page)
         inkVersion += 1
         persistInk()
     }

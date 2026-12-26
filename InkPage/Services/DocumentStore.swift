@@ -1409,11 +1409,16 @@ final class DocumentStore: ObservableObject {
     }
 
     func renderWhiteboardImage(ink: DocumentInkData, maxDimension: CGFloat = 1600,
+                               maxScale: CGFloat = 2.0,
                                includeBackground: Bool = true) -> UIImage? {
         let worldRect = Self.whiteboardWorldRect(ink: ink, padding: 56)
-        let scale = min(2.0, maxDimension / max(worldRect.width, worldRect.height, 1))
-        let size = CGSize(width: max(1, worldRect.width * scale),
-                          height: max(1, worldRect.height * scale))
+        let w = max(worldRect.width, 1)
+        let h = max(worldRect.height, 1)
+        let maxPixels: CGFloat = 36_000_000
+        let areaScale = sqrt(maxPixels / max(w * h, 1))
+        let scale = max(0.25, min(maxScale, min(maxDimension / max(w, h), areaScale)))
+        let size = CGSize(width: max(1, (w * scale).rounded()),
+                          height: max(1, (h * scale).rounded()))
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         format.opaque = includeBackground
@@ -1421,6 +1426,9 @@ final class DocumentStore: ObservableObject {
         let wbStyle = ink.effectivePaperStyle(for: 0)
         return UIGraphicsImageRenderer(size: size, format: format).image { ctx in
             let cg = ctx.cgContext
+            cg.interpolationQuality = .high
+            cg.setAllowsAntialiasing(true)
+            cg.setShouldAntialias(true)
             if includeBackground {
                 let bg = wbStyle.isDefaultWhiteBackground ? UIColor.white : UIColor(hex: wbStyle.backgroundHex)
                 bg.setFill()
@@ -1593,7 +1601,8 @@ final class DocumentStore: ObservableObject {
         guard let document = loadDocument(for: item),
               let page = document.page(at: index) else { return nil }
         let bounds = page.bounds(for: .cropBox)
-        let size = CGSize(width: bounds.width * scale, height: bounds.height * scale)
+        let size = CGSize(width: max(1, (bounds.width * scale).rounded()),
+                          height: max(1, (bounds.height * scale).rounded()))
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         format.opaque = includeBackground
@@ -1601,6 +1610,9 @@ final class DocumentStore: ObservableObject {
         let renderer = UIGraphicsImageRenderer(size: size, format: format)
         return renderer.image { rendererContext in
             let cg = rendererContext.cgContext
+            cg.interpolationQuality = .high
+            cg.setAllowsAntialiasing(true)
+            cg.setShouldAntialias(true)
             if includeBackground {
                 UIColor.white.setFill()
                 cg.fill(CGRect(origin: .zero, size: size))
@@ -1771,7 +1783,7 @@ final class DocumentStore: ObservableObject {
         if item.isWhiteboard {
             if options.asPNG {
                 guard let image = renderWhiteboardImage(
-                    ink: filtered, maxDimension: 2600,
+                    ink: filtered, maxDimension: 6000, maxScale: 6.0,
                     includeBackground: options.includeBackground
                 ), let data = AuthorInfo.pngData(image, title: item.title) else { return [] }
                 let url = fileManager.temporaryDirectory
@@ -1816,15 +1828,27 @@ final class DocumentStore: ObservableObject {
 
         if options.asPNG {
             var urls: [URL] = []
+            let maxDimension: CGFloat = 6000
+            let maxPixels: CGFloat = 36_000_000
+            let targetScale: CGFloat = 8.0
             for pageIndex in pages {
-                guard let image = renderPageImage(
-                    item: item, ink: filtered, page: pageIndex, scale: 2.2,
-                    includeBackground: options.includeBackground),
-                      let data = AuthorInfo.pngData(image, title: item.title) else { continue }
-                let url = fileManager.temporaryDirectory
-                    .appendingPathComponent("\(safeTitle)-第\(pageIndex + 1)页.png")
-                if (try? data.write(to: url, options: .atomic)) != nil {
-                    urls.append(url)
+                autoreleasepool {
+                    guard let pdfPage = document.page(at: pageIndex) else { return }
+                    let bounds = pdfPage.bounds(for: .cropBox)
+                    let pw = max(bounds.width, 1)
+                    let ph = max(bounds.height, 1)
+                    let dimScale = maxDimension / max(pw, ph)
+                    let areaScale = sqrt(maxPixels / max(pw * ph, 1))
+                    let exportScale = max(2.0, min(targetScale, min(dimScale, areaScale)))
+                    guard let image = renderPageImage(
+                        item: item, ink: filtered, page: pageIndex, scale: exportScale,
+                        includeBackground: options.includeBackground),
+                          let data = AuthorInfo.pngData(image, title: item.title) else { return }
+                    let url = fileManager.temporaryDirectory
+                        .appendingPathComponent("\(safeTitle)-第\(pageIndex + 1)页.png")
+                    if (try? data.write(to: url, options: .atomic)) != nil {
+                        urls.append(url)
+                    }
                 }
             }
             if urls.isEmpty { errorMessage = "导出 PNG 失败。" }

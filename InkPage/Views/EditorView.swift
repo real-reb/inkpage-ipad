@@ -7570,7 +7570,7 @@ struct LayersPanel: View {
             HStack(spacing: 8) {
                 if isSelecting {
                     Button {
-                        withAnimation(.snappy(duration: 0.2)) {
+                        withAnimation(.easeInOut(duration: 0.2)) {
                             isSelecting = false
                             selectedLayerIDs.removeAll()
                         }
@@ -7588,7 +7588,7 @@ struct LayersPanel: View {
                 if isSelecting {
                     Button {
                         viewModel.mergeLayers(selectedLayerIDs)
-                        withAnimation(.snappy(duration: 0.2)) {
+                        withAnimation(.easeInOut(duration: 0.2)) {
                             selectedLayerIDs.removeAll()
                             isSelecting = false
                         }
@@ -7616,7 +7616,7 @@ struct LayersPanel: View {
                     .accessibilityLabel("删除选中图层")
                 } else {
                     Button {
-                        withAnimation(.snappy(duration: 0.2)) {
+                        withAnimation(.easeInOut(duration: 0.2)) {
                             selectedLayerIDs.removeAll()
                             isSelecting = true
                         }

@@ -8977,7 +8977,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let point = pagePoint(from: touch.location(in: self))
         textModel?.trace.add(currentTool.rawValue, "begin", pageIndex, path: [point])
 
-        if currentTool != .hand && currentTool != .laser && currentTool != .eraser && currentTool != .lasso && !isEditable(activeLayerID) {
+        if currentTool != .hand && currentTool != .laserPointer && currentTool != .eraser && currentTool != .lasso && !isEditable(activeLayerID) {
             textModel?.showGestureToast("当前图层已锁定或隐藏")
             finishTouchSession()
             return
