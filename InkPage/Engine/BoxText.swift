@@ -41,7 +41,7 @@ enum InkBoxIcons {
         case dragGrip
     }
 
-    static func icon(_ glyph: Glyph, size: CGFloat = 20, weight: CGFloat = 1.65) -> UIImage {
+    static func icon(_ glyph: Glyph, size: CGFloat = 17, weight: CGFloat = 1.2) -> UIImage {
         let format = UIGraphicsImageRendererFormat()
         format.opaque = false
         let renderer = UIGraphicsImageRenderer(size: CGSize(width: size, height: size), format: format)
@@ -283,7 +283,7 @@ enum InkBoxIcons {
                 p.move(to: CGPoint(x: 7.2, y: 11.8)); p.addLine(to: CGPoint(x: 13.6, y: 11.8))
                 p.addArc(withCenter: CGPoint(x: 13.6, y: 15.4), radius: 3.6, startAngle: -.pi/2, endAngle: .pi/2, clockwise: true)
                 p.addLine(to: CGPoint(x: 7.2, y: 19.0))
-                p.lineWidth = (weight * 1.45) / s
+                p.lineWidth = (weight * 1.15) / s
                 p.stroke()
 
             case .italic:

@@ -315,6 +315,7 @@ enum MarkActionIconKind: String {
     case bringToFront
     case sendToBack
     case exportPage
+    case screenshot
 }
 
 struct MarkActionIcon: View {
@@ -534,6 +535,37 @@ struct MarkActionIcon: View {
                 p.addLine(to: CGPoint(x: s * 0.64, y: s * 0.28))
             }
             ctx.stroke(arrow, with: stroke, style: style)
+
+        case .screenshot:
+            // Slender rounded viewfinder corners + inner camera lens ring & shutter dot
+            let corners = Path { p in
+                // Top-left
+                p.move(to: CGPoint(x: s * 0.14, y: s * 0.33))
+                p.addLine(to: CGPoint(x: s * 0.14, y: s * 0.21))
+                p.addQuadCurve(to: CGPoint(x: s * 0.21, y: s * 0.14), control: CGPoint(x: s * 0.14, y: s * 0.14))
+                p.addLine(to: CGPoint(x: s * 0.33, y: s * 0.14))
+                // Top-right
+                p.move(to: CGPoint(x: s * 0.67, y: s * 0.14))
+                p.addLine(to: CGPoint(x: s * 0.79, y: s * 0.14))
+                p.addQuadCurve(to: CGPoint(x: s * 0.86, y: s * 0.21), control: CGPoint(x: s * 0.86, y: s * 0.14))
+                p.addLine(to: CGPoint(x: s * 0.86, y: s * 0.33))
+                // Bottom-right
+                p.move(to: CGPoint(x: s * 0.86, y: s * 0.67))
+                p.addLine(to: CGPoint(x: s * 0.86, y: s * 0.79))
+                p.addQuadCurve(to: CGPoint(x: s * 0.79, y: s * 0.86), control: CGPoint(x: s * 0.86, y: s * 0.86))
+                p.addLine(to: CGPoint(x: s * 0.67, y: s * 0.86))
+                // Bottom-left
+                p.move(to: CGPoint(x: s * 0.33, y: s * 0.86))
+                p.addLine(to: CGPoint(x: s * 0.21, y: s * 0.86))
+                p.addQuadCurve(to: CGPoint(x: s * 0.14, y: s * 0.79), control: CGPoint(x: s * 0.14, y: s * 0.86))
+                p.addLine(to: CGPoint(x: s * 0.14, y: s * 0.67))
+            }
+            ctx.stroke(corners, with: stroke, style: style)
+            let innerFrame = Path(roundedRect: CGRect(x: s * 0.29, y: s * 0.32, width: s * 0.42, height: s * 0.36), cornerRadius: s * 0.08)
+            ctx.stroke(innerFrame, with: stroke, style: StrokeStyle(lineWidth: lw * 0.94, lineCap: .round, lineJoin: .round))
+            let lens = Path(ellipseIn: CGRect(x: s * 0.41, y: s * 0.41, width: s * 0.18, height: s * 0.18))
+            ctx.stroke(lens, with: stroke, style: StrokeStyle(lineWidth: lw * 0.92, lineCap: .round, lineJoin: .round))
+            ctx.fill(Path(ellipseIn: CGRect(x: s * 0.60, y: s * 0.37, width: s * 0.06, height: s * 0.06)), with: stroke)
         }
     }
 
@@ -706,6 +738,32 @@ struct MarkActionIcon: View {
             arrow.addLine(to: CGPoint(x: s * 0.50, y: s * 0.13))
             arrow.addLine(to: CGPoint(x: s * 0.64, y: s * 0.28))
             strokeSolid(arrow)
+
+        case .screenshot:
+            let corners = CGMutablePath()
+            corners.move(to: CGPoint(x: s * 0.14, y: s * 0.33))
+            corners.addLine(to: CGPoint(x: s * 0.14, y: s * 0.21))
+            corners.addQuadCurve(to: CGPoint(x: s * 0.21, y: s * 0.14), control: CGPoint(x: s * 0.14, y: s * 0.14))
+            corners.addLine(to: CGPoint(x: s * 0.33, y: s * 0.14))
+            corners.move(to: CGPoint(x: s * 0.67, y: s * 0.14))
+            corners.addLine(to: CGPoint(x: s * 0.79, y: s * 0.14))
+            corners.addQuadCurve(to: CGPoint(x: s * 0.86, y: s * 0.21), control: CGPoint(x: s * 0.86, y: s * 0.14))
+            corners.addLine(to: CGPoint(x: s * 0.86, y: s * 0.33))
+            corners.move(to: CGPoint(x: s * 0.86, y: s * 0.67))
+            corners.addLine(to: CGPoint(x: s * 0.86, y: s * 0.79))
+            corners.addQuadCurve(to: CGPoint(x: s * 0.79, y: s * 0.86), control: CGPoint(x: s * 0.86, y: s * 0.86))
+            corners.addLine(to: CGPoint(x: s * 0.67, y: s * 0.86))
+            corners.move(to: CGPoint(x: s * 0.33, y: s * 0.86))
+            corners.addLine(to: CGPoint(x: s * 0.21, y: s * 0.86))
+            corners.addQuadCurve(to: CGPoint(x: s * 0.14, y: s * 0.79), control: CGPoint(x: s * 0.14, y: s * 0.86))
+            corners.addLine(to: CGPoint(x: s * 0.14, y: s * 0.67))
+            strokeSolid(corners)
+            cg.setLineWidth(lw * 0.94)
+            cg.addPath(UIBezierPath(roundedRect: CGRect(x: s * 0.29, y: s * 0.32, width: s * 0.42, height: s * 0.36), cornerRadius: s * 0.08).cgPath)
+            cg.strokePath()
+            cg.setLineWidth(lw * 0.92)
+            cg.strokeEllipse(in: CGRect(x: s * 0.41, y: s * 0.41, width: s * 0.18, height: s * 0.18))
+            cg.fillEllipse(in: CGRect(x: s * 0.60, y: s * 0.37, width: s * 0.06, height: s * 0.06))
         }
     }
 }

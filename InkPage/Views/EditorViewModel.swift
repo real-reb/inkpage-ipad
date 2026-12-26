@@ -1910,6 +1910,29 @@ final class EditorViewModel: ObservableObject {
         if cut && !items.isEmpty { deleteSelection() }
     }
 
+    /// Captures a high-resolution PNG screenshot of the current lasso selection's
+    /// bounding box (including PDF/paper background and all visible ink, text,
+    /// images, shapes, and tapes) and copies it to the system pasteboard.
+    func screenshotSelection() {
+        isSelectionToolbarVisible = false
+        guard let sel = selection else { return }
+        let sheet = CGRect(origin: .zero, size: pageSize(sel.pageIndex))
+        let region = item.isWhiteboard ? sel.bounds : sheet.intersection(sel.bounds)
+        guard !region.isEmpty, !region.isInfinite, region.width >= 1, region.height >= 1 else {
+            showGestureToast("截图区域为空")
+            return
+        }
+        let scale = min(3, 3072 / max(1, region.width, region.height))
+        guard let image = Self.renderRegion(url: store.pdfURL(for: item), source: ink, page: sel.pageIndex,
+                                            region: region, scale: scale, board: item.isWhiteboard,
+                                            sheet: item.isWhiteboard ? nil : sheet) else {
+            showGestureToast("截图失败")
+            return
+        }
+        UIPasteboard.general.image = image
+        showGestureToast("已拷贝截图")
+    }
+
     // A direct object tap expands to its editable group. Clipboard items already
     // contain the exact set to select, even when the destination layer changes.
     func selectObjects(in items: PageContent, page: Int, id: UUID? = nil,

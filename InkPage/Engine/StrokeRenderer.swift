@@ -1622,7 +1622,8 @@ enum StrokeRenderer {
     }
 
     static func graphiteLivePreview(width: CGFloat, color: Color, density: Double,
-                                    pressureSensitivity: Double, variablePressure: Bool) -> some View {
+                                    pressureSensitivity: Double, variablePressure: Bool,
+                                    tiltShading: Bool = true) -> some View {
         let clampedDensity = BrushMath.clamp(density, 0.2, 1.0)
         let clampedSens = BrushMath.clamp(pressureSensitivity, 0, 1)
         let baseW = min(13.0, max(3.6, width * 2.4))
@@ -1631,23 +1632,37 @@ enum StrokeRenderer {
             let dust = particles(3)
             let padX: CGFloat = 20
             let span = size.width - padX * 2
-            let cy = size.height * 0.48
-            let amp = size.height * 0.22
-            let steps = 76
+            let cy = size.height * 0.44
+            let amp = size.height * 0.20
+            let steps = 82
             for i in 0...steps {
                 let t = Double(i) / Double(steps)
                 let x = padX + span * CGFloat(t)
                 let y = cy - CGFloat(sin(t * .pi * 2)) * amp
                 let rawP = 0.12 + 0.88 * t
                 let f = variablePressure ? BrushMath.shapedPressure(rawP, sensitivity: clampedSens) : 0.72
-                let wFactor = variablePressure ? (0.68 + 0.72 * f) : 1.0
+                // Simulate upright tip on the left transitioning to flat side-shading on the right.
+                let tiltRamp = BrushMath.clamp((t - 0.36) / 0.58, 0, 1)
+                let tilt = tiltShading ? (tiltRamp * tiltRamp * (3 - 2 * tiltRamp)) * 0.82 : 0.0
+                let wFactor = (variablePressure ? (0.68 + 0.72 * f) : 1.0) * (1.0 + 0.85 * tilt)
                 let d = baseW * CGFloat(wFactor)
-                let band = min(4, Int(f * 5))
+                let effectiveF = BrushMath.clamp(f * (1.0 - 0.32 * tilt), 0.05, 1.0)
+                let band = min(4, Int(effectiveF * 5))
                 let key = band * 8 + ((i * 5) & 7)
-                let alpha = (variablePressure ? (0.10 + 0.52 * f) : 0.56) * clampedDensity
+                let tiltAir = 1.0 - 0.34 * tilt
+                let alpha = (variablePressure ? (0.10 + 0.52 * f) : 0.56) * clampedDensity * tiltAir
                 let transform = CGAffineTransform(a: d, b: 0, c: 0, d: d, tx: x, ty: y)
                 let stamp = Path(dust[key]).applying(transform)
                 context.fill(stamp, with: .color(color.opacity(BrushMath.clamp(alpha, 0.04, 0.95))))
+                // Subtle graphite broad-edge shading grain when tilted
+                if tilt > 0.18 {
+                    let spread = d * CGFloat(0.28 * tilt)
+                    let sideKey = max(0, band - 1) * 8 + ((i * 3 + 5) & 7)
+                    let dy: CGFloat = (i & 1 == 0) ? -spread : spread
+                    let sideTransform = CGAffineTransform(a: d * 0.82, b: 0, c: 0, d: d * 0.82, tx: x, ty: y + dy)
+                    let sideStamp = Path(dust[sideKey]).applying(sideTransform)
+                    context.fill(sideStamp, with: .color(color.opacity(BrushMath.clamp(alpha * 0.42 * tilt, 0.02, 0.45))))
+                }
             }
         }
     }

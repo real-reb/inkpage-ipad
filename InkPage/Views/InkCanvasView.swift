@@ -16,7 +16,7 @@ struct LassoSelection: Equatable {
     var bounds: CGRect = .zero
     var count: Int { strokeIDs.count + textIDs.count + imageIDs.count + tapeIDs.count }
     var isEmpty: Bool { count == 0 }
-    enum RegionAction: String, CaseIterable { case copy = "拷贝", paste = "粘贴" }
+    enum RegionAction: String, CaseIterable { case copy = "拷贝", paste = "粘贴", screenshot = "截图" }
     var regionActions: [RegionAction]? { isEmpty ? RegionAction.allCases : nil }
 }
 
@@ -4386,19 +4386,19 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
     private func rebuildBoxMoreMenu() {
         guard let moreBtn = textMoreButton else { return }
-        let pasteAction = UIAction(title: "粘贴文本", image: UIImage(systemName: "doc.on.clipboard")) { [weak self] _ in
+        let pasteAction = UIAction(title: "粘贴文本", image: MarkActionIcon.templateUIImage(.paste, size: 17)) { [weak self] _ in
             guard let self, let ed = self.inlineText as? BoxEditor, !self.textLocked,
                   let str = UIPasteboard.general.string, !str.isEmpty else { return }
             ed.insertText(str)
             self.positionText(ed)
         }
-        let copyPlain = UIAction(title: "拷贝纯文本", image: UIImage(systemName: "doc.on.doc")) { [weak self] _ in
+        let copyPlain = UIAction(title: "拷贝纯文本", image: MarkActionIcon.templateUIImage(.copy, size: 17)) { [weak self] _ in
             guard let text = self?.inlineText?.text, !text.isEmpty else { return }
             UIPasteboard.general.string = text
         }
         let stackMenu = UIMenu(title: "层级位置", children: [
-            UIAction(title: "置于顶层", image: UIImage(systemName: "square.3.layers.3d.top.filled")) { [weak self] _ in self?.commitTextAction(6) },
-            UIAction(title: "置于底层", image: UIImage(systemName: "square.3.layers.3d.bottom.filled")) { [weak self] _ in self?.commitTextAction(7) }
+            UIAction(title: "置于顶层", image: MarkActionIcon.templateUIImage(.bringToFront, size: 17)) { [weak self] _ in self?.commitTextAction(6) },
+            UIAction(title: "置于底层", image: MarkActionIcon.templateUIImage(.sendToBack, size: 17)) { [weak self] _ in self?.commitTextAction(7) }
         ])
         let autoFit = UIAction(title: "自适应宽度", image: UIImage(systemName: "arrow.left.and.right")) { [weak self] _ in
             guard let self, let ed = self.inlineText as? BoxEditor, !self.textLocked else { return }
@@ -4498,7 +4498,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         if title != nil {
             cfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
                 var out = incoming
-                out.font = .systemFont(ofSize: 13.5, weight: .medium)
+                out.font = .systemFont(ofSize: 13.5, weight: .regular)
                 return out
             }
         }
@@ -4542,23 +4542,25 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }
         if let colorBtn = kbColorButton {
             var cfg = colorBtn.configuration ?? .plain()
-            cfg.image = InkBoxIcons.colorSwatch(box.currentTextColor, size: 19)
+            cfg.image = InkBoxIcons.colorSwatch(box.currentTextColor, size: 17)
             colorBtn.configuration = cfg
         }
-        func markToggle(_ btn: UIButton?, active: Bool) {
+        func markToggle(_ btn: UIButton?, glyph: InkBoxIcons.Glyph, active: Bool) {
             guard let btn else { return }
             var cfg = btn.configuration ?? .plain()
+            cfg.image = InkBoxIcons.icon(glyph, size: 17, weight: active ? 1.75 : 1.2)
             cfg.background.backgroundColor = active ? selectionTint.withAlphaComponent(0.18) : .clear
             btn.configuration = cfg
             btn.tintColor = active ? selectionTint : .label
         }
-        markToggle(kbBoldButton, active: box.isBold)
-        markToggle(kbItalicButton, active: box.isItalic)
-        markToggle(kbUnderlineButton, active: box.isUnderlined)
-        markToggle(kbStrikeButton, active: box.isStrikethrough)
+        markToggle(kbBoldButton, glyph: .bold, active: box.isBold)
+        markToggle(kbItalicButton, glyph: .italic, active: box.isItalic)
+        markToggle(kbUnderlineButton, glyph: .underline, active: box.isUnderlined)
+        markToggle(kbStrikeButton, glyph: .strikethrough, active: box.isStrikethrough)
         if let hlBtn = kbHighlightButton {
             let hasHL = box.currentHighlightHex != nil
             var cfg = hlBtn.configuration ?? .plain()
+            cfg.image = InkBoxIcons.icon(.textHighlight, size: 17, weight: hasHL ? 1.75 : 1.2)
             cfg.background.backgroundColor = hasHL ? UIColor.systemYellow.withAlphaComponent(0.28) : .clear
             hlBtn.configuration = cfg
             hlBtn.tintColor = hasHL ? UIColor.systemOrange : .label
@@ -4566,7 +4568,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         if let alignBtn = kbAlignButton {
             let glyph: InkBoxIcons.Glyph = box.currentAlignment == .center ? .alignCenter : (box.currentAlignment == .right ? .alignRight : .alignLeft)
             var cfg = alignBtn.configuration ?? .plain()
-            cfg.image = InkBoxIcons.icon(glyph, size: 19)
+            cfg.image = InkBoxIcons.icon(glyph, size: 17, weight: 1.2)
             alignBtn.configuration = cfg
         }
     }
@@ -4617,7 +4619,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         kbFontButton = fontBtn
 
         // Size stepper: [-] [18] [+]
-        let minusBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.minus, size: 18), minWidth: 32)
+        let minusBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.minus, size: 17, weight: 1.2), minWidth: 32)
         minusBtn.accessibilityLabel = "减小字号"
         minusBtn.addTarget(self, action: #selector(smallerType), for: .touchUpInside)
 
@@ -4632,12 +4634,12 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         })
         kbSizeButton = sizeBtn
 
-        let plusBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.plus, size: 18), minWidth: 32)
+        let plusBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.plus, size: 17, weight: 1.2), minWidth: 32)
         plusBtn.accessibilityLabel = "增大字号"
         plusBtn.addTarget(self, action: #selector(largerType), for: .touchUpInside)
 
         // Color swatch picker
-        let colorBtn = makePillAccessoryButton(image: InkBoxIcons.colorSwatch(.label, size: 19), minWidth: 34)
+        let colorBtn = makePillAccessoryButton(image: InkBoxIcons.colorSwatch(.label, size: 17), minWidth: 34)
         colorBtn.accessibilityLabel = "文字颜色"
         colorBtn.showsMenuAsPrimaryAction = true
         let inkColors: [(String, String)] = [
@@ -4659,28 +4661,28 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         kbColorButton = colorBtn
 
         // B / I / U / S toggles
-        let boldBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.bold, size: 18), minWidth: 32)
+        let boldBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.bold, size: 17, weight: 1.2), minWidth: 32)
         boldBtn.accessibilityLabel = "粗体"
         boldBtn.addTarget(self, action: #selector(boldType), for: .touchUpInside)
         kbBoldButton = boldBtn
 
-        let italicBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.italic, size: 18), minWidth: 32)
+        let italicBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.italic, size: 17, weight: 1.2), minWidth: 32)
         italicBtn.accessibilityLabel = "斜体"
         italicBtn.addTarget(self, action: #selector(italicType), for: .touchUpInside)
         kbItalicButton = italicBtn
 
-        let underlineBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.underline, size: 18), minWidth: 32)
+        let underlineBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.underline, size: 17, weight: 1.2), minWidth: 32)
         underlineBtn.accessibilityLabel = "下划线"
         underlineBtn.addTarget(self, action: #selector(underlineType), for: .touchUpInside)
         kbUnderlineButton = underlineBtn
 
-        let strikeBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.strikethrough, size: 18), minWidth: 32)
+        let strikeBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.strikethrough, size: 17, weight: 1.2), minWidth: 32)
         strikeBtn.accessibilityLabel = "删除线"
         strikeBtn.addTarget(self, action: #selector(strikeType), for: .touchUpInside)
         kbStrikeButton = strikeBtn
 
         // Text background highlight menu
-        let hlBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.textHighlight, size: 18), minWidth: 34)
+        let hlBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.textHighlight, size: 17, weight: 1.2), minWidth: 34)
         hlBtn.accessibilityLabel = "文字高亮"
         hlBtn.showsMenuAsPrimaryAction = true
         let hlColors: [(String, String?)] = [
@@ -4699,26 +4701,26 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         kbHighlightButton = hlBtn
 
         // Link insertion
-        let linkBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.link, size: 18), minWidth: 34)
+        let linkBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.link, size: 17, weight: 1.2), minWidth: 34)
         linkBtn.accessibilityLabel = "插入链接"
         linkBtn.addAction(UIAction { [weak self] _ in self?.presentLinkDialog() }, for: .touchUpInside)
 
         // List buttons: checklist, bullet, numbered
-        let checkBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.checklist, size: 18), minWidth: 34)
+        let checkBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.checklist, size: 17, weight: 1.2), minWidth: 34)
         checkBtn.accessibilityLabel = "待办清单"
         checkBtn.addAction(UIAction { [weak self] _ in
             guard let self, let ed = self.inlineText as? BoxEditor, !self.textLocked else { return }
             ed.toggleListPrefix("check")
         }, for: .touchUpInside)
 
-        let bulletBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.bulletList, size: 18), minWidth: 34)
+        let bulletBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.bulletList, size: 17, weight: 1.2), minWidth: 34)
         bulletBtn.accessibilityLabel = "无序列表"
         bulletBtn.addAction(UIAction { [weak self] _ in
             guard let self, let ed = self.inlineText as? BoxEditor, !self.textLocked else { return }
             ed.toggleListPrefix("bullet")
         }, for: .touchUpInside)
 
-        let numBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.numberedList, size: 18), minWidth: 34)
+        let numBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.numberedList, size: 17, weight: 1.2), minWidth: 34)
         numBtn.accessibilityLabel = "有序列表"
         numBtn.addAction(UIAction { [weak self] _ in
             guard let self, let ed = self.inlineText as? BoxEditor, !self.textLocked else { return }
@@ -4726,14 +4728,14 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }, for: .touchUpInside)
 
         // Indent / Outdent
-        let outdentBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.outdent, size: 18), minWidth: 34)
+        let outdentBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.outdent, size: 17, weight: 1.2), minWidth: 34)
         outdentBtn.accessibilityLabel = "减少缩进"
         outdentBtn.addAction(UIAction { [weak self] _ in
             guard let self, let ed = self.inlineText as? BoxEditor, !self.textLocked else { return }
             ed.paragraph(shift: -16)
         }, for: .touchUpInside)
 
-        let indentBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.indent, size: 18), minWidth: 34)
+        let indentBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.indent, size: 17, weight: 1.2), minWidth: 34)
         indentBtn.accessibilityLabel = "增加缩进"
         indentBtn.addAction(UIAction { [weak self] _ in
             guard let self, let ed = self.inlineText as? BoxEditor, !self.textLocked else { return }
@@ -4741,7 +4743,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }, for: .touchUpInside)
 
         // Alignment + Line spacing menu
-        let alignBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.alignLeft, size: 18), minWidth: 34)
+        let alignBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.alignLeft, size: 17, weight: 1.2), minWidth: 34)
         alignBtn.accessibilityLabel = "对齐与行距"
         alignBtn.showsMenuAsPrimaryAction = true
         alignBtn.menu = UIMenu(children: [
@@ -4769,7 +4771,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         kbAlignButton = alignBtn
 
         // Speak button
-        let speakBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.speak, size: 18), minWidth: 34)
+        let speakBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.speak, size: 17, weight: 1.2), minWidth: 34)
         speakBtn.accessibilityLabel = "朗读文本"
         speakBtn.addAction(UIAction { [weak self] _ in
             (self?.inlineText as? BoxEditor)?.speak()
@@ -4787,7 +4789,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }
 
         // Pinned right Done / Dismiss keyboard button
-        let doneBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.dismissKeyboard, size: 20), minWidth: 42)
+        let doneBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.dismissKeyboard, size: 17, weight: 1.2), minWidth: 40)
         doneBtn.accessibilityLabel = "完成编辑"
         doneBtn.tintColor = selectionTint
         doneBtn.addTarget(self, action: #selector(closeType), for: .touchUpInside)
@@ -4840,11 +4842,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         actions.distribution = .fillEqually
         actions.spacing = 1
 
-        func makeNotabilityButton(systemName: String, label: String, tint: UIColor = .label) -> UIButton {
+        func makeNotabilityButton(image: UIImage?, label: String, tint: UIColor = .label) -> UIButton {
             let button = UIButton(type: .system)
             var config = UIButton.Configuration.plain()
             config.contentInsets = .zero
-            config.image = UIImage(systemName: systemName, withConfiguration: UIImage.SymbolConfiguration(pointSize: 15, weight: .regular))
+            config.image = image
             config.cornerStyle = .capsule
             button.configuration = config
             button.configurationUpdateHandler = { [weak self] control in
@@ -4863,6 +4865,13 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             button.tintColor = tint
             return button
         }
+        func makeNotabilityButton(systemName: String, label: String, tint: UIColor = .label) -> UIButton {
+            makeNotabilityButton(
+                image: UIImage(systemName: systemName, withConfiguration: UIImage.SymbolConfiguration(pointSize: 15, weight: .regular)),
+                label: label,
+                tint: tint
+            )
+        }
 
         let styleBtn = makeNotabilityButton(systemName: "pencil", label: "边框样式")
         styleBtn.showsMenuAsPrimaryAction = true
@@ -4872,23 +4881,23 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         paperBtn.addTarget(self, action: #selector(toggleTextPalettePopover), for: .touchUpInside)
         textPaperButton = paperBtn
 
-        let dupBtn = makeNotabilityButton(systemName: "plus.square.on.square", label: "复制一份")
+        let dupBtn = makeNotabilityButton(image: MarkActionIcon.templateUIImage(.duplicate, size: 17), label: "复制一份")
         dupBtn.addAction(UIAction { [weak self] _ in self?.commitTextAction(0) }, for: .touchUpInside)
 
-        let cutBtn = makeNotabilityButton(systemName: "scissors", label: "剪切")
+        let cutBtn = makeNotabilityButton(image: MarkActionIcon.templateUIImage(.cut, size: 17), label: "剪切")
         cutBtn.addAction(UIAction { [weak self] _ in self?.commitTextAction(1) }, for: .touchUpInside)
 
-        let copyBtn = makeNotabilityButton(systemName: "doc.on.doc", label: "拷贝")
+        let copyBtn = makeNotabilityButton(image: MarkActionIcon.templateUIImage(.copy, size: 17), label: "拷贝")
         copyBtn.addAction(UIAction { [weak self] _ in self?.commitTextAction(2) }, for: .touchUpInside)
 
         let lockBtn = makeNotabilityButton(systemName: textLocked ? "lock.fill" : "lock.open", label: "锁定文本框")
         lockBtn.addAction(UIAction { [weak self] _ in self?.toggleTextLock() }, for: .touchUpInside)
         textLockButton = lockBtn
 
-        let upBtn = makeNotabilityButton(systemName: "square.3.layers.3d.top.filled", label: "上移一层")
+        let upBtn = makeNotabilityButton(image: MarkActionIcon.templateUIImage(.moveUp, size: 17), label: "上移一层")
         upBtn.addAction(UIAction { [weak self] _ in self?.commitTextAction(3) }, for: .touchUpInside)
 
-        let downBtn = makeNotabilityButton(systemName: "square.3.layers.3d.bottom.filled", label: "下移一层")
+        let downBtn = makeNotabilityButton(image: MarkActionIcon.templateUIImage(.moveDown, size: 17), label: "下移一层")
         downBtn.addAction(UIAction { [weak self] _ in self?.commitTextAction(4) }, for: .touchUpInside)
 
         let delBtn = makeNotabilityButton(systemName: "trash", label: "删除文本框", tint: .systemRed)
@@ -11213,7 +11222,7 @@ extension InkCanvasView {
         editor.settings.selectedTool = .lasso
         objectCanvas.adoptSelection(LassoSelection(pageIndex: 0, bounds: CGRect(x: 0,y: 0,width: 50,height: 50)))
         editor.selection = objectCanvas.selection
-        check(editor.selection?.regionActions?.map { $0.rawValue } == ["拷贝", "粘贴"],
+        check(editor.selection?.regionActions?.map { $0.rawValue } == ["拷贝", "粘贴", "截图"],
               "empty lasso offers only copy and paste")
         objectCanvas.resolveTap(at: CGPoint(x: 380,y: 200), pencil: false, model: editor)
         objectCanvas.syncTextEditor(editor)
