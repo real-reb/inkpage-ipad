@@ -68,6 +68,9 @@ enum NightPaper {
         guard enabled else { return input }
         var result = input
         result.colorHex = hex(input.colorHex)
+        if let fill = input.shapeFillColorHex {
+            result.shapeFillColorHex = hex(fill)
+        }
         return result
     }
 

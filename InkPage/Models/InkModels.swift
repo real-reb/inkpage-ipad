@@ -514,6 +514,7 @@ struct InkStroke: Codable, Identifiable, Equatable {
     var shapeKind: ShapeKind?
     var centeredPressure: Bool? = nil
     var shapeFilled: Bool? = nil
+    var shapeFillColorHex: String? = nil
     var shapeRoundedCorners: Bool?
     var shapeRotation: Double? = nil
     var lineStyle: StrokeLineStyle?
@@ -535,6 +536,54 @@ struct InkStroke: Codable, Identifiable, Equatable {
     /// Persisted final ribbon spine (x, y, width) frozen at lift so cache eviction,
     /// app relaunch, zoom, and PDF export reproduce the exact lifted stroke geometry.
     var bakedSpine: [BakedInkNode]? = nil
+
+    var effectiveFillColorHex: String {
+        shapeFillColorHex ?? colorHex
+    }
+
+    /// True when this stroke is a closed geometric shape or a closed freehand loop
+    /// drawn with pencil, pen, or highlighter that can be smart-filled on long-press.
+    var isClosedFillable: Bool {
+        if let kind = shapeKind {
+            return kind != .line && kind != .arrow && kind != .curve
+        }
+        guard points.count >= 10 else { return false }
+        let cgPts = points.map(\.cgPoint)
+        var minX = CGFloat.greatestFiniteMagnitude, minY = CGFloat.greatestFiniteMagnitude
+        var maxX = -CGFloat.greatestFiniteMagnitude, maxY = -CGFloat.greatestFiniteMagnitude
+        for p in cgPts {
+            if p.x < minX { minX = p.x }
+            if p.y < minY { minY = p.y }
+            if p.x > maxX { maxX = p.x }
+            if p.y > maxY { maxY = p.y }
+        }
+        let w = maxX - minX, h = maxY - minY
+        guard w >= 12, h >= 12 else { return false }
+        // Shoelace enclosed area check (prevents straight back-and-forth scribbles from false-filling).
+        var twiceArea: CGFloat = 0
+        for i in 0..<cgPts.count {
+            let a = cgPts[i]
+            let b = cgPts[(i + 1) % cgPts.count]
+            twiceArea += a.x * b.y - b.x * a.y
+        }
+        guard abs(twiceArea) * 0.5 >= 180 else { return false }
+        let startEndDist = hypot(cgPts.first!.x - cgPts.last!.x, cgPts.first!.y - cgPts.last!.y)
+        let closeLimit = max(24.0, min(w, h) * 0.34, CGFloat(baseWidth) * 3.2)
+        if startEndDist <= closeLimit { return true }
+        // Also allow freehand loops whose head & tail cross near each other (e.g. slight overshoot past closure).
+        let headEnd = min(cgPts.count / 3, 18)
+        let tailStart = max(cgPts.count - 1 - min(cgPts.count / 3, 18), headEnd + 3)
+        let crossLimit = max(16.0, CGFloat(baseWidth) * 2.5)
+        for i in 0..<headEnd {
+            let a = cgPts[i]
+            for j in tailStart..<cgPts.count {
+                if hypot(a.x - cgPts[j].x, a.y - cgPts[j].y) <= crossLimit {
+                    return true
+                }
+            }
+        }
+        return false
+    }
 }
 
 struct TextAnnotation: Codable, Identifiable, Equatable {

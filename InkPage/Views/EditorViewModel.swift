@@ -1239,11 +1239,55 @@ final class EditorViewModel: ObservableObject {
         selectionCanvas?.clearSelection(notify: false)
     }
 
-    func toggleShapeFill(page:Int,id:UUID) {
-        mutateContent(page:page) { content in
-            guard let i = content.strokes.firstIndex(where:{ $0.id == id }) else { return }
+    func toggleShapeFill(page: Int, id: UUID, defaultFillColorHex: String? = nil) {
+        mutateContent(page: page) { content in
+            guard let i = content.strokes.firstIndex(where: { $0.id == id }) else { return }
             let filled = content.strokes[i].shapeFilled == true
-            content.strokes[i].shapeFilled = !filled
+            if filled {
+                content.strokes[i].shapeFilled = false
+            } else {
+                content.strokes[i].shapeFilled = true
+                if content.strokes[i].shapeFillColorHex == nil, let hex = defaultFillColorHex {
+                    content.strokes[i].shapeFillColorHex = hex
+                }
+            }
+        }
+    }
+
+    var selectedHasFilledStroke: Bool {
+        guard let sel = selection, !sel.strokeIDs.isEmpty else { return false }
+        let content = ink.content(for: sel.pageIndex)
+        return content.strokes.contains { sel.strokeIDs.contains($0.id) && $0.shapeFilled == true }
+    }
+
+    var selectedHasFillableStroke: Bool {
+        guard let sel = selection, !sel.strokeIDs.isEmpty else { return false }
+        let content = ink.content(for: sel.pageIndex)
+        return content.strokes.contains { sel.strokeIDs.contains($0.id) && ($0.shapeFilled == true || $0.isClosedFillable) }
+    }
+
+    var selectedFillColorHex: String? {
+        guard let sel = selection, !sel.strokeIDs.isEmpty else { return nil }
+        let content = ink.content(for: sel.pageIndex)
+        if let firstFilled = content.strokes.first(where: { sel.strokeIDs.contains($0.id) && $0.shapeFilled == true }) {
+            return firstFilled.effectiveFillColorHex
+        }
+        return nil
+    }
+
+    func setSelectionFillColor(hex: String?) {
+        guard let sel = selection, !sel.strokeIDs.isEmpty else { return }
+        mutateContent(page: sel.pageIndex) { content in
+            for i in content.strokes.indices where sel.strokeIDs.contains(content.strokes[i].id) {
+                guard content.strokes[i].shapeFilled == true || content.strokes[i].isClosedFillable else { continue }
+                if let hex, !hex.isEmpty {
+                    content.strokes[i].shapeFilled = true
+                    content.strokes[i].shapeFillColorHex = hex
+                } else {
+                    content.strokes[i].shapeFilled = false
+                    content.strokes[i].shapeFillColorHex = nil
+                }
+            }
         }
     }
 

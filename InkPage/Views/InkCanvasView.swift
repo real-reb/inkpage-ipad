@@ -2171,6 +2171,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private var isSmartHighlightingPDF = false
     private var smartHighlightRects: [CGRect] = []
     private var smartHighlightText: String = ""
+    private var smartFillTimer: Timer?
+    private var smartFillStartView: CGPoint = .zero
+    private var smartFillStartPage: CGPoint = .zero
+    private var didTriggerSmartFill = false
 
     private var pdfSelAnchorStart: CGPoint = .zero
     private var pdfSelAnchorEnd: CGPoint = .zero
@@ -2644,6 +2648,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private func armSmartHighlight(at point: CGPoint, viewLoc: CGPoint) {
         smartHighlightTimer?.invalidate()
         smartHighlightTimer = nil
+        smartFillTimer?.invalidate()
+        smartFillTimer = nil
+        didTriggerSmartFill = false
         guard !isInfiniteWhiteboard, pdfPage != nil, pdfWordAt(point) != nil else { return }
         smartHighlightStartPoint = point
         smartHighlightStartView = viewLoc
@@ -2672,6 +2679,67 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }
         RunLoop.main.add(timer, forMode: .common)
         smartHighlightTimer = timer
+    }
+
+    private func fillableStroke(containing pagePt: CGPoint) -> InkStroke? {
+        var best: (stroke: InkStroke, area: CGFloat)?
+        for stroke in content.strokes.reversed() {
+            guard isEditable(stroke.layerID), stroke.isClosedFillable else { continue }
+            let path = StrokeRenderer.closedFillPath(for: stroke)
+            let bounds = path.boundingBoxOfPath
+            guard !bounds.isNull, bounds.contains(pagePt), path.contains(pagePt, using: .winding) else { continue }
+            let area = bounds.width * bounds.height
+            if best == nil || area < best!.area * 0.92 {
+                best = (stroke, area)
+            }
+        }
+        return best?.stroke
+    }
+
+    private func armSmartFill(at point: CGPoint, viewLoc: CGPoint, tool: ToolKind, settings: ToolSettings) {
+        smartFillTimer?.invalidate()
+        smartFillTimer = nil
+        didTriggerSmartFill = false
+        guard !UserDefaults.standard.bool(forKey: "noFill"),
+              fillableStroke(containing: point) != nil else { return }
+        smartFillStartPage = point
+        smartFillStartView = viewLoc
+        let fillHex = settings.colorHex(for: tool)
+        let timer = Timer(timeInterval: 0.42, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.activeTouch != nil, !self.isSmartHighlightingPDF,
+                      self.snapPreview == nil,
+                      let target = self.fillableStroke(containing: self.smartFillStartPage) else { return }
+                self.smartFillTimer = nil
+                self.didTriggerSmartFill = true
+                // Discard the tiny stationary touchdown dot before applying fill
+                self.livePoints.removeAll()
+                self.predictions.removeAll()
+                self.shapeStart = nil
+                self.shapeCurrent = nil
+                self.renderShapePreviewLayer(stroke: nil)
+                if self.usingGPU {
+                    self.gpuInk?.cancelActiveStroke()
+                    self.usingGPU = false
+                }
+                if self.usesMetalWhiteboard {
+                    self.surface.isHidden = true
+                    self.surface.layer.contents = nil
+                }
+                self.textModel?.toggleShapeFill(page: self.pageIndex, id: target.id, defaultFillColorHex: fillHex)
+                if let model = self.textModel {
+                    self.appliedContentRevision = model.pageRevision(for: self.pageIndex)
+                    self.content = model.ink.content(for: self.pageIndex)
+                }
+                if self.activeTouch?.type == .pencil {
+                    self.pencilPulse(completed: true)
+                } else {
+                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                }
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        smartFillTimer = timer
     }
 
     private var activeShapeVertexIndex: Int?
@@ -2826,10 +2894,16 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         var xform = CGAffineTransform(translationX: offsetX, y: offsetY).scaledBy(x: scaleX, y: scaleY)
         let pagePath = StrokeRenderer.shapeCGPath(for: stroke)
         let viewPath = pagePath.copy(using: &xform) ?? pagePath
-        let color = UIColor(hex: NightPaper.stroke(stroke, night).colorHex).cgColor
+        let adapted = NightPaper.stroke(stroke, night)
+        let color = UIColor(hex: adapted.colorHex).cgColor
         shapePreviewLayer.path = viewPath
         shapePreviewLayer.strokeColor = color
-        shapePreviewLayer.fillColor = (stroke.shapeFilled == true) ? color : nil
+        if adapted.shapeFilled == true {
+            let fillAlpha: CGFloat = adapted.tool == .highlighter ? CGFloat(adapted.highlighterOpacity ?? 0.38) : 0.30
+            shapePreviewLayer.fillColor = UIColor(hex: adapted.effectiveFillColorHex).withAlphaComponent(fillAlpha).cgColor
+        } else {
+            shapePreviewLayer.fillColor = nil
+        }
         shapePreviewLayer.opacity = stroke.tool == .highlighter ? Float(stroke.highlighterOpacity ?? 0.38) : 1.0
         shapePreviewLayer.lineWidth = CGFloat(stroke.baseWidth) * scaleX
         shapePreviewLayer.lineCap = .round
@@ -4744,17 +4818,19 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     @objc private func holdText(_ gesture: UILongPressGestureRecognizer) {
         guard gesture.state == .began, inlineText == nil else { return }
         let tool = settingsProvider().selectedTool
-        if tool.isDrawingTool && activeTouch == nil {
+        if (tool.isDrawingTool || tool == .hand || tool == .lasso) && activeTouch == nil {
             let loc = gesture.location(in:self)
             let point = pagePoint(from:loc)
             if !UserDefaults.standard.bool(forKey:"noFill"),
-               let shape = content.strokes.last(where:{ stroke in
-                   guard let kind = stroke.shapeKind, kind != .line, kind != .arrow,
-                         isEditable(stroke.layerID) else { return false }
-                   return StrokeRenderer.shapeCGPath(for:stroke).contains(point)
-               }) {
-                textModel?.toggleShapeFill(page:pageIndex,id:shape.id)
-            } else if UserDefaults.standard.bool(forKey:"holdZoom") {
+               let shape = fillableStroke(containing: point) {
+                let defaultHex: String? = tool.isDrawingTool ? settingsProvider().colorHex(for: tool) : nil
+                textModel?.toggleShapeFill(page: pageIndex, id: shape.id, defaultFillColorHex: defaultHex)
+                if let model = textModel {
+                    appliedContentRevision = model.pageRevision(for: pageIndex)
+                    content = model.ink.content(for: pageIndex)
+                }
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            } else if tool.isDrawingTool && UserDefaults.standard.bool(forKey:"holdZoom") {
                 if let pdf = enclosingPDFViewForZoom {
                     let target = pdf.convert(loc,from:self)
                     guard let page = pdf.page(for:target,nearest:true) else { return }
@@ -8493,6 +8569,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         case .shape:
             shapeStart = point
             shapeCurrent = point
+            armSmartFill(at: point, viewLoc: touch.location(in: self), tool: .shape, settings: settings)
             let previewPts = InkGeometry.shapePoints(kind: settings.shapeKind, from: point, to: point, roundedCorners: settings.shapeRoundedCorners)
             renderShapePreviewLayer(stroke: makeShapeStroke(points: previewPts, kind: settings.shapeKind, rounded: settings.shapeRoundedCorners, settings: settings))
             return
@@ -8525,9 +8602,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         default:
             textModel?.clearPDFTextOverlays()
             clearPDFSelectionOverlay()
+            let viewLoc = touch.location(in: self)
             if currentTool == .highlighter {
-                armSmartHighlight(at: point, viewLoc: touch.location(in: self))
+                armSmartHighlight(at: point, viewLoc: viewLoc)
             }
+            armSmartFill(at: point, viewLoc: viewLoc, tool: currentTool, settings: settings)
             let start = max(0, livePoints.count - (currentTool == .pencil ? 1 : 20))
             append(touch: touch, event: event, settings: settings)
             let previous = previewDamage
@@ -8732,6 +8811,14 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             updateOutline()
             return
         case .shape:
+            if didTriggerSmartFill { return }
+            if smartFillTimer != nil {
+                let viewLoc = active.location(in: self)
+                if hypot(viewLoc.x - smartFillStartView.x, viewLoc.y - smartFillStartView.y) > 7 {
+                    smartFillTimer?.invalidate()
+                    smartFillTimer = nil
+                }
+            }
             var targetPoint = point
             if let start = shapeStart {
                 if settings.shapeKind == .line || settings.shapeKind == .arrow {
@@ -8862,6 +8949,14 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         case .hand:
             break
         default:
+            if didTriggerSmartFill { return }
+            if smartFillTimer != nil {
+                let viewLoc = active.location(in: self)
+                if hypot(viewLoc.x - smartFillStartView.x, viewLoc.y - smartFillStartView.y) > 7 {
+                    smartFillTimer?.invalidate()
+                    smartFillTimer = nil
+                }
+            }
             if isSmartHighlightingPDF {
                 let viewLoc = active.location(in: self)
                 if !isInfiniteWhiteboard, let onCrossPageSmartHighlightChanged {
@@ -9209,8 +9304,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 }
             }
         case .shape:
+            smartFillTimer?.invalidate()
+            smartFillTimer = nil
             renderShapePreviewLayer(stroke: nil)
             clearAlignmentGuides()
+            if didTriggerSmartFill { break }
             if let start = shapeStart {
                 var targetPoint = point
                 if settings.shapeKind == .line || settings.shapeKind == .arrow {
@@ -9293,6 +9391,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         default:
             smartHighlightTimer?.invalidate()
             smartHighlightTimer = nil
+            smartFillTimer?.invalidate()
+            smartFillTimer = nil
+            if didTriggerSmartFill { break }
             if isSmartHighlightingPDF {
                 let viewLoc = active.location(in: self)
                 isSmartHighlightingPDF = false
@@ -9403,6 +9504,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         snapTimer = nil
         smartHighlightTimer?.invalidate()
         smartHighlightTimer = nil
+        smartFillTimer?.invalidate()
+        smartFillTimer = nil
+        didTriggerSmartFill = false
         if isSmartHighlightingPDF {
             isSmartHighlightingPDF = false
             renderSmartHighlightPreview()

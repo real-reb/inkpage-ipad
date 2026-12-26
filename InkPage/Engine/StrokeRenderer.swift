@@ -37,6 +37,7 @@ enum StrokeRenderer {
                   source.shapeKind == stroke.shapeKind,
                   source.centeredPressure == stroke.centeredPressure,
                   source.shapeFilled == stroke.shapeFilled,
+                source.shapeFillColorHex == stroke.shapeFillColorHex,
                   source.shapeRoundedCorners == stroke.shapeRoundedCorners,
                   source.lineStyle == stroke.lineStyle,
                   source.highlighterOpacity == stroke.highlighterOpacity,
@@ -1829,6 +1830,9 @@ enum StrokeRenderer {
 
     static func draw(_ stroke: InkStroke, context: CGContext, includeGrain: Bool = true, cacheGeometry: Bool = true, preferSprites: Bool = false) {
         guard !stroke.points.isEmpty else { return }
+        if stroke.shapeFilled == true {
+            drawStrokeFill(stroke, context: context)
+        }
         if stroke.tool == .pencil && (stroke.inkVersion == 7 || stroke.inkVersion == 8 || stroke.inkVersion == 9 || stroke.inkVersion == 11) { drawDust(stroke,context:context,preferSprites:preferSprites); return }
 
         // 1) Crisp geometric rendering for shapes (no Catmull-Rom spline distortion!).
@@ -2039,6 +2043,118 @@ enum StrokeRenderer {
         return path
     }
 
+    /// Closed interior fill path for both geometric shapes and freehand closed loops.
+    static func closedFillPath(for stroke: InkStroke) -> CGPath {
+        if stroke.tool == .shape || stroke.shapeKind != nil {
+            return shapeCGPath(for: stroke)
+        }
+        let pts = stroke.points.map(\.cgPoint)
+        let path = CGMutablePath()
+        guard pts.count >= 3 else { return path }
+        path.move(to: pts[0])
+        for i in 1..<(pts.count - 1) {
+            let mid = CGPoint(x: (pts[i].x + pts[i + 1].x) * 0.5, y: (pts[i].y + pts[i + 1].y) * 0.5)
+            path.addQuadCurve(to: mid, control: pts[i])
+        }
+        path.addLine(to: pts[pts.count - 1])
+        path.closeSubpath()
+        return path
+    }
+
+    /// Paper-space textured interior fill that matches the outline brush:
+    /// - Pencil: organic graphite paper-tooth grain tile
+    /// - Highlighter: uniform translucent wash
+    /// - Feather Pen: fibrous ink-grain wash
+    /// - Pen / Ballpoint / Shape: clean translucent ink wash
+    private static func drawStrokeFill(_ stroke: InkStroke, context: CGContext) {
+        let path = closedFillPath(for: stroke)
+        let box = path.boundingBoxOfPath
+        guard !box.isNull, !box.isEmpty else { return }
+        let fillHex = stroke.effectiveFillColorHex
+        let baseColor = UIColor(hex: fillHex)
+
+        context.saveGState()
+        defer { context.restoreGState() }
+
+        switch stroke.tool {
+        case .pencil:
+            let op = CGFloat(BrushMath.clamp(stroke.pencilOpacity ?? 1.0, 0.15, 1.0))
+            let tileKey = "pencilFill-\(fillHex.uppercased())-\(Int((op * 100).rounded()))" as NSString
+            let patternColor: UIColor
+            if let cached = graphiteTiles.object(forKey: tileKey) {
+                patternColor = cached
+            } else {
+                let format = UIGraphicsImageRendererFormat()
+                format.scale = 3
+                format.opaque = false
+                let tileSize: CGFloat = 96
+                let tile = UIGraphicsImageRenderer(size: CGSize(width: tileSize, height: tileSize), format: format).image { render in
+                    let c = render.cgContext
+                    // Soft base graphite tint so the fill reads cohesively
+                    c.setFillColor(baseColor.withAlphaComponent(0.14 * op).cgColor)
+                    c.fill(CGRect(x: 0, y: 0, width: tileSize, height: tileSize))
+                    var rng = SplitMix64(seed: 0x5EED_64A9)
+                    // Fine paper-tooth diagonal hatching + organic graphite mineral speckles
+                    c.setLineCap(.round)
+                    for _ in 0..<180 {
+                        let x = rng.nextDouble() * Double(tileSize)
+                        let y = rng.nextDouble() * Double(tileSize)
+                        let len = 3.0 + rng.nextDouble() * 9.0
+                        let ang = -0.62 + (rng.nextDouble() - 0.5) * 0.24
+                        let a = (0.08 + rng.nextDouble() * 0.14) * Double(op)
+                        c.setStrokeColor(baseColor.withAlphaComponent(CGFloat(a)).cgColor)
+                        c.setLineWidth(CGFloat(0.65 + rng.nextDouble() * 0.85))
+                        c.move(to: CGPoint(x: x, y: y))
+                        c.addLine(to: CGPoint(x: x + cos(ang) * len, y: y + sin(ang) * len))
+                        c.strokePath()
+                    }
+                    for _ in 0..<420 {
+                        let x = rng.nextDouble() * Double(tileSize)
+                        let y = rng.nextDouble() * Double(tileSize)
+                        let r = 0.42 + rng.nextDouble() * 1.15
+                        let a = (0.10 + rng.nextDouble() * 0.24) * Double(op)
+                        c.setFillColor(baseColor.withAlphaComponent(CGFloat(a)).cgColor)
+                        c.fillEllipse(in: CGRect(x: x - r, y: y - r, width: r * 2, height: r * 2))
+                    }
+                    // Subtle paper-pore lift so graphite grain breathes against the page
+                    c.setBlendMode(.destinationOut)
+                    for _ in 0..<190 {
+                        let x = rng.nextDouble() * Double(tileSize)
+                        let y = rng.nextDouble() * Double(tileSize)
+                        let r = 0.35 + rng.nextDouble() * 0.85
+                        c.setFillColor(UIColor.black.withAlphaComponent(CGFloat(0.28 + rng.nextDouble() * 0.42)).cgColor)
+                        c.fillEllipse(in: CGRect(x: x - r, y: y - r, width: r * 2, height: r * 2))
+                    }
+                }
+                let built = UIColor(patternImage: tile)
+                graphiteTiles.setObject(built, forKey: tileKey)
+                patternColor = built
+            }
+            context.addPath(path)
+            context.setFillColor(patternColor.cgColor)
+            context.fillPath(using: .winding)
+
+        case .highlighter:
+            let alpha = CGFloat(BrushMath.clamp(stroke.highlighterOpacity ?? 0.38, 0.08, 0.85))
+            context.addPath(path)
+            context.setFillColor(baseColor.withAlphaComponent(alpha).cgColor)
+            context.fillPath(using: .winding)
+
+        case .inkFeather:
+            var temp = stroke
+            temp.colorHex = fillHex
+            let featherColor = inkColor(temp, alpha: 0.34)
+            context.addPath(path)
+            context.setFillColor(featherColor.cgColor)
+            context.fillPath(using: .winding)
+
+        default:
+            context.addPath(path)
+            context.setFillColor(baseColor.withAlphaComponent(0.30).cgColor)
+            context.fillPath(using: .winding)
+        }
+    }
+
     private static func drawShape(_ stroke: InkStroke, context: CGContext) {
         let pts = stroke.points.map(\.cgPoint)
         guard !pts.isEmpty else { return }
@@ -2085,7 +2201,7 @@ enum StrokeRenderer {
 
         context.beginPath()
         context.addPath(shapeCGPath(for: stroke))
-        context.drawPath(using: stroke.shapeFilled == true ? .fillStroke : .stroke)
+        context.drawPath(using: .stroke)
         context.restoreGState()
     }
 

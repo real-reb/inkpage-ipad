@@ -376,6 +376,7 @@ private struct EditorWorkspaceView: View {
     @State private var showingPalette = false
     @State private var showFilters = false
     @State private var showingLassoColorPopover = false
+    @State private var showingLassoFillColorPopover = false
     @State private var showColorRow = true
     @State private var selectionBarWidth:CGFloat = 600
     @State private var showingSplitPicker = false
@@ -3529,6 +3530,80 @@ private struct EditorWorkspaceView: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
             }
+            if activeViewModel.selectedHasFillableStroke {
+                Divider().frame(height: 16).opacity(0.30)
+                Button { showingLassoFillColorPopover.toggle() } label: {
+                    ShapeFillColorIconView(fillHex: activeViewModel.selectedFillColorHex)
+                        .frame(width: 40, height: 40)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("填充颜色")
+                .popover(isPresented: $showingLassoFillColorPopover, arrowEdge: toolbarPopoverArrowEdge) {
+                    VStack(spacing: 12) {
+                        HStack(spacing: 10) {
+                            Button {
+                                activeViewModel.setSelectionFillColor(hex: nil)
+                                showingLassoFillColorPopover = false
+                            } label: {
+                                Circle()
+                                    .fill(Color.clear)
+                                    .frame(width: 28, height: 28)
+                                    .overlay(
+                                        Image(systemName: "nosign")
+                                            .font(.system(size: 16, weight: .medium))
+                                            .foregroundStyle(.secondary)
+                                    )
+                                    .overlay(
+                                        Circle()
+                                            .strokeBorder(
+                                                activeViewModel.selectedFillColorHex == nil ? Color.markAccent : Color.primary.opacity(0.18),
+                                                lineWidth: activeViewModel.selectedFillColorHex == nil ? 2 : 1
+                                            )
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("无填充")
+
+                            ForEach(["#1C1C1E", "#0A5CFF", "#FF3B30", "#34C759",
+                                     "#FF9500", "#AF52DE", "#00C7BE", "#FFD60A", "#FF375F"],
+                                    id: \.self) { hex in
+                                let isSelected = activeViewModel.selectedFillColorHex?.caseInsensitiveCompare(hex) == .orderedSame
+                                Button {
+                                    activeViewModel.setSelectionFillColor(hex: hex)
+                                    showingLassoFillColorPopover = false
+                                } label: {
+                                    Circle()
+                                        .fill(Color.markSample(hex))
+                                        .frame(width: 28, height: 28)
+                                        .overlay(
+                                            Circle()
+                                                .strokeBorder(
+                                                    isSelected ? Color.markAccent : Color.primary.opacity(0.14),
+                                                    lineWidth: isSelected ? 2.2 : 1
+                                                )
+                                        )
+                                        .shadow(color: .black.opacity(0.10), radius: 2, y: 1)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+
+                        Divider()
+
+                        ColorPicker(
+                            "自定义填充颜色",
+                            selection: Binding(
+                                get: { Color(hex: activeViewModel.selectedFillColorHex ?? "#0A5CFF") },
+                                set: { activeViewModel.setSelectionFillColor(hex: $0.hexString) }
+                            ),
+                            supportsOpacity: false
+                        )
+                        .font(.subheadline)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                }
+            }
             Divider().frame(height: 16).opacity(0.30)
             Button { activeViewModel.copyInk() } label: {
                 lassoTextLabel("拷贝")
@@ -3544,7 +3619,9 @@ private struct EditorWorkspaceView: View {
             if activeViewModel.selection?.strokeIDs.isEmpty == false {
                 Divider().frame(height: 16).opacity(0.30)
                 Button { activeViewModel.isSelectionToolbarVisible = false; convertWriting() } label: {
-                    lassoTextLabel("转换")
+                    ConvertToTextIconView()
+                        .frame(width: 42, height: 40)
+                        .contentShape(Rectangle())
                 }
                 .accessibilityLabel("转换")
             }
@@ -3557,9 +3634,18 @@ private struct EditorWorkspaceView: View {
                 Button { showingLassoColorPopover = true } label: {
                     Label("样式", systemImage: "paintpalette")
                 }
+                if activeViewModel.selectedHasFillableStroke {
+                    Button { showingLassoFillColorPopover = true } label: {
+                        Label("填充颜色", systemImage: "drop.fill")
+                    }
+                }
                 if activeViewModel.selection?.strokeIDs.isEmpty == false {
                     Button { activeViewModel.isSelectionToolbarVisible = false; convertWriting() } label: {
-                        Label("转换", systemImage: "wand.and.stars")
+                        Label {
+                            Text("转换")
+                        } icon: {
+                            Image(uiImage: ConvertToTextIconView.templateUIImage(size: 18))
+                        }
                     }
                 }
                 Divider()
@@ -7676,9 +7762,83 @@ private struct CompactPopoverAdaptation: ViewModifier {
     }
 }
 
+/// Custom 1:1 (22×22pt) dynamic shape-fill icon: tilted rounded fill bucket with a live
+/// color drop/swatch that reflects the selected shape's current fill color.
+private struct ShapeFillColorIconView: View {
+    let fillHex: String?
+
+    var body: some View {
+        Canvas { ctx, size in
+            let sx = size.width / 22.0
+            let sy = size.height / 22.0
+            func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+                CGPoint(x: x * sx, y: y * sy)
+            }
+
+            // Tilted paint bucket body (rounded diamond silhouette)
+            var bucket = Path()
+            bucket.move(to: pt(9.2, 3.2))
+            bucket.addLine(to: pt(15.6, 9.6))
+            bucket.addQuadCurve(to: pt(15.6, 12.2), control: pt(16.7, 10.9))
+            bucket.addLine(to: pt(10.8, 17.0))
+            bucket.addQuadCurve(to: pt(8.2, 17.0), control: pt(9.5, 18.1))
+            bucket.addLine(to: pt(3.4, 12.2))
+            bucket.addQuadCurve(to: pt(3.4, 9.6), control: pt(2.3, 10.9))
+            bucket.closeSubpath()
+
+            if let fillHex, !fillHex.isEmpty {
+                let swatch = Color.markSample(fillHex)
+                // Liquid fill inside lower half of bucket
+                var liquid = Path()
+                liquid.move(to: pt(3.0, 10.8))
+                liquid.addLine(to: pt(16.0, 10.8))
+                liquid.addLine(to: pt(10.8, 17.0))
+                liquid.addQuadCurve(to: pt(8.2, 17.0), control: pt(9.5, 18.1))
+                liquid.closeSubpath()
+                ctx.fill(liquid, with: .color(swatch.opacity(0.45)))
+
+                // Falling live-colored paint droplet on the right
+                var drop = Path()
+                drop.move(to: pt(18.0, 12.2))
+                drop.addCurve(to: pt(20.4, 16.5), control1: pt(19.4, 13.8), control2: pt(20.4, 15.1))
+                drop.addArc(center: pt(18.0, 16.5), radius: 2.4 * sx, startAngle: .degrees(0), endAngle: .degrees(180), clockwise: false)
+                drop.addCurve(to: pt(18.0, 12.2), control1: pt(15.6, 15.1), control2: pt(16.6, 13.8))
+                drop.closeSubpath()
+                ctx.fill(drop, with: .color(swatch))
+                ctx.stroke(drop, with: .foreground, style: StrokeStyle(lineWidth: 1.0 * sx, lineJoin: .round))
+            } else {
+                // Hollow droplet outline when unfilled
+                var drop = Path()
+                drop.move(to: pt(18.0, 12.4))
+                drop.addCurve(to: pt(20.2, 16.4), control1: pt(19.3, 13.9), control2: pt(20.2, 15.1))
+                drop.addArc(center: pt(18.0, 16.4), radius: 2.2 * sx, startAngle: .degrees(0), endAngle: .degrees(180), clockwise: false)
+                drop.addCurve(to: pt(18.0, 12.4), control1: pt(15.8, 15.1), control2: pt(16.7, 13.9))
+                drop.closeSubpath()
+                ctx.stroke(drop, with: .foreground, style: StrokeStyle(lineWidth: 1.35 * sx, lineJoin: .round))
+            }
+
+            // Bucket crisp outline + handle arc
+            ctx.stroke(bucket, with: .foreground, style: StrokeStyle(lineWidth: 1.55 * sx, lineCap: .round, lineJoin: .round))
+            var handle = Path()
+            handle.move(to: pt(7.0, 2.2))
+            handle.addLine(to: pt(11.4, 6.6))
+            ctx.stroke(handle, with: .foreground, style: StrokeStyle(lineWidth: 1.55 * sx, lineCap: .round))
+
+            // Color bar underline indicating active fill swatch at a glance
+            let bar = Path(roundedRect: CGRect(x: 3.0 * sx, y: 19.2 * sy, width: 16.0 * sx, height: 2.2 * sy), cornerRadius: 1.1 * sx)
+            if let fillHex, !fillHex.isEmpty {
+                ctx.fill(bar, with: .color(Color.markSample(fillHex)))
+            } else {
+                ctx.stroke(bar, with: .foreground, style: StrokeStyle(lineWidth: 0.9 * sx, dash: [2.2 * sx, 1.8 * sx]))
+            }
+        }
+        .frame(width: 22, height: 22)
+    }
+}
+
 /// Custom 1:1 (22×22pt) SF-Symbol-proportioned vector icon: cursive handwriting (top-left)
-/// -> 90° curved arrow (top-right) -> "Aa" (bottom-right), avoiding iOS Chinese localization
-/// of `textformat.abc` as "甲乙丙".
+/// -> 90° curved arrow (top-right) -> bold SF Rounded "Aa" (bottom-right), matching the
+/// redesigned spec and avoiding iOS Chinese localization of `textformat.abc` as "甲乙丙".
 private struct ConvertToTextIconView: View {
     var body: some View {
         ZStack(alignment: .bottomTrailing) {
@@ -7689,39 +7849,90 @@ private struct ConvertToTextIconView: View {
                     CGPoint(x: x * sx, y: y * sy)
                 }
 
-                // Top-left cursive handwriting flourish
+                // Top-left cursive handwriting flourish ("h"-like cursive loop)
                 var stroke = Path()
-                stroke.move(to: pt(1.8, 8.8))
-                stroke.addCurve(to: pt(5.8, 2.0), control1: pt(5.4, 8.2), control2: pt(8.4, 2.2))
-                stroke.addCurve(to: pt(6.0, 8.8), control1: pt(3.3, 1.8), control2: pt(3.0, 9.0))
-                stroke.addCurve(to: pt(9.6, 5.5), control1: pt(7.8, 8.6), control2: pt(8.4, 5.2))
-                stroke.addCurve(to: pt(12.0, 7.6), control1: pt(10.6, 5.8), control2: pt(10.2, 8.4))
+                stroke.move(to: pt(1.6, 8.6))
+                stroke.addCurve(to: pt(5.6, 2.1), control1: pt(4.8, 8.2), control2: pt(7.6, 2.4))
+                stroke.addCurve(to: pt(5.8, 8.8), control1: pt(3.2, 1.8), control2: pt(3.0, 9.0))
+                stroke.addCurve(to: pt(9.3, 5.8), control1: pt(7.6, 8.6), control2: pt(8.2, 5.5))
+                stroke.addCurve(to: pt(11.6, 7.6), control1: pt(10.3, 6.1), control2: pt(9.9, 8.3))
                 ctx.stroke(
                     stroke,
                     with: .foreground,
-                    style: StrokeStyle(lineWidth: 1.35 * sx, lineCap: .round, lineJoin: .round)
+                    style: StrokeStyle(lineWidth: 1.75 * sx, lineCap: .round, lineJoin: .round)
                 )
 
-                // Top-right 90° clockwise curved arrow pointing into "Aa"
+                // Top-right 90° clockwise curved arrow pointing down into "Aa"
                 var arrow = Path()
-                arrow.move(to: pt(14.2, 3.8))
-                arrow.addQuadCurve(to: pt(18.8, 8.6), control: pt(18.8, 3.8))
-                arrow.move(to: pt(16.9, 6.8))
-                arrow.addLine(to: pt(18.8, 8.9))
-                arrow.addLine(to: pt(20.7, 6.8))
+                arrow.move(to: pt(13.8, 3.6))
+                arrow.addQuadCurve(to: pt(18.6, 8.5), control: pt(18.6, 3.6))
+                arrow.move(to: pt(16.6, 6.7))
+                arrow.addLine(to: pt(18.6, 8.8))
+                arrow.addLine(to: pt(20.5, 6.7))
                 ctx.stroke(
                     arrow,
                     with: .foreground,
-                    style: StrokeStyle(lineWidth: 1.25 * sx, lineCap: .round, lineJoin: .round)
+                    style: StrokeStyle(lineWidth: 1.65 * sx, lineCap: .round, lineJoin: .round)
                 )
             }
 
             Text(verbatim: "Aa")
-                .font(.system(size: 11.2, weight: .semibold, design: .rounded))
-                .tracking(-0.35)
-                .offset(x: -0.5, y: 0.5)
+                .font(.system(size: 13.0, weight: .bold, design: .rounded))
+                .tracking(-0.45)
+                .offset(x: -0.4, y: 1.2)
         }
         .frame(width: 22, height: 22)
+    }
+
+    /// Template UIImage for native UIKit / SwiftUI `Menu` labels (adapts automatically to light & dark mode).
+    static func templateUIImage(size: CGFloat = 20) -> UIImage {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = UIScreen.main.scale
+        format.opaque = false
+        let img = UIGraphicsImageRenderer(size: CGSize(width: size, height: size), format: format).image { render in
+            let ctx = render.cgContext
+            let sx = size / 22.0
+            let sy = size / 22.0
+            func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: x * sx, y: y * sy) }
+
+            ctx.setStrokeColor(UIColor.black.cgColor)
+            ctx.setLineCap(.round)
+            ctx.setLineJoin(.round)
+
+            let flourish = UIBezierPath()
+            flourish.move(to: pt(1.6, 8.6))
+            flourish.addCurve(to: pt(5.6, 2.1), controlPoint1: pt(4.8, 8.2), controlPoint2: pt(7.6, 2.4))
+            flourish.addCurve(to: pt(5.8, 8.8), controlPoint1: pt(3.2, 1.8), controlPoint2: pt(3.0, 9.0))
+            flourish.addCurve(to: pt(9.3, 5.8), controlPoint1: pt(7.6, 8.6), controlPoint2: pt(8.2, 5.5))
+            flourish.addCurve(to: pt(11.6, 7.6), controlPoint1: pt(10.3, 6.1), controlPoint2: pt(9.9, 8.3))
+            flourish.lineWidth = 1.75 * sx
+            flourish.lineCapStyle = .round
+            flourish.lineJoinStyle = .round
+            flourish.stroke()
+
+            let arrow = UIBezierPath()
+            arrow.move(to: pt(13.8, 3.6))
+            arrow.addQuadCurve(to: pt(18.6, 8.5), controlPoint: pt(18.6, 3.6))
+            arrow.move(to: pt(16.6, 6.7))
+            arrow.addLine(to: pt(18.6, 8.8))
+            arrow.addLine(to: pt(20.5, 6.7))
+            arrow.lineWidth = 1.65 * sx
+            arrow.lineCapStyle = .round
+            arrow.lineJoinStyle = .round
+            arrow.stroke()
+
+            let baseFont = UIFont.systemFont(ofSize: 13.0 * sx, weight: .bold)
+            let roundedFont = baseFont.fontDescriptor.withDesign(.rounded).map { UIFont(descriptor: $0, size: 13.0 * sx) } ?? baseFont
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: roundedFont,
+                .foregroundColor: UIColor.black,
+                .kern: -0.45 * sx
+            ]
+            let text = NSString(string: "Aa")
+            let tSize = text.size(withAttributes: attrs)
+            text.draw(at: CGPoint(x: size - tSize.width - 0.4 * sx, y: size - tSize.height + 1.2 * sy), withAttributes: attrs)
+        }
+        return img.withRenderingMode(.alwaysTemplate)
     }
 }
 

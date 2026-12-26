@@ -315,7 +315,7 @@ final class MetalWhiteboardView: UIView {
 
     private static func isDirectVectorStroke(_ stroke: InkStroke) -> Bool {
         guard !stroke.points.isEmpty else { return false }
-        if stroke.tool == .shape || stroke.shapeKind != nil { return false }
+        if stroke.tool == .shape || stroke.shapeKind != nil || stroke.shapeFilled == true { return false }
         if let style = stroke.lineStyle, style == .dashed || style == .dotted { return false }
         return true
     }
@@ -564,7 +564,7 @@ final class MetalWhiteboardView: UIView {
             switch self {
             case .stroke(let s):
                 h.combine(1); h.combine(s.colorHex); h.combine(s.baseWidth); h.combine(s.points.count)
-                h.combine(s.shapeKind); h.combine(s.shapeFilled); h.combine(s.shapeRoundedCorners)
+                h.combine(s.shapeKind); h.combine(s.shapeFilled); h.combine(s.shapeFillColorHex); h.combine(s.shapeRoundedCorners)
                 h.combine(s.shapeRotation); h.combine(s.lineStyle); h.combine(s.highlighterOpacity); h.combine(s.graphiteSeed)
                 if let f = s.points.first {
                     let count = s.points.count
