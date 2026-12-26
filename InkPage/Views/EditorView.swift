@@ -3237,6 +3237,15 @@ private struct EditorWorkspaceView: View {
         return selection.count == 1 && !selection.textIDs.isEmpty
     }
 
+    private var singleShape: Bool {
+        guard let selection = activeViewModel.selection,
+              selection.count == 1,
+              let sid = selection.strokeIDs.first else { return false }
+        let pageContent = activeViewModel.ink.content(for: selection.pageIndex)
+        guard let stroke = pageContent.strokes.first(where: { $0.id == sid }) else { return false }
+        return stroke.tool == .shape || stroke.shapeKind != nil || stroke.shapeFilled == true
+    }
+
     @ViewBuilder private var stepButtons: some View {
         Button { activeViewModel.reorderSelection(.up) } label: {
             Image(systemName: "square.3.layers.3d.top.filled").frame(width: 42, height: 44).contentShape(Rectangle())
@@ -3280,20 +3289,149 @@ private struct EditorWorkspaceView: View {
             .contentShape(Rectangle())
     }
 
+    @ViewBuilder private var lassoStylePopoverContent: some View {
+        VStack(spacing: 12) {
+            HStack(spacing: 11) {
+                ForEach(["#1C1C1E", "#0A5CFF", "#FF3B30", "#34C759",
+                         "#FF9500", "#AF52DE", "#00C7BE", "#7D4A21", "#FF375F"],
+                        id: \.self) { hex in
+                    Button {
+                        activeViewModel.recolorSelection(hex: hex)
+                        showingLassoColorPopover = false
+                    } label: {
+                        Circle()
+                            .fill(Color.markSample(hex))
+                            .frame(width: 28, height: 28)
+                            .overlay(
+                                Circle()
+                                    .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
+                            )
+                            .shadow(color: .black.opacity(0.10), radius: 2, y: 1)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            if let sel = activeViewModel.selection, !sel.strokeIDs.isEmpty {
+                Divider()
+                HStack(spacing: 8) {
+                    ForEach(StrokeLineStyle.allCases) { style in
+                        Button {
+                            activeViewModel.restyleSelection(lineStyle: style)
+                        } label: {
+                            NotabilityWaveShapeView(style: style, color: .primary.opacity(0.85))
+                                .frame(width: 52, height: 30)
+                                .background(Capsule().fill(Color.secondary.opacity(0.12)))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(style.title)
+                    }
+                    Divider().frame(height: 22)
+                    Button {
+                        activeViewModel.adjustSelectionStrokeWidth(factor: 0.82)
+                    } label: {
+                        Image(systemName: "minus")
+                            .font(.caption.weight(.bold))
+                            .frame(width: 30, height: 30)
+                            .background(Circle().fill(Color.secondary.opacity(0.12)))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("变细")
+                    Button {
+                        activeViewModel.adjustSelectionStrokeWidth(factor: 1.22)
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.caption.weight(.bold))
+                            .frame(width: 30, height: 30)
+                            .background(Circle().fill(Color.secondary.opacity(0.12)))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("变粗")
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+    }
+
+    @ViewBuilder private var lassoFillColorPopoverContent: some View {
+        VStack(spacing: 12) {
+            HStack(spacing: 10) {
+                Button {
+                    activeViewModel.setSelectionFillColor(hex: nil)
+                    showingLassoFillColorPopover = false
+                } label: {
+                    Circle()
+                        .fill(Color.clear)
+                        .frame(width: 28, height: 28)
+                        .overlay(
+                            Image(systemName: "nosign")
+                                .font(.system(size: 16, weight: .medium))
+                                .foregroundStyle(.secondary)
+                        )
+                        .overlay(
+                            Circle()
+                                .strokeBorder(
+                                    activeViewModel.selectedFillColorHex == nil ? Color.markAccent : Color.primary.opacity(0.18),
+                                    lineWidth: activeViewModel.selectedFillColorHex == nil ? 2 : 1
+                                )
+                        )
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("无填充")
+
+                ForEach(["#1C1C1E", "#0A5CFF", "#FF3B30", "#34C759",
+                         "#FF9500", "#AF52DE", "#00C7BE", "#FFD60A", "#FF375F"],
+                        id: \.self) { hex in
+                    let isSelected = activeViewModel.selectedFillColorHex?.caseInsensitiveCompare(hex) == .orderedSame
+                    Button {
+                        activeViewModel.setSelectionFillColor(hex: hex)
+                        showingLassoFillColorPopover = false
+                    } label: {
+                        Circle()
+                            .fill(Color.markSample(hex))
+                            .frame(width: 28, height: 28)
+                            .overlay(
+                                Circle()
+                                    .strokeBorder(
+                                        isSelected ? Color.markAccent : Color.primary.opacity(0.14),
+                                        lineWidth: isSelected ? 2.2 : 1
+                                    )
+                            )
+                            .shadow(color: .black.opacity(0.10), radius: 2, y: 1)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            Divider()
+
+            ColorPicker(
+                "自定义填充颜色",
+                selection: Binding(
+                    get: { Color(hex: activeViewModel.selectedFillColorHex ?? "#0A5CFF") },
+                    set: { activeViewModel.setSelectionFillColor(hex: $0.hexString) }
+                ),
+                supportsOpacity: false
+            )
+            .font(.subheadline)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+    }
+
     @ViewBuilder private var selectionBar: some View {
         if let actions = activeViewModel.selection?.regionActions {
             HStack(spacing: 0) {
-                ForEach(Array(actions.enumerated()), id: \.element) { idx, action in
-                    if idx > 0 {
-                        Divider().frame(height: 16).opacity(0.30)
-                    }
+                ForEach(Array(actions.enumerated()), id: \.element) { _, action in
                     Button {
                         switch action {
                         case .copy: activeViewModel.copyInk()
                         case .paste: activeViewModel.pasteInk()
                         }
                     } label: {
-                        lassoTextLabel(action.rawValue)
+                        Image(systemName: action == .copy ? "doc.on.doc" : "doc.on.clipboard")
+                            .frame(width: 42, height: 44)
                     }
                     .accessibilityLabel(action.rawValue)
                 }
@@ -3455,181 +3593,124 @@ private struct EditorWorkspaceView: View {
                     Image(systemName: "ellipsis.circle").frame(width: 42, height: 44)
                 }.accessibilityLabel("更多")
             }.buttonStyle(SelectionIconStyle()).padding(.horizontal, 6).liquidGlass(cornerRadius: 999)
+        } else if singleShape {
+            HStack(spacing: 0) {
+                Button { showingLassoColorPopover.toggle() } label: {
+                    Image(systemName: "paintpalette").frame(width: 42, height: 44)
+                }
+                .accessibilityLabel("样式")
+                .popover(isPresented: $showingLassoColorPopover, arrowEdge: toolbarPopoverArrowEdge) {
+                    lassoStylePopoverContent
+                }
+                if activeViewModel.selectedHasFillableStroke {
+                    Button { showingLassoFillColorPopover.toggle() } label: {
+                        ShapeFillColorIconView(fillHex: activeViewModel.selectedFillColorHex)
+                            .frame(width: 42, height: 44)
+                    }
+                    .accessibilityLabel("填充颜色")
+                    .popover(isPresented: $showingLassoFillColorPopover, arrowEdge: toolbarPopoverArrowEdge) {
+                        lassoFillColorPopoverContent
+                    }
+                }
+                Button { activeViewModel.duplicateSelection() } label: { Image(systemName: "plus.square.on.square").frame(width: 42, height: 44) }.accessibilityLabel("复制")
+                Button { activeViewModel.copyInk(cut: true) } label: { Image(systemName: "scissors").frame(width: 42, height: 44) }.accessibilityLabel("剪切")
+                Button { activeViewModel.copyInk() } label: { Image(systemName: "doc.on.doc").frame(width: 42, height: 44) }.accessibilityLabel("拷贝")
+                Button { activeViewModel.reorderSelection(.up) } label: { Image(systemName: "square.3.layers.3d.top.filled").frame(width: 42, height: 44) }.accessibilityLabel("上移一层")
+                Button { activeViewModel.reorderSelection(.down) } label: { Image(systemName: "square.3.layers.3d.bottom.filled").frame(width: 42, height: 44) }.accessibilityLabel("下移一层")
+                Button { activeViewModel.deleteSelection() } label: {
+                    Image(systemName: "trash").foregroundStyle(.red).frame(width: 42, height: 44)
+                }.accessibilityLabel("删除")
+                Menu {
+                    Button { showingLassoColorPopover = true } label: {
+                        Label("样式", systemImage: "paintpalette")
+                    }
+                    if activeViewModel.selectedHasFillableStroke {
+                        Button { showingLassoFillColorPopover = true } label: {
+                            Label("填充颜色", systemImage: "drop.fill")
+                        }
+                    }
+                    Divider()
+                    Button { activeViewModel.duplicateSelection() } label: {
+                        Label("复制", systemImage: "plus.square.on.square")
+                    }
+                    Button { activeViewModel.copyInk(cut: true) } label: {
+                        Label("剪切", systemImage: "scissors")
+                    }
+                    Button { activeViewModel.copyInk() } label: {
+                        Label("拷贝", systemImage: "doc.on.doc")
+                    }
+                    Button { activeViewModel.pasteInk() } label: {
+                        Label("粘贴", systemImage: "doc.on.clipboard")
+                    }
+                    Divider()
+                    Button { activeViewModel.reorderSelection(.up) } label: {
+                        Label("上移一层", systemImage: "square.3.layers.3d.top.filled")
+                    }
+                    Button { activeViewModel.reorderSelection(.down) } label: {
+                        Label("下移一层", systemImage: "square.3.layers.3d.bottom.filled")
+                    }
+                    layerTargets
+                    Divider()
+                    Button { activeViewModel.scaleSelection(factor: 1.18) } label: {
+                        Label("放大", systemImage: "plus.magnifyingglass")
+                    }
+                    Button { activeViewModel.scaleSelection(factor: 0.85) } label: {
+                        Label("缩小", systemImage: "minus.magnifyingglass")
+                    }
+                    Divider()
+                    Button(role: .destructive) { activeViewModel.deleteSelection() } label: {
+                        Label("删除", systemImage: "trash")
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle").frame(width: 42, height: 44)
+                }.accessibilityLabel("更多")
+            }
+            .buttonStyle(SelectionIconStyle())
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 6)
+            .frame(height: 44)
+            .liquidGlass(cornerRadius: 999, interactive: false)
         } else { lassoBar }
     }
 
     private var lassoBar: some View {
         HStack(spacing: 0) {
             Button { showingLassoColorPopover.toggle() } label: {
-                lassoTextLabel("样式")
+                Image(systemName: "paintpalette").frame(width: 42, height: 44)
             }
             .accessibilityLabel("样式")
             .popover(isPresented: $showingLassoColorPopover, arrowEdge: toolbarPopoverArrowEdge) {
-                VStack(spacing: 12) {
-                    // Horizontal row of pure color circles (no hex codes)
-                    HStack(spacing: 11) {
-                        ForEach(["#1C1C1E", "#0A5CFF", "#FF3B30", "#34C759",
-                                 "#FF9500", "#AF52DE", "#00C7BE", "#7D4A21", "#FF375F"],
-                                id: \.self) { hex in
-                            Button {
-                                activeViewModel.recolorSelection(hex: hex)
-                                showingLassoColorPopover = false
-                            } label: {
-                                Circle()
-                                    .fill(Color.markSample(hex))
-                                    .frame(width: 28, height: 28)
-                                    .overlay(
-                                        Circle()
-                                            .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
-                                    )
-                                    .shadow(color: .black.opacity(0.10), radius: 2, y: 1)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-
-                    // Notability Lasso → Style: line style & stroke weight adjustments when strokes are selected
-                    if let sel = activeViewModel.selection, !sel.strokeIDs.isEmpty {
-                        Divider()
-                        HStack(spacing: 8) {
-                            ForEach(StrokeLineStyle.allCases) { style in
-                                Button {
-                                    activeViewModel.restyleSelection(lineStyle: style)
-                                } label: {
-                                    NotabilityWaveShapeView(style: style, color: .primary.opacity(0.85))
-                                        .frame(width: 52, height: 30)
-                                        .background(Capsule().fill(Color.secondary.opacity(0.12)))
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel(style.title)
-                            }
-                            Divider().frame(height: 22)
-                            Button {
-                                activeViewModel.adjustSelectionStrokeWidth(factor: 0.82)
-                            } label: {
-                                Image(systemName: "minus")
-                                    .font(.caption.weight(.bold))
-                                    .frame(width: 30, height: 30)
-                                    .background(Circle().fill(Color.secondary.opacity(0.12)))
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("变细")
-                            Button {
-                                activeViewModel.adjustSelectionStrokeWidth(factor: 1.22)
-                            } label: {
-                                Image(systemName: "plus")
-                                    .font(.caption.weight(.bold))
-                                    .frame(width: 30, height: 30)
-                                    .background(Circle().fill(Color.secondary.opacity(0.12)))
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("变粗")
-                        }
-                    }
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
+                lassoStylePopoverContent
             }
             if activeViewModel.selectedHasFillableStroke {
-                Divider().frame(height: 16).opacity(0.30)
                 Button { showingLassoFillColorPopover.toggle() } label: {
                     ShapeFillColorIconView(fillHex: activeViewModel.selectedFillColorHex)
-                        .frame(width: 40, height: 40)
-                        .contentShape(Rectangle())
+                        .frame(width: 42, height: 44)
                 }
                 .accessibilityLabel("填充颜色")
                 .popover(isPresented: $showingLassoFillColorPopover, arrowEdge: toolbarPopoverArrowEdge) {
-                    VStack(spacing: 12) {
-                        HStack(spacing: 10) {
-                            Button {
-                                activeViewModel.setSelectionFillColor(hex: nil)
-                                showingLassoFillColorPopover = false
-                            } label: {
-                                Circle()
-                                    .fill(Color.clear)
-                                    .frame(width: 28, height: 28)
-                                    .overlay(
-                                        Image(systemName: "nosign")
-                                            .font(.system(size: 16, weight: .medium))
-                                            .foregroundStyle(.secondary)
-                                    )
-                                    .overlay(
-                                        Circle()
-                                            .strokeBorder(
-                                                activeViewModel.selectedFillColorHex == nil ? Color.markAccent : Color.primary.opacity(0.18),
-                                                lineWidth: activeViewModel.selectedFillColorHex == nil ? 2 : 1
-                                            )
-                                    )
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("无填充")
-
-                            ForEach(["#1C1C1E", "#0A5CFF", "#FF3B30", "#34C759",
-                                     "#FF9500", "#AF52DE", "#00C7BE", "#FFD60A", "#FF375F"],
-                                    id: \.self) { hex in
-                                let isSelected = activeViewModel.selectedFillColorHex?.caseInsensitiveCompare(hex) == .orderedSame
-                                Button {
-                                    activeViewModel.setSelectionFillColor(hex: hex)
-                                    showingLassoFillColorPopover = false
-                                } label: {
-                                    Circle()
-                                        .fill(Color.markSample(hex))
-                                        .frame(width: 28, height: 28)
-                                        .overlay(
-                                            Circle()
-                                                .strokeBorder(
-                                                    isSelected ? Color.markAccent : Color.primary.opacity(0.14),
-                                                    lineWidth: isSelected ? 2.2 : 1
-                                                )
-                                        )
-                                        .shadow(color: .black.opacity(0.10), radius: 2, y: 1)
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-
-                        Divider()
-
-                        ColorPicker(
-                            "自定义填充颜色",
-                            selection: Binding(
-                                get: { Color(hex: activeViewModel.selectedFillColorHex ?? "#0A5CFF") },
-                                set: { activeViewModel.setSelectionFillColor(hex: $0.hexString) }
-                            ),
-                            supportsOpacity: false
-                        )
-                        .font(.subheadline)
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 12)
+                    lassoFillColorPopoverContent
                 }
             }
-            Divider().frame(height: 16).opacity(0.30)
             Button { activeViewModel.copyInk() } label: {
-                lassoTextLabel("拷贝")
+                Image(systemName: "doc.on.doc").frame(width: 42, height: 44)
             }.accessibilityLabel("拷贝")
-            Divider().frame(height: 16).opacity(0.30)
             Button { activeViewModel.copyInk(cut: true) } label: {
-                lassoTextLabel("剪切")
+                Image(systemName: "scissors").frame(width: 42, height: 44)
             }.accessibilityLabel("剪切")
-            Divider().frame(height: 16).opacity(0.30)
             Button { activeViewModel.duplicateSelection() } label: {
-                lassoTextLabel("复制")
+                Image(systemName: "plus.square.on.square").frame(width: 42, height: 44)
             }.accessibilityLabel("复制")
             if activeViewModel.selection?.strokeIDs.isEmpty == false {
-                Divider().frame(height: 16).opacity(0.30)
                 Button { activeViewModel.isSelectionToolbarVisible = false; convertWriting() } label: {
                     ConvertToTextIconView()
-                        .frame(width: 42, height: 40)
-                        .contentShape(Rectangle())
+                        .frame(width: 42, height: 44)
                 }
                 .accessibilityLabel("转换")
             }
-            Divider().frame(height: 16).opacity(0.30)
             Button { activeViewModel.deleteSelection() } label: {
-                lassoTextLabel("删除", destructive: true)
+                Image(systemName: "trash").foregroundStyle(.red).frame(width: 42, height: 44)
             }.accessibilityLabel("删除")
-            Divider().frame(height: 16).opacity(0.30)
             Menu {
                 Button { showingLassoColorPopover = true } label: {
                     Label("样式", systemImage: "paintpalette")
@@ -7836,10 +7917,75 @@ private struct ShapeFillColorIconView: View {
     }
 }
 
-/// Custom 1:1 (22×22pt) SF-Symbol-proportioned vector icon: cursive handwriting (top-left)
-/// -> 90° curved arrow (top-right) -> bold SF Rounded "Aa" (bottom-right), matching the
-/// redesigned spec and avoiding iOS Chinese localization of `textformat.abc` as "甲乙丙".
+/// Custom 1:1 (22×22pt) SF-Symbol-proportioned vector icon: pressure-tapered cursive handwriting
+/// (top-left) -> 90° curved arrow (top-right) -> bold SF Rounded "Aa" (bottom-right), avoiding iOS
+/// Chinese localization of `textformat.abc` as "甲乙丙".
 private struct ConvertToTextIconView: View {
+    /// Builds a filled variable-width calligraphic ribbon for the top-left cursive flourish
+    /// (delicate tapered entry, expressive pressure swell on downstrokes, crisp tapered exit).
+    private static func pressureFlourishCGPath(scaleX sx: CGFloat, scaleY sy: CGFloat) -> CGPath {
+        func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: x * sx, y: y * sy) }
+        func cubic(_ p0: CGPoint, _ c1: CGPoint, _ c2: CGPoint, _ p3: CGPoint, steps: Int) -> [CGPoint] {
+            (0...steps).map { i in
+                let t = CGFloat(i) / CGFloat(steps)
+                let mt = 1 - t
+                let x = mt*mt*mt*p0.x + 3*mt*mt*t*c1.x + 3*mt*t*t*c2.x + t*t*t*p3.x
+                let y = mt*mt*mt*p0.y + 3*mt*mt*t*c1.y + 3*mt*t*t*c2.y + t*t*t*p3.y
+                return CGPoint(x: x, y: y)
+            }
+        }
+        // 4-segment cursive "h"-like flourish in 22×22pt space with expressive calligraphic pressure profile
+        let seg1 = cubic(pt(1.4, 8.7), pt(4.6, 8.3), pt(7.6, 2.5), pt(5.6, 2.0), steps: 18) // light hairline up-stroke
+        let seg2 = cubic(pt(5.6, 2.0), pt(3.2, 1.7), pt(2.9, 8.9), pt(5.9, 8.7), steps: 20) // rich pressure down-stroke!
+        let seg3 = cubic(pt(5.9, 8.7), pt(7.6, 8.5), pt(8.1, 5.4), pt(9.3, 5.7), steps: 14) // light connecting up-arc
+        let seg4 = cubic(pt(9.3, 5.7), pt(10.4, 6.0), pt(9.9, 8.4), pt(11.8, 7.5), steps: 14) // medium swell -> tapered exit
+
+        var spine: [(p: CGPoint, r: CGFloat)] = []
+        func appendSeg(_ pts: [CGPoint], rStart: CGFloat, rPeak: CGFloat, rEnd: CGFloat, dropFirst: Bool) {
+            let n = max(1, pts.count - 1)
+            for (idx, p) in pts.enumerated() {
+                if dropFirst && idx == 0 { continue }
+                let t = CGFloat(idx) / CGFloat(n)
+                let bell = sin(t * .pi)
+                let base = rStart + (rEnd - rStart) * t
+                let r = (base + (rPeak - base) * bell) * sx
+                spine.append((p, r))
+            }
+        }
+        appendSeg(seg1, rStart: 0.42, rPeak: 0.72, rEnd: 0.56, dropFirst: false)
+        appendSeg(seg2, rStart: 0.56, rPeak: 1.28, rEnd: 0.78, dropFirst: true)
+        appendSeg(seg3, rStart: 0.78, rPeak: 0.58, rEnd: 0.62, dropFirst: true)
+        appendSeg(seg4, rStart: 0.62, rPeak: 1.06, rEnd: 0.36, dropFirst: true)
+
+        var left: [CGPoint] = []
+        var right: [CGPoint] = []
+        left.reserveCapacity(spine.count)
+        right.reserveCapacity(spine.count)
+        for i in 0..<spine.count {
+            let pPrev = spine[max(0, i - 1)].p
+            let pNext = spine[min(spine.count - 1, i + 1)].p
+            let dx = pNext.x - pPrev.x, dy = pNext.y - pPrev.y
+            let len = max(1e-4, hypot(dx, dy))
+            let nx = -dy / len, ny = dx / len
+            let r = spine[i].r
+            left.append(CGPoint(x: spine[i].p.x + nx * r, y: spine[i].p.y + ny * r))
+            right.append(CGPoint(x: spine[i].p.x - nx * r, y: spine[i].p.y - ny * r))
+        }
+        let path = CGMutablePath()
+        guard let first = spine.first, let last = spine.last, !left.isEmpty else { return path }
+        path.move(to: left[0])
+        for p in left.dropFirst() { path.addLine(to: p) }
+        // Tapered rounded end cap
+        path.addQuadCurve(to: right[right.count - 1], control: last.p)
+        for p in right.dropLast().reversed() { path.addLine(to: p) }
+        path.addQuadCurve(to: left[0], control: first.p)
+        path.closeSubpath()
+        // Add round cap discs at both tips for crispness
+        path.addEllipse(in: CGRect(x: first.p.x - first.r, y: first.p.y - first.r, width: first.r * 2, height: first.r * 2))
+        path.addEllipse(in: CGRect(x: last.p.x - last.r, y: last.p.y - last.r, width: last.r * 2, height: last.r * 2))
+        return path
+    }
+
     var body: some View {
         ZStack(alignment: .bottomTrailing) {
             Canvas { ctx, size in
@@ -7849,18 +7995,9 @@ private struct ConvertToTextIconView: View {
                     CGPoint(x: x * sx, y: y * sy)
                 }
 
-                // Top-left cursive handwriting flourish ("h"-like cursive loop)
-                var stroke = Path()
-                stroke.move(to: pt(1.6, 8.6))
-                stroke.addCurve(to: pt(5.6, 2.1), control1: pt(4.8, 8.2), control2: pt(7.6, 2.4))
-                stroke.addCurve(to: pt(5.8, 8.8), control1: pt(3.2, 1.8), control2: pt(3.0, 9.0))
-                stroke.addCurve(to: pt(9.3, 5.8), control1: pt(7.6, 8.6), control2: pt(8.2, 5.5))
-                stroke.addCurve(to: pt(11.6, 7.6), control1: pt(10.3, 6.1), control2: pt(9.9, 8.3))
-                ctx.stroke(
-                    stroke,
-                    with: .foreground,
-                    style: StrokeStyle(lineWidth: 1.75 * sx, lineCap: .round, lineJoin: .round)
-                )
+                // Top-left pressure-tapered calligraphic handwriting flourish
+                let flourish = Path(Self.pressureFlourishCGPath(scaleX: sx, scaleY: sy))
+                ctx.fill(flourish, with: .foreground, style: FillStyle(eoFill: false))
 
                 // Top-right 90° clockwise curved arrow pointing down into "Aa"
                 var arrow = Path()
@@ -7895,20 +8032,13 @@ private struct ConvertToTextIconView: View {
             let sy = size / 22.0
             func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: x * sx, y: y * sy) }
 
+            ctx.setFillColor(UIColor.black.cgColor)
+            ctx.addPath(pressureFlourishCGPath(scaleX: sx, scaleY: sy))
+            ctx.fillPath(using: .winding)
+
             ctx.setStrokeColor(UIColor.black.cgColor)
             ctx.setLineCap(.round)
             ctx.setLineJoin(.round)
-
-            let flourish = UIBezierPath()
-            flourish.move(to: pt(1.6, 8.6))
-            flourish.addCurve(to: pt(5.6, 2.1), controlPoint1: pt(4.8, 8.2), controlPoint2: pt(7.6, 2.4))
-            flourish.addCurve(to: pt(5.8, 8.8), controlPoint1: pt(3.2, 1.8), controlPoint2: pt(3.0, 9.0))
-            flourish.addCurve(to: pt(9.3, 5.8), controlPoint1: pt(7.6, 8.6), controlPoint2: pt(8.2, 5.5))
-            flourish.addCurve(to: pt(11.6, 7.6), controlPoint1: pt(10.3, 6.1), controlPoint2: pt(9.9, 8.3))
-            flourish.lineWidth = 1.75 * sx
-            flourish.lineCapStyle = .round
-            flourish.lineJoinStyle = .round
-            flourish.stroke()
 
             let arrow = UIBezierPath()
             arrow.move(to: pt(13.8, 3.6))
