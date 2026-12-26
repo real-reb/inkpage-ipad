@@ -410,7 +410,7 @@ struct LibraryView: View {
             // destroys/recreates mainContent or sidebar (zero flicker) and slide-in/out always animates smoothly.
             ZStack(alignment: .leading) {
                 mainContent
-                    .frame(width: max(320, width - mainLeading), height: geo.size.height)
+                    .frame(width: max(200, width - mainLeading), height: geo.size.height)
                     .offset(x: mainLeading)
 
                 // Left-edge swipe-to-open grabber in narrow mode when drawer is closed
@@ -485,6 +485,7 @@ struct LibraryView: View {
                             }
                     )
             }
+            .frame(width: width, height: geo.size.height, alignment: .leading)
             .frame(width: width, height: geo.size.height, alignment: .leading)
             .animation(isDraggingDrawer ? nil : .spring(response: 0.34, dampingFraction: 0.86), value: showingSidebar)
             .onAppear {
@@ -1468,13 +1469,6 @@ struct LibraryView: View {
                                         Label("批量选择笔记", systemImage: "checkmark.circle")
                                     }
                                 }
-                                if hideStandaloneSparkles {
-                                    Button {
-                                        showingTips = true
-                                    } label: {
-                                        Label("手势与使用技巧", systemImage: "sparkles")
-                                    }
-                                }
                                 Button {
                                     InkDiagnostics.shared.recordAction("open_settings", detail: "more_menu")
                                     showingSettings = true
@@ -1493,13 +1487,6 @@ struct LibraryView: View {
                         }
                         .buttonStyle(LiquidGlassCircleButtonStyle())
                         .accessibilityLabel("排序与视图菜单")
-                        .popover(isPresented: Binding(
-                            get: { hideStandaloneSparkles && showingTips },
-                            set: { if !$0 { showingTips = false } }
-                        )) {
-                            QuickTipsPopover()
-                                .frame(width: min(340, max(280, layoutWidth - 32)))
-                        }
                     }
 
                     newMenu

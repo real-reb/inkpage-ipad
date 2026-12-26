@@ -131,6 +131,9 @@ extension GeometryProxy {
 /// (`EditorView`) always use the exact same width and harmonious proportions across all iPad window sizes.
 enum SidebarLayoutMetrics {
     static func drawerWidth(for containerWidth: CGFloat) -> CGFloat {
+        if containerWidth < 500 {
+            return max(240, min(360, containerWidth - 28))
+        }
         if containerWidth < 800 {
             return min(380, max(286, containerWidth * 0.84))
         }

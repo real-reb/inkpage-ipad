@@ -397,6 +397,11 @@ private struct EditorWorkspaceView: View {
     private var isSplit: Bool { secondarySession != nil }
 
     var body: some View {
+        GeometryReader { rootGeo in
+        let narrowRightOverlay = rootGeo.size.width < 700
+        let rightDrawerWidth = max(240, min(340, rootGeo.size.width - 32))
+        let hasRightSidebar = showingTranscriptSidebar || showingSearch || showingThumbnails
+        ZStack(alignment: .trailing) {
         HStack(spacing: 0) {
             ZStack {
                 // Canvas area: single note or side-by-side / top-bottom split notes under ONE top bar.
@@ -569,38 +574,88 @@ private struct EditorWorkspaceView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .clipped()
 
-            if showingTranscriptSidebar {
-                Divider()
-                    .transition(.opacity)
-                TranscriptSidebarView(audio: activeAudio) {
+            if !narrowRightOverlay {
+                if showingTranscriptSidebar {
+                    Divider()
+                        .transition(.opacity)
+                    TranscriptSidebarView(audio: activeAudio) {
+                        withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                            showingTranscriptSidebar = false
+                        }
+                    }
+                    .frame(width: 320)
+                    .transition(.asymmetric(
+                        insertion: .move(edge: .trailing).combined(with: .opacity),
+                        removal: .move(edge: .trailing).combined(with: .opacity)
+                    ))
+                } else if showingSearch {
+                    Divider()
+                        .transition(.opacity)
+                    SearchView(viewModel: activeViewModel, showing: $showingSearch)
+                        .id(activeViewModel.item.id)
+                        .frame(width: 244)
+                        .transition(.asymmetric(
+                            insertion: .move(edge: .trailing).combined(with: .opacity),
+                            removal: .move(edge: .trailing).combined(with: .opacity)
+                        ))
+                } else if showingThumbnails {
+                    Divider()
+                        .transition(.opacity)
+                    thumbnailSidebar(width: 260)
+                        .transition(.asymmetric(
+                            insertion: .move(edge: .trailing).combined(with: .opacity),
+                            removal: .move(edge: .trailing).combined(with: .opacity)
+                        ))
+                }
+            }
+        }
+        .frame(width: rootGeo.size.width, height: rootGeo.size.height)
+
+        // In narrow Slide Over / Split View (< 700pt), present right sidebars (Page Manager, Search, Transcript)
+        // as full-height slide-over drawers so they ALWAYS expand 100% cleanly without being crushed by the canvas!
+        if narrowRightOverlay && hasRightSidebar {
+            Color.black.opacity(0.26)
+                .ignoresSafeArea()
+                .onTapGesture {
                     withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                        showingThumbnails = false
+                        showingSearch = false
                         showingTranscriptSidebar = false
                     }
                 }
-                .frame(width: 320)
-                .transition(.asymmetric(
-                    insertion: .move(edge: .trailing).combined(with: .opacity),
-                    removal: .move(edge: .trailing).combined(with: .opacity)
-                ))
-            } else if showingSearch {
-                Divider()
-                    .transition(.opacity)
-                SearchView(viewModel: activeViewModel, showing: $showingSearch)
-                    .id(activeViewModel.item.id)
-                    .frame(width: 244)
-                    .transition(.asymmetric(
-                        insertion: .move(edge: .trailing).combined(with: .opacity),
-                        removal: .move(edge: .trailing).combined(with: .opacity)
-                    ))
-            } else if showingThumbnails {
-                Divider()
-                    .transition(.opacity)
-                thumbnailSidebar
-                    .transition(.asymmetric(
-                        insertion: .move(edge: .trailing).combined(with: .opacity),
-                        removal: .move(edge: .trailing).combined(with: .opacity)
-                    ))
+                .transition(.opacity)
+
+            Group {
+                if showingTranscriptSidebar {
+                    TranscriptSidebarView(audio: activeAudio) {
+                        withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                            showingTranscriptSidebar = false
+                        }
+                    }
+                    .frame(width: rightDrawerWidth)
+                } else if showingSearch {
+                    SearchView(viewModel: activeViewModel, showing: $showingSearch)
+                        .id(activeViewModel.item.id)
+                        .frame(width: rightDrawerWidth)
+                } else if showingThumbnails {
+                    thumbnailSidebar(width: rightDrawerWidth)
+                }
             }
+            .frame(maxHeight: .infinity)
+            .background(Color(uiColor: .secondarySystemGroupedBackground))
+            .overlay(alignment: .leading) {
+                Rectangle()
+                    .fill(Color.primary.opacity(0.10))
+                    .frame(width: 0.5)
+            }
+            .shadow(color: .black.opacity(0.22), radius: 22, x: -6, y: 0)
+            .transition(.asymmetric(
+                insertion: .move(edge: .trailing),
+                removal: .move(edge: .trailing)
+            ))
+        }
+        }
+        .frame(width: rootGeo.size.width, height: rootGeo.size.height)
         }
         #if targetEnvironment(simulator)
         .onAppear {
@@ -3982,7 +4037,7 @@ private struct EditorWorkspaceView: View {
         }
     }
 
-    private var thumbnailSidebar: some View {
+    private func thumbnailSidebar(width: CGFloat = 260) -> some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 if !activeViewModel.item.isWhiteboard {
@@ -3998,7 +4053,13 @@ private struct EditorWorkspaceView: View {
                         })
                     }
                 }
-                Button { showingSearch.toggle() } label: {
+                Button {
+                    withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                        showingThumbnails = false
+                        showingTranscriptSidebar = false
+                        showingSearch = true
+                    }
+                } label: {
                     HStack(spacing: 6) {
                         Image(systemName: "magnifyingglass")
                             .foregroundStyle(.secondary)
@@ -4050,7 +4111,7 @@ private struct EditorWorkspaceView: View {
                 LayersPanel(viewModel: activeViewModel)
             }
         }
-        .frame(width: 260)
+        .frame(width: width)
         .background(Color(uiColor: .secondarySystemGroupedBackground))
     }
 
@@ -4665,6 +4726,7 @@ private struct EditorWorkspaceView: View {
                 .allowsHitTesting(false)
             }
         }
+        .frame(width: size.width, height: size.height, alignment: .leading)
         .animation(isDraggingSwitcher ? nil : .spring(response: 0.34, dampingFraction: 0.86), value: showingNoteSwitcher)
         .animation(.easeOut(duration: 0.16), value: activeZone)
         .onAppear {
