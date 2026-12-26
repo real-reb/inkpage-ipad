@@ -228,6 +228,8 @@ struct AppThemePreset: Identifiable, Equatable {
 final class AppTheme: ObservableObject {
     static let shared = AppTheme()
     static let storageKey = "appThemeColorHex"
+    static let defaultHex = AppThemePreset.defaultHex
+    static let presets = AppThemePreset.presets
 
     @Published var themeHex: String {
         didSet {
