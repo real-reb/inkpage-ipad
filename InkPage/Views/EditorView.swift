@@ -301,6 +301,7 @@ private struct EditorWorkspaceView: View {
     @State private var details = false
     @State private var history = false
     @State private var showingInNoteImporter = false
+    @State private var showingInNoteScanner = false
     @State private var pendingInNoteImport: ImportRequest?
     @State private var showingPDFMarkupColors = false
     @State private var lookupTerm: String?
@@ -491,6 +492,7 @@ private struct EditorWorkspaceView: View {
                 // Full-screen edge-to-edge Note Switcher layer (truly ignores safe area so neither
                 // the dimmed scrim nor the sidebar ever leaves a white strip behind the status bar!)
                 switcherOverlay
+                quickEmptyNotebookOverlay
                 if activeViewModel.selection != nil && activeViewModel.isSelectionToolbarVisible {
                     GeometryReader { geo in
                         SelectionAnchor(model: activeViewModel) { frame in
@@ -642,6 +644,46 @@ private struct EditorWorkspaceView: View {
             case .failure(let error):
                 activeViewModel.errorMessage = "导入失败：\(error.localizedDescription)"
             }
+        }
+        .fullScreenCover(isPresented: $showingInNoteScanner) {
+            DocumentScannerView { images in
+                showingInNoteScanner = false
+                guard !images.isEmpty else { return }
+                let pageSize = CGSize(width: 595, height: 842)
+                let renderer = UIGraphicsPDFRenderer(
+                    bounds: CGRect(origin: .zero, size: pageSize),
+                    format: AuthorInfo.pdfFormat(title: "Markable 扫描")
+                )
+                let data = renderer.pdfData { ctx in
+                    for image in images {
+                        ctx.beginPage()
+                        UIColor.white.setFill()
+                        ctx.fill(CGRect(origin: .zero, size: pageSize))
+                        let scale = min(pageSize.width / max(image.size.width, 1),
+                                        pageSize.height / max(image.size.height, 1))
+                        let sz = CGSize(width: image.size.width * scale, height: image.size.height * scale)
+                        image.draw(in: CGRect(
+                            x: (pageSize.width - sz.width) / 2,
+                            y: (pageSize.height - sz.height) / 2,
+                            width: sz.width,
+                            height: sz.height
+                        ))
+                    }
+                }
+                let tempDir = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("scan-\(UUID().uuidString)", isDirectory: true)
+                try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+                let pdfURL = tempDir.appendingPathComponent("扫描文档.pdf")
+                if (try? data.write(to: pdfURL, options: .atomic)) != nil {
+                    activeViewModel.markCanvasWritingStarted()
+                    pendingInNoteImport = ImportRequest(
+                        urls: [pdfURL],
+                        currentNote: activeViewModel.item,
+                        defaultFolder: activeViewModel.item.folder
+                    )
+                }
+            }
+            .ignoresSafeArea()
         }
         .sheet(item: $pendingInNoteImport) { req in
             ImportSheetView(store: store, request: req) { result in
@@ -4117,6 +4159,84 @@ private struct EditorWorkspaceView: View {
             guard let list = buckets[key], !list.isEmpty else { return nil }
             return (folder: key, notes: list)
         }
+    }
+
+    @ViewBuilder
+    private var quickEmptyNotebookOverlay: some View {
+        let visible = activeViewModel.shouldShowQuickTemplateStrip
+            && !showingNoteSwitcher
+            && activeViewModel.selection == nil
+            && !activeViewModel.showTextEditor
+        let activeTemplate = activeViewModel.ink.documentPaperStyle.template
+        VStack {
+            Spacer(minLength: 0)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 4) {
+                    quickStripButton(title: "空白", icon: "doc", active: activeTemplate == .none) {
+                        activeViewModel.setTemplate(.none)
+                    }
+                    quickStripButton(title: "横线", icon: "doc.plaintext", active: activeTemplate == .lined) {
+                        activeViewModel.setTemplate(.lined)
+                    }
+                    quickStripButton(title: "网格", icon: "grid", active: activeTemplate == .grid) {
+                        activeViewModel.setTemplate(.grid)
+                    }
+                    quickStripButton(title: "点阵", icon: "circle.grid.3x3", active: activeTemplate == .dotted) {
+                        activeViewModel.setTemplate(.dotted)
+                    }
+
+                    Divider()
+                        .frame(height: 16)
+                        .padding(.horizontal, 6)
+
+                    quickStripButton(title: "导入", icon: "square.and.arrow.down", active: false) {
+                        showingInNoteImporter = true
+                    }
+                    quickStripButton(title: "扫描", icon: "doc.viewfinder", active: false) {
+                        showingInNoteScanner = true
+                    }
+                    quickStripButton(title: "模板", icon: "rectangle.grid.2x2", active: false) {
+                        templatePickerSingleDefault = false
+                        templatePickerPage = activeViewModel.currentPage
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+            }
+            .fixedSize(horizontal: true, vertical: true)
+            .background(.ultraThinMaterial, in: Capsule())
+            .overlay(
+                Capsule()
+                    .stroke(Color.primary.opacity(0.08), lineWidth: 0.6)
+            )
+            .shadow(color: .black.opacity(0.06), radius: 10, y: 3)
+            .padding(.horizontal, 16)
+            .padding(.bottom, max(20, switcherSafeBottom + 10))
+        }
+        .opacity(visible ? 1 : 0)
+        .scaleEffect(visible ? 1 : 0.97)
+        .allowsHitTesting(visible)
+        .animation(.easeOut(duration: 0.65), value: visible)
+    }
+
+    private func quickStripButton(title: String, icon: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Image(systemName: icon)
+                    .font(.system(size: 13.5, weight: active ? .semibold : .medium))
+                Text(title)
+                    .font(.system(size: 13.5, weight: active ? .semibold : .medium))
+            }
+            .foregroundStyle(active ? Color.markAccent : Color.primary.opacity(0.72))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(
+                Capsule()
+                    .fill(active ? Color.markAccent.opacity(0.13) : Color.clear)
+            )
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
     }
 
     private var switcherOverlay: some View {

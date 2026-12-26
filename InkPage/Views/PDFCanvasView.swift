@@ -716,6 +716,30 @@ struct PDFCanvasView: UIViewRepresentable {
                 CATransaction.commit()
                 viewModel.revealSelectionToolbar()
             }
+            canvas.onConsolidateCrossPageLasso = { [weak self, weak viewModel] targetPage, baseSelection, neighborEntries in
+                guard let self, let viewModel else { return baseSelection }
+                let combined = viewModel.consolidateSelectionAcrossPages(
+                    into: targetPage,
+                    baseSelection: baseSelection,
+                    from: neighborEntries
+                )
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                for entry in neighborEntries {
+                    if let srcCanvas = self.canvases[entry.sourcePage] {
+                        srcCanvas.appliedContentRevision = viewModel.pageRevision(for: entry.sourcePage)
+                        srcCanvas.content = viewModel.ink.content(for: entry.sourcePage)
+                        srcCanvas.clearSelection(notify: false)
+                    }
+                }
+                if let dstCanvas = self.canvases[targetPage] {
+                    dstCanvas.appliedContentRevision = viewModel.pageRevision(for: targetPage)
+                    dstCanvas.content = viewModel.ink.content(for: targetPage)
+                }
+                self.syncCrossPageOverflow()
+                CATransaction.commit()
+                return combined
+            }
             canvas.onTapeFinished = { [weak self, weak viewModel] page, tape in
                 viewModel?.addTape(page: page, tape: tape)
                 self?.syncCrossPageOverflow()
@@ -843,7 +867,9 @@ struct PDFCanvasView: UIViewRepresentable {
                 if !canvas.hasActiveTouch && canvas.canCachePage {
                     pageCache.setObject(canvas,forKey:NSNumber(value:canvas.pageIndex),cost:Int(canvas.bounds.width*canvas.bounds.height*16))
                 }
-                canvases.removeValue(forKey: canvas.pageIndex)
+                if !canvas.hasActiveTouch {
+                    canvases.removeValue(forKey: canvas.pageIndex)
+                }
             }
         }
 
@@ -1076,6 +1102,9 @@ struct PDFCanvasView: UIViewRepresentable {
                 canvases[p]?.setExternalSmartHighlightPreview(rects: [], colorHex: "#FFD60A", opacity: 0.4)
             }
             activeSmartHighlightPages.removeAll()
+            lastSmartHighlightPreviewByPage.removeAll()
+            lastSmartHighlightSegmentCount = 0
+            lastSmartHighlightCharCount = 0
         }
 
         private func updateCrossPageSmartHighlight(sourcePage: Int, startPagePt: CGPoint, currentViewPt: CGPoint, sourceCanvas: InkCanvasView, commit: Bool) {
@@ -1105,7 +1134,8 @@ struct PDFCanvasView: UIViewRepresentable {
             let colorHex = viewModel.settings.colorHex(for: .highlighter)
             let opacity = viewModel.settings.highlighterOpacity
             var newPreviewPages = Set<Int>()
-            var entriesToCommit: [(Int, PDFMarkupKind, [CGRect], String)] = []
+            var resolvedByPage: [Int: (rects: [CGRect], text: String)] = [:]
+            var failedTargetLookup = false
             for p in lo...hi {
                 guard let pageCanvas = canvases[p] else { continue }
                 let sPt: CGPoint?
@@ -1124,26 +1154,47 @@ struct PDFCanvasView: UIViewRepresentable {
                     ePt = nil
                 }
                 if let res = pageCanvas.pdfCharacterRange(from: sPt, to: ePt), !res.rects.isEmpty {
-                    if commit {
-                        entriesToCommit.append((p, .highlight, res.rects, res.text))
-                    } else {
-                        newPreviewPages.insert(p)
-                        pageCanvas.setExternalSmartHighlightPreview(rects: res.rects, colorHex: colorHex, opacity: opacity)
-                    }
-                } else if !commit {
-                    pageCanvas.setExternalSmartHighlightPreview(rects: [], colorHex: colorHex, opacity: opacity)
+                    resolvedByPage[p] = (res.rects, res.text)
+                } else if p == targetPage {
+                    // Pointer is currently hovering over blank whitespace between lines:
+                    // preserve the previous valid highlight preview instead of flashing or clearing!
+                    failedTargetLookup = true
                 }
             }
+            if failedTargetLookup && !lastSmartHighlightPreviewByPage.isEmpty {
+                resolvedByPage = lastSmartHighlightPreviewByPage
+            }
+
             if commit {
+                let entriesToCommit: [(Int, PDFMarkupKind, [CGRect], String)] = resolvedByPage.keys.sorted().compactMap { p in
+                    guard let entry = resolvedByPage[p], !entry.rects.isEmpty else { return nil }
+                    return (p, .highlight, entry.rects, entry.text)
+                }
                 clearCrossPageSmartHighlightPreviews()
                 if !entriesToCommit.isEmpty {
                     viewModel.addPDFMarkupsAcrossPages(entriesToCommit)
                 }
-            } else {
+            } else if !resolvedByPage.isEmpty {
+                lastSmartHighlightPreviewByPage = resolvedByPage
+                var totalSegments = 0
+                var totalChars = 0
+                for (p, entry) in resolvedByPage {
+                    newPreviewPages.insert(p)
+                    totalSegments += entry.rects.count
+                    totalChars += entry.text.count
+                    canvases[p]?.setExternalSmartHighlightPreview(rects: entry.rects, colorHex: colorHex, opacity: opacity)
+                }
                 for old in activeSmartHighlightPages where !newPreviewPages.contains(old) {
                     canvases[old]?.setExternalSmartHighlightPreview(rects: [], colorHex: colorHex, opacity: opacity)
                 }
                 activeSmartHighlightPages = newPreviewPages
+                if totalSegments > lastSmartHighlightSegmentCount {
+                    sourceCanvas.smartHighlightStepHaptic(strong: true)
+                } else if totalChars > lastSmartHighlightCharCount {
+                    sourceCanvas.smartHighlightStepHaptic(strong: false)
+                }
+                lastSmartHighlightSegmentCount = totalSegments
+                lastSmartHighlightCharCount = totalChars
             }
         }
 
@@ -1169,6 +1220,9 @@ struct PDFCanvasView: UIViewRepresentable {
         private var externalErasedPages = Set<Int>()
         private var forwardingCrossPageErase = false
         private var activeSmartHighlightPages = Set<Int>()
+        private var lastSmartHighlightPreviewByPage: [Int: (rects: [CGRect], text: String)] = [:]
+        private var lastSmartHighlightSegmentCount = 0
+        private var lastSmartHighlightCharCount = 0
         private let pullHint = UILabel()
         private let ring = CAShapeLayer()
         private var armedEdge = 0

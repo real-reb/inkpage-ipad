@@ -225,6 +225,24 @@ final class EditorViewModel: ObservableObject {
         }
     }
     @Published var inkVersion: Int = 0
+    /// Flips to `true` as soon as the user puts pen/finger down to write on a freshly opened empty notebook,
+    /// triggering the gentle fade-out of the Notability-style bottom quick-template strip.
+    @Published var hasStartedWritingOnCanvas: Bool = false
+
+    func markCanvasWritingStarted() {
+        if !hasStartedWritingOnCanvas {
+            hasStartedWritingOnCanvas = true
+        }
+    }
+
+    var shouldShowQuickTemplateStrip: Bool {
+        guard item.isNotebook, !item.isWhiteboard, !hasStartedWritingOnCanvas else { return false }
+        let pages = max(1, pageCount)
+        for p in 0..<pages {
+            if !ink.content(for: p).isEmpty { return false }
+        }
+        return true
+    }
     @Published var requestedPage: Int?
     @Published var requestedFocusPage: Int?
     @Published var requestedFocusRect: CGRect?
@@ -1397,6 +1415,88 @@ final class EditorViewModel: ObservableObject {
         inkVersion += 1
         scheduleSave()
         return updated
+    }
+
+    /// Consolidates items selected across one or more adjacent seamless PDF pages into `targetPage`'s
+    /// coordinate space at exact 0.0px layout offsets (without pushing an undo step on passive selection).
+    @discardableResult
+    func consolidateSelectionAcrossPages(
+        into targetPage: Int,
+        baseSelection: LassoSelection,
+        from neighborEntries: [(sourcePage: Int, selection: LassoSelection, dx: Double, dy: Double)]
+    ) -> LassoSelection {
+        guard !neighborEntries.isEmpty else { return baseSelection }
+        var dst = ink.content(for: targetPage)
+        var combined = baseSelection
+        combined.pageIndex = targetPage
+        var unionBox = combined.bounds.isEmpty && combined.isEmpty ? CGRect.null : combined.bounds
+
+        for entry in neighborEntries where entry.sourcePage != targetPage && !entry.selection.isEmpty {
+            var src = ink.content(for: entry.sourcePage)
+            let dx = entry.dx, dy = entry.dy
+            let eff = src.selectionWithOverlaidContent(for: entry.selection, editableLayerIDs: editableLayerIDSet)
+
+            var movedStrokes: [InkStroke] = []
+            src.strokes.removeAll { stroke in
+                guard eff.strokeIDs.contains(stroke.id) else { return false }
+                var copy = stroke
+                copy.points = stroke.points.map { var p = $0; p.x += dx; p.y += dy; return p }
+                if let spine = stroke.bakedSpine {
+                    copy.bakedSpine = spine.map { BakedInkNode(x: $0.x + dx, y: $0.y + dy, w: $0.w) }
+                }
+                movedStrokes.append(copy)
+                combined.strokeIDs.insert(copy.id)
+                unionBox = unionBox.union(InkGeometry.strokeBounds(copy))
+                return true
+            }
+            dst.strokes.append(contentsOf: movedStrokes)
+
+            var movedTexts: [TextAnnotation] = []
+            src.texts.removeAll { text in
+                guard eff.textIDs.contains(text.id) else { return false }
+                var copy = text
+                copy.x += dx; copy.y += dy
+                movedTexts.append(copy)
+                combined.textIDs.insert(copy.id)
+                unionBox = unionBox.union(StrokeRenderer.actualTextRect(copy))
+                return true
+            }
+            dst.texts.append(contentsOf: movedTexts)
+
+            var movedImages: [ImageAnnotation] = []
+            src.images.removeAll { image in
+                guard eff.imageIDs.contains(image.id) else { return false }
+                var copy = image
+                copy.x += dx; copy.y += dy
+                movedImages.append(copy)
+                combined.imageIDs.insert(copy.id)
+                unionBox = unionBox.union(StrokeRenderer.rotatedBounds(CGRect(x: copy.x, y: copy.y, width: copy.width, height: copy.height), copy.rotation))
+                return true
+            }
+            dst.images.append(contentsOf: movedImages)
+
+            var movedTapes: [TapeAnnotation] = []
+            src.tapes.removeAll { tape in
+                guard eff.tapeIDs.contains(tape.id) else { return false }
+                var copy = tape
+                copy.points = tape.points.map { var p = $0; p.x += dx; p.y += dy; return p }
+                movedTapes.append(copy)
+                combined.tapeIDs.insert(copy.id)
+                unionBox = unionBox.union(InkGeometry.bounds(of: copy.points.map(\.cgPoint)))
+                return true
+            }
+            dst.tapes.append(contentsOf: movedTapes)
+
+            ink.setContent(src, for: entry.sourcePage)
+            _ = bumpPageRevision(entry.sourcePage)
+        }
+
+        ink.setContent(dst, for: targetPage)
+        _ = bumpPageRevision(targetPage)
+        if !unionBox.isNull {
+            combined.bounds = unionBox
+        }
+        return combined
     }
 
     enum MultiObjectAlignment: String, CaseIterable, Identifiable {
@@ -3070,35 +3170,82 @@ final class EditorViewModel: ObservableObject {
         snapshotForUndo()
         for (page, kind, validRects, text) in validEntries {
             let opacity = kind == .highlight ? settings.highlighterOpacity : 0.92
-            let markup = PDFTextMarkup(
-                kind: kind,
-                rects: validRects,
-                colorHex: colorHex,
-                opacity: opacity,
-                text: text,
-                layerID: activeLayerID
-            )
             var content = ink.content(for: page)
+            var adjustedRects = validRects
             if kind == .highlight {
-                // Replace overlapping ink on the same text baseline without stacking alpha.
-                for index in content.pdfMarkups.indices {
-                    let previous = content.pdfMarkups[index]
-                    guard previous.kind == .highlight, previous.layerID == markup.layerID else { continue }
-                    var pieces = previous.rects
-                    for band in validRects {
-                        pieces = pieces.flatMap { old -> [CGRect] in
-                            guard old.intersects(band), abs(old.midY - band.midY) < min(old.height, band.height) * 0.4 else { return [old] }
-                            var rest: [CGRect] = []
-                            if old.minX < band.minX { rest.append(CGRect(x: old.minX, y: old.minY, width: band.minX - old.minX, height: old.height)) }
-                            if old.maxX > band.maxX { rest.append(CGRect(x: band.maxX, y: old.minY, width: old.maxX - band.maxX, height: old.height)) }
-                            return rest
+                // 1) Subtract overlapping ink on the same baseline AND enforce a clean vertical whitespace gap
+                //    against separately highlighted adjacent lines so dark overlap strips NEVER appear!
+                for bandIdx in adjustedRects.indices {
+                    var band = adjustedRects[bandIdx]
+                    for index in content.pdfMarkups.indices {
+                        let previous = content.pdfMarkups[index]
+                        guard previous.kind == .highlight, previous.layerID == activeLayerID else { continue }
+                        var pieces: [CGRect] = []
+                        for var old in previous.rects {
+                            let sameLine = abs(old.midY - band.midY) < min(old.height, band.height) * 0.42
+                            if sameLine && old.intersects(band) {
+                                if old.minX < band.minX { pieces.append(CGRect(x: old.minX, y: old.minY, width: band.minX - old.minX, height: old.height)) }
+                                if old.maxX > band.maxX { pieces.append(CGRect(x: band.maxX, y: old.minY, width: old.maxX - band.maxX, height: old.height)) }
+                                continue
+                            }
+                            // Adjacent lines with horizontal overlap: trim touching edges to preserve a clean gap
+                            let horizOverlap = min(old.maxX, band.maxX) - max(old.minX, band.minX)
+                            if !sameLine && horizOverlap > -2 {
+                                let minGap = max(1.4, min(old.height, band.height) * 0.16)
+                                if old.midY < band.midY {
+                                    let gap = band.minY - old.maxY
+                                    if gap < minGap {
+                                        let trim = (minGap - gap) * 0.5
+                                        let tOld = min(trim, max(0, (old.height - 4.0) * 0.45))
+                                        let tNew = min(trim, max(0, (band.height - 4.0) * 0.45))
+                                        old.size.height = max(4.0, old.height - tOld)
+                                        band.origin.y += tNew
+                                        band.size.height = max(4.0, band.height - tNew)
+                                    }
+                                } else {
+                                    let gap = old.minY - band.maxY
+                                    if gap < minGap {
+                                        let trim = (minGap - gap) * 0.5
+                                        let tNew = min(trim, max(0, (band.height - 4.0) * 0.45))
+                                        let tOld = min(trim, max(0, (old.height - 4.0) * 0.45))
+                                        band.size.height = max(4.0, band.height - tNew)
+                                        old.origin.y += tOld
+                                        old.size.height = max(4.0, old.height - tOld)
+                                    }
+                                }
+                            }
+                            pieces.append(old)
                         }
+                        content.pdfMarkups[index].rects = pieces
                     }
-                    content.pdfMarkups[index].rects = pieces
+                    adjustedRects[bandIdx] = band
                 }
                 content.pdfMarkups.removeAll { $0.rects.isEmpty }
+                // Store each continuous line band as an independently erasable PDFTextMarkup
+                // (all inside this single `snapshotForUndo()` transaction so Undo reverts the whole gesture at once,
+                // while whole-stroke eraser erases ONLY the touched continuous segment!).
+                for band in adjustedRects where !band.isEmpty {
+                    let segmentMarkup = PDFTextMarkup(
+                        kind: kind,
+                        rects: [band],
+                        colorHex: colorHex,
+                        opacity: opacity,
+                        text: text,
+                        layerID: activeLayerID
+                    )
+                    content.pdfMarkups.append(segmentMarkup)
+                }
+            } else {
+                let markup = PDFTextMarkup(
+                    kind: kind,
+                    rects: adjustedRects,
+                    colorHex: colorHex,
+                    opacity: opacity,
+                    text: text,
+                    layerID: activeLayerID
+                )
+                content.pdfMarkups.append(markup)
             }
-            content.pdfMarkups.append(markup)
             ink.setContent(content, for: page)
             _ = bumpPageRevision(page)
         }

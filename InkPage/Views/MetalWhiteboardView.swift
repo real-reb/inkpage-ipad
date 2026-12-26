@@ -551,7 +551,7 @@ final class MetalWhiteboardView: UIView {
                 return StrokeRenderer.rotatedBounds(CGRect(x: i.x, y: i.y, width: i.width, height: i.height), i.rotation)
                     .insetBy(dx: -2, dy: -2)
             case .tape(let t):
-                let pad = max(10.0, t.width * 0.85)
+                let pad = max(12.0, t.width * 0.92)
                 return InkGeometry.bounds(of: t.points.map(\.cgPoint)).insetBy(dx: -pad, dy: -pad)
             }
         }

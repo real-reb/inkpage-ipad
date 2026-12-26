@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 import VisionKit
 
@@ -76,7 +77,7 @@ private func libraryTint(_ path:String, customHex: String? = nil) -> Color {
 }
 
 private struct FolderChip: View {
-    @EnvironmentObject private var store: DocumentStore
+    let store: DocumentStore
     let path:String
     var body:some View {
         let tint = libraryTint(path, customHex: store.folderColorHex(for: path))
@@ -761,101 +762,45 @@ struct LibraryView: View {
                     renameFolderTarget = nil
                 }
             }
-            .overlay {
-                if deleteTarget != nil || confirmingBatchDelete {
-                    let isBatch = confirmingBatchDelete
-                    let count = isBatch ? max(1, selectedItemIDs.count) : 1
-                    let subtitle: String = {
-                        if !isBatch, let target = deleteTarget {
-                            return "将「\(target.title)」和批注移入「最近删除」，可在设置中恢复。"
-                        }
-                        return "已选中的 \(count) 份笔记和批注将移入「最近删除」，可在设置中恢复。"
-                    }()
-                    ZStack {
-                        Color.black.opacity(0.24)
-                            .ignoresSafeArea()
-                            .onTapGesture {
-                                withAnimation(.easeOut(duration: 0.18)) {
-                                    deleteTarget = nil
-                                    confirmingBatchDelete = false
-                                }
-                            }
-
-                        VStack(alignment: .leading, spacing: 14) {
-                            HStack(spacing: 10) {
-                                Image(systemName: "trash.fill")
-                                    .font(.system(size: 16, weight: .semibold))
-                                    .foregroundStyle(.red)
-                                    .frame(width: 34, height: 34)
-                                    .background(Color.red.opacity(0.14), in: Circle())
-                                Text("删除 \(count) 份笔记？")
-                                    .font(.headline)
-                                    .foregroundStyle(.primary)
-                            }
-
-                            Text(subtitle)
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-
-                            HStack(spacing: 12) {
-                                Button {
-                                    withAnimation(.easeOut(duration: 0.18)) {
-                                        deleteTarget = nil
-                                        confirmingBatchDelete = false
-                                    }
-                                } label: {
-                                    Text("取消")
-                                        .font(.subheadline.weight(.medium))
-                                        .foregroundStyle(.primary)
-                                        .padding(.horizontal, 20)
-                                        .frame(height: 40)
-                                        .liquidGlass(cornerRadius: 999, interactive: true)
-                                        .contentShape(Capsule())
-                                        .hoverEffect(.lift)
-                                }
-                                .buttonStyle(LiquidGlassCircleButtonStyle())
-
-                                Spacer(minLength: 8)
-
-                                Button {
-                                    InkDiagnostics.shared.recordAction("delete_note", detail: "count=\(count)")
-                                    withAnimation(.easeOut(duration: 0.18)) {
-                                        if isBatch {
-                                            let targets = store.items.filter { selectedItemIDs.contains($0.id) }
-                                            for item in targets { store.delete(item) }
-                                            selectedItemIDs.removeAll()
-                                            isSelecting = false
-                                            confirmingBatchDelete = false
-                                        } else if let target = deleteTarget {
-                                            store.delete(target)
-                                            deleteTarget = nil
-                                        }
-                                    }
-                                } label: {
-                                    Text("删除 \(count) 份笔记")
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(.white)
-                                        .padding(.horizontal, 20)
-                                        .frame(height: 40)
-                                        .background(Color.red, in: Capsule())
-                                        .contentShape(Capsule())
-                                        .hoverEffect(.lift)
-                                }
-                                .buttonStyle(LiquidGlassCircleButtonStyle())
-                            }
-                            .padding(.top, 4)
-                        }
-                        .padding(22)
-                        .frame(maxWidth: 368)
-                        .liquidGlass(cornerRadius: 24, interactive: false)
-                        .shadow(color: .black.opacity(0.18), radius: 24, y: 10)
-                        .padding(.horizontal, 24)
+            .alert(
+                confirmingBatchDelete
+                    ? "删除 \(max(1, selectedItemIDs.count)) 份笔记？"
+                    : "删除「\(deleteTarget?.title ?? "")」？",
+                isPresented: Binding(
+                    get: { deleteTarget != nil || confirmingBatchDelete },
+                    set: { if !$0 { deleteTarget = nil; confirmingBatchDelete = false } }
+                )
+            ) {
+                Button(
+                    confirmingBatchDelete
+                        ? "删除 \(max(1, selectedItemIDs.count)) 份笔记"
+                        : "删除",
+                    role: .destructive
+                ) {
+                    let count = confirmingBatchDelete ? max(1, selectedItemIDs.count) : 1
+                    InkDiagnostics.shared.recordAction("delete_note", detail: "count=\(count)")
+                    if confirmingBatchDelete {
+                        let targets = store.items.filter { selectedItemIDs.contains($0.id) }
+                        for item in targets { store.delete(item) }
+                        selectedItemIDs.removeAll()
+                        isSelecting = false
+                        confirmingBatchDelete = false
+                    } else if let target = deleteTarget {
+                        store.delete(target)
+                        deleteTarget = nil
                     }
-                    .transition(.opacity.combined(with: .scale(scale: 0.96)))
+                }
+                Button("取消", role: .cancel) {
+                    deleteTarget = nil
+                    confirmingBatchDelete = false
+                }
+            } message: {
+                if confirmingBatchDelete {
+                    Text("已选中的 \(max(1, selectedItemIDs.count)) 份笔记和批注将移入「最近删除」，可在设置中恢复。")
+                } else {
+                    Text("将此笔记和批注移入「最近删除」，可在设置中恢复。")
                 }
             }
-            .animation(.easeOut(duration: 0.20), value: deleteTarget != nil || confirmingBatchDelete)
             .alert("提示", isPresented: Binding(
                 get: { store.errorMessage != nil },
                 set: { if !$0 { store.errorMessage = nil } }
@@ -1630,7 +1575,7 @@ struct LibraryView: View {
                             LazyHStack(alignment: .top, spacing: isUltraNarrow ? 14 : 20) {
                                 ForEach(store.items.sorted { $0.modifiedAt > $1.modifiedAt }.prefix(20)) { item in
                                     noteLink(item) {
-                                        DocumentCard(item: item, selectionState: nil)
+                                        DocumentCard(item: item, selectionState: nil, store: store)
                                             .frame(width: isUltraNarrow ? 164 : 202)
                                     }
                                 }
@@ -1673,7 +1618,7 @@ struct LibraryView: View {
                         LazyVGrid(columns: columns, spacing: isUltraNarrow ? 14 : 28) {
                             ForEach(visibleItems) { item in
                                 noteLink(item) {
-                                    DocumentCard(item: item, selectionState: nil)
+                                    DocumentCard(item: item, selectionState: nil, store: store)
                                 }
                             }
                         }
@@ -1925,7 +1870,7 @@ struct LibraryView: View {
             VStack(spacing: 0) { folderLinks }.padding(.horizontal, contentHorizontalPadding)
             LazyVGrid(columns: columns, spacing: gridColumnSpacing) {
                 ForEach(visibleItems) { item in
-                    noteLink(item) { DocumentCard(item:item,selectionState:nil) }
+                    noteLink(item) { DocumentCard(item:item,selectionState:nil,store:store) }
                 }
             }
             .animation(.spring(response: 0.36, dampingFraction: 0.86), value: gridColumnCount)
@@ -1963,7 +1908,7 @@ struct LibraryView: View {
             StackedDragDeck(items: Array(ordered.prefix(3)), totalCount: ids.count, cardSize: CGSize(width: 158, height: 192)) { entry, isFront in
                 VStack(alignment: .leading, spacing: 0) {
                     ZStack(alignment: .topLeading) {
-                        LibraryCover(item: entry)
+                        LibraryCover(item: entry, store: store)
                             .frame(width: 158, height: 136)
                             .clipped()
                         if ids.count > 1 && isFront {
@@ -2000,7 +1945,7 @@ struct LibraryView: View {
                 ForEach(visibleItems) { item in
                     noteLink(item) {
                         HStack(spacing: isUltraNarrow ? 14 : 18) {
-                            LibraryCover(item: item)
+                            LibraryCover(item: item, store: store)
                                 .frame(width: isUltraNarrow ? 84 : 118, height: isUltraNarrow ? 68 : 92)
                                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                                 .shadow(color: .black.opacity(0.10), radius: 6, y: 2)
@@ -2009,7 +1954,7 @@ struct LibraryView: View {
                                     .font(isUltraNarrow ? .system(size: 16, weight: .semibold) : .system(size: 18, weight: .semibold))
                                     .lineLimit(2)
                                 HStack(spacing: 8) {
-                                    FolderChip(path:item.folder)
+                                    FolderChip(store:store, path:item.folder)
                                     if isUltraNarrow {
                                         Text(item.modifiedAt.formatted(.dateTime.month().day()))
                                             .font(.caption)
@@ -2097,54 +2042,38 @@ struct LibraryView: View {
     }
 
     private var newMenu: some View {
-        Menu {
-            Button {
-                openNew(store.createWhiteboard(template: EditorDefaults.template(board:true),
-                                               folder: selectedFolder ?? "未分类"))
-            } label: {
-                Label("无限白板", image: "CreationMenuWhiteboard")
-            }
-            Button { creatingNotebook = true } label: {
-                Label("新建笔记（选纸张）", image: "CreationMenuNewNote")
-            }
-            Divider()
-            Button { showingImporter = true } label: {
-                Label("导入文件", image: "CreationMenuPDF")
-            }
-            Button { showingPhotoImporter = true } label: {
-                Label("从相册导入图片", image: "CreationMenuPhotos")
-            }
-            Button { showingScanner = true } label: {
-                Label("相机扫描文档", image: "CreationMenuScan")
-            }
-            Divider()
-            Button {
+        let iconOnly = (layoutWidth - (windowControlsLeading > 0 ? windowControlsLeading : 0)) < 270
+        let targetWidth: CGFloat = iconOnly ? 38 : (isCompactHeader ? 84 : 96)
+        let targetHeight: CGFloat = iconOnly ? 38 : (isCompactHeader ? 36 : 40)
+        return LibraryNewButton(
+            iconOnly: iconOnly,
+            compact: isCompactHeader,
+            onQuickCreateNotebook: {
+                let defaultStyle = CustomTemplateStore.defaultPaperStyle(board: false)
+                openNew(store.createNotebook(
+                    template: defaultStyle.template,
+                    folder: selectedFolder ?? "未分类",
+                    paper: defaultStyle
+                ))
+            },
+            onCreateWhiteboard: {
+                openNew(store.createWhiteboard(
+                    template: EditorDefaults.template(board: true),
+                    folder: selectedFolder ?? "未分类"
+                ))
+            },
+            onCreateNotebookPicker: { creatingNotebook = true },
+            onImportFile: { showingImporter = true },
+            onImportPhoto: { showingPhotoImporter = true },
+            onScanDocument: { showingScanner = true },
+            onCreateFolder: {
                 newFolderParent = nil
                 newFolderName = ""
                 showingNewFolder = true
-            } label: {
-                Label("新建文件夹", image: "CreationMenuFolder")
             }
-        } label: {
-            if (layoutWidth - (windowControlsLeading > 0 ? windowControlsLeading : 0)) < 270 {
-                Image(systemName: "plus")
-                    .font(.system(size: 17, weight: .bold))
-                    .frame(width: 38, height: 38)
-                    .background(Color.markButton, in: Circle())
-                    .foregroundStyle(.white)
-                    .shadow(color: .black.opacity(0.16), radius: 8, y: 3)
-                    .accessibilityLabel("新建")
-            } else {
-                Label("新建", systemImage: "plus")
-                    .font(isCompactHeader ? .subheadline.weight(.semibold) : .headline)
-                    .padding(.horizontal, isCompactHeader ? 14 : 18)
-                    .padding(.vertical, isCompactHeader ? 9 : 10)
-                    .background(Color.markButton,
-                                in: Capsule())
-                    .foregroundStyle(.white)
-                    .shadow(color: .black.opacity(0.16), radius: 8, y: 3)
-            }
-        }
+        )
+        .frame(width: targetWidth, height: targetHeight)
+        .accessibilityLabel("新建")
     }
 
     private func creationMenuImage(for template: PageTemplate) -> String {
@@ -2247,7 +2176,7 @@ struct LibraryView: View {
 
 private struct LibraryCover: View {
     let item: LibraryItem
-    @EnvironmentObject private var store: DocumentStore
+    let store: DocumentStore
     @State private var image: UIImage?
     private static let queue = DispatchQueue(label: "InkPage.covers", qos: .userInitiated)
 
@@ -2292,6 +2221,7 @@ private struct DocumentCard: View {
     let item: LibraryItem
     /// `nil` = normal browse mode; `Bool` = selected state in batch selection mode.
     let selectionState: Bool?
+    let store: DocumentStore
 
     private let tealAccent = Color.markAccent
 
@@ -2303,7 +2233,7 @@ private struct DocumentCard: View {
             Color(uiColor: .tertiarySystemFill)
                 .aspectRatio(1.12, contentMode: .fit)
                 .overlay {
-                    LibraryCover(item: item)
+                    LibraryCover(item: item, store: store)
                 }
                 .clipped()
 
@@ -2318,7 +2248,7 @@ private struct DocumentCard: View {
                     Text(item.modifiedAt.formatted(.dateTime.year().month().day()))
                         .lineLimit(1)
                     Spacer(minLength:0)
-                    FolderChip(path:item.folder).layoutPriority(1)
+                    FolderChip(store:store, path:item.folder).layoutPriority(1)
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -2341,6 +2271,189 @@ private struct DocumentCard: View {
             }
         }
         .shadow(color: .black.opacity(0.08), radius: 10, y: 4)
+    }
+}
+
+// MARK: - Native UIKit New Creation Button (Reliable Apple Pencil Slide-Select + Double-Tap Quick Create)
+
+private final class NewCreationUIButton: UIButton {
+    var onQuickCreateNotebook: (() -> Void)?
+    var onCreateWhiteboard: (() -> Void)?
+    var onCreateNotebookPicker: (() -> Void)?
+    var onImportFile: (() -> Void)?
+    var onImportPhoto: (() -> Void)?
+    var onScanDocument: (() -> Void)?
+    var onCreateFolder: (() -> Void)?
+
+    private var menuOpenedAt: CFTimeInterval = 0
+    private var executedMenuAction = false
+    private var secondTapHitButton = false
+    private weak var windowWatcher: MenuRetapWatcher?
+
+    private final class MenuRetapWatcher: UIGestureRecognizer {
+        weak var targetButton: NewCreationUIButton?
+        override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+            super.touchesBegan(touches, with: event)
+            guard let btn = targetButton else { state = .failed; return }
+            let hit = touches.contains { btn.bounds.insetBy(dx: -16, dy: -16).contains($0.location(in: btn)) }
+            if hit {
+                btn.secondTapHitButton = true
+            }
+            state = .failed
+        }
+    }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        showsMenuAsPrimaryAction = true
+        preferredMenuElementOrder = .fixed
+        isPointerInteractionEnabled = true
+        layer.shadowColor = UIColor.black.cgColor
+        layer.shadowOpacity = 0.16
+        layer.shadowRadius = 8
+        layer.shadowOffset = CGSize(width: 0, height: 3)
+        rebuildMenu()
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func configureStyle(iconOnly: Bool, compact: Bool) {
+        var cfg = UIButton.Configuration.filled()
+        cfg.baseBackgroundColor = UIColor(red: 0.06, green: 0.34, blue: 0.68, alpha: 1.0)
+        cfg.baseForegroundColor = .white
+        cfg.cornerStyle = .capsule
+        if iconOnly {
+            cfg.title = nil
+            cfg.image = UIImage(systemName: "plus", withConfiguration: UIImage.SymbolConfiguration(pointSize: 16, weight: .bold))
+            cfg.contentInsets = .zero
+        } else {
+            cfg.title = "新建"
+            cfg.image = UIImage(systemName: "plus", withConfiguration: UIImage.SymbolConfiguration(pointSize: compact ? 13 : 15, weight: .semibold))
+            cfg.imagePadding = 6
+            cfg.contentInsets = NSDirectionalEdgeInsets(
+                top: compact ? 8 : 9,
+                leading: compact ? 12 : 16,
+                bottom: compact ? 8 : 9,
+                trailing: compact ? 14 : 18
+            )
+            cfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attrs in
+                var out = attrs
+                out.uiKit.font = compact
+                    ? UIFont.preferredFont(forTextStyle: .subheadline).withWeight(.semibold)
+                    : UIFont.preferredFont(forTextStyle: .headline)
+                return out
+            }
+        }
+        configuration = cfg
+    }
+
+    func rebuildMenu() {
+        func wrap(_ action: @escaping () -> Void) -> UIActionHandler {
+            return { [weak self] _ in
+                self?.executedMenuAction = true
+                action()
+            }
+        }
+        let primary = UIMenu(options: .displayInline, children: [
+            UIAction(title: "无限白板", image: UIImage(named: "CreationMenuWhiteboard") ?? UIImage(systemName: "rectangle.dashed"), handler: wrap { [weak self] in self?.onCreateWhiteboard?() }),
+            UIAction(title: "新建笔记（选纸张）", image: UIImage(named: "CreationMenuNewNote") ?? UIImage(systemName: "doc.badge.plus"), handler: wrap { [weak self] in self?.onCreateNotebookPicker?() })
+        ])
+        let imports = UIMenu(options: .displayInline, children: [
+            UIAction(title: "导入文件", image: UIImage(named: "CreationMenuPDF") ?? UIImage(systemName: "square.and.arrow.down"), handler: wrap { [weak self] in self?.onImportFile?() }),
+            UIAction(title: "从相册导入图片", image: UIImage(named: "CreationMenuPhotos") ?? UIImage(systemName: "photo.on.rectangle"), handler: wrap { [weak self] in self?.onImportPhoto?() }),
+            UIAction(title: "相机扫描文档", image: UIImage(named: "CreationMenuScan") ?? UIImage(systemName: "doc.viewfinder"), handler: wrap { [weak self] in self?.onScanDocument?() })
+        ])
+        let folders = UIMenu(options: .displayInline, children: [
+            UIAction(title: "新建文件夹", image: UIImage(named: "CreationMenuFolder") ?? UIImage(systemName: "folder.badge.plus"), handler: wrap { [weak self] in self?.onCreateFolder?() })
+        ])
+        menu = UIMenu(children: [primary, imports, folders])
+    }
+
+    private func installWindowWatcher() {
+        removeWindowWatcher()
+        guard let win = window else { return }
+        let watcher = MenuRetapWatcher()
+        watcher.targetButton = self
+        watcher.cancelsTouchesInView = false
+        watcher.delaysTouchesBegan = false
+        watcher.delaysTouchesEnded = false
+        watcher.allowedTouchTypes = [
+            NSNumber(value: UITouch.TouchType.direct.rawValue),
+            NSNumber(value: UITouch.TouchType.pencil.rawValue)
+        ]
+        win.addGestureRecognizer(watcher)
+        windowWatcher = watcher
+    }
+
+    private func removeWindowWatcher() {
+        if let w = windowWatcher {
+            w.view?.removeGestureRecognizer(w)
+            windowWatcher = nil
+        }
+    }
+
+    override func contextMenuInteraction(_ interaction: UIContextMenuInteraction, willDisplayMenuFor configuration: UIContextMenuConfiguration, animator: UIContextMenuInteractionAnimating?) {
+        super.contextMenuInteraction(interaction, willDisplayMenuFor: configuration, animator: animator)
+        menuOpenedAt = CACurrentMediaTime()
+        executedMenuAction = false
+        secondTapHitButton = false
+        installWindowWatcher()
+    }
+
+    override func contextMenuInteraction(_ interaction: UIContextMenuInteraction, willEndFor configuration: UIContextMenuConfiguration, animator: UIContextMenuInteractionAnimating?) {
+        super.contextMenuInteraction(interaction, willEndFor: configuration, animator: animator)
+        removeWindowWatcher()
+        let elapsed = CACurrentMediaTime() - menuOpenedAt
+        let shouldQuickCreate = !executedMenuAction && secondTapHitButton && elapsed < 0.45
+        secondTapHitButton = false
+        if shouldQuickCreate {
+            DispatchQueue.main.async { [weak self] in
+                self?.onQuickCreateNotebook?()
+            }
+        }
+    }
+}
+
+private extension UIFont {
+    func withWeight(_ weight: UIFont.Weight) -> UIFont {
+        let desc = fontDescriptor.addingAttributes([
+            .traits: [UIFontDescriptor.TraitKey.weight: weight]
+        ])
+        return UIFont(descriptor: desc, size: pointSize)
+    }
+}
+
+private struct LibraryNewButton: UIViewRepresentable {
+    let iconOnly: Bool
+    let compact: Bool
+    let onQuickCreateNotebook: () -> Void
+    let onCreateWhiteboard: () -> Void
+    let onCreateNotebookPicker: () -> Void
+    let onImportFile: () -> Void
+    let onImportPhoto: () -> Void
+    let onScanDocument: () -> Void
+    let onCreateFolder: () -> Void
+
+    func makeUIView(context: Context) -> NewCreationUIButton {
+        let btn = NewCreationUIButton(frame: .zero)
+        updateCallbacks(btn)
+        btn.configureStyle(iconOnly: iconOnly, compact: compact)
+        return btn
+    }
+
+    func updateUIView(_ uiView: NewCreationUIButton, context: Context) {
+        updateCallbacks(uiView)
+        uiView.configureStyle(iconOnly: iconOnly, compact: compact)
+    }
+
+    private func updateCallbacks(_ btn: NewCreationUIButton) {
+        btn.onQuickCreateNotebook = onQuickCreateNotebook
+        btn.onCreateWhiteboard = onCreateWhiteboard
+        btn.onCreateNotebookPicker = onCreateNotebookPicker
+        btn.onImportFile = onImportFile
+        btn.onImportPhoto = onImportPhoto
+        btn.onScanDocument = onScanDocument
+        btn.onCreateFolder = onCreateFolder
     }
 }
 

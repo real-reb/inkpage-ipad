@@ -239,17 +239,57 @@ enum StrokeRenderer {
                     || (id != nil && !effectiveLayers.contains { $0.id == id }
                         && layer.id == effectiveLayers.first?.id)
             }
+            // Group same-color/opacity non-dimmed PDF highlights into ONE transparency layer per style
+            // so adjacent/touching highlights NEVER double-blend into a dark overlap strip!
+            struct HighlightBatchKey: Hashable {
+                let colorHex: String
+                let opacityQ: Int
+                let dimmed: Bool
+            }
+            var highlightBatches: [HighlightBatchKey: (colorHex: String, opacity: Double, dimmed: Bool, rects: [CGRect])] = [:]
+            var highlightBatchOrder: [HighlightBatchKey] = []
+            var nonHighlightMarkups: [(markup: PDFTextMarkup, dimmed: Bool)] = []
             for markup in content.pdfMarkups where inLayer(markup.layerID) {
                 let box = markup.unionBounds
                 if let visibleRect, !box.isNull, !box.intersects(visibleRect) { continue }
                 let dimmed = dimmedMarkupIDs.contains(markup.id)
-                if dimmed {
+                if markup.kind == .highlight {
+                    let op = BrushMath.clamp(markup.opacity, 0.05, 1.0)
+                    let key = HighlightBatchKey(colorHex: markup.colorHex.uppercased(), opacityQ: Int((op * 1000).rounded()), dimmed: dimmed)
+                    if highlightBatches[key] == nil {
+                        highlightBatchOrder.append(key)
+                        highlightBatches[key] = (markup.colorHex, op, dimmed, [])
+                    }
+                    highlightBatches[key]?.rects.append(contentsOf: markup.rects)
+                } else {
+                    nonHighlightMarkups.append((markup, dimmed))
+                }
+            }
+            for key in highlightBatchOrder {
+                guard let batch = highlightBatches[key], !batch.rects.isEmpty else { continue }
+                let effAlpha = CGFloat(batch.opacity) * (batch.dimmed ? 0.20 : 1.0)
+                context.saveGState()
+                context.setAlpha(effAlpha)
+                context.beginTransparencyLayer(auxiliaryInfo: nil)
+                context.setFillColor(UIColor(hex: batch.colorHex).withAlphaComponent(1.0).cgColor)
+                for rect in batch.rects where !rect.isEmpty {
+                    let padY = min(0.45, rect.height * 0.045)
+                    let band = rect.insetBy(dx: -0.9, dy: -padY)
+                    let cr = min(2.2, band.height * 0.14)
+                    context.addPath(UIBezierPath(roundedRect: band, cornerRadius: cr).cgPath)
+                }
+                context.fillPath(using: .winding)
+                context.endTransparencyLayer()
+                context.restoreGState()
+            }
+            for entry in nonHighlightMarkups {
+                if entry.dimmed {
                     context.saveGState()
                     context.setAlpha(CGFloat(layer.opacity) * 0.20)
                     context.beginTransparencyLayer(auxiliaryInfo: nil)
                 }
-                drawPDFMarkup(markup, context: context)
-                if dimmed {
+                drawPDFMarkup(entry.markup, context: context)
+                if entry.dimmed {
                     context.endTransparencyLayer()
                     context.restoreGState()
                 }
@@ -596,15 +636,18 @@ enum StrokeRenderer {
         defer { context.restoreGState() }
         switch markup.kind {
         case .highlight:
-            context.setFillColor(baseColor.withAlphaComponent(CGFloat(BrushMath.clamp(markup.opacity, 0.05, 1.0))).cgColor)
+            context.setAlpha(CGFloat(BrushMath.clamp(markup.opacity, 0.05, 1.0)))
+            context.beginTransparencyLayer(auxiliaryInfo: nil)
+            context.setFillColor(baseColor.withAlphaComponent(1.0).cgColor)
             for rect in markup.rects where !rect.isEmpty {
-                // Full glyph coverage (slightly padded top/bottom & sides so glyphs & punctuation are completely covered).
-                let padY = max(1.2, rect.height * 0.09)
-                let band = rect.insetBy(dx: -1.0, dy: -padY)
-                let cr = min(2.4, band.height * 0.14)
+                // Tight glyph coverage without bleeding into adjacent lines so inter-line gaps stay clean.
+                let padY = min(0.45, rect.height * 0.045)
+                let band = rect.insetBy(dx: -0.9, dy: -padY)
+                let cr = min(2.2, band.height * 0.14)
                 context.addPath(UIBezierPath(roundedRect: band, cornerRadius: cr).cgPath)
             }
-            context.fillPath()
+            context.fillPath(using: .winding)
+            context.endTransparencyLayer()
         case .underline:
             context.setStrokeColor(baseColor.withAlphaComponent(0.92).cgColor)
             context.setLineCap(.round)
@@ -1063,38 +1106,106 @@ enum StrokeRenderer {
         }
         let unifiedPath: CGPath = fillPath
 
-        // Build ONE continuous closed outer perimeter path (exact Minkowski support of capsule + disk(r))
-        // so revealed tapes stroke with true uniform dashes instead of resetting dash phase per convex hull subpath!
+        // Build ONE continuous closed outer perimeter path sitting `rOut = r + 0.35` outside the swept chisel
+        // capsule so revealed tapes render 100% intact uniform dashes around slanted chisel caps & curves
+        // (never erased by `.clear` of `fillPath`, while `.clear` still cleanly strips interior self-overlaps).
+        let rOut = r + 0.35
         var outerLeft: [CGPoint] = []
         var outerRight: [CGPoint] = []
         outerLeft.reserveCapacity(n)
         outerRight.reserveCapacity(n)
         for i in 0..<n {
-            let t = tangents[i]
-            var pn = CGPoint(x: -t.y, y: t.x)
-            if pn.x * nibs[i].x + pn.y * nibs[i].y < 0 {
-                pn = CGPoint(x: -pn.x, y: -pn.y)
+            // Compute outward normal along each actual rail (handles slanted & rotating Apple Pencil chisel nibs).
+            let lPrev = leftPts[max(0, i - 1)], lNext = leftPts[min(n - 1, i + 1)]
+            let ldx = lNext.x - lPrev.x, ldy = lNext.y - lPrev.y
+            let lLen = hypot(ldx, ldy)
+            var ln = lLen > 1e-4 ? CGPoint(x: -ldy / lLen, y: ldx / lLen) : nibs[i]
+            if ln.x * nibs[i].x + ln.y * nibs[i].y < 0 { ln = CGPoint(x: -ln.x, y: -ln.y) }
+
+            let rPrev = rightPts[max(0, i - 1)], rNext = rightPts[min(n - 1, i + 1)]
+            let rdx = rNext.x - rPrev.x, rdy = rNext.y - rPrev.y
+            let rLen = hypot(rdx, rdy)
+            var rn = rLen > 1e-4 ? CGPoint(x: -rdy / rLen, y: rdx / rLen) : CGPoint(x: -nibs[i].x, y: -nibs[i].y)
+            if rn.x * (-nibs[i].x) + rn.y * (-nibs[i].y) < 0 { rn = CGPoint(x: -rn.x, y: -rn.y) }
+
+            outerLeft.append(CGPoint(x: leftPts[i].x + ln.x * rOut, y: leftPts[i].y + ln.y * rOut))
+            outerRight.append(CGPoint(x: rightPts[i].x + rn.x * rOut, y: rightPts[i].y + rn.y * rOut))
+        }
+
+        // True chisel-perpendicular outward end/start cap normals + extremal cap indices (immune to pen-down/lift hooks).
+        func chiselCapNormal(nib: CGPoint, preferDir: CGPoint) -> CGPoint {
+            var cn = CGPoint(x: -nib.y, y: nib.x)
+            let len = hypot(cn.x, cn.y)
+            if len > 1e-4 { cn = CGPoint(x: cn.x / len, y: cn.y / len) }
+            if cn.x * preferDir.x + cn.y * preferDir.y < 0 { cn = CGPoint(x: -cn.x, y: -cn.y) }
+            return cn
+        }
+
+        let endPrefer: CGPoint = {
+            let back = pts[max(0, n - 4)]
+            let dx = pts[n - 1].x - back.x, dy = pts[n - 1].y - back.y
+            return hypot(dx, dy) > 1e-3 ? CGPoint(x: dx, y: dy) : tangents[n - 1]
+        }()
+        let nEnd = chiselCapNormal(nib: nibs[n - 1], preferDir: endPrefer)
+        var endCapIdx = n - 1
+        var bestEndProj = -CGFloat.greatestFiniteMagnitude
+        for k in max(0, n - 6)..<n {
+            let proj = max(leftPts[k].x * nEnd.x + leftPts[k].y * nEnd.y,
+                           rightPts[k].x * nEnd.x + rightPts[k].y * nEnd.y)
+            if proj > bestEndProj { bestEndProj = proj; endCapIdx = k }
+        }
+
+        let startPrefer: CGPoint = {
+            let fwd = pts[min(n - 1, 4)]
+            let dx = pts[0].x - fwd.x, dy = pts[0].y - fwd.y
+            return hypot(dx, dy) > 1e-3 ? CGPoint(x: dx, y: dy) : CGPoint(x: -tangents[0].x, y: -tangents[0].y)
+        }()
+        let nStart = chiselCapNormal(nib: nibs[0], preferDir: startPrefer)
+        var startCapIdx = 0
+        var bestStartProj = -CGFloat.greatestFiniteMagnitude
+        for k in 0...min(n - 1, 5) {
+            let proj = max(leftPts[k].x * nStart.x + leftPts[k].y * nStart.y,
+                           rightPts[k].x * nStart.x + rightPts[k].y * nStart.y)
+            if proj > bestStartProj { bestStartProj = proj; startCapIdx = k }
+        }
+
+        func appendShortestArc(_ path: CGMutablePath, center: CGPoint, radius: CGFloat, from: CGPoint, to: CGPoint) {
+            let a0 = atan2(from.y - center.y, from.x - center.x)
+            let a1 = atan2(to.y - center.y, to.x - center.x)
+            let delta = atan2(sin(a1 - a0), cos(a1 - a0))
+            let steps = 4
+            for s in 1...steps {
+                let a = a0 + delta * (CGFloat(s) / CGFloat(steps))
+                path.addLine(to: CGPoint(x: center.x + cos(a) * radius, y: center.y + sin(a) * radius))
             }
-            outerLeft.append(CGPoint(x: leftPts[i].x + pn.x * r, y: leftPts[i].y + pn.y * r))
-            outerRight.append(CGPoint(x: rightPts[i].x - pn.x * r, y: rightPts[i].y - pn.y * r))
         }
+
         let continuousOutline = CGMutablePath()
-        continuousOutline.move(to: outerLeft[0])
-        for i in 1..<n {
-            continuousOutline.addLine(to: outerLeft[i])
+        let firstIdx = min(startCapIdx, endCapIdx)
+        let lastIdx = max(startCapIdx, endCapIdx)
+        continuousOutline.move(to: outerLeft[firstIdx])
+        if firstIdx < lastIdx {
+            for i in (firstIdx + 1)...lastIdx {
+                continuousOutline.addLine(to: outerLeft[i])
+            }
         }
-        // End cap around n - 1
-        let tEnd = tangents[n - 1]
-        continuousOutline.addLine(to: CGPoint(x: leftPts[n - 1].x + tEnd.x * r, y: leftPts[n - 1].y + tEnd.y * r))
-        continuousOutline.addLine(to: CGPoint(x: rightPts[n - 1].x + tEnd.x * r, y: rightPts[n - 1].y + tEnd.y * r))
-        continuousOutline.addLine(to: outerRight[n - 1])
-        for i in stride(from: n - 2, through: 0, by: -1) {
-            continuousOutline.addLine(to: outerRight[i])
+        // Rounded chisel end cap around `lastIdx`
+        let endCapL = CGPoint(x: leftPts[lastIdx].x + nEnd.x * rOut, y: leftPts[lastIdx].y + nEnd.y * rOut)
+        let endCapR = CGPoint(x: rightPts[lastIdx].x + nEnd.x * rOut, y: rightPts[lastIdx].y + nEnd.y * rOut)
+        appendShortestArc(continuousOutline, center: leftPts[lastIdx], radius: rOut, from: outerLeft[lastIdx], to: endCapL)
+        continuousOutline.addLine(to: endCapR)
+        appendShortestArc(continuousOutline, center: rightPts[lastIdx], radius: rOut, from: endCapR, to: outerRight[lastIdx])
+        if lastIdx > firstIdx {
+            for i in stride(from: lastIdx - 1, through: firstIdx, by: -1) {
+                continuousOutline.addLine(to: outerRight[i])
+            }
         }
-        // Start cap around 0
-        let tStart = tangents[0]
-        continuousOutline.addLine(to: CGPoint(x: rightPts[0].x - tStart.x * r, y: rightPts[0].y - tStart.y * r))
-        continuousOutline.addLine(to: CGPoint(x: leftPts[0].x - tStart.x * r, y: leftPts[0].y - tStart.y * r))
+        // Rounded chisel start cap around `firstIdx`
+        let startCapR = CGPoint(x: rightPts[firstIdx].x + nStart.x * rOut, y: rightPts[firstIdx].y + nStart.y * rOut)
+        let startCapL = CGPoint(x: leftPts[firstIdx].x + nStart.x * rOut, y: leftPts[firstIdx].y + nStart.y * rOut)
+        appendShortestArc(continuousOutline, center: rightPts[firstIdx], radius: rOut, from: outerRight[firstIdx], to: startCapR)
+        continuousOutline.addLine(to: startCapL)
+        appendShortestArc(continuousOutline, center: leftPts[firstIdx], radius: rOut, from: startCapL, to: outerLeft[firstIdx])
         continuousOutline.closeSubpath()
 
         // 5. Fixed global bottom-right light normal so tape shadow NEVER flips 180° or teleports while curving.
@@ -1241,12 +1352,16 @@ enum StrokeRenderer {
                 : base
 
             if tape.revealed {
+                let softEdge = hasHSB
+                    ? UIColor(hue: h, saturation: min(1, s * 1.08), brightness: max(0.28, b * 0.78), alpha: 1)
+                    : base
                 context.saveGState()
                 context.addPath(fillPath)
-                context.setStrokeColor(darkerEdge.withAlphaComponent(0.24).cgColor)
-                context.setLineWidth(1.0)
+                context.setStrokeColor(softEdge.withAlphaComponent(0.20).cgColor)
+                context.setLineWidth(1.1)
                 context.setLineJoin(.round)
-                context.setLineDash(phase: 0, lengths: [5, 4])
+                context.setLineCap(.round)
+                context.setLineDash(phase: 0, lengths: [6, 4.5])
                 context.strokePath()
                 context.restoreGState()
                 return
@@ -1304,17 +1419,20 @@ enum StrokeRenderer {
             : base
 
         if tape.revealed {
-            var tightLayerRect = stripBounds.insetBy(dx: -4, dy: -4)
+            let softEdge = hasHSB
+                ? UIColor(hue: h, saturation: min(1, s * 1.08), brightness: max(0.28, b * 0.78), alpha: 1)
+                : base
+            var tightLayerRect = outlinePath.boundingBoxOfPath.union(stripBounds).insetBy(dx: -8, dy: -8)
             if !clipBox.isNull && !clipBox.isEmpty {
-                tightLayerRect = tightLayerRect.intersection(clipBox.insetBy(dx: -4, dy: -4))
+                tightLayerRect = tightLayerRect.intersection(clipBox.insetBy(dx: -8, dy: -8))
             }
             guard !tightLayerRect.isNull, !tightLayerRect.isEmpty else { return }
             context.saveGState()
-            context.setAlpha(0.42)
+            context.setAlpha(0.24)
             context.beginTransparencyLayer(in: tightLayerRect, auxiliaryInfo: nil)
             context.addPath(outlinePath)
-            context.setStrokeColor(darkerEdge.cgColor)
-            context.setLineWidth(2.2)
+            context.setStrokeColor(softEdge.cgColor)
+            context.setLineWidth(1.85)
             context.setLineJoin(.round)
             context.setLineCap(.round)
             context.setMiterLimit(2.0)

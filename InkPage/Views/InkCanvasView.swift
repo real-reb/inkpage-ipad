@@ -298,9 +298,14 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 }
                 keepExcludedBackdropOnNextContentSet = false
                 if !isErasing && !appendingInk { invalidateCache() }
-            } else if case .awaitingContentChange = selectionCommitState, !isErasing && !appendingInk {
-                selectionCommitState = .awaitingCurrentRender
-                invalidateCache()
+            } else if !isErasing && !appendingInk {
+                switch selectionCommitState {
+                case .awaitingContentChange, .awaitingCurrentRender:
+                    selectionCommitState = .awaitingCurrentRender
+                    invalidateCache()
+                default:
+                    break
+                }
             }
         }
     }
@@ -423,19 +428,20 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let visible = showTopSeamHairline && !isInfiniteWhiteboard && bounds.width > 0
         seamHairlineLayer.isHidden = !visible
         if visible {
-            // Option C (2.0pt in page space) sitting strictly on the bottom layer (zPosition = -10)
-            // underneath all ink, tapes, images, shapes, and text boxes with zero dead gap!
-            let lineH = max(1.0, 2.0 * max(scaleY, 0.5))
-            seamHairlineLayer.frame = CGRect(x: 0, y: -lineH * 0.5, width: bounds.width, height: lineH)
+            // 1.0pt page-space hairline anchored strictly inside `y >= 0` of this page (zPosition = -10),
+            // so elevating either page during cross-page lasso/drag NEVER covers half the line or alters gap width!
+            let lineH = max(1.0 / max(zoomRenderScale, 1.0), 1.0 * max(scaleY, 0.5))
+            seamHairlineLayer.frame = CGRect(x: 0, y: 0, width: bounds.width, height: lineH)
             seamHairlineLayer.backgroundColor = (night
-                ? UIColor.white.withAlphaComponent(0.12)
-                : UIColor.black.withAlphaComponent(0.085)).cgColor
+                ? UIColor.white.withAlphaComponent(0.18)
+                : UIColor.black.withAlphaComponent(0.145)).cgColor
         }
         CATransaction.commit()
     }
     /// Cross-page writing, tape, laser & erasing hooks wired by PDFCanvasView.Coordinator.
     var onCrossPageLookup: ((CGPoint, InkCanvasView) -> (pageIndex: Int, pagePoint: CGPoint, canvas: InkCanvasView)?)?
     var onCrossPageNeighbors: ((InkCanvasView) -> [InkCanvasView])?
+    var onConsolidateCrossPageLasso: ((Int, LassoSelection, [(sourcePage: Int, selection: LassoSelection, dx: Double, dy: Double)]) -> LassoSelection)?
     var onHoverErasePreviewChanged: ((Set<UUID>, Set<UUID>) -> Void)?
     var onCrossPageStrokesFinished: (([(Int, InkStroke)]) -> Void)?
     var onCrossPageErasePoint: ((Int, CGPoint?, CGPoint, ToolSettings) -> Void)?
@@ -990,13 +996,299 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private var needsPersistentCrossPageElevation: Bool {
         guard !isInfiniteWhiteboard else { return false }
         if inlineText != nil { return true }
-        if selection != nil && !isDrawingLasso && lassoPolygon.count > 1 {
-            return lassoPolygon.contains {
-                $0.y < 0 || $0.y > Double(pageSize.height)
-                    || $0.x < 0 || $0.x > Double(pageSize.width)
+        if let sel = selection, !isDrawingLasso, lassoPolygon.count > 1 {
+            let minX: CGFloat = 14
+            let maxX: CGFloat = max(minX, pageSize.width - 14)
+            let minY: CGFloat = 14
+            // Account for corner knobs and bottom rotation handle (+74pt below selection box)
+            let maxY: CGFloat = max(minY, pageSize.height - 82)
+            if lassoPolygon.contains(where: { $0.x < minX || $0.x > maxX || $0.y < minY || $0.y > maxY }) {
+                return true
+            }
+            if !sel.bounds.isNull && !sel.bounds.isEmpty {
+                if sel.bounds.minX < minX || sel.bounds.maxX > maxX || sel.bounds.minY < minY || sel.bounds.maxY > maxY {
+                    return true
+                }
             }
         }
         return false
+    }
+
+    private func forceClearShapePreviewLayer() {
+        deferShapePreviewClear = false
+        pendingShapePreviewReveal = false
+        guard shapePreviewLayer.path != nil || shapePreviewLayer.fillColor != nil || shapePreviewLayer.isHidden else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        shapePreviewLayer.path = nil
+        shapePreviewLayer.fillColor = nil
+        shapePreviewLayer.isHidden = false
+        CATransaction.commit()
+    }
+
+    // MARK: - Intent-Aware 60/120Hz Selection-Drag Edge Auto-Scroll
+
+    private var autoScrollLink: CADisplayLink?
+    private var autoScrollLastTick: CFTimeInterval = 0
+    private var autoScrollWindowPoint: CGPoint = .zero
+    private var autoScrollDragStartWindowY: CGFloat = 0
+    private var autoScrollZoneEntryWindowY: CGFloat?
+    private var autoScrollZoneEnterTime: CFTimeInterval = 0
+    private var autoScrollPeakPushWindowY: CGFloat = 0
+    private var autoScrollDirection: Int = 0 // -1 = up, 0 = idle, +1 = down
+    private var autoScrollIntentConfirmed = false
+    private var autoScrollVelocityY: CGFloat = 0 // screen pt/sec (smoothed)
+    private var autoScrollIsTextBox = false
+
+    private func enclosingPDFScrollView() -> UIScrollView? {
+        guard !isInfiniteWhiteboard else { return nil }
+        var cur = superview
+        while let v = cur {
+            if let sv = v as? UIScrollView { return sv }
+            cur = v.superview
+        }
+        return nil
+    }
+
+    private func beginSelectionAutoScrollTracking(windowPoint: CGPoint, isTextBox: Bool = false) {
+        stopSelectionAutoScroll()
+        autoScrollWindowPoint = windowPoint
+        autoScrollDragStartWindowY = windowPoint.y
+        autoScrollZoneEntryWindowY = nil
+        autoScrollZoneEnterTime = 0
+        autoScrollPeakPushWindowY = windowPoint.y
+        autoScrollDirection = 0
+        autoScrollIntentConfirmed = false
+        autoScrollVelocityY = 0
+        autoScrollIsTextBox = isTextBox
+    }
+
+    private func updateSelectionAutoScrollTracking(windowPoint: CGPoint) {
+        guard let win = window else {
+            stopSelectionAutoScroll()
+            return
+        }
+        autoScrollWindowPoint = windowPoint
+        let viewportInWin: CGRect
+        let topZone: CGFloat
+        let bottomZone: CGFloat
+        if let sv = enclosingPDFScrollView() {
+            viewportInWin = sv.convert(sv.bounds, to: win)
+            topZone = max(86, sv.safeAreaInsets.top + 68)
+            bottomZone = max(86, sv.safeAreaInsets.bottom + 64)
+        } else if isInfiniteWhiteboard {
+            viewportInWin = convert(bounds, to: win)
+            topZone = max(86, safeAreaInsets.top + 68)
+            bottomZone = max(86, safeAreaInsets.bottom + 64)
+        } else {
+            stopSelectionAutoScroll()
+            return
+        }
+        guard viewportInWin.height > topZone + bottomZone + 40 else {
+            stopSelectionAutoScroll()
+            return
+        }
+
+        let distTop = windowPoint.y - viewportInWin.minY
+        let distBottom = viewportInWin.maxY - windowPoint.y
+        let newDir: Int
+        if distBottom < bottomZone {
+            newDir = 1
+        } else if distTop < topZone {
+            newDir = -1
+        } else {
+            newDir = 0
+        }
+
+        let now = CACurrentMediaTime()
+        if newDir == 0 {
+            autoScrollDirection = 0
+            autoScrollZoneEntryWindowY = nil
+            autoScrollIntentConfirmed = false
+            // Keep link running briefly to coast velocity smoothly to 0 if already scrolling.
+            if abs(autoScrollVelocityY) < 4 {
+                stopSelectionAutoScroll()
+            }
+            return
+        }
+
+        if newDir != autoScrollDirection {
+            autoScrollDirection = newDir
+            autoScrollZoneEntryWindowY = windowPoint.y
+            autoScrollZoneEnterTime = now
+            autoScrollPeakPushWindowY = windowPoint.y
+            autoScrollIntentConfirmed = false
+        } else {
+            // Update deepest push into the edge zone; detect inward pull-back immediately!
+            if newDir > 0 {
+                if windowPoint.y > autoScrollPeakPushWindowY {
+                    autoScrollPeakPushWindowY = windowPoint.y
+                } else if autoScrollPeakPushWindowY - windowPoint.y > 14 {
+                    autoScrollIntentConfirmed = false
+                    autoScrollZoneEntryWindowY = windowPoint.y
+                    autoScrollZoneEnterTime = now
+                    autoScrollPeakPushWindowY = windowPoint.y
+                }
+            } else {
+                if windowPoint.y < autoScrollPeakPushWindowY {
+                    autoScrollPeakPushWindowY = windowPoint.y
+                } else if windowPoint.y - autoScrollPeakPushWindowY > 14 {
+                    autoScrollIntentConfirmed = false
+                    autoScrollZoneEntryWindowY = windowPoint.y
+                    autoScrollZoneEnterTime = now
+                    autoScrollPeakPushWindowY = windowPoint.y
+                }
+            }
+        }
+
+        // Strict intent detection: require clear directional movement toward the edge
+        // AND either active outward push >= 10pt inside the zone OR deliberate dwell >= 0.16s!
+        let totalDirectionalDrag = (windowPoint.y - autoScrollDragStartWindowY) * CGFloat(newDir)
+        let pushPastEntry = (windowPoint.y - (autoScrollZoneEntryWindowY ?? windowPoint.y)) * CGFloat(newDir)
+        let depthIntoZone = newDir > 0 ? max(0, bottomZone - distBottom) : max(0, topZone - distTop)
+        let dwell = now - autoScrollZoneEnterTime
+        if !autoScrollIntentConfirmed {
+            let approachedTowardEdge = totalDirectionalDrag >= 14 || pushPastEntry >= 10
+            let confirmedPush = pushPastEntry >= 12
+            let confirmedDwell = dwell >= 0.16 && depthIntoZone >= 16
+            if approachedTowardEdge && (confirmedPush || confirmedDwell) {
+                autoScrollIntentConfirmed = true
+            }
+        }
+
+        if autoScrollLink == nil && (autoScrollIntentConfirmed || abs(autoScrollVelocityY) >= 4 || autoScrollDirection != 0) {
+            let link = CADisplayLink(target: self, selector: #selector(handleSelectionAutoScrollTick(_:)))
+            let hz = Float(window?.screen.maximumFramesPerSecond ?? 60)
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: min(60, hz), maximum: hz, preferred: hz)
+            link.add(to: .main, forMode: .common)
+            autoScrollLink = link
+            autoScrollLastTick = now
+        }
+    }
+
+    private func stopSelectionAutoScroll() {
+        autoScrollLink?.invalidate()
+        autoScrollLink = nil
+        autoScrollDirection = 0
+        autoScrollZoneEntryWindowY = nil
+        autoScrollIntentConfirmed = false
+        autoScrollVelocityY = 0
+        autoScrollIsTextBox = false
+    }
+
+    @objc private func handleSelectionAutoScrollTick(_ link: CADisplayLink) {
+        let now = link.timestamp > 0 ? link.timestamp : CACurrentMediaTime()
+        let dt = CGFloat(min(max(now - autoScrollLastTick, 1.0 / 240.0), 1.0 / 20.0))
+        autoScrollLastTick = now
+
+        let activeDragValid = autoScrollIsTextBox
+            ? (isDraggingTextBox && inlineText != nil)
+            : (isMovingSelection && handle == nil && activeTouch != nil)
+        guard activeDragValid, let win = window else {
+            stopSelectionAutoScroll()
+            return
+        }
+
+        let viewportInWin: CGRect
+        let topZone: CGFloat
+        let bottomZone: CGFloat
+        let pdfScroll = enclosingPDFScrollView()
+        if let sv = pdfScroll {
+            viewportInWin = sv.convert(sv.bounds, to: win)
+            topZone = max(86, sv.safeAreaInsets.top + 68)
+            bottomZone = max(86, sv.safeAreaInsets.bottom + 64)
+        } else if isInfiniteWhiteboard {
+            viewportInWin = convert(bounds, to: win)
+            topZone = max(86, safeAreaInsets.top + 68)
+            bottomZone = max(86, safeAreaInsets.bottom + 64)
+        } else {
+            stopSelectionAutoScroll()
+            return
+        }
+
+        // Re-check dwell intent inside the tick so holding steady inside the hot-zone triggers smoothly even without new touch samples!
+        let distTop = autoScrollWindowPoint.y - viewportInWin.minY
+        let distBottom = viewportInWin.maxY - autoScrollWindowPoint.y
+        if !autoScrollIntentConfirmed && autoScrollDirection != 0 {
+            let totalDir = (autoScrollWindowPoint.y - autoScrollDragStartWindowY) * CGFloat(autoScrollDirection)
+            let pushPast = (autoScrollWindowPoint.y - (autoScrollZoneEntryWindowY ?? autoScrollWindowPoint.y)) * CGFloat(autoScrollDirection)
+            let depth = autoScrollDirection > 0 ? max(0, bottomZone - distBottom) : max(0, topZone - distTop)
+            let dwell = CACurrentMediaTime() - autoScrollZoneEnterTime
+            if (totalDir >= 14 || pushPast >= 10) && (pushPast >= 12 || (dwell >= 0.16 && depth >= 16)) {
+                autoScrollIntentConfirmed = true
+            }
+        }
+
+        var targetSpeed: CGFloat = 0
+        if autoScrollIntentConfirmed && autoScrollDirection != 0 {
+            let zoneLen = autoScrollDirection > 0 ? bottomZone : topZone
+            let distEdge = autoScrollDirection > 0 ? distBottom : distTop
+            let t = min(CGFloat(1), max(CGFloat(0), (zoneLen - distEdge) / max(1, zoneLen)))
+            // Smooth quadratic-cubic speed ramp: gentle 115 pt/s near threshold up to 780 pt/s near screen edge.
+            targetSpeed = (115.0 + 665.0 * pow(t, 2.15)) * CGFloat(autoScrollDirection)
+        }
+
+        // Frame-rate-independent exponential velocity smoothing (silky ease-in & ease-out!).
+        let smoothRate: CGFloat = targetSpeed == 0 ? 20.0 : 12.0
+        let alpha = 1.0 - exp(-dt * smoothRate)
+        autoScrollVelocityY += (targetSpeed - autoScrollVelocityY) * alpha
+        if targetSpeed == 0 && abs(autoScrollVelocityY) < 4.0 {
+            autoScrollVelocityY = 0
+            if autoScrollDirection == 0 { stopSelectionAutoScroll() }
+            return
+        }
+
+        let stepScreenY = autoScrollVelocityY * dt
+        guard abs(stepScreenY) > 0.05 else { return }
+
+        if let sv = pdfScroll {
+            let minY = -sv.adjustedContentInset.top
+            let maxY = max(minY, sv.contentSize.height - sv.bounds.height + sv.adjustedContentInset.bottom)
+            let oldY = sv.contentOffset.y
+            let nextY = min(max(oldY + stepScreenY, minY), maxY)
+            let applied = nextY - oldY
+            guard abs(applied) > 0.05 else {
+                autoScrollVelocityY = 0
+                return
+            }
+            sv.contentOffset.y = nextY
+            if autoScrollIsTextBox, let editor = inlineText {
+                let pageDeltaY = applied / max(scaleY * max(zoomRenderScale, 0.01), 0.001)
+                if var box = dragBox {
+                    box.origin.y += pageDeltaY
+                    dragBox = box
+                }
+                textOrigin.y += pageDeltaY
+                clearAlignmentGuides()
+                positionText(editor)
+            } else {
+                // Re-project window touch point into scrolled canvas so dragged selection stays locked 0.0px under finger/Pencil!
+                let liveViewPt = convert(autoScrollWindowPoint, from: win)
+                let livePagePt = pagePoint(from: liveViewPt)
+                moveOffset = CGPoint(x: livePagePt.x - moveStart.x, y: livePagePt.y - moveStart.y)
+                clearAlignmentGuides()
+                translateDrag(moveOffset)
+            }
+        } else if isInfiniteWhiteboard {
+            let nextCam = CGPoint(x: cameraOffset.x, y: cameraOffset.y - stepScreenY)
+            setCamera(zoom: whiteboardZoom, offset: nextCam)
+            if autoScrollIsTextBox, let editor = inlineText {
+                let pageDeltaY = stepScreenY / max(scaleY, 0.001)
+                if var box = dragBox {
+                    box.origin.y += pageDeltaY
+                    dragBox = box
+                }
+                textOrigin.y += pageDeltaY
+                clearAlignmentGuides()
+                positionText(editor)
+            } else {
+                let liveViewPt = convert(autoScrollWindowPoint, from: win)
+                let livePagePt = pagePoint(from: liveViewPt)
+                moveOffset = CGPoint(x: livePagePt.x - moveStart.x, y: livePagePt.y - moveStart.y)
+                clearAlignmentGuides()
+                translateDrag(moveOffset)
+            }
+        }
     }
 
     private func cancelActiveDragPreview() {
@@ -1006,11 +1298,13 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         setCrossPageElevation(needsPersistentCrossPageElevation)
         let hadDeferredShape = deferShapePreviewClear
         deferShapePreviewClear = false
-        guard dragLayer.contents != nil || !dragLayer.isHidden || hadDeferredShape || shapePreviewLayer.isHidden else { return }
+        let hasStaleShape = hadDeferredShape || shapePreviewLayer.path != nil || shapePreviewLayer.fillColor != nil || shapePreviewLayer.isHidden
+        guard dragLayer.contents != nil || !dragLayer.isHidden || hasStaleShape else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        if hadDeferredShape {
+        if hasStaleShape {
             shapePreviewLayer.path = nil
+            shapePreviewLayer.fillColor = nil
         }
         shapePreviewLayer.isHidden = false
         dragLayer.removeAllAnimations()
@@ -1695,11 +1989,16 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         impact.impactOccurred(intensity: completed ? 0.75 : 0.52, at: p)
     }
 
+    private var lastSmartHighlightHapticAt: CFTimeInterval = 0
+
     /// Crisp per-step tactile feedback when smart-highlighting native PDF text.
-    /// Fires once per newly expanded selection step (1 tick per character when dragging slowly,
-    /// 1 tick per sweep update when dragging quickly across lines).
-    private func smartHighlightStepHaptic() {
+    /// Fires immediately whenever a new segment/line band is added (`strong: true`),
+    /// and with light cadence as the highlight expands along a line.
+    func smartHighlightStepHaptic(strong: Bool = false) {
         guard !UserDefaults.standard.bool(forKey: "disablePencilHaptics") else { return }
+        let now = CACurrentMediaTime()
+        if !strong && (now - lastSmartHighlightHapticAt) < 0.045 { return }
+        lastSmartHighlightHapticAt = now
         if #available(iOS 17.5, *), let touch = activeTouch, touch.type == .pencil {
             let p = touch.location(in: self)
             let feedback = (feedbackObject as? UICanvasFeedbackGenerator) ?? UICanvasFeedbackGenerator(view: self)
@@ -1707,7 +2006,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             feedback.alignmentOccurred(at: p)
             let impact = (impactFeedbackObject as? UIImpactFeedbackGenerator) ?? UIImpactFeedbackGenerator(style: .light, view: self)
             impactFeedbackObject = impact
-            impact.impactOccurred(intensity: 0.42, at: p)
+            impact.impactOccurred(intensity: strong ? 0.58 : 0.42, at: p)
         } else {
             alignHaptic.selectionChanged()
             alignHaptic.prepare()
@@ -1955,65 +2254,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         // PDFKit line selections can expand into adjacent text runs. Keep the
         // same glyph boxes as the initial hit and coalesce only on one baseline.
         guard let string = pdfPage.string as NSString?, NSMaxRange(range) <= string.length else { return nil }
-        // Coalesce glyphs on the same visual baseline using MAX line height so short punctuation
-        // (e.g. ，。、：,.) never splits into tiny shrunken rects or causes height jumps!
-        struct LineGroup {
-            var rect: CGRect
-            var maxGlyphH: CGFloat
-            var typicalTop: CGFloat
-            var typicalBottom: CGFloat
-            var hasFullGlyph: Bool
-        }
-        var groups: [LineGroup] = []
-        for index in range.location..<NSMaxRange(range) {
-            guard let glyph = highlightGlyphs[index] ?? pageCoordRect(fromPDF: pdfPage.characterBounds(at: index)),
-                  glyph.width > 0, glyph.height > 0, glyph.width.isFinite, glyph.height.isFinite else { continue }
-            if isSmartHighlightingPDF { highlightGlyphs[index] = glyph }
-            let ch = string.substring(with: NSRange(location: index, length: 1))
-            let isPunct = ch.trimmingCharacters(in: .punctuationCharacters.union(.whitespacesAndNewlines)).isEmpty
-            if var last = groups.last {
-                let refH = max(last.maxGlyphH, glyph.height)
-                let sameLineY = (glyph.minY <= last.rect.maxY + refH * 0.35 && glyph.maxY >= last.rect.minY - refH * 0.35)
-                    || abs(last.rect.midY - glyph.midY) < refH * 0.65
-                let horizClose = glyph.minX <= last.rect.maxX + refH * 2.4 && glyph.maxX >= last.rect.minX - refH * 2.4
-                if sameLineY && horizClose {
-                    last.rect = last.rect.union(glyph)
-                    if !isPunct && glyph.height >= last.maxGlyphH * 0.65 {
-                        if !last.hasFullGlyph {
-                            last.typicalTop = glyph.minY
-                            last.typicalBottom = glyph.maxY
-                            last.hasFullGlyph = true
-                        } else {
-                            last.typicalTop = min(last.typicalTop, glyph.minY)
-                            last.typicalBottom = max(last.typicalBottom, glyph.maxY)
-                        }
-                        last.maxGlyphH = max(last.maxGlyphH, glyph.height)
-                    }
-                    groups[groups.count - 1] = last
-                    continue
-                }
-            }
-            groups.append(LineGroup(
-                rect: glyph,
-                maxGlyphH: glyph.height,
-                typicalTop: glyph.minY,
-                typicalBottom: glyph.maxY,
-                hasFullGlyph: !isPunct
-            ))
-        }
-        // If any group only contained punctuation, normalize its height to neighboring full-glyph line height.
-        let fallbackH = groups.first(where: { $0.hasFullGlyph }).map { $0.typicalBottom - $0.typicalTop }
-        let bands: [CGRect] = groups.map { g in
-            if g.hasFullGlyph {
-                let top = min(g.rect.minY, g.typicalTop)
-                let bottom = max(g.rect.maxY, g.typicalBottom)
-                return CGRect(x: g.rect.minX, y: top, width: g.rect.width, height: max(bottom - top, g.maxGlyphH))
-            } else if let h = fallbackH, h > g.rect.height {
-                let bottom = g.rect.maxY
-                return CGRect(x: g.rect.minX, y: bottom - h, width: g.rect.width, height: h)
-            }
-            return g.rect
-        }
+        let bands = normalizedLineBands(for: range, on: pdfPage, string: string)
         guard let first = bands.first, let last = bands.last else { return nil }
         return (string.substring(with: range), bands, CGPoint(x: first.minX, y: first.midY), CGPoint(x: last.maxX, y: last.midY))
     }
@@ -2023,6 +2264,24 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         return convert(vr, to: nil)
     }
 
+    /// Nearest-character lookup around a PDF coordinate so crossing inter-line whitespace NEVER
+    /// falls back to `0` or `lastIdx` (which previously flashed the entire page in highlight!).
+    private func nearestPDFCharacterIndex(on pdfPage: PDFPage, near pt: CGPoint) -> Int? {
+        let count = pdfPage.numberOfCharacters
+        guard count > 0 else { return nil }
+        let direct = pdfPage.characterIndex(at: pt)
+        if direct >= 0 && direct < count { return direct }
+        let probeOffsets: [(CGFloat, CGFloat)] = [
+            (-3, 0), (3, 0), (0, -2.5), (0, 2.5),
+            (-6, 0), (6, 0), (-4, -3), (4, -3), (-4, 3), (4, 3)
+        ]
+        for (dx, dy) in probeOffsets {
+            let idx = pdfPage.characterIndex(at: CGPoint(x: pt.x + dx, y: pt.y + dy))
+            if idx >= 0 && idx < count { return idx }
+        }
+        return nil
+    }
+
     /// Generalized N-page native PDF character range extractor.
     /// Pass `startPt = nil` to begin at character 0 of this page, and/or `endPt = nil` to extend to the last character.
     func pdfCharacterRange(from startPt: CGPoint?, to endPt: CGPoint?) -> (text: String, rects: [CGRect])? {
@@ -2030,9 +2289,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let lastIdx = pdfPage.numberOfCharacters - 1
         let i: Int
         if let startPt {
-            guard let pa = pdfCoord(fromPage: startPt) else { return nil }
-            let hit = pdfPage.characterIndex(at: pa)
-            i = hit >= 0 ? min(hit, lastIdx) : 0
+            guard let pa = pdfCoord(fromPage: startPt),
+                  let hit = nearestPDFCharacterIndex(on: pdfPage, near: pa) else { return nil }
+            i = min(hit, lastIdx)
         } else {
             i = 0
         }
@@ -2040,12 +2299,19 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         if let endPt {
             guard let pb = pdfCoord(fromPage: endPt) else { return nil }
             var hit = pdfPage.characterIndex(at: pb)
-            let anchor = pdfPage.characterBounds(at: i)
-            if startPt != nil && abs(anchor.midY - pb.y) < anchor.height * 0.62 {
-                let snapped = pdfPage.characterIndex(at: CGPoint(x: pb.x, y: anchor.midY))
-                if snapped >= 0 { hit = snapped }
+            if startPt != nil {
+                let anchor = pdfPage.characterBounds(at: i)
+                if abs(anchor.midY - pb.y) < anchor.height * 0.55 {
+                    let snapped = pdfPage.characterIndex(at: CGPoint(x: pb.x, y: anchor.midY))
+                    if snapped >= 0 && snapped <= lastIdx { hit = snapped }
+                }
             }
-            j = hit >= 0 ? min(hit, lastIdx) : lastIdx
+            if hit < 0 || hit > lastIdx {
+                // Crossing blank inter-line whitespace: probe nearby glyph only; NEVER jump to `lastIdx`!
+                guard let near = nearestPDFCharacterIndex(on: pdfPage, near: pb) else { return nil }
+                hit = near
+            }
+            j = min(hit, lastIdx)
         } else {
             j = lastIdx
         }
@@ -2067,16 +2333,26 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             var hasFullGlyph: Bool
         }
         var groups: [LineGroup] = []
+        var forceNewLine = false
         for index in range.location..<NSMaxRange(range) {
+            let ch = string.substring(with: NSRange(location: index, length: 1))
+            if ch == "\n" || ch == "\r" {
+                forceNewLine = true
+                continue
+            }
             guard let glyph = highlightGlyphs[index] ?? pageCoordRect(fromPDF: pdfPage.characterBounds(at: index)),
                   glyph.width > 0, glyph.height > 0, glyph.width.isFinite, glyph.height.isFinite else { continue }
             if isSmartHighlightingPDF { highlightGlyphs[index] = glyph }
-            let ch = string.substring(with: NSRange(location: index, length: 1))
             let isPunct = ch.trimmingCharacters(in: .punctuationCharacters.union(.whitespacesAndNewlines)).isEmpty
-            if var last = groups.last {
+            if !forceNewLine, var last = groups.last {
+                let minH = max(2.0, min(last.maxGlyphH, glyph.height))
                 let refH = max(last.maxGlyphH, glyph.height)
-                let sameLineY = (glyph.minY <= last.rect.maxY + refH * 0.35 && glyph.maxY >= last.rect.minY - refH * 0.35)
-                    || abs(last.rect.midY - glyph.midY) < refH * 0.65
+                let baseTop = last.hasFullGlyph ? last.typicalTop : last.rect.minY
+                let baseBot = last.hasFullGlyph ? last.typicalBottom : last.rect.maxY
+                let baseMid = (baseTop + baseBot) * 0.5
+                let vOverlap = min(baseBot, glyph.maxY) - max(baseTop, glyph.minY)
+                // Distinct lines with tight leading (even 1.5pt gap!) must NEVER fuse into one double-height block!
+                let sameLineY = vOverlap > minH * 0.25 || abs(baseMid - glyph.midY) < minH * 0.45
                 let horizClose = glyph.minX <= last.rect.maxX + refH * 2.4 && glyph.maxX >= last.rect.minX - refH * 2.4
                 if sameLineY && horizClose {
                     last.rect = last.rect.union(glyph)
@@ -2095,6 +2371,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     continue
                 }
             }
+            forceNewLine = false
             groups.append(LineGroup(
                 rect: glyph,
                 maxGlyphH: glyph.height,
@@ -2104,10 +2381,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             ))
         }
         let fallbackH = groups.first(where: { $0.hasFullGlyph }).map { $0.typicalBottom - $0.typicalTop }
-        return groups.map { g in
+        var bands: [CGRect] = groups.map { g in
             if g.hasFullGlyph {
-                let top = min(g.rect.minY, g.typicalTop)
-                let bottom = max(g.rect.maxY, g.typicalBottom)
+                let top = g.typicalTop
+                let bottom = g.typicalBottom
                 return CGRect(x: g.rect.minX, y: top, width: g.rect.width, height: max(bottom - top, g.maxGlyphH))
             } else if let h = fallbackH, h > g.rect.height {
                 let bottom = g.rect.maxY
@@ -2115,6 +2392,33 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             }
             return g.rect
         }
+        // Guarantee a crisp visible whitespace gap between distinct lines so multi-line highlights NEVER glue together!
+        if bands.count > 1 {
+            let order = bands.indices.sorted { bands[$0].midY < bands[$1].midY }
+            for idx in 1..<order.count {
+                let prevI = order[idx - 1]
+                let curI = order[idx]
+                var a = bands[prevI]
+                var b = bands[curI]
+                let horizOverlap = min(a.maxX, b.maxX) - max(a.minX, b.minX)
+                guard horizOverlap > -4 else { continue }
+                let minGap = max(1.4, min(a.height, b.height) * 0.16)
+                let actualGap = b.minY - a.maxY
+                if actualGap < minGap {
+                    let trim = (minGap - actualGap) * 0.5
+                    let maxTrimA = max(0, (a.height - 4.0) * 0.45)
+                    let maxTrimB = max(0, (b.height - 4.0) * 0.45)
+                    let tA = min(trim, maxTrimA)
+                    let tB = min(trim, maxTrimB)
+                    a.size.height = max(4.0, a.height - tA)
+                    b.origin.y += tB
+                    b.size.height = max(4.0, b.height - tB)
+                    bands[prevI] = a
+                    bands[curI] = b
+                }
+            }
+        }
+        return bands
     }
 
     func setExternalSmartHighlightPreview(rects: [CGRect], colorHex: String, opacity: Double) {
@@ -2127,9 +2431,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }
         let path = CGMutablePath()
         for r in rects {
-            let padY = max(1.2, r.height * 0.09)
-            let vr = viewRect(fromPage: r.insetBy(dx: -1.0, dy: -padY))
-            path.addPath(UIBezierPath(roundedRect: vr, cornerRadius: min(2.4, vr.height * 0.14)).cgPath)
+            let padY = min(0.45, r.height * 0.045)
+            let vr = viewRect(fromPage: r.insetBy(dx: -0.9, dy: -padY))
+            path.addPath(UIBezierPath(roundedRect: vr, cornerRadius: min(2.2, vr.height * 0.14)).cgPath)
         }
         pdfSmartHighlightPreviewLayer.zPosition = 149
         pdfSmartHighlightPreviewLayer.path = path
@@ -2148,9 +2452,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let settings = settingsProvider()
         let path = CGMutablePath()
         for r in smartHighlightRects {
-            let padY = max(1.2, r.height * 0.09)
-            let vr = viewRect(fromPage: r.insetBy(dx: -1.0, dy: -padY))
-            path.addPath(UIBezierPath(roundedRect: vr, cornerRadius: min(2.4, vr.height * 0.14)).cgPath)
+            let padY = min(0.45, r.height * 0.045)
+            let vr = viewRect(fromPage: r.insetBy(dx: -0.9, dy: -padY))
+            path.addPath(UIBezierPath(roundedRect: vr, cornerRadius: min(2.2, vr.height * 0.14)).cgPath)
         }
         pdfSmartHighlightPreviewLayer.zPosition = 149
         pdfSmartHighlightPreviewLayer.path = path
@@ -2914,6 +3218,39 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private var textBackdrop: UIVisualEffectView?
     private var textPalettePopover: UIVisualEffectView?
     private var textPaletteOpen = false
+    private var isPresentingTextColorPicker = false
+    private var textColorPickerCoordinator: TextColorPickerCoordinator?
+
+    private enum TextColorPickerTarget {
+        case text
+        case paperFill
+    }
+
+    private final class TextColorPickerCoordinator: NSObject, UIColorPickerViewControllerDelegate, UIPopoverPresentationControllerDelegate {
+        let onSelect: (UIColor) -> Void
+        let onFinish: () -> Void
+
+        init(onSelect: @escaping (UIColor) -> Void, onFinish: @escaping () -> Void) {
+            self.onSelect = onSelect
+            self.onFinish = onFinish
+        }
+
+        func colorPickerViewControllerDidSelectColor(_ viewController: UIColorPickerViewController) {
+            onSelect(viewController.selectedColor)
+        }
+
+        func colorPickerViewController(_ viewController: UIColorPickerViewController, didSelect color: UIColor, continuously: Bool) {
+            onSelect(color)
+        }
+
+        func colorPickerViewControllerDidFinish(_ viewController: UIColorPickerViewController) {
+            onFinish()
+        }
+
+        func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
+            onFinish()
+        }
+    }
     private var textStyleButton: UIButton?
     private var textPaperButton: UIButton?
     private var textLockButton: UIButton?
@@ -3188,10 +3525,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let pop: UIVisualEffectView
         if #available(iOS 26.0, *) {
             pop = UIVisualEffectView(effect: UIGlassEffect(style: .regular))
-            pop.cornerConfiguration = .capsule()
+            pop.cornerConfiguration = .corners(radius: 20)
         } else {
             pop = UIVisualEffectView(effect: UIBlurEffect(style: .systemMaterial))
-            pop.layer.cornerRadius = 18
+            pop.layer.cornerRadius = 20
             pop.layer.cornerCurve = .continuous
             pop.clipsToBounds = true
         }
@@ -3200,29 +3537,109 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         textPalettePopover = pop
     }
 
+    private func srgbHexString(from color: UIColor) -> String {
+        let resolved = color.resolvedColor(with: traitCollection)
+        let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
+        let converted = resolved.cgColor.converted(to: srgb, intent: .defaultIntent, options: nil) ?? resolved.cgColor
+        let comps = converted.components ?? [0, 0, 0, 1]
+        let r: CGFloat = comps.count >= 3 ? comps[0] : comps[0]
+        let g: CGFloat = comps.count >= 3 ? comps[1] : comps[0]
+        let b: CGFloat = comps.count >= 3 ? comps[2] : comps[0]
+        return String(format: "#%02X%02X%02X",
+                      Int(round(min(CGFloat(1), max(CGFloat(0), r)) * 255)),
+                      Int(round(min(CGFloat(1), max(CGFloat(0), g)) * 255)),
+                      Int(round(min(CGFloat(1), max(CGFloat(0), b)) * 255)))
+    }
+
+    private func topPresentingViewController() -> UIViewController? {
+        guard var vc = window?.rootViewController else { return nil }
+        while let next = vc.presentedViewController, !next.isBeingDismissed {
+            vc = next
+        }
+        return vc
+    }
+
+    private func applyPickedTextColor(_ targetColor: UIColor) {
+        guard let ed = inlineText as? BoxEditor, !textLocked else { return }
+        if ed.selectedRange.length > 0 {
+            ed.apply { $0[.foregroundColor] = targetColor }
+        } else {
+            if ed.textStorage.length > 0 {
+                ed.textStorage.addAttribute(.foregroundColor, value: targetColor, range: NSRange(location: 0, length: ed.textStorage.length))
+            }
+            ed.typingAttributes[.foregroundColor] = targetColor
+            ed.refresh?()
+        }
+        syncTextFormattingBar()
+        rebuildTextPalettePopoverContent()
+    }
+
+    private func presentTextColorPicker(target: TextColorPickerTarget, sourceView: UIView, initialColor: UIColor) {
+        guard let presenter = topPresentingViewController() else { return }
+        let picker = UIColorPickerViewController()
+        picker.supportsAlpha = false
+        picker.selectedColor = initialColor
+        picker.title = target == .text ? "选择文字颜色" : "选择底纸背景色"
+        let coordinator = TextColorPickerCoordinator(
+            onSelect: { [weak self] color in
+                guard let self else { return }
+                switch target {
+                case .text:
+                    self.applyPickedTextColor(color)
+                case .paperFill:
+                    guard let ed = self.inlineText as? BoxEditor else { return }
+                    ed.paper.color = self.srgbHexString(from: color)
+                    self.rebuildBoxStyleMenu()
+                    self.rebuildTextPalettePopoverContent()
+                    self.positionText(ed)
+                }
+            },
+            onFinish: { [weak self] in
+                guard let self else { return }
+                self.isPresentingTextColorPicker = false
+                self.textColorPickerCoordinator = nil
+                if let editor = self.inlineText, !editor.isFirstResponder {
+                    editor.becomeFirstResponder()
+                }
+            }
+        )
+        textColorPickerCoordinator = coordinator
+        picker.delegate = coordinator
+        picker.modalPresentationStyle = .popover
+        if let pop = picker.popoverPresentationController {
+            pop.sourceView = sourceView
+            pop.sourceRect = sourceView.bounds
+            pop.permittedArrowDirections = .any
+            pop.delegate = coordinator
+        }
+        isPresentingTextColorPicker = true
+        presenter.present(picker, animated: true)
+    }
+
     private func rebuildTextPalettePopoverContent() {
         guard let pop = textPalettePopover, let box = inlineText as? BoxEditor else { return }
         pop.contentView.subviews.forEach { $0.removeFromSuperview() }
 
         let root = UIStackView()
         root.axis = .vertical
-        root.spacing = 9
+        root.spacing = 10
         root.alignment = .fill
         root.translatesAutoresizingMaskIntoConstraints = false
         pop.contentView.addSubview(root)
         NSLayoutConstraint.activate([
-            root.leadingAnchor.constraint(equalTo: pop.contentView.leadingAnchor, constant: 12),
-            root.trailingAnchor.constraint(equalTo: pop.contentView.trailingAnchor, constant: -12),
-            root.topAnchor.constraint(equalTo: pop.contentView.topAnchor, constant: 10),
-            root.bottomAnchor.constraint(equalTo: pop.contentView.bottomAnchor, constant: -10)
+            root.leadingAnchor.constraint(equalTo: pop.contentView.leadingAnchor, constant: 16),
+            root.trailingAnchor.constraint(equalTo: pop.contentView.trailingAnchor, constant: -16),
+            root.topAnchor.constraint(equalTo: pop.contentView.topAnchor, constant: 14),
+            root.bottomAnchor.constraint(equalTo: pop.contentView.bottomAnchor, constant: -14)
         ])
 
         func makeRowHeader(_ title: String) -> UILabel {
             let lbl = UILabel()
             lbl.text = title
-            lbl.font = .systemFont(ofSize: 11, weight: .semibold)
+            lbl.font = .systemFont(ofSize: 12, weight: .semibold)
             lbl.textColor = .secondaryLabel
             lbl.setContentHuggingPriority(.required, for: .horizontal)
+            lbl.setContentCompressionResistancePriority(.required, for: .horizontal)
             lbl.widthAnchor.constraint(equalToConstant: 34).isActive = true
             return lbl
         }
@@ -3253,23 +3670,56 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             return btn
         }
 
-        // Row 1: 文字颜色 (Text Color)
-        let currentTextHex: String = {
-            let c: UIColor
-            if box.selectedRange.length > 0 {
-                c = (box.textStorage.attribute(.foregroundColor, at: box.selectedRange.location, effectiveRange: nil) as? UIColor) ?? .label
-            } else if box.textStorage.length > 0 {
-                c = (box.textStorage.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? UIColor) ?? .label
+        func makeCustomColorSwatch(activeHex: String?, action: @escaping (UIButton) -> Void) -> UIButton {
+            let btn = UIButton(type: .custom)
+            btn.translatesAutoresizingMaskIntoConstraints = false
+            btn.widthAnchor.constraint(equalToConstant: 24).isActive = true
+            btn.heightAnchor.constraint(equalToConstant: 24).isActive = true
+            btn.layer.cornerRadius = 12
+            btn.clipsToBounds = true
+            let plusImg = UIImageView(image: UIImage(systemName: "plus", withConfiguration: UIImage.SymbolConfiguration(pointSize: 12, weight: .bold)))
+            plusImg.translatesAutoresizingMaskIntoConstraints = false
+            if let activeHex, !activeHex.isEmpty {
+                let c = UIColor(hex: activeHex)
+                btn.backgroundColor = c
+                var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 1
+                c.getRed(&r, green: &g, blue: &b, alpha: &a)
+                let lum = 0.299 * r + 0.587 * g + 0.114 * b
+                plusImg.tintColor = lum > 0.65 ? .black : .white
+                btn.layer.borderWidth = 2.2
+                btn.layer.borderColor = selectionTint.cgColor
             } else {
-                c = (box.typingAttributes[.foregroundColor] as? UIColor) ?? .label
+                btn.backgroundColor = .secondarySystemFill
+                plusImg.tintColor = .label
+                btn.layer.borderWidth = 0.9
+                btn.layer.borderColor = UIColor.separator.withAlphaComponent(0.7).cgColor
             }
-            var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 1
-            if c.getRed(&r, green: &g, blue: &b, alpha: &a) {
-                return String(format: "#%02X%02X%02X", Int(round(r * 255)), Int(round(g * 255)), Int(round(b * 255)))
+            btn.addSubview(plusImg)
+            NSLayoutConstraint.activate([
+                plusImg.centerXAnchor.constraint(equalTo: btn.centerXAnchor),
+                plusImg.centerYAnchor.constraint(equalTo: btn.centerYAnchor)
+            ])
+            btn.accessibilityLabel = "自由选择颜色"
+            btn.addAction(UIAction { [weak btn] _ in
+                guard let btn else { return }
+                action(btn)
+            }, for: .touchUpInside)
+            return btn
+        }
+
+        // Row 1: 文字颜色 (Text Color + Free Custom Picker)
+        let currentTextColor: UIColor = {
+            if box.selectedRange.length > 0 {
+                return (box.textStorage.attribute(.foregroundColor, at: box.selectedRange.location, effectiveRange: nil) as? UIColor) ?? .label
+            } else if box.textStorage.length > 0 {
+                return (box.textStorage.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? UIColor) ?? .label
+            } else {
+                return (box.typingAttributes[.foregroundColor] as? UIColor) ?? .label
             }
-            return ""
         }()
+        let currentTextHex = srgbHexString(from: currentTextColor)
         let textColors = ["#1C1C1E", "#FFFFFF", "#DC2626", "#EA580C", "#D97706", "#15803D", "#0A5CFF", "#7C3AED"]
+        let isCustomText = !currentTextHex.isEmpty && !textColors.contains(where: { $0.caseInsensitiveCompare(currentTextHex) == .orderedSame })
         let textColorRow = UIStackView()
         textColorRow.axis = .horizontal
         textColorRow.alignment = .center
@@ -3278,26 +3728,20 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         for hex in textColors {
             let isSel = currentTextHex.caseInsensitiveCompare(hex) == .orderedSame
             textColorRow.addArrangedSubview(makeCircleSwatch(hex: hex, selected: isSel) { [weak self] in
-                guard let self, let ed = self.inlineText as? BoxEditor, !self.textLocked else { return }
-                let targetColor = UIColor(hex: hex)
-                if ed.selectedRange.length > 0 {
-                    ed.apply { $0[.foregroundColor] = targetColor }
-                } else {
-                    if ed.textStorage.length > 0 {
-                        ed.textStorage.addAttribute(.foregroundColor, value: targetColor, range: NSRange(location: 0, length: ed.textStorage.length))
-                    }
-                    ed.typingAttributes[.foregroundColor] = targetColor
-                    ed.refresh?()
-                }
-                self.syncTextFormattingBar()
-                self.rebuildTextPalettePopoverContent()
+                self?.applyPickedTextColor(UIColor(hex: hex))
             })
         }
+        textColorRow.addArrangedSubview(makeCustomColorSwatch(activeHex: isCustomText ? currentTextHex : nil) { [weak self] btn in
+            self?.presentTextColorPicker(target: .text, sourceView: btn, initialColor: currentTextColor)
+        })
+        let textRowSpacer = UIView()
+        textColorRow.addArrangedSubview(textRowSpacer)
         root.addArrangedSubview(textColorRow)
 
-        // Row 2: 底纸背景 (Paper Fill)
+        // Row 2: 底纸背景 (Paper Fill + Free Custom Picker)
         let curFill = box.paper.color ?? ""
         let fills: [String?] = [nil, "#FFFFFF", "#FFF7D6", "#E3F2FD", "#FCE7F3", "#DCFCE7", "#F3E8FF"]
+        let isCustomFill = !curFill.isEmpty && !fills.compactMap({ $0 }).contains(where: { $0.caseInsensitiveCompare(curFill) == .orderedSame })
         let fillRow = UIStackView()
         fillRow.axis = .horizontal
         fillRow.alignment = .center
@@ -3309,9 +3753,14 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 guard let self, let ed = self.inlineText as? BoxEditor else { return }
                 ed.paper.color = hex
                 self.rebuildBoxStyleMenu()
+                self.rebuildTextPalettePopoverContent()
                 self.positionText(ed)
             })
         }
+        fillRow.addArrangedSubview(makeCustomColorSwatch(activeHex: isCustomFill ? curFill : nil) { [weak self] btn in
+            let initial = curFill.isEmpty ? UIColor(hex: "#FFF7D6") : UIColor(hex: curFill)
+            self?.presentTextColorPicker(target: .paperFill, sourceView: btn, initialColor: initial)
+        })
         let fillSpacer = UIView()
         fillRow.addArrangedSubview(fillSpacer)
         root.addArrangedSubview(fillRow)
@@ -3320,7 +3769,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let patRow = UIStackView()
         patRow.axis = .horizontal
         patRow.alignment = .center
-        patRow.spacing = 5
+        patRow.spacing = 6
         patRow.addArrangedSubview(makeRowHeader("底纸"))
         for pat in ["空白", "横线", "方格", "点阵"] {
             let active = box.paper.pattern == pat
@@ -3330,28 +3779,32 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             cfg.baseBackgroundColor = active ? selectionTint : UIColor.secondarySystemFill
             cfg.baseForegroundColor = active ? .white : .label
             cfg.cornerStyle = .capsule
-            cfg.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 9, bottom: 4, trailing: 9)
+            cfg.contentInsets = NSDirectionalEdgeInsets(top: 5, leading: 11, bottom: 5, trailing: 11)
             cfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attrs in
                 var out = attrs
                 out.font = .systemFont(ofSize: 12, weight: active ? .semibold : .regular)
                 return out
             }
             btn.configuration = cfg
+            btn.setContentCompressionResistancePriority(.required, for: .horizontal)
             btn.addAction(UIAction { [weak self] _ in
                 guard let self, let ed = self.inlineText as? BoxEditor else { return }
                 ed.paper.pattern = pat
                 self.rebuildBoxStyleMenu()
+                self.rebuildTextPalettePopoverContent()
                 self.positionText(ed)
             }, for: .touchUpInside)
             patRow.addArrangedSubview(btn)
         }
+        let patSpacer = UIView()
+        patRow.addArrangedSubview(patSpacer)
         root.addArrangedSubview(patRow)
 
         // Row 4: 纹理间距 + 清除 (Spacing + Clear)
         let footRow = UIStackView()
         footRow.axis = .horizontal
         footRow.alignment = .center
-        footRow.spacing = 5
+        footRow.spacing = 6
         footRow.addArrangedSubview(makeRowHeader("间距"))
         for (label, sp) in [("紧凑", 16.0), ("标准", 22.0), ("宽松", 30.0)] {
             let active = abs(box.paper.spacing - sp) < 1.0
@@ -3361,17 +3814,19 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             cfg.baseBackgroundColor = active ? selectionTint : UIColor.secondarySystemFill
             cfg.baseForegroundColor = active ? .white : .label
             cfg.cornerStyle = .capsule
-            cfg.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 9, bottom: 4, trailing: 9)
+            cfg.contentInsets = NSDirectionalEdgeInsets(top: 5, leading: 11, bottom: 5, trailing: 11)
             cfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attrs in
                 var out = attrs
                 out.font = .systemFont(ofSize: 12, weight: active ? .semibold : .regular)
                 return out
             }
             btn.configuration = cfg
+            btn.setContentCompressionResistancePriority(.required, for: .horizontal)
             btn.addAction(UIAction { [weak self] _ in
                 guard let self, let ed = self.inlineText as? BoxEditor else { return }
                 ed.paper.spacing = sp
                 self.rebuildBoxStyleMenu()
+                self.rebuildTextPalettePopoverContent()
                 self.positionText(ed)
             }, for: .touchUpInside)
             footRow.addArrangedSubview(btn)
@@ -3382,17 +3837,19 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         var clrCfg = UIButton.Configuration.plain()
         clrCfg.title = "清除"
         clrCfg.baseForegroundColor = .systemRed
-        clrCfg.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 6, bottom: 4, trailing: 6)
+        clrCfg.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 8, bottom: 4, trailing: 4)
         clrCfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attrs in
             var out = attrs
             out.font = .systemFont(ofSize: 12, weight: .medium)
             return out
         }
         clearBtn.configuration = clrCfg
+        clearBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
         clearBtn.addAction(UIAction { [weak self] _ in
             guard let self, let ed = self.inlineText as? BoxEditor else { return }
             ed.paper = BoxPaper(color: nil, pattern: "空白", spacing: 22, borderStyle: nil, borderColor: nil, cornerRadius: nil)
             self.rebuildBoxStyleMenu()
+            self.rebuildTextPalettePopoverContent()
             self.positionText(ed)
         }, for: .touchUpInside)
         footRow.addArrangedSubview(clearBtn)
@@ -3662,11 +4119,15 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         ]
         colorBtn.menu = UIMenu(title: "文字颜色", children: inkColors.map { pair in
             UIAction(title: pair.0, image: InkBoxIcons.colorSwatch(UIColor(hex: pair.1), size: 16)) { [weak self] _ in
-                guard let self, let ed = self.inlineText as? BoxEditor, !self.textLocked else { return }
-                ed.apply { $0[.foregroundColor] = UIColor(hex: pair.1) }
-                self.syncTextFormattingBar()
+                self?.applyPickedTextColor(UIColor(hex: pair.1))
             }
-        })
+        } + [
+            UIAction(title: "自由选色…", image: UIImage(systemName: "paintpalette")) { [weak self, weak colorBtn] _ in
+                guard let self, let btn = colorBtn, let ed = self.inlineText as? BoxEditor else { return }
+                let cur: UIColor = (ed.typingAttributes[.foregroundColor] as? UIColor) ?? .label
+                self.presentTextColorPicker(target: .text, sourceView: btn, initialColor: cur)
+            }
+        ])
         kbColorButton = colorBtn
 
         // B / I / U / S toggles
@@ -3986,7 +4447,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
         override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
             super.touchesBegan(touches, with: event)
-            guard let owner, let panel = owner.textBackdrop, !panel.isHidden else {
+            guard let owner, let panel = owner.textBackdrop, !panel.isHidden, !owner.isPresentingTextColorPicker else {
                 state = .failed
                 return
             }
@@ -4077,6 +4538,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             let unit = max(0.001, scaleX * max(1, zoomRenderScale))
             dragBox = CGRect(origin: textOrigin, size: CGSize(width: textWidth, height: editor.bounds.height / unit))
             isDraggingTextBox = true
+            if (pan.view?.tag ?? 0) == 0, let win = window {
+                beginSelectionAutoScrollTracking(windowPoint: pan.location(in: win), isTextBox: true)
+            }
             textPaletteOpen = false
             textBackdrop?.isHidden = true
             textPalettePopover?.isHidden = true
@@ -4089,6 +4553,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let finishing = [.ended, .failed, .cancelled].contains(pan.state)
         defer {
             if finishing {
+                stopSelectionAutoScroll()
                 lastTextDragEndTime = CACurrentMediaTime()
                 dragBox = nil
                 isDraggingTextBox = false
@@ -4116,6 +4581,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             textOrigin = CGPoint(x: rawOrigin.x + snap.delta.x, y: rawOrigin.y + snap.delta.y)
             renderAlignmentGuides(snap.guides)
             fireSnapHapticIfNeeded(keyX: snap.snapKeyX, keyY: snap.snapKeyY)
+            if pan.state == .changed, let win = window {
+                updateSelectionAutoScrollTracking(windowPoint: pan.location(in: win))
+            }
         } else {
             let left = tag == 1 || tag == 3, top = tag <= 2
             let c = cos(textAngle), d = sin(textAngle)
@@ -4623,8 +5091,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 let showPop = textPaletteOpen && !shouldHide
                 pop.isHidden = !showPop
                 if showPop {
-                    let popW: CGFloat = 312
-                    let popH: CGFloat = 152
+                    let fitted = pop.contentView.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize)
+                    let popW: CGFloat = max(364, ceil(fitted.width))
+                    let popH: CGFloat = max(168, ceil(fitted.height))
                     pop.bounds = CGRect(x: 0, y: 0, width: popW, height: popH)
                     pop.transform = CGAffineTransform(scaleX: unit, y: unit)
                     let minWinY = (winArea?.minY ?? bounds.minY) + 56 * unit
@@ -4684,7 +5153,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
 
     func textViewDidEndEditing(_ textView: UITextView) {
-        guard inlineText === textView else { return }
+        guard inlineText === textView, !isPresentingTextColorPicker else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
@@ -4751,6 +5220,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             recordPencilEndIfNeeded()
             removeTextBarDismissWatcher()
             removeTextKeyboardScrollGuard()
+            stopSelectionAutoScroll()
             inlineText?.resignFirstResponder()
         }
         super.willMove(toWindow: newWindow)
@@ -5178,6 +5648,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
 
     func adoptExternalSelection(_ moved: LassoSelection, polygon: [CGPoint]? = nil, rectangular: Bool? = nil) {
+        forceClearShapePreviewLayer()
         textModel?.selectionCanvas = self
         selection = moved
         if let rectangular { rectangleOutline = rectangular }
@@ -5225,11 +5696,14 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         isMovingSelection = false
         isPendingOutsideLasso = false
         finishLasso(allowCrossPageForward: false)
+        updateOutline()
     }
 
     func clearSelection(notify:Bool = true) {
+        stopSelectionAutoScroll()
         clearPDFSelectionOverlay()
         invalidateSelectionDragCaches()
+        forceClearShapePreviewLayer()
         guard selection != nil || !lassoPolygon.isEmpty || dragLayer.contents != nil else { return }
         selectionCommitState = .none
         UIView.performWithoutAnimation {
@@ -5264,6 +5738,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
     func adoptSelection(_ newSelection: LassoSelection?) {
         selectionCommitState = .none
+        forceClearShapePreviewLayer()
         invalidateSelectionDragCaches()
         UIView.performWithoutAnimation {
             CATransaction.begin()
@@ -6938,6 +7413,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     @discardableResult
     private func beginDrag(_ selected: LassoSelection, deferRevealIfNoBackdrop: Bool = true) -> Bool {
         selectionCommitState = .none
+        forceClearShapePreviewLayer()
         pendingDragReveal = false
         textModel?.isSelectionToolbarVisible = false
         alignmentCandidates = collectAlignmentCandidates(excludingSelection: selected)
@@ -7765,6 +8241,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     isDrawingLasso = false
                     moveStart = pt
                     moveOffset = .zero
+                    if handle == nil, let win = window {
+                        beginSelectionAutoScrollTracking(windowPoint: touch.location(in: win), isTextBox: false)
+                    }
                     InkDiagnostics.shared.record("sel_touch_began p\(pageIndex) tool=\(settings.selectedTool.rawValue) by=\(touch.type == .pencil ? "pencil" : "finger") handle=\(handle.map { "\($0)" } ?? "move") pt=(\(Int(pt.x)),\(Int(pt.y)))")
                     updateOutline()
                     return
@@ -7802,6 +8281,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }
         recentHover = nil
         lockedTool = currentTool
+        if currentTool != .hand && currentTool != .lasso && currentTool != .laserPointer && currentTool != .eraser {
+            textModel?.markCanvasWritingStarted()
+        }
         InkDiagnostics.shared.start(screen: window?.screen ?? .main)
         InkDiagnostics.shared.sampled(touch.timestamp)
         recordPencilStartIfNeeded(touch)
@@ -7893,6 +8375,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 isDrawingLasso = false
                 moveStart = point
                 moveOffset = .zero
+                if handle == nil, let win = window {
+                    beginSelectionAutoScrollTracking(windowPoint: touch.location(in: win), isTextBox: false)
+                }
                 InkDiagnostics.shared.record("sel_touch_began p\(pageIndex) tool=lasso by=\(touch.type == .pencil ? "pencil" : "finger") handle=\(handle.map { "\($0)" } ?? "move") pt=(\(Int(point.x)),\(Int(point.y)))")
 
             } else if selection != nil {
@@ -8124,6 +8609,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     clearAlignmentGuides()
                 }
                 translateDrag(moveOffset)
+                if let win = window {
+                    updateSelectionAutoScrollTracking(windowPoint: active.location(in: win))
+                }
                 return
             } else if isPendingOutsideLasso {
                 if lassoMaxViewTravel >= 8 {
@@ -8287,11 +8775,14 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     onCrossPageSmartHighlightChanged(pageIndex, smartHighlightStartPoint, viewLoc, self)
                 } else if let res = pdfRange(from: smartHighlightStartPoint, to: point) {
                     let prevLen = smartHighlightText.count
+                    let prevSegs = smartHighlightRects.count
                     smartHighlightText = res.text
                     smartHighlightRects = res.rects
                     renderSmartHighlightPreview()
-                    if res.text.count > prevLen {
-                        smartHighlightStepHaptic()
+                    if res.rects.count > prevSegs {
+                        smartHighlightStepHaptic(strong: true)
+                    } else if res.text.count > prevLen {
+                        smartHighlightStepHaptic(strong: false)
                     }
                 }
                 return
@@ -8447,7 +8938,13 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 editingShapePoints = []
                 activeDragEffectiveSelection = nil
                 keepExcludedBackdropOnNextContentSet = true
+                let unchanged = (updatedContent == content)
                 content = updatedContent
+                if unchanged {
+                    // Tapping a shape vertex handle without moving leaves `content` equal;
+                    // still re-render to unhide the committed stroke and release `shapePreviewLayer`!
+                    invalidateCache()
+                }
                 textModel?.updateShapePoints(page: pageIndex, strokeID: base.id, newPoints: committedPoints)
                 if let rev = textModel?.pageRevision(for: pageIndex) {
                     appliedContentRevision = rev
@@ -8798,6 +9295,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
 
     private func resetTouchState() {
+        stopSelectionAutoScroll()
         if cacheExcludingSelection {
             cacheExcludingSelection = false
         }
@@ -8929,6 +9427,90 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
     // MARK: Lasso (auto-closing start & end, accurate text/stroke/shape hit-testing)
 
+    fileprivate func collectLassoHits(for polygon: [CGPoint]) -> (selection: LassoSelection, boxes: [CGRect], hits: [DiagnosticHit]) {
+        let loopBounds = InkGeometry.bounds(of: polygon)
+        let excluded = settingsProvider().excludedKinds
+        func includes(_ stroke: InkStroke) -> Bool {
+            !excluded.contains(stroke.tool == .highlighter ? "荧光笔" : (stroke.tool == .shape || stroke.shapeKind != nil ? "形状" : "手写"))
+        }
+        var hits: [DiagnosticHit] = []
+        var result = LassoSelection(pageIndex: pageIndex)
+        var boxes: [CGRect] = []
+        let candidateStrokes: [InkStroke]
+        if content.strokes.count >= 64 {
+            if viewportIndex == nil { viewportIndex = EraseGrid(content.strokes) }
+            candidateStrokes = viewportIndex?.visible(in: loopBounds.insetBy(dx: -8, dy: -8)) ?? content.strokes
+        } else {
+            candidateStrokes = content.strokes
+        }
+        for stroke in candidateStrokes where includes(stroke) && isEditable(stroke.layerID) {
+            guard InkGeometry.strokeBounds(stroke).intersects(loopBounds) else { continue }
+            if let hit = InkGeometry.polygonSelectsPolyline(polygon, points: stroke.points.map(\.cgPoint)) {
+                hits.append(DiagnosticHit(kind: "stroke", id: stroke.id, point: hit))
+                result.strokeIDs.insert(stroke.id)
+                boxes.append(InkGeometry.strokeBounds(stroke))
+            }
+        }
+        for text in content.texts where !excluded.contains("文本框") && isEditable(text.layerID) && text.locked != true {
+            let rect = StrokeRenderer.actualTextRect(text)
+            if let hit = InkGeometry.polygonSelectsRect(polygon, rect: rect) {
+                hits.append(DiagnosticHit(kind: "text", id: text.id, point: hit))
+                result.textIDs.insert(text.id)
+                boxes.append(rect)
+            }
+        }
+        for image in content.images where !excluded.contains("图片") && isEditable(image.layerID) {
+            let rect = StrokeRenderer.rotatedBounds(CGRect(x: image.x, y: image.y, width: image.width, height: image.height), image.rotation)
+            let transform = CGAffineTransform(translationX: image.x, y: image.y).rotated(by: image.rotation ?? 0)
+            let inverse = transform.inverted()
+            let localRect = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+            if let local = InkGeometry.polygonSelectsRect(polygon.map { $0.applying(inverse) }, rect: localRect) {
+                let hit = local.applying(transform)
+                hits.append(DiagnosticHit(kind: "image", id: image.id, point: hit))
+                result.imageIDs.insert(image.id)
+                boxes.append(rect)
+            }
+        }
+        for tape in content.tapes where !excluded.contains("胶带") && isEditable(tape.layerID) {
+            if let hit = InkGeometry.polygonSelectsPolyline(polygon, points: tape.points.map(\.cgPoint)) {
+                hits.append(DiagnosticHit(kind: "tape", id: tape.id, point: hit))
+                result.tapeIDs.insert(tape.id)
+                boxes.append(InkGeometry.bounds(of: tape.points.map(\.cgPoint)))
+            }
+        }
+        var groups = Set<UUID>()
+        for item in content.strokes where result.strokeIDs.contains(item.id) {
+            if let id = item.groupID { groups.insert(id) }
+        }
+        for item in content.images where result.imageIDs.contains(item.id) {
+            if let id = item.groupID { groups.insert(id) }
+        }
+        for item in content.texts where result.textIDs.contains(item.id) {
+            if let id = item.groupID { groups.insert(id) }
+        }
+        for item in content.tapes where result.tapeIDs.contains(item.id) {
+            if let id = item.groupID { groups.insert(id) }
+        }
+        if !groups.isEmpty {
+            for item in content.strokes where includes(item) && isEditable(item.layerID) && item.groupID.map({ groups.contains($0) }) == true {
+                if result.strokeIDs.insert(item.id).inserted { boxes.append(InkGeometry.strokeBounds(item)) }
+            }
+            for item in content.images where !excluded.contains("图片") && isEditable(item.layerID) && item.groupID.map({ groups.contains($0) }) == true {
+                if result.imageIDs.insert(item.id).inserted { boxes.append(StrokeRenderer.rotatedBounds(CGRect(x:item.x,y:item.y,width:item.width,height:item.height),item.rotation)) }
+            }
+            for item in content.texts where !excluded.contains("文本框") && isEditable(item.layerID) && item.groupID.map({ groups.contains($0) }) == true {
+                if result.textIDs.insert(item.id).inserted { boxes.append(StrokeRenderer.actualTextRect(item)) }
+            }
+            for item in content.tapes where !excluded.contains("胶带") && isEditable(item.layerID) && item.groupID.map({ groups.contains($0) }) == true {
+                if result.tapeIDs.insert(item.id).inserted { boxes.append(InkGeometry.bounds(of:item.points.map(\.cgPoint))) }
+            }
+        }
+        if !boxes.isEmpty {
+            result.bounds = boxes.reduce(CGRect.null) { $0.union($1) }
+        }
+        return (result, boxes, hits)
+    }
+
     private func finishLasso(allowCrossPageForward: Bool = true) {
         guard lassoPolygon.count > 2 else {
             lassoPolygon = []
@@ -8959,92 +9541,53 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             clearSelection()
             return
         }
-        let excluded = settingsProvider().excludedKinds
-        func includes(_ stroke: InkStroke) -> Bool {
-            !excluded.contains(stroke.tool == .highlighter ? "荧光笔" : (stroke.tool == .shape || stroke.shapeKind != nil ? "形状" : "手写"))
-        }
-        var hits: [DiagnosticHit] = []
-        var result = LassoSelection(pageIndex: pageIndex)
-        var boxes: [CGRect] = []
-        let candidateStrokes: [InkStroke]
-        if content.strokes.count >= 64 {
-            if viewportIndex == nil { viewportIndex = EraseGrid(content.strokes) }
-            candidateStrokes = viewportIndex?.visible(in: loopBounds.insetBy(dx: -8, dy: -8)) ?? content.strokes
-        } else {
-            candidateStrokes = content.strokes
-        }
-        for stroke in candidateStrokes where includes(stroke) && isEditable(stroke.layerID) {
-            guard InkGeometry.strokeBounds(stroke).intersects(loopBounds) else { continue }
-            if let hit = InkGeometry.polygonSelectsPolyline(lassoPolygon, points: stroke.points.map(\.cgPoint)) {
-                hits.append(DiagnosticHit(kind: "stroke", id: stroke.id, point: hit))
-                result.strokeIDs.insert(stroke.id)
-                boxes.append(InkGeometry.strokeBounds(stroke))
-            }
-        }
-        for text in content.texts where !excluded.contains("文本框") && isEditable(text.layerID) && text.locked != true {
-            let rect = StrokeRenderer.actualTextRect(text)
-            if let hit = InkGeometry.polygonSelectsRect(lassoPolygon, rect: rect) {
-                hits.append(DiagnosticHit(kind: "text", id: text.id, point: hit))
-                result.textIDs.insert(text.id)
-                boxes.append(rect)
-            }
-        }
-        for image in content.images where !excluded.contains("图片") && isEditable(image.layerID) {
-            let rect = StrokeRenderer.rotatedBounds(CGRect(x: image.x, y: image.y, width: image.width, height: image.height), image.rotation)
-            let transform = CGAffineTransform(translationX: image.x, y: image.y).rotated(by: image.rotation ?? 0)
-            let inverse = transform.inverted()
-            let localRect = CGRect(x: 0, y: 0, width: image.width, height: image.height)
-            if let local = InkGeometry.polygonSelectsRect(lassoPolygon.map { $0.applying(inverse) }, rect: localRect) {
-                let hit = local.applying(transform)
-                hits.append(DiagnosticHit(kind: "image", id: image.id, point: hit))
-                result.imageIDs.insert(image.id)
-                boxes.append(rect)
-            }
-        }
-        for tape in content.tapes where !excluded.contains("胶带") && isEditable(tape.layerID) {
-            if let hit = InkGeometry.polygonSelectsPolyline(lassoPolygon, points: tape.points.map(\.cgPoint)) {
-                hits.append(DiagnosticHit(kind: "tape", id: tape.id, point: hit))
-                result.tapeIDs.insert(tape.id)
-                boxes.append(InkGeometry.bounds(of: tape.points.map(\.cgPoint)))
-            }
-        }
-        var groups = Set<UUID>()
-        for item in content.strokes where result.strokeIDs.contains(item.id) {
-            if let id = item.groupID { groups.insert(id) }
-        }
-        for item in content.images where result.imageIDs.contains(item.id) {
-            if let id = item.groupID { groups.insert(id) }
-        }
-        for item in content.texts where result.textIDs.contains(item.id) {
-            if let id = item.groupID { groups.insert(id) }
-        }
-        for item in content.tapes where result.tapeIDs.contains(item.id) {
-            if let id = item.groupID { groups.insert(id) }
-        }
+        let localScan = collectLassoHits(for: lassoPolygon)
+        var result = localScan.selection
+        var boxes = localScan.boxes
+        let hits = localScan.hits
         let hitBoxes = boxes
-        if !groups.isEmpty {
-            for item in content.strokes where includes(item) && isEditable(item.layerID) && item.groupID.map({ groups.contains($0) }) == true {
-                if result.strokeIDs.insert(item.id).inserted { boxes.append(InkGeometry.strokeBounds(item)) }
-            }
-            for item in content.images where !excluded.contains("图片") && isEditable(item.layerID) && item.groupID.map({ groups.contains($0) }) == true {
-                if result.imageIDs.insert(item.id).inserted { boxes.append(StrokeRenderer.rotatedBounds(CGRect(x:item.x,y:item.y,width:item.width,height:item.height),item.rotation)) }
-            }
-            for item in content.texts where !excluded.contains("文本框") && isEditable(item.layerID) && item.groupID.map({ groups.contains($0) }) == true {
-                if result.textIDs.insert(item.id).inserted { boxes.append(StrokeRenderer.actualTextRect(item)) }
-            }
-            for item in content.tapes where !excluded.contains("胶带") && isEditable(item.layerID) && item.groupID.map({ groups.contains($0) }) == true {
-                if result.tapeIDs.insert(item.id).inserted { boxes.append(InkGeometry.bounds(of:item.points.map(\.cgPoint))) }
-            }
+        let hadGroupedExpansion = result.strokeIDs.count + result.imageIDs.count + result.textIDs.count + result.tapeIDs.count > hits.count
+        if hadGroupedExpansion && !boxes.isEmpty {
             let box = boxes.reduce(CGRect.null) { $0.union($1) }.insetBy(dx: -3, dy: -3)
             lassoPolygon = InkGeometry.closedPolygon(controls(box))
         }
         textModel?.trace.add(rectangleOutline ? "rectangle" : "lasso", hits.isEmpty ? "miss" : "hit",
                              pageIndex, path: lassoPolygon, hits: hits, bounds: hitBoxes)
-        if result.isEmpty {
-            // If lasso extended into an adjacent PDF page (either UP to previous page or DOWN to next page),
-            // forward the polygon into that page so bottom->top and top->bottom lasso both work seamlessly!
-            if allowCrossPageForward, !isInfiniteWhiteboard, let lookup = onCrossPageLookup {
-                let viewPoly = lassoPolygon.map { viewPoint(fromPage: $0) }
+
+        // Check adjacent seamless PDF pages whenever the lasso loop extends across page boundaries!
+        let crossesPageEdge = loopBounds.minY < 0 || loopBounds.maxY > pageSize.height
+            || loopBounds.minX < 0 || loopBounds.maxX > pageSize.width
+        if allowCrossPageForward, !isInfiniteWhiteboard, crossesPageEdge {
+            let viewPoly = lassoPolygon.map { viewPoint(fromPage: $0) }
+            let neighbors = onCrossPageNeighbors?(self) ?? []
+            var neighborHits: [(canvas: InkCanvasView, convertedPoly: [CGPoint], selection: LassoSelection, dx: Double, dy: Double)] = []
+            for nb in neighbors where nb !== self && nb.pageIndex != pageIndex {
+                let nbPoly = viewPoly.map { vp in nb.pagePoint(from: convert(vp, to: nb)) }
+                let nbBounds = InkGeometry.bounds(of: nbPoly)
+                let nbPageRect = CGRect(origin: .zero, size: nb.pageSize).insetBy(dx: -24, dy: -24)
+                guard nbBounds.intersects(nbPageRect) else { continue }
+                let nbScan = nb.collectLassoHits(for: nbPoly)
+                if !nbScan.selection.isEmpty {
+                    let nbOriginInSelfView = convert(CGPoint.zero, from: nb)
+                    let nbOriginInSelfPage = pagePoint(from: nbOriginInSelfView)
+                    neighborHits.append((
+                        canvas: nb,
+                        convertedPoly: nbPoly,
+                        selection: nbScan.selection,
+                        dx: Double(nbOriginInSelfPage.x),
+                        dy: Double(nbOriginInSelfPage.y)
+                    ))
+                }
+            }
+            if result.isEmpty && neighborHits.count == 1, let single = neighborHits.first {
+                clearSelection(notify: false)
+                single.canvas.adoptCrossPageLasso(single.convertedPoly, rectangular: rectangleOutline)
+                return
+            } else if !neighborHits.isEmpty, let consolidate = onConsolidateCrossPageLasso {
+                let entries = neighborHits.map { (sourcePage: $0.canvas.pageIndex, selection: $0.selection, dx: $0.dx, dy: $0.dy) }
+                result = consolidate(pageIndex, result, entries)
+                boxes = result.bounds.isEmpty ? [] : [result.bounds]
+            } else if result.isEmpty, let lookup = onCrossPageLookup {
                 let centerView = viewPoint(fromPage: CGPoint(x: loopBounds.midX, y: loopBounds.midY))
                 let crossTarget = lookup(centerView, self)
                     ?? viewPoly.compactMap { lookup($0, self) }.first
@@ -9057,6 +9600,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     return
                 }
             }
+        }
+
+        if result.isEmpty {
             // Empty region is still a selection: 拷贝 screenshots it.
             result.bounds = InkGeometry.bounds(of: lassoPolygon)
             textModel?.selectionCanvas = self
@@ -9064,7 +9610,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             onSelectionChanged?(result)
             updateOutline()
         } else {
-            result.bounds = boxes.reduce(CGRect.null) { $0.union($1) }
+            if !boxes.isEmpty {
+                result.bounds = boxes.reduce(CGRect.null) { $0.union($1) }
+            }
             if let corners = rotatableSelectionCorners(result) {
                 rectangleOutline = true
                 lassoPolygon = corners
@@ -9072,6 +9620,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             textModel?.selectionCanvas = self
             selection = result
             onSelectionChanged?(result)
+            updateOutline()
             prewarmSelectionDragCaches(for: result)
         }
     }
@@ -9533,28 +10082,36 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         var markupRemoved = false
         if !next.pdfMarkups.isEmpty {
             let start = prev ?? center
-            let beforeCount = next.pdfMarkups.count
-            next.pdfMarkups.removeAll { markup in
-                guard isEditable(markup.layerID) else { return false }
-                if settings.eraserHighlighterOnly && markup.kind != .highlight { return false }
-                return markup.rects.contains { r in
-                    let expanded = r.insetBy(dx: -radius, dy: -radius)
-                    if expanded.contains(center) || expanded.contains(start) { return true }
-                    let corners = [
-                        CGPoint(x: r.minX, y: r.minY), CGPoint(x: r.maxX, y: r.minY),
-                        CGPoint(x: r.maxX, y: r.maxY), CGPoint(x: r.minX, y: r.maxY)
-                    ]
-                    for i in 0..<4 {
-                        let a = corners[i], b = corners[(i + 1) % 4]
-                        if InkGeometry.segmentsIntersect(start, center, a, b)
-                            || BrushMath.distance(from: center, toSegment: a, b) <= radius {
-                            return true
-                        }
+            func rectHitsEraser(_ r: CGRect) -> Bool {
+                let expanded = r.insetBy(dx: -radius, dy: -radius)
+                if expanded.contains(center) || expanded.contains(start) { return true }
+                let corners = [
+                    CGPoint(x: r.minX, y: r.minY), CGPoint(x: r.maxX, y: r.minY),
+                    CGPoint(x: r.maxX, y: r.maxY), CGPoint(x: r.minX, y: r.maxY)
+                ]
+                for i in 0..<4 {
+                    let a = corners[i], b = corners[(i + 1) % 4]
+                    if InkGeometry.segmentsIntersect(start, center, a, b)
+                        || BrushMath.distance(from: center, toSegment: a, b) <= radius {
+                        return true
                     }
-                    return false
+                }
+                return false
+            }
+            // Erase only the touched continuous segment (individual line band), NEVER wiping out
+            // all other lines drawn in the same multi-line highlight gesture!
+            for idx in next.pdfMarkups.indices {
+                guard isEditable(next.pdfMarkups[idx].layerID) else { continue }
+                if settings.eraserHighlighterOnly && next.pdfMarkups[idx].kind != .highlight { continue }
+                let beforeRects = next.pdfMarkups[idx].rects.count
+                next.pdfMarkups[idx].rects.removeAll { rectHitsEraser($0) }
+                if next.pdfMarkups[idx].rects.count != beforeRects {
+                    markupRemoved = true
                 }
             }
-            markupRemoved = next.pdfMarkups.count != beforeCount
+            if markupRemoved {
+                next.pdfMarkups.removeAll { $0.rects.isEmpty }
+            }
         }
         guard strokeModified || tapeRemoved || markupRemoved else {
             if !deferDisplay {
