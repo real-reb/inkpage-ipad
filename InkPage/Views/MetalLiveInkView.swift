@@ -18,6 +18,29 @@ final class MetalLiveInkView: UIView {
         var style = SIMD4<Float>()
     }
 
+    private struct QuadVertex {
+        var pos: SIMD2<Float>
+        var uv: SIMD2<Float>
+    }
+
+    private struct QuadUniforms {
+        var transform: SIMD4<Float>
+        var tint: SIMD4<Float>
+    }
+
+    private struct QueuedStroke {
+        let id: UUID
+        let buffer: MTLBuffer
+        let vertexCount: Int
+        let isPencil: Bool
+        let isTranslucent: Bool
+        let r: Float
+        let g: Float
+        let b: Float
+        let alpha: Float
+        let grain: Float
+    }
+
     static let sharedResources: (device: MTLDevice, queue: MTLCommandQueue, livePipeline: MTLRenderPipelineState)? = {
         guard let device = MTLCreateSystemDefaultDevice(),
               let queue = device.makeCommandQueue() else { return nil }
@@ -50,33 +73,82 @@ final class MetalLiveInkView: UIView {
 
     private var stream = InkStream()
     private var pencilCursor = PencilDustLiveCursor()
+    private var queuedStrokes: [QueuedStroke] = []
     private var committedBuffer: MTLBuffer?
     private var count = 0
     private var tail = [InkGPUVertex]()
     private var availableTails = [MTLBuffer]()
-    private var uniforms = Uniforms()
+    private var scratchTextures = [MTLTexture]()
+    private var scratchTextureSize: CGSize = .zero
+    private var transformVec = SIMD4<Float>()
+    private var activeRGB = SIMD3<Float>(0, 0, 0)
+    private var activeAlpha: Float = 1.0
+    private var activeGrain: Float = 0.0
     private var link: CADisplayLink?
     private var hasPresented = false
+    private var frontDrawableIsClean = true
+    private var needsEmptyClearPass = false
+    private var pendingPresentCallbacks: [() -> Void] = []
     private var isPencilStroke = false
     private var lastPresentTime: CFTimeInterval = 0
     private let frameSemaphore = DispatchSemaphore(value: 3)
     var fallback: (() -> Void)?
+
+    var hasQueuedOrActiveStrokes: Bool {
+        !queuedStrokes.isEmpty || count > 0 || !tail.isEmpty
+    }
+
+    var queuedStrokeIDs: Set<UUID> {
+        Set(queuedStrokes.map(\.id))
+    }
+
+    func hasTranslucentQueuedStroke(in ids: Set<UUID>) -> Bool {
+        queuedStrokes.contains { ids.contains($0.id) && ($0.isTranslucent || $0.isPencil) }
+    }
 
     func stopScheduling() {
         link?.invalidate()
         link = nil
     }
 
-    func clear() {
-        stopScheduling()
-        isHidden = true
-        hasPresented = false
+    func resetUnsealedActiveStroke() {
         isPencilStroke = false
         committedBuffer = nil
         count = 0
+        activeAlpha = 1.0
+        activeGrain = 0.0
         stream = InkStream()
         pencilCursor = PencilDustLiveCursor()
         tail.removeAll(keepingCapacity: true)
+    }
+
+    func cancelActiveStroke() {
+        let hadActive = count > 0 || !tail.isEmpty
+        resetUnsealedActiveStroke()
+        guard hadActive else { return }
+        if !queuedStrokes.isEmpty {
+            presentFrame(allowEmptyClear: false)
+        } else if window != nil && hasPresented && !frontDrawableIsClean {
+            needsEmptyClearPass = true
+            presentFrame(allowEmptyClear: true)
+        } else {
+            stopScheduling()
+            isHidden = true
+        }
+    }
+
+    func clear() {
+        stopScheduling()
+        queuedStrokes.removeAll()
+        resetUnsealedActiveStroke()
+        if window != nil && hasPresented && !frontDrawableIsClean {
+            needsEmptyClearPass = true
+            presentFrame(allowEmptyClear: true)
+        } else {
+            needsEmptyClearPass = false
+            isHidden = true
+            hasPresented = false
+        }
     }
 
     /// 64-tile (8x8 x 128x128 = 1024x1024 r8Unorm, 1 MB) GPU sprite atlas baked directly from
@@ -315,10 +387,8 @@ final class MetalLiveInkView: UIView {
         return (Float(r), Float(g), Float(b), strokeAlpha * baseA * layerOpacity)
     }
 
-    func update(_ stroke: InkStroke, predictions: [InkPoint], area: CGRect, density: CGFloat,
-                origin: CGPoint, sx: CGFloat, sy: CGFloat, layerOpacity: CGFloat = 1.0) -> Bool {
-        guard let (device, _, _) = Self.sharedResources, !area.isEmpty,
-              area.width > 0.5, area.height > 0.5 else { return false }
+    private func configureGeometry(area: CGRect, density: CGFloat, origin: CGPoint, sx: CGFloat, sy: CGFloat, device: MTLDevice) -> Bool {
+        guard !area.isEmpty, area.width > 0.5, area.height > 0.5 else { return false }
         let clampedDensity = min(density, 4096.0 / max(area.width, area.height, 1.0))
         guard clampedDensity > 0.1 else { return false }
 
@@ -331,35 +401,45 @@ final class MetalLiveInkView: UIView {
             metal.pixelFormat = .bgra8Unorm
             metal.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
         }
+        if alpha != 1.0 { alpha = 1.0 }
         if frame != area { frame = area }
         let size = CGSize(width: max(1, ceil(area.width * clampedDensity)),
                           height: max(1, ceil(area.height * clampedDensity)))
         if metal.drawableSize != size { metal.drawableSize = size }
 
-        let rgba = Self.resolvedRGBA(for: stroke, layerOpacity: layerOpacity)
-        isPencilStroke = (stroke.tool == .pencil)
-        // Pencil per-stamp alpha already incorporates `pencilOpacity` (matching `StrokeRenderer.drawDust` 1:1);
-        // apply only `layerOpacity` on the view so density is never squared!
-        alpha = isPencilStroke ? layerOpacity : rgba.a
-        uniforms.color = SIMD4<Float>(rgba.r, rgba.g, rgba.b, 1.0)
-        if stroke.tool == .pencil {
-            uniforms.style = SIMD4<Float>(0, 0, 1.0, 0)
-        } else if stroke.tool == .inkFeather {
-            let grain = BrushMath.clamp(stroke.flowFeatherGrain ?? (stroke.inkVersion == 6 ? 0.44 : 0.35), 0, 1)
-            uniforms.style = SIMD4<Float>(Float(grain), 0, 0, 0)
-        } else {
-            uniforms.style = SIMD4<Float>(0, 0, 0, 0)
-        }
-        // Map exact `area.width / area.height` across NDC [-1, 1] so Metal live ink aligns to 0.000px
-        // with `staticInkLayer` (eliminates rightward jump on pen lift!).
         let mapW = max(0.5, area.width)
         let mapH = max(0.5, area.height)
-        uniforms.transform = SIMD4<Float>(
+        transformVec = SIMD4<Float>(
             Float(2 * sx / mapW),
             Float(-2 * sy / mapH),
             Float(2 * (origin.x - area.minX) / mapW - 1),
             Float(1 - 2 * (origin.y - area.minY) / mapH)
         )
+        return true
+    }
+
+    func updateViewport(area: CGRect, density: CGFloat, origin: CGPoint, sx: CGFloat, sy: CGFloat) {
+        guard hasQueuedOrActiveStrokes, let (device, _, _) = Self.sharedResources else { return }
+        guard configureGeometry(area: area, density: density, origin: origin, sx: sx, sy: sy, device: device) else { return }
+        presentFrame(allowEmptyClear: false)
+    }
+
+    @discardableResult
+    private func buildActiveVertices(_ stroke: InkStroke, predictions: [InkPoint], area: CGRect, density: CGFloat,
+                                     origin: CGPoint, sx: CGFloat, sy: CGFloat, layerOpacity: CGFloat, device: MTLDevice) -> Bool {
+        guard configureGeometry(area: area, density: density, origin: origin, sx: sx, sy: sy, device: device) else { return false }
+        let clampedDensity = min(density, 4096.0 / max(area.width, area.height, 1.0))
+
+        let rgba = Self.resolvedRGBA(for: stroke, layerOpacity: layerOpacity)
+        isPencilStroke = (stroke.tool == .pencil)
+        activeRGB = SIMD3<Float>(rgba.r, rgba.g, rgba.b)
+        activeAlpha = Float(isPencilStroke ? layerOpacity : rgba.a)
+        if stroke.tool == .inkFeather {
+            activeGrain = Float(BrushMath.clamp(stroke.flowFeatherGrain ?? (stroke.inkVersion == 6 ? 0.44 : 0.35), 0, 1))
+        } else {
+            activeGrain = 0.0
+        }
+
         let padding = Double(2.25 / max(clampedDensity * min(sx, sy), 0.01))
         var added = [InkGPUVertex]()
         tail.removeAll(keepingCapacity: true)
@@ -445,44 +525,178 @@ final class MetalLiveInkView: UIView {
             }
             count += added.count
         }
-        // Immediate non-blocking GPU submission cuts ~1 full frame (8-16ms) of live-ink latency
-        // while triple-buffering + displayLink fallback guarantees zero main-thread stalls or dropped frames!
+        return true
+    }
+
+    func update(_ stroke: InkStroke, predictions: [InkPoint], area: CGRect, density: CGFloat,
+                origin: CGPoint, sx: CGFloat, sy: CGFloat, layerOpacity: CGFloat = 1.0) -> Bool {
+        guard let (device, _, _) = Self.sharedResources else { return false }
+        guard buildActiveVertices(stroke, predictions: predictions, area: area, density: density,
+                                  origin: origin, sx: sx, sy: sy, layerOpacity: layerOpacity, device: device) else {
+            return false
+        }
+        needsEmptyClearPass = false
         let hz = Double(max(60, window?.screen.maximumFramesPerSecond ?? 60))
         let minInterval = 0.55 / hz
         let now = CACurrentMediaTime()
-        if !hasPresented || (now - lastPresentTime) >= minInterval {
-            presentFrame()
+        if !hasPresented || isHidden || (now - lastPresentTime) >= minInterval {
+            presentFrame(allowEmptyClear: false)
         } else {
             scheduleDisplayLink()
         }
         return true
     }
 
+    @discardableResult
+    func sealActiveStroke(id: UUID, finalStroke: InkStroke?, area: CGRect, density: CGFloat,
+                          origin: CGPoint, sx: CGFloat, sy: CGFloat, layerOpacity: CGFloat) -> Bool {
+        guard let (device, _, _) = Self.sharedResources else { return false }
+        if let finalStroke, !finalStroke.points.isEmpty {
+            _ = buildActiveVertices(finalStroke, predictions: [], area: area, density: density,
+                                    origin: origin, sx: sx, sy: sy, layerOpacity: layerOpacity, device: device)
+        }
+        let totalVertices = count + tail.count
+        guard totalVertices > 0 else {
+            resetUnsealedActiveStroke()
+            return false
+        }
+        let stride = MemoryLayout<InkGPUVertex>.stride
+        let totalBytes = totalVertices * stride
+        let sealedBuffer: MTLBuffer
+        if tail.isEmpty, let existing = committedBuffer {
+            sealedBuffer = existing
+        } else {
+            guard let buf = device.makeBuffer(length: max(4096, totalBytes), options: .storageModeShared) else {
+                resetUnsealedActiveStroke()
+                return false
+            }
+            let committedBytes = count * stride
+            if let existing = committedBuffer, committedBytes > 0 {
+                memcpy(buf.contents(), existing.contents(), committedBytes)
+            }
+            if !tail.isEmpty {
+                tail.withUnsafeBytes { raw in
+                    buf.contents().advanced(by: committedBytes).copyMemory(from: raw.baseAddress!, byteCount: raw.count)
+                }
+            }
+            sealedBuffer = buf
+        }
+        queuedStrokes.removeAll { $0.id == id }
+        let entry = QueuedStroke(
+            id: id,
+            buffer: sealedBuffer,
+            vertexCount: totalVertices,
+            isPencil: isPencilStroke,
+            isTranslucent: !isPencilStroke && activeAlpha < 0.995,
+            r: activeRGB.x,
+            g: activeRGB.y,
+            b: activeRGB.z,
+            alpha: activeAlpha,
+            grain: activeGrain
+        )
+        queuedStrokes.append(entry)
+        resetUnsealedActiveStroke()
+        needsEmptyClearPass = false
+        presentFrame(allowEmptyClear: false)
+        return true
+    }
+
+    func retireStrokes(_ ids: Set<UUID>, onPresented: (() -> Void)? = nil) {
+        if let onPresented {
+            pendingPresentCallbacks.append(onPresented)
+        }
+        let before = queuedStrokes.count
+        if !ids.isEmpty {
+            queuedStrokes.removeAll { ids.contains($0.id) }
+        }
+        let changed = queuedStrokes.count != before
+        guard changed || onPresented != nil else { return }
+        if hasQueuedOrActiveStrokes {
+            needsEmptyClearPass = false
+            presentFrame(allowEmptyClear: false)
+        } else if window != nil && hasPresented && !frontDrawableIsClean {
+            needsEmptyClearPass = true
+            presentFrame(allowEmptyClear: true)
+        } else {
+            needsEmptyClearPass = false
+            isHidden = true
+            let cbs = pendingPresentCallbacks
+            pendingPresentCallbacks.removeAll()
+            cbs.forEach { $0() }
+        }
+    }
+
+    func pruneQueuedStrokes(keeping validIDs: Set<UUID>) {
+        guard !queuedStrokes.isEmpty else { return }
+        let dead = Set(queuedStrokes.compactMap { validIDs.contains($0.id) ? nil : $0.id })
+        if !dead.isEmpty {
+            retireStrokes(dead)
+        }
+    }
+
+    private func scratchTexture(at slot: Int, size: CGSize, device: MTLDevice) -> MTLTexture? {
+        let w = max(1, Int(size.width))
+        let h = max(1, Int(size.height))
+        if scratchTextureSize != CGSize(width: w, height: h) {
+            scratchTextures.removeAll()
+            scratchTextureSize = CGSize(width: w, height: h)
+        }
+        while scratchTextures.count <= slot {
+            let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: w, height: h, mipmapped: false)
+            desc.usage = [.renderTarget, .shaderRead]
+            desc.storageMode = .private
+            guard let tex = device.makeTexture(descriptor: desc) else { return nil }
+            scratchTextures.append(tex)
+        }
+        return scratchTextures[slot]
+    }
+
     private func scheduleDisplayLink() {
         guard link == nil else { return }
-        let tick = CADisplayLink(target: self, selector: #selector(presentFrame))
+        let tick = CADisplayLink(target: self, selector: #selector(handleDisplayLinkTick))
         let hz = Float(window?.screen.maximumFramesPerSecond ?? 60)
         tick.preferredFrameRateRange = CAFrameRateRange(minimum: min(60, hz), maximum: hz, preferred: hz)
         tick.add(to: .main, forMode: .common)
         link = tick
     }
 
-    @objc private func presentFrame() {
+    @objc private func handleDisplayLinkTick() {
+        presentFrame(allowEmptyClear: needsEmptyClearPass)
+    }
+
+    private func presentFrame(allowEmptyClear: Bool = false) {
         link?.invalidate()
         link = nil
-        guard !tail.isEmpty || count > 0 else { return }
-        guard let (device, queue, pipeline) = Self.sharedResources else {
-            clear()
+        let hasActive = (count > 0 || !tail.isEmpty)
+        let hasContent = !queuedStrokes.isEmpty || hasActive
+        let doEmptyClear = !hasContent && (allowEmptyClear || needsEmptyClearPass)
+        guard hasContent || doEmptyClear else {
+            if !pendingPresentCallbacks.isEmpty {
+                let cbs = pendingPresentCallbacks
+                pendingPresentCallbacks.removeAll()
+                cbs.forEach { $0() }
+            }
+            return
+        }
+        guard let (device, queue, unionPipeline) = Self.sharedResources else {
+            queuedStrokes.removeAll()
+            resetUnsealedActiveStroke()
+            isHidden = true
+            let cbs = pendingPresentCallbacks
+            pendingPresentCallbacks.removeAll()
+            cbs.forEach { $0() }
             fallback?()
             return
         }
         // Non-blocking triple-buffer check: NEVER stall main thread waiting on GPU!
         guard frameSemaphore.wait(timeout: .now()) == .success else {
+            if doEmptyClear { needsEmptyClearPass = true }
             scheduleDisplayLink()
             return
         }
         guard let drawable = metal.nextDrawable() else {
             frameSemaphore.signal()
+            if doEmptyClear { needsEmptyClearPass = true }
             scheduleDisplayLink()
             return
         }
@@ -492,6 +706,80 @@ final class MetalLiveInkView: UIView {
             fallback?()
             return
         }
+
+        var rentedTailBuffer: MTLBuffer?
+        let activeTranslucent = hasActive && !isPencilStroke && activeAlpha < 0.995
+        var scratchSlotByQueuedIndex = [Int: Int]()
+        var activeScratchSlot: Int?
+        var nextScratchSlot = 0
+        let targetSize = CGSize(width: drawable.texture.width, height: drawable.texture.height)
+
+        if hasContent, Self.quadPipeline != nil {
+            for (idx, q) in queuedStrokes.enumerated() where q.isTranslucent {
+                guard let tex = scratchTexture(at: nextScratchSlot, size: targetSize, device: device) else { continue }
+                let sPass = MTLRenderPassDescriptor()
+                sPass.colorAttachments[0].texture = tex
+                sPass.colorAttachments[0].loadAction = .clear
+                sPass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0)
+                sPass.colorAttachments[0].storeAction = .store
+                if let sEnc = command.makeRenderCommandEncoder(descriptor: sPass) {
+                    sEnc.setRenderPipelineState(unionPipeline)
+                    var u = Uniforms(
+                        transform: transformVec,
+                        color: SIMD4<Float>(q.r, q.g, q.b, 1.0),
+                        style: SIMD4<Float>(q.grain, 1.0, 0, 0)
+                    )
+                    sEnc.setVertexBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 1)
+                    sEnc.setFragmentBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 1)
+                    sEnc.setVertexBuffer(q.buffer, offset: 0, index: 0)
+                    sEnc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: q.vertexCount)
+                    sEnc.endEncoding()
+                    scratchSlotByQueuedIndex[idx] = nextScratchSlot
+                    nextScratchSlot += 1
+                }
+            }
+            if activeTranslucent, let tex = scratchTexture(at: nextScratchSlot, size: targetSize, device: device) {
+                let sPass = MTLRenderPassDescriptor()
+                sPass.colorAttachments[0].texture = tex
+                sPass.colorAttachments[0].loadAction = .clear
+                sPass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0)
+                sPass.colorAttachments[0].storeAction = .store
+                if let sEnc = command.makeRenderCommandEncoder(descriptor: sPass) {
+                    sEnc.setRenderPipelineState(unionPipeline)
+                    var u = Uniforms(
+                        transform: transformVec,
+                        color: SIMD4<Float>(activeRGB.x, activeRGB.y, activeRGB.z, 1.0),
+                        style: SIMD4<Float>(activeGrain, 1.0, 0, 0)
+                    )
+                    sEnc.setVertexBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 1)
+                    sEnc.setFragmentBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 1)
+                    if let committedBuffer, count > 0 {
+                        sEnc.setVertexBuffer(committedBuffer, offset: 0, index: 0)
+                        sEnc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: count)
+                    }
+                    if !tail.isEmpty {
+                        let bytes = tail.count * MemoryLayout<InkGPUVertex>.stride
+                        if bytes < 4096 {
+                            tail.withUnsafeBytes { sEnc.setVertexBytes($0.baseAddress!, length: bytes, index: 0) }
+                            sEnc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: tail.count)
+                        } else {
+                            let slot = availableTails.firstIndex { $0.length >= bytes }
+                            if let buffer = slot.map({ availableTails.remove(at: $0) }) ??
+                                device.makeBuffer(length: max(32768, bytes), options: .storageModeShared) {
+                                tail.withUnsafeBytes { buffer.contents().copyMemory(from: $0.baseAddress!, byteCount: bytes) }
+                                sEnc.setVertexBuffer(buffer, offset: 0, index: 0)
+                                sEnc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: tail.count)
+                                rentedTailBuffer = buffer
+                            }
+                        }
+                    }
+                    sEnc.endEncoding()
+                    activeScratchSlot = nextScratchSlot
+                    nextScratchSlot += 1
+                }
+            }
+        }
+
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = drawable.texture
         pass.colorAttachments[0].loadAction = .clear
@@ -503,48 +791,151 @@ final class MetalLiveInkView: UIView {
             fallback?()
             return
         }
-        let activePipeline = isPencilStroke ? (Self.pencilPipeline ?? pipeline) : pipeline
-        encoder.setRenderPipelineState(activePipeline)
-        if isPencilStroke, let atlas = Self.sharedPencilDustAtlas {
-            encoder.setFragmentTexture(atlas.texture, index: 0)
-            encoder.setFragmentSamplerState(atlas.sampler, index: 0)
-        }
-        encoder.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
-        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
-        if let committedBuffer, count > 0 {
-            encoder.setVertexBuffer(committedBuffer, offset: 0, index: 0)
-            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: count)
-        }
-        var rentedTailBuffer: MTLBuffer?
-        if !tail.isEmpty {
-            let bytes = tail.count * MemoryLayout<InkGPUVertex>.stride
-            if bytes < 4096 {
-                tail.withUnsafeBytes { encoder.setVertexBytes($0.baseAddress!, length: bytes, index: 0) }
-                encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: tail.count)
-            } else {
-                let slot = availableTails.firstIndex { $0.length >= bytes }
-                if let buffer = slot.map({ availableTails.remove(at: $0) }) ??
-                    device.makeBuffer(length: max(32768, bytes), options: .storageModeShared) {
-                    tail.withUnsafeBytes { buffer.contents().copyMemory(from: $0.baseAddress!, byteCount: bytes) }
-                    encoder.setVertexBuffer(buffer, offset: 0, index: 0)
-                    encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: tail.count)
-                    rentedTailBuffer = buffer
+
+        if hasContent {
+            let alphaPipe = Self.alphaStrokePipeline ?? unionPipeline
+            let pencilPipe = Self.pencilPipeline ?? alphaPipe
+            let pencilAtlas = Self.sharedPencilDustAtlas
+            let fullNDCQuad: [QuadVertex] = [
+                QuadVertex(pos: SIMD2<Float>(-1, -1), uv: SIMD2<Float>(0, 1)),
+                QuadVertex(pos: SIMD2<Float>( 1, -1), uv: SIMD2<Float>(1, 1)),
+                QuadVertex(pos: SIMD2<Float>(-1,  1), uv: SIMD2<Float>(0, 0)),
+                QuadVertex(pos: SIMD2<Float>( 1,  1), uv: SIMD2<Float>(1, 0))
+            ]
+            let identityVec = SIMD4<Float>(1, 1, 0, 0)
+            var currentPipeTag = 0 // 1=alphaStroke, 2=pencil, 3=quad
+
+            for (idx, q) in queuedStrokes.enumerated() {
+                if let slot = scratchSlotByQueuedIndex[idx],
+                   slot < scratchTextures.count,
+                   let qPipe = Self.quadPipeline,
+                   let qSamp = Self.quadSampler {
+                    if currentPipeTag != 3 {
+                        encoder.setRenderPipelineState(qPipe)
+                        encoder.setFragmentSamplerState(qSamp, index: 0)
+                        currentPipeTag = 3
+                    }
+                    var qu = QuadUniforms(transform: identityVec, tint: SIMD4<Float>(1, 1, 1, q.alpha))
+                    encoder.setVertexBytes(fullNDCQuad, length: MemoryLayout<QuadVertex>.stride * 4, index: 0)
+                    encoder.setVertexBytes(&qu, length: MemoryLayout<QuadUniforms>.stride, index: 1)
+                    encoder.setFragmentBytes(&qu, length: MemoryLayout<QuadUniforms>.stride, index: 1)
+                    encoder.setFragmentTexture(scratchTextures[slot], index: 0)
+                    encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
                 } else {
-                    encoder.endEncoding()
-                    frameSemaphore.signal()
-                    fallback?()
-                    return
+                    let wantTag = q.isPencil ? 2 : 1
+                    if currentPipeTag != wantTag {
+                        encoder.setRenderPipelineState(q.isPencil ? pencilPipe : alphaPipe)
+                        if q.isPencil, let pencilAtlas {
+                            encoder.setFragmentTexture(pencilAtlas.texture, index: 0)
+                            encoder.setFragmentSamplerState(pencilAtlas.sampler, index: 0)
+                        }
+                        currentPipeTag = wantTag
+                    }
+                    var u = Uniforms(
+                        transform: transformVec,
+                        color: SIMD4<Float>(q.r, q.g, q.b, 1.0),
+                        style: q.isPencil
+                            ? SIMD4<Float>(0, 0, q.alpha, 0)
+                            : SIMD4<Float>(q.grain, q.alpha, 0, 0)
+                    )
+                    encoder.setVertexBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 1)
+                    encoder.setFragmentBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 1)
+                    encoder.setVertexBuffer(q.buffer, offset: 0, index: 0)
+                    encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: q.vertexCount)
+                }
+            }
+
+            if hasActive {
+                if let slot = activeScratchSlot,
+                   slot < scratchTextures.count,
+                   let qPipe = Self.quadPipeline,
+                   let qSamp = Self.quadSampler {
+                    if currentPipeTag != 3 {
+                        encoder.setRenderPipelineState(qPipe)
+                        encoder.setFragmentSamplerState(qSamp, index: 0)
+                        currentPipeTag = 3
+                    }
+                    var qu = QuadUniforms(transform: identityVec, tint: SIMD4<Float>(1, 1, 1, activeAlpha))
+                    encoder.setVertexBytes(fullNDCQuad, length: MemoryLayout<QuadVertex>.stride * 4, index: 0)
+                    encoder.setVertexBytes(&qu, length: MemoryLayout<QuadUniforms>.stride, index: 1)
+                    encoder.setFragmentBytes(&qu, length: MemoryLayout<QuadUniforms>.stride, index: 1)
+                    encoder.setFragmentTexture(scratchTextures[slot], index: 0)
+                    encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                } else {
+                    let wantTag = isPencilStroke ? 2 : 1
+                    if currentPipeTag != wantTag {
+                        encoder.setRenderPipelineState(isPencilStroke ? pencilPipe : alphaPipe)
+                        if isPencilStroke, let pencilAtlas {
+                            encoder.setFragmentTexture(pencilAtlas.texture, index: 0)
+                            encoder.setFragmentSamplerState(pencilAtlas.sampler, index: 0)
+                        }
+                        currentPipeTag = wantTag
+                    }
+                    var u = Uniforms(
+                        transform: transformVec,
+                        color: SIMD4<Float>(activeRGB.x, activeRGB.y, activeRGB.z, 1.0),
+                        style: isPencilStroke
+                            ? SIMD4<Float>(0, 0, activeAlpha, 0)
+                            : SIMD4<Float>(activeGrain, activeAlpha, 0, 0)
+                    )
+                    encoder.setVertexBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 1)
+                    encoder.setFragmentBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 1)
+                    if let committedBuffer, count > 0 {
+                        encoder.setVertexBuffer(committedBuffer, offset: 0, index: 0)
+                        encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: count)
+                    }
+                    if !tail.isEmpty {
+                        let bytes = tail.count * MemoryLayout<InkGPUVertex>.stride
+                        if bytes < 4096 {
+                            tail.withUnsafeBytes { encoder.setVertexBytes($0.baseAddress!, length: bytes, index: 0) }
+                            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: tail.count)
+                        } else if let alreadyRented = rentedTailBuffer {
+                            encoder.setVertexBuffer(alreadyRented, offset: 0, index: 0)
+                            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: tail.count)
+                        } else {
+                            let slot = availableTails.firstIndex { $0.length >= bytes }
+                            if let buffer = slot.map({ availableTails.remove(at: $0) }) ??
+                                device.makeBuffer(length: max(32768, bytes), options: .storageModeShared) {
+                                tail.withUnsafeBytes { buffer.contents().copyMemory(from: $0.baseAddress!, byteCount: bytes) }
+                                encoder.setVertexBuffer(buffer, offset: 0, index: 0)
+                                encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: tail.count)
+                                rentedTailBuffer = buffer
+                            } else {
+                                encoder.endEncoding()
+                                frameSemaphore.signal()
+                                fallback?()
+                                return
+                            }
+                        }
+                    }
                 }
             }
         }
+
         encoder.endEncoding()
         let sem = frameSemaphore
+        let wasEmptyClear = doEmptyClear
+        if wasEmptyClear {
+            needsEmptyClearPass = false
+        } else {
+            frontDrawableIsClean = false
+        }
+        let callbacks = pendingPresentCallbacks
+        pendingPresentCallbacks.removeAll()
         command.addCompletedHandler { [weak self] _ in
             sem.signal()
-            if let buffer = rentedTailBuffer {
+            if rentedTailBuffer != nil || wasEmptyClear || !callbacks.isEmpty {
                 DispatchQueue.main.async { [weak self] in
-                    guard let self, self.availableTails.count < 3 else { return }
-                    self.availableTails.append(buffer)
+                    if let buffer = rentedTailBuffer, let self, self.availableTails.count < 3 {
+                        self.availableTails.append(buffer)
+                    }
+                    if wasEmptyClear, let self {
+                        if !self.hasQueuedOrActiveStrokes && !self.needsEmptyClearPass {
+                            self.frontDrawableIsClean = true
+                            self.isHidden = true
+                        }
+                    }
+                    callbacks.forEach { $0() }
                 }
             }
         }
@@ -552,7 +943,9 @@ final class MetalLiveInkView: UIView {
         command.commit()
         lastPresentTime = CACurrentMediaTime()
         hasPresented = true
-        if isHidden { isHidden = false }
+        if hasContent && isHidden {
+            isHidden = false
+        }
     }
 
     private static let source = """
@@ -583,12 +976,43 @@ fragment float4 inkFragment(Raster in [[stage_in]], constant Uniforms &u [[buffe
     float d = sdUnevenCapsuleLive(in.uv, in.shape.x, in.shape.y, in.shape.z);
     float fw = max(length(float2(dfdx(d), dfdy(d))), 0.00001f);
     float a = smoothstep(0.75f * fw, -0.75f * fw, d);
+    if (a <= 0.001f) { discard_fragment(); }
     if (u.style.x > 0.02f) {
         float2 cell = floor(in.page * float2(3.0f, 7.0f));
         float grain = fract(sin(dot(cell, float2(12.9898f, 78.233f))) * 43758.54f);
         a *= 1.0f - (0.28f * u.style.x) * grain;
     }
     return float4(u.color.rgb * a, a);
+}
+fragment float4 inkAlphaFragment(Raster in [[stage_in]], constant Uniforms &u [[buffer(1)]]) {
+    float d = sdUnevenCapsuleLive(in.uv, in.shape.x, in.shape.y, in.shape.z);
+    float fw = max(length(float2(dfdx(d), dfdy(d))), 0.00001f);
+    float a = smoothstep(0.75f * fw, -0.75f * fw, d);
+    if (a <= 0.001f) { discard_fragment(); }
+    if (u.style.x > 0.02f) {
+        float2 cell = floor(in.page * float2(3.0f, 7.0f));
+        float grain = fract(sin(dot(cell, float2(12.9898f, 78.233f))) * 43758.54f);
+        a *= 1.0f - (0.28f * u.style.x) * grain;
+    }
+    float finalA = a * u.style.y;
+    return float4(u.color.rgb * finalA, finalA);
+}
+struct LiveQuadVertex { float2 pos; float2 uv; };
+struct LiveQuadUniforms { float4 transform; float4 tint; };
+struct LiveQuadOut { float4 position [[position]]; float2 uv; };
+vertex LiveQuadOut liveQuadVertex(uint i [[vertex_id]],
+                                  device const LiveQuadVertex *v [[buffer(0)]],
+                                  constant LiveQuadUniforms &u [[buffer(1)]]) {
+    LiveQuadOut out;
+    out.position = float4(v[i].pos * u.transform.xy + u.transform.zw, 0.0f, 1.0f);
+    out.uv = v[i].uv;
+    return out;
+}
+fragment float4 liveQuadFragment(LiveQuadOut in [[stage_in]],
+                                 constant LiveQuadUniforms &u [[buffer(1)]],
+                                 texture2d<float> tex [[texture(0)]],
+                                 sampler s [[sampler(0)]]) {
+    return tex.sample(s, in.uv) * u.tint.a;
 }
 static inline float livePencilHash21(float2 p) {
     float3 p3 = fract(float3(p.xyx) * 0.1031f);
@@ -640,6 +1064,55 @@ fragment float4 laserFragment(Raster in [[stage_in]], constant Uniforms &u [[buf
     return float4(outRGB, outA);
 }
 """
+
+    static let alphaStrokePipeline: MTLRenderPipelineState? = {
+        guard let (device, _, _) = sharedResources,
+              let library = try? device.makeLibrary(source: source, options: nil) else { return nil }
+        let d = MTLRenderPipelineDescriptor()
+        d.vertexFunction = library.makeFunction(name: "inkVertex")
+        d.fragmentFunction = library.makeFunction(name: "inkAlphaFragment")
+        guard d.vertexFunction != nil, d.fragmentFunction != nil else { return nil }
+        let target = d.colorAttachments[0]!
+        target.pixelFormat = .bgra8Unorm
+        target.isBlendingEnabled = true
+        target.rgbBlendOperation = .add
+        target.alphaBlendOperation = .add
+        target.sourceRGBBlendFactor = .one
+        target.sourceAlphaBlendFactor = .one
+        target.destinationRGBBlendFactor = .oneMinusSourceAlpha
+        target.destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        return try? device.makeRenderPipelineState(descriptor: d)
+    }()
+
+    static let quadPipeline: MTLRenderPipelineState? = {
+        guard let (device, _, _) = sharedResources,
+              let library = try? device.makeLibrary(source: source, options: nil) else { return nil }
+        let d = MTLRenderPipelineDescriptor()
+        d.vertexFunction = library.makeFunction(name: "liveQuadVertex")
+        d.fragmentFunction = library.makeFunction(name: "liveQuadFragment")
+        guard d.vertexFunction != nil, d.fragmentFunction != nil else { return nil }
+        let target = d.colorAttachments[0]!
+        target.pixelFormat = .bgra8Unorm
+        target.isBlendingEnabled = true
+        target.rgbBlendOperation = .add
+        target.alphaBlendOperation = .add
+        target.sourceRGBBlendFactor = .one
+        target.sourceAlphaBlendFactor = .one
+        target.destinationRGBBlendFactor = .oneMinusSourceAlpha
+        target.destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        return try? device.makeRenderPipelineState(descriptor: d)
+    }()
+
+    static let quadSampler: MTLSamplerState? = {
+        guard let (device, _, _) = sharedResources else { return nil }
+        let desc = MTLSamplerDescriptor()
+        desc.minFilter = .linear
+        desc.magFilter = .linear
+        desc.mipFilter = .notMipmapped
+        desc.sAddressMode = .clampToEdge
+        desc.tAddressMode = .clampToEdge
+        return device.makeSamplerState(descriptor: desc)
+    }()
 
     static let pencilPipeline: MTLRenderPipelineState? = {
         guard let (device, _, _) = sharedResources,

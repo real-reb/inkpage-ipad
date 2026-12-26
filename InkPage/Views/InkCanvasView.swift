@@ -143,6 +143,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             if isNavigatingWhiteboard, let screen = window?.screen {
                 InkDiagnostics.shared.viewportChanged(screen: screen, board: true, zoom: scaleX)
             }
+            if let gpu = gpuInk, gpu.hasQueuedOrActiveStrokes {
+                let density = window?.screen.scale ?? UIScreen.main.scale
+                gpu.updateViewport(area: bounds, density: density, origin: CGPoint(x: offsetX, y: offsetY), sx: scaleX, sy: scaleY)
+            }
             renderMetalWhiteboard()
             if isNavigatingWhiteboard {
                 if let editor = inlineText {
@@ -285,6 +289,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             if !appendingInk { viewportIndex = nil }
             if content != oldValue {
                 contentRevision &+= 1
+                if !appendingInk, let gpu = gpuInk, !gpu.queuedStrokeIDs.isEmpty {
+                    let valid = Set(content.strokes.map(\.id)).union(crossPageOverflow.flatMap { $0.strokes.map(\.id) })
+                    gpu.pruneQueuedStrokes(keeping: valid)
+                }
                 if !applyingLocalSelectionTranslation {
                     invalidateSelectionDragCaches(keepExcludedBackdrop: keepExcludedBackdropOnNextContentSet)
                 }
@@ -442,6 +450,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private var spilloverStrokes: [InkStroke] = []
     private var spilloverUsesGPU = false
     private var spilloverActiveFirstPoint: CGPoint?
+    private var spilloverActiveStroke: InkStroke?
     private var spilloverCompletedCount = 0
     func setSpilloverPreview(active: InkStroke?, completed: [InkStroke]) {
         let hadCPU = !spilloverStrokes.isEmpty
@@ -462,10 +471,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             }
         }()
         if segmentSwitched && spilloverUsesGPU {
-            gpuInk?.clear()
+            gpuInk?.cancelActiveStroke()
             spilloverUsesGPU = false
         }
         spilloverActiveFirstPoint = activeFirst
+        spilloverActiveStroke = active
         spilloverCompletedCount = completed.count
         if let active, !active.points.isEmpty,
            !cpuOnly, window != nil,
@@ -496,7 +506,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }
         if !renderedActiveOnGPU {
             if spilloverUsesGPU {
-                gpuInk?.clear()
+                gpuInk?.cancelActiveStroke()
                 spilloverUsesGPU = false
             }
             if let active, !active.points.isEmpty {
@@ -514,9 +524,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
     func clearSpilloverPreview() {
         spilloverActiveFirstPoint = nil
+        spilloverActiveStroke = nil
         spilloverCompletedCount = 0
         if spilloverUsesGPU {
-            gpuInk?.clear()
+            gpuInk?.cancelActiveStroke()
             spilloverUsesGPU = false
         }
         if !spilloverStrokes.isEmpty {
@@ -625,6 +636,23 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         requestInkDisplay()
     }
     func deferSpilloverClearUntilStaticRender() {
+        if spilloverUsesGPU, let active = spilloverActiveStroke, let gpu = gpuInk {
+            let area = usesMetalWhiteboard ? bounds : (surface.bounds.isEmpty ? bounds : surface.bounds)
+            let density = usesMetalWhiteboard ? (window?.screen.scale ?? UIScreen.main.scale) : surface.contentScaleFactor
+            let activeOpacity = CGFloat(layers.first(where: { $0.id == active.layerID })?.opacity ?? 1.0)
+            _ = gpu.sealActiveStroke(
+                id: active.id,
+                finalStroke: NightPaper.stroke(active, night),
+                area: area,
+                density: density,
+                origin: CGPoint(x: offsetX, y: offsetY),
+                sx: scaleX,
+                sy: scaleY,
+                layerOpacity: activeOpacity
+            )
+            spilloverUsesGPU = false
+            spilloverActiveStroke = nil
+        }
         clearSpilloverOnNextStaticRender = true
     }
     private var crossPageLaserCanvases: [Int: InkCanvasView] = [:]
@@ -1316,6 +1344,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let dimTapes = effectiveHoveredEraseTapeIDs
         let dimMarkups = hoveredWholeEraseMarkupIDs
         let overflowSlices = crossPageOverflow
+        let bakedStrokeIDs = Set(visible.strokes.map(\.id)).union(overflowSlices.flatMap { $0.strokes.map(\.id) })
         let bridgeH = bottomSeamBridgeHeight
         let pgSize = pageSize
         let curPageIdx = pageIndex
@@ -1506,15 +1535,17 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     self.dragLayer.setAffineTransform(.identity)
                 }
                 if self.usingGPU && self.livePoints.isEmpty {
-                    self.gpuInk?.clear()
+                    self.gpuInk?.cancelActiveStroke()
                     self.usingGPU = false
                 }
+                self.gpuInk?.retireStrokes(bakedStrokeIDs)
                 if self.clearSpilloverOnNextStaticRender {
                     self.clearSpilloverOnNextStaticRender = false
                     self.spilloverActiveFirstPoint = nil
+                    self.spilloverActiveStroke = nil
                     self.spilloverCompletedCount = 0
                     if self.spilloverUsesGPU {
-                        self.gpuInk?.clear()
+                        self.gpuInk?.cancelActiveStroke()
                         self.spilloverUsesGPU = false
                     }
                     self.spilloverStrokes.removeAll()
@@ -2229,7 +2260,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 self.livePoints.removeAll()
                 self.predictions.removeAll()
                 if self.usingGPU {
-                    self.gpuInk?.clear()
+                    self.gpuInk?.cancelActiveStroke()
                     self.usingGPU = false
                 }
                 if let first = hit.rects.first {
@@ -5120,6 +5151,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             surface.center = CGPoint(x: area.midX,y: area.midY)
             surface.contentScaleFactor = target
         }
+        if let gpu = gpuInk, gpu.hasQueuedOrActiveStrokes {
+            let gpuArea = usesMetalWhiteboard ? bounds : (area.isEmpty ? bounds : area)
+            let gpuDensity = usesMetalWhiteboard ? (window?.screen.scale ?? UIScreen.main.scale) : target
+            gpu.updateViewport(area: gpuArea, density: gpuDensity, origin: CGPoint(x: offsetX, y: offsetY), sx: scaleX, sy: scaleY)
+        }
         if let editor = inlineText { positionText(editor) }
         invalidateCache()
     }
@@ -5813,12 +5849,6 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     // MARK: Drawing
 
     private func paintInk(_ rect: CGRect) {
-        defer {
-            if usingGPU && livePoints.isEmpty && !awaitingAsyncPDFCommit && !usesMetalWhiteboard {
-                gpuInk?.clear()
-                usingGPU = false
-            }
-        }
         let drawStart = CACurrentMediaTime()
         defer {
             InkDiagnostics.shared.rendered(since:drawStart)
@@ -5833,8 +5863,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }
         guard let context = UIGraphicsGetCurrentContext(), bounds.width > 0 else { return }
 
+        let hasGPUQueued = gpuInk?.hasQueuedOrActiveStrokes == true
         let pdfStaticHandled = !isInfiniteWhiteboard && staticInkReady && !staticInkLayer.isHidden && (!isErasing || eraseBitmapContext != nil) && replayFrame == nil && !directViewportDraw
-        let pdfPendingWhileAsync = !isInfiniteWhiteboard && (!staticInkReady || staticInkLayer.isHidden) && pdfAsyncRenderInFlight && !isErasing && replayFrame == nil && !directViewportDraw && !pendingInk.isEmpty
+        let pdfPendingWhileAsync = !isInfiniteWhiteboard && (!staticInkReady || staticInkLayer.isHidden) && pdfAsyncRenderInFlight && !isErasing && replayFrame == nil && !directViewportDraw && (!pendingInk.isEmpty || hasGPUQueued)
         if usesMetalWhiteboard {
             // MetalWhiteboardView already renders template + all static ink/objects in 4x MSAA.
             // Surface only acts as a transparent overlay for transient CPU strokes (pencil dust/dashed/dotted/tape).
@@ -5845,10 +5876,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 cachedImage.draw(in: surface.bounds)
             }
             if !pendingInk.isEmpty {
+                let gpuIDs = gpuInk?.queuedStrokeIDs ?? []
                 context.saveGState()
                 context.translateBy(x: offsetX, y: offsetY)
                 context.scaleBy(x: scaleX, y: scaleY)
-                for entry in pendingInk where rect.intersects(entry.1) {
+                for entry in pendingInk where rect.intersects(entry.1) && !gpuIDs.contains(entry.0.id) {
                     context.saveGState()
                     context.setAlpha(CGFloat(layers.first(where: { $0.id == entry.0.layerID })?.opacity ?? 1))
                     StrokeRenderer.draw(NightPaper.stroke(entry.0, night), context: context, preferSprites: true)
@@ -6949,8 +6981,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             }
         }
 
+        if !selected.strokeIDs.isEmpty {
+            gpuInk?.retireStrokes(selected.strokeIDs)
+        }
         let matchedBackdrop: CachedExcludedBackdrop? = (!isInfiniteWhiteboard && window != nil && !isErasing
-            && replayFrame == nil && !directViewportDraw && pendingInk.isEmpty
+            && replayFrame == nil && !directViewportDraw && pendingInk.isEmpty && (gpuInk?.hasQueuedOrActiveStrokes != true)
             && cachedExcludedBackdrop?.matches(selected, night: night, layers: layers, paperStyle: paperStyle, area: surface.bounds, scale: surface.contentScaleFactor) == true)
             ? cachedExcludedBackdrop : nil
 
@@ -7118,38 +7153,70 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         if let grid = viewportIndex {
             grid.append(stroke)
         }
+        let sealedOnGPU: Bool = {
+            guard usingGPU, let gpu = gpuInk else { return false }
+            let area = usesMetalWhiteboard ? bounds : (surface.bounds.isEmpty ? bounds : surface.bounds)
+            let density = usesMetalWhiteboard ? (window?.screen.scale ?? UIScreen.main.scale) : surface.contentScaleFactor
+            let strokeOpacity = CGFloat(layers.first(where: { $0.id == (stroke.layerID ?? activeLayerID) })?.opacity ?? 1.0)
+            return gpu.sealActiveStroke(
+                id: stroke.id,
+                finalStroke: NightPaper.stroke(stroke, night),
+                area: area,
+                density: density,
+                origin: CGPoint(x: offsetX, y: offsetY),
+                sx: scaleX,
+                sy: scaleY,
+                layerOpacity: strokeOpacity
+            )
+        }()
+        if sealedOnGPU {
+            usingGPU = false
+        }
         if usesMetalWhiteboard {
             appendingInk = true
             content.strokes.append(stroke)
             appendingInk = false
-            // Keep the preview until the board schedules its replacement in the same transaction.
             livePoints = []
-            gpuHandoffToken &+= 1
-            let token = gpuHandoffToken
-            awaitingMetalHandoff = usingGPU
-            if !usingGPU {
-                awaitingSurfaceHandoff = true
-                handoffCPUStroke = stroke
-            } else {
+            let committedID = stroke.id
+            if sealedOnGPU {
+                awaitingMetalHandoff = true
                 awaitingSurfaceHandoff = false
                 handoffCPUStroke = nil
-            }
-            renderMetalWhiteboard { [weak self] in
-                guard let self, self.gpuHandoffToken == token else { return }
-                self.awaitingMetalHandoff = false
-                self.awaitingSurfaceHandoff = false
-                self.handoffCPUStroke = nil
-                if self.livePoints.isEmpty {
-                    if self.usingGPU {
-                        self.gpuInk?.clear()
-                        self.usingGPU = false
+                renderMetalWhiteboard { [weak self] in
+                    guard let self else { return }
+                    self.gpuInk?.retireStrokes([committedID])
+                    if self.gpuInk?.hasQueuedOrActiveStrokes != true {
+                        self.awaitingMetalHandoff = false
                     }
-                    if !self.surface.isHidden {
+                }
+            } else {
+                gpuHandoffToken &+= 1
+                let token = gpuHandoffToken
+                awaitingMetalHandoff = false
+                awaitingSurfaceHandoff = true
+                handoffCPUStroke = stroke
+                renderMetalWhiteboard { [weak self] in
+                    guard let self, self.gpuHandoffToken == token else { return }
+                    self.awaitingSurfaceHandoff = false
+                    self.handoffCPUStroke = nil
+                    if self.livePoints.isEmpty && !self.surface.isHidden {
                         self.surface.isHidden = true
                         self.surface.layer.contents = nil
                     }
                 }
             }
+            return
+        }
+        // Scheme 1 (Persistent Per-Stroke GPU Queue) on PDF pages: keep GPU-sealed strokes live on `gpuInk`
+        // while `staticInkLayer` bakes asynchronously off-main — zero `displayIfNeeded()` stall and zero <16ms flash!
+        if sealedOnGPU && !isInfiniteWhiteboard && window != nil && !isErasing && replayFrame == nil && !directViewportDraw {
+            previewRevision &+= 1
+            lastBoardPreview = nil
+            if pendingInk.isEmpty { inkDamage = .null }
+            appendingInk = true
+            content.strokes.append(stroke)
+            appendingInk = false
+            scheduleAsyncPDFInkRender()
             return
         }
         let topLayer = layers.last(where: { $0.visible }) ?? layers.first
@@ -7432,7 +7499,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         stroke.shapeKind = kind
         stroke.shapeRoundedCorners = false
         if usingGPU {
-            gpuInk?.clear()
+            gpuInk?.cancelActiveStroke()
             usingGPU = false
         }
         if kind == .line, !isInfiniteWhiteboard, let start = vertices.first, let end = vertices.last {
@@ -7633,10 +7700,12 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                             CATransaction.commit()
                         }
                     } else {
+                        gpuInk?.retireStrokes([shape.id])
                         let matchedBackdrop: CachedExcludedBackdrop? = {
                             guard let eff = activeDragEffectiveSelection,
                                   !isInfiniteWhiteboard, window != nil, !isErasing,
                                   replayFrame == nil, !directViewportDraw, pendingInk.isEmpty,
+                                  gpuInk?.hasQueuedOrActiveStrokes != true,
                                   cachedExcludedBackdrop?.matches(eff, night: night, layers: layers, paperStyle: paperStyle, area: surface.bounds, scale: surface.contentScaleFactor) == true
                             else { return nil }
                             return cachedExcludedBackdrop
@@ -7757,9 +7826,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             surface.setNeedsDisplay()
         }
         if usingGPU {
-            // Finish the preceding vector handoff before recycling the drawable.
-            if !usesMetalWhiteboard { surface.layer.displayIfNeeded() }
-            gpuInk?.clear()
+            // Preserve any previously sealed strokes in `gpuInk.queuedStrokes` during rapid <16ms consecutive writing!
+            gpuInk?.resetUnsealedActiveStroke()
             usingGPU = false
         }
         cpuOnly = false
@@ -7782,15 +7850,20 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             if !isInfiniteWhiteboard {
                 bumpPDFRenderGeneration()
                 pdfAsyncRenderInFlight = false
-                let hadPending = !pendingInk.isEmpty || !pendingTapes.isEmpty
+                let hadPending = !pendingInk.isEmpty || !pendingTapes.isEmpty || (gpuInk?.hasQueuedOrActiveStrokes == true)
                 pendingInk = []
                 pendingTapes = []
+                gpuInk?.clear()
+                usingGPU = false
                 if surface.layer.contents != nil {
                     surface.layer.contents = nil
                 }
                 if hadPending {
                     staticInkReady = false
                 }
+            } else {
+                gpuInk?.clear()
+                usingGPU = false
             }
             // Always construct fresh spatial index (<0.5ms) so moved/undone/new strokes are never missed.
             let grid = EraseGrid(strokes)
@@ -8824,8 +8897,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 surface.isHidden = true
                 surface.layer.contents = nil
             }
-            if usingGPU && !awaitingMetalHandoff {
-                gpuInk?.clear()
+            if usingGPU {
+                gpuInk?.cancelActiveStroke()
                 usingGPU = false
             }
             if wasLasso { updateOutline() }
@@ -8842,13 +8915,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }
         else if !inkDamage.isNull || !pendingInk.isEmpty {
             if !inkDamage.isNull { requestInkDisplay(inkDamage) }
-            if usingGPU && !awaitingAsyncPDFCommit && (!isInfiniteWhiteboard ? !pendingInk.isEmpty : true) {
-                CATransaction.begin()
-                CATransaction.setDisableActions(true)
-                surface.layer.displayIfNeeded()
-                gpuInk?.clear()
+            if usingGPU {
+                gpuInk?.cancelActiveStroke()
                 usingGPU = false
-                CATransaction.commit()
             }
         }
         inkDamage = .null
