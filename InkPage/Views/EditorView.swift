@@ -3439,16 +3439,16 @@ private struct EditorWorkspaceView: View {
 
     @ViewBuilder private var editButtons: some View {
         Button { activeViewModel.duplicateSelection() } label: {
-            MarkActionIcon(kind: .duplicate, size: 17).frame(width: 40, height: 38)
+            MarkActionIcon(kind: .duplicate, size: 22).frame(width: 40, height: 38)
         }.accessibilityLabel("复制")
         Button { activeViewModel.copyInk(cut: true) } label: {
-            MarkActionIcon(kind: .cut, size: 17).frame(width: 40, height: 38)
+            MarkActionIcon(kind: .cut, size: 22).frame(width: 40, height: 38)
         }.accessibilityLabel("剪切")
         Button { activeViewModel.copyInk() } label: {
-            MarkActionIcon(kind: .copy, size: 17).frame(width: 40, height: 38)
+            MarkActionIcon(kind: .copy, size: 22).frame(width: 40, height: 38)
         }.accessibilityLabel("拷贝")
         Button { activeViewModel.pasteInk() } label: {
-            MarkActionIcon(kind: .paste, size: 17).frame(width: 40, height: 38)
+            MarkActionIcon(kind: .paste, size: 22).frame(width: 40, height: 38)
         }.accessibilityLabel("粘贴")
         Button { activeViewModel.deleteSelection() } label: {
             Image(systemName: "trash").foregroundStyle(.red).frame(width: 40, height: 38)
@@ -3476,10 +3476,10 @@ private struct EditorWorkspaceView: View {
 
     @ViewBuilder private var stepButtons: some View {
         Button { activeViewModel.reorderSelection(.up) } label: {
-            MarkActionIcon(kind: .moveUp, size: 17).frame(width: 40, height: 38).contentShape(Rectangle())
+            MarkActionIcon(kind: .moveUp, size: 22).frame(width: 40, height: 38).contentShape(Rectangle())
         }.accessibilityLabel("上移一层")
         Button { activeViewModel.reorderSelection(.down) } label: {
-            MarkActionIcon(kind: .moveDown, size: 17).frame(width: 40, height: 38).contentShape(Rectangle())
+            MarkActionIcon(kind: .moveDown, size: 22).frame(width: 40, height: 38).contentShape(Rectangle())
         }.accessibilityLabel("下移一层")
     }
 
@@ -3757,14 +3757,14 @@ private struct EditorWorkspaceView: View {
                         }
                     }.padding()
                 }.accessibilityLabel("文字颜色")
-                Button { activeViewModel.duplicateSelection() } label: { MarkActionIcon(kind: .duplicate, size: 17).frame(width: 40, height: 38) }.accessibilityLabel("复制")
-                Button { activeViewModel.copyInk(cut: true) } label: { MarkActionIcon(kind: .cut, size: 17).frame(width: 40, height: 38) }.accessibilityLabel("剪切")
-                Button { activeViewModel.copyInk() } label: { MarkActionIcon(kind: .copy, size: 17).frame(width: 40, height: 38) }.accessibilityLabel("拷贝")
-                Button { activeViewModel.screenshotSelection() } label: { MarkActionIcon(kind: .screenshot, size: 17).frame(width: 40, height: 38) }.accessibilityLabel("截图")
-                Button { activeViewModel.reorderSelection(.up) } label: { MarkActionIcon(kind: .moveUp, size: 17).frame(width: 40, height: 38) }.accessibilityLabel("上移一层")
-                Button { activeViewModel.reorderSelection(.down) } label: { MarkActionIcon(kind: .moveDown, size: 17).frame(width: 40, height: 38) }.accessibilityLabel("下移一层")
+                Button { activeViewModel.duplicateSelection() } label: { MarkActionIcon(kind: .duplicate, size: 22).frame(width: 40, height: 38) }.accessibilityLabel("复制")
+                Button { activeViewModel.copyInk(cut: true) } label: { MarkActionIcon(kind: .cut, size: 22).frame(width: 40, height: 38) }.accessibilityLabel("剪切")
+                Button { activeViewModel.copyInk() } label: { MarkActionIcon(kind: .copy, size: 22).frame(width: 40, height: 38) }.accessibilityLabel("拷贝")
+                Button { activeViewModel.screenshotSelection() } label: { MarkActionIcon(kind: .screenshot, size: 22).frame(width: 40, height: 38) }.accessibilityLabel("截图")
+                Button { activeViewModel.reorderSelection(.up) } label: { MarkActionIcon(kind: .moveUp, size: 22).frame(width: 40, height: 38) }.accessibilityLabel("上移一层")
+                Button { activeViewModel.reorderSelection(.down) } label: { MarkActionIcon(kind: .moveDown, size: 22).frame(width: 40, height: 38) }.accessibilityLabel("下移一层")
                 Button { activeViewModel.deleteSelection() } label: {
-                    Image(systemName: "trash").font(.system(size: 15, weight: .regular)).foregroundStyle(.red).frame(width: 40, height: 38)
+                    Image(systemName: "trash").font(.system(size: 18, weight: .regular)).foregroundStyle(.red).frame(width: 40, height: 38)
                 }.accessibilityLabel("删除")
                 Menu {
                     Button { activeViewModel.selectionCanvas?.editSelectedText() } label: {
@@ -3809,7 +3809,7 @@ private struct EditorWorkspaceView: View {
                         Label("删除", systemImage: "trash")
                     }
                 } label: {
-                    Image(systemName: "ellipsis.circle").font(.system(size: 15, weight: .regular)).frame(width: 40, height: 38)
+                    Image(systemName: "ellipsis.circle").font(.system(size: 18, weight: .regular)).frame(width: 40, height: 38)
                 }
                 .contentShape(Capsule())
                 .contentShape(.hoverEffect, Capsule())
@@ -3835,14 +3835,14 @@ private struct EditorWorkspaceView: View {
                         .foregroundStyle(isCropped ? Color.markAccent : .primary)
                         .frame(width: 40, height: 38)
                 }.accessibilityLabel("裁剪")
-                Button { activeViewModel.duplicateSelection() } label: { MarkActionIcon(kind: .duplicate, size: 17).frame(width: 40, height: 38) }.accessibilityLabel("复制")
-                Button { activeViewModel.copyInk(cut: true) } label: { MarkActionIcon(kind: .cut, size: 17).frame(width: 40, height: 38) }.accessibilityLabel("剪切")
-                Button { activeViewModel.copyInk() } label: { MarkActionIcon(kind: .copy, size: 17).frame(width: 40, height: 38) }.accessibilityLabel("拷贝")
-                Button { activeViewModel.screenshotSelection() } label: { MarkActionIcon(kind: .screenshot, size: 17).frame(width: 40, height: 38) }.accessibilityLabel("截图")
-                Button { activeViewModel.reorderSelection(.up) } label: { MarkActionIcon(kind: .moveUp, size: 17).frame(width: 40, height: 38) }.accessibilityLabel("上移一层")
-                Button { activeViewModel.reorderSelection(.down) } label: { MarkActionIcon(kind: .moveDown, size: 17).frame(width: 40, height: 38) }.accessibilityLabel("下移一层")
+                Button { activeViewModel.duplicateSelection() } label: { MarkActionIcon(kind: .duplicate, size: 22).frame(width: 40, height: 38) }.accessibilityLabel("复制")
+                Button { activeViewModel.copyInk(cut: true) } label: { MarkActionIcon(kind: .cut, size: 22).frame(width: 40, height: 38) }.accessibilityLabel("剪切")
+                Button { activeViewModel.copyInk() } label: { MarkActionIcon(kind: .copy, size: 22).frame(width: 40, height: 38) }.accessibilityLabel("拷贝")
+                Button { activeViewModel.screenshotSelection() } label: { MarkActionIcon(kind: .screenshot, size: 22).frame(width: 40, height: 38) }.accessibilityLabel("截图")
+                Button { activeViewModel.reorderSelection(.up) } label: { MarkActionIcon(kind: .moveUp, size: 22).frame(width: 40, height: 38) }.accessibilityLabel("上移一层")
+                Button { activeViewModel.reorderSelection(.down) } label: { MarkActionIcon(kind: .moveDown, size: 22).frame(width: 40, height: 38) }.accessibilityLabel("下移一层")
                 Button { activeViewModel.deleteSelection() } label: {
-                    Image(systemName: "trash").font(.system(size: 15, weight: .regular)).foregroundStyle(.red).frame(width: 40, height: 38)
+                    Image(systemName: "trash").font(.system(size: 18, weight: .regular)).foregroundStyle(.red).frame(width: 40, height: 38)
                 }.accessibilityLabel("删除")
                 Menu {
                     Button {
@@ -3907,7 +3907,7 @@ private struct EditorWorkspaceView: View {
                         Label("删除", systemImage: "trash")
                     }
                 } label: {
-                    Image(systemName: "ellipsis.circle").font(.system(size: 15, weight: .regular)).frame(width: 40, height: 38)
+                    Image(systemName: "ellipsis.circle").font(.system(size: 18, weight: .regular)).frame(width: 40, height: 38)
                 }
                 .contentShape(Capsule())
                 .contentShape(.hoverEffect, Capsule())
@@ -3931,7 +3931,7 @@ private struct EditorWorkspaceView: View {
                 }
                 if activeViewModel.selectedHasFillableStroke {
                     Button { showingLassoFillColorPopover.toggle() } label: {
-                        ShapeFillColorIconView(fillHex: activeViewModel.selectedFillColorHex, size: 17)
+                        ShapeFillColorIconView(fillHex: activeViewModel.selectedFillColorHex, size: 22)
                             .frame(width: 40, height: 38)
                     }
                     .accessibilityLabel("填充颜色")
@@ -3939,14 +3939,14 @@ private struct EditorWorkspaceView: View {
                         lassoFillColorPopoverContent
                     }
                 }
-                Button { activeViewModel.duplicateSelection() } label: { MarkActionIcon(kind: .duplicate, size: 17).frame(width: 40, height: 38) }.accessibilityLabel("复制")
-                Button { activeViewModel.copyInk(cut: true) } label: { MarkActionIcon(kind: .cut, size: 17).frame(width: 40, height: 38) }.accessibilityLabel("剪切")
-                Button { activeViewModel.copyInk() } label: { MarkActionIcon(kind: .copy, size: 17).frame(width: 40, height: 38) }.accessibilityLabel("拷贝")
-                Button { activeViewModel.screenshotSelection() } label: { MarkActionIcon(kind: .screenshot, size: 17).frame(width: 40, height: 38) }.accessibilityLabel("截图")
-                Button { activeViewModel.reorderSelection(.up) } label: { MarkActionIcon(kind: .moveUp, size: 17).frame(width: 40, height: 38) }.accessibilityLabel("上移一层")
-                Button { activeViewModel.reorderSelection(.down) } label: { MarkActionIcon(kind: .moveDown, size: 17).frame(width: 40, height: 38) }.accessibilityLabel("下移一层")
+                Button { activeViewModel.duplicateSelection() } label: { MarkActionIcon(kind: .duplicate, size: 22).frame(width: 40, height: 38) }.accessibilityLabel("复制")
+                Button { activeViewModel.copyInk(cut: true) } label: { MarkActionIcon(kind: .cut, size: 22).frame(width: 40, height: 38) }.accessibilityLabel("剪切")
+                Button { activeViewModel.copyInk() } label: { MarkActionIcon(kind: .copy, size: 22).frame(width: 40, height: 38) }.accessibilityLabel("拷贝")
+                Button { activeViewModel.screenshotSelection() } label: { MarkActionIcon(kind: .screenshot, size: 22).frame(width: 40, height: 38) }.accessibilityLabel("截图")
+                Button { activeViewModel.reorderSelection(.up) } label: { MarkActionIcon(kind: .moveUp, size: 22).frame(width: 40, height: 38) }.accessibilityLabel("上移一层")
+                Button { activeViewModel.reorderSelection(.down) } label: { MarkActionIcon(kind: .moveDown, size: 22).frame(width: 40, height: 38) }.accessibilityLabel("下移一层")
                 Button { activeViewModel.deleteSelection() } label: {
-                    Image(systemName: "trash").font(.system(size: 15, weight: .regular)).foregroundStyle(.red).frame(width: 40, height: 38)
+                    Image(systemName: "trash").font(.system(size: 18, weight: .regular)).foregroundStyle(.red).frame(width: 40, height: 38)
                 }.accessibilityLabel("删除")
                 Menu {
                     Button { showingLassoColorPopover = true } label: {
@@ -3997,7 +3997,7 @@ private struct EditorWorkspaceView: View {
                         Label("删除", systemImage: "trash")
                     }
                 } label: {
-                    Image(systemName: "ellipsis.circle").font(.system(size: 15, weight: .regular)).frame(width: 40, height: 38)
+                    Image(systemName: "ellipsis.circle").font(.system(size: 18, weight: .regular)).frame(width: 40, height: 38)
                 }
                 .contentShape(Capsule())
                 .contentShape(.hoverEffect, Capsule())
@@ -4024,7 +4024,7 @@ private struct EditorWorkspaceView: View {
             }
             if activeViewModel.selectedHasFillableStroke {
                 Button { showingLassoFillColorPopover.toggle() } label: {
-                    ShapeFillColorIconView(fillHex: activeViewModel.selectedFillColorHex, size: 17)
+                    ShapeFillColorIconView(fillHex: activeViewModel.selectedFillColorHex, size: 22)
                         .frame(width: 40, height: 38)
                 }
                 .accessibilityLabel("填充颜色")
@@ -4033,26 +4033,26 @@ private struct EditorWorkspaceView: View {
                 }
             }
             Button { activeViewModel.duplicateSelection() } label: {
-                MarkActionIcon(kind: .duplicate, size: 17).frame(width: 40, height: 38)
+                MarkActionIcon(kind: .duplicate, size: 22).frame(width: 40, height: 38)
             }.accessibilityLabel("复制")
             Button { activeViewModel.copyInk(cut: true) } label: {
-                MarkActionIcon(kind: .cut, size: 17).frame(width: 40, height: 38)
+                MarkActionIcon(kind: .cut, size: 22).frame(width: 40, height: 38)
             }.accessibilityLabel("剪切")
             Button { activeViewModel.copyInk() } label: {
-                MarkActionIcon(kind: .copy, size: 17).frame(width: 40, height: 38)
+                MarkActionIcon(kind: .copy, size: 22).frame(width: 40, height: 38)
             }.accessibilityLabel("拷贝")
             Button { activeViewModel.screenshotSelection() } label: {
-                MarkActionIcon(kind: .screenshot, size: 17).frame(width: 40, height: 38)
+                MarkActionIcon(kind: .screenshot, size: 22).frame(width: 40, height: 38)
             }.accessibilityLabel("截图")
             if activeViewModel.selection?.strokeIDs.isEmpty == false {
                 Button { activeViewModel.isSelectionToolbarVisible = false; convertWriting() } label: {
-                    ConvertToTextIconView(size: 17)
+                    ConvertToTextIconView(size: 22)
                         .frame(width: 40, height: 38)
                 }
                 .accessibilityLabel("转换")
             }
             Button { activeViewModel.deleteSelection() } label: {
-                Image(systemName: "trash").font(.system(size: 15, weight: .regular)).foregroundStyle(.red).frame(width: 40, height: 38)
+                Image(systemName: "trash").font(.system(size: 18, weight: .regular)).foregroundStyle(.red).frame(width: 40, height: 38)
             }.accessibilityLabel("删除")
             Menu {
                 Button { showingLassoColorPopover = true } label: {
@@ -4150,7 +4150,7 @@ private struct EditorWorkspaceView: View {
                     Label("删除", systemImage: "trash")
                 }
             } label: {
-                Image(systemName: "ellipsis.circle").font(.system(size: 15, weight: .regular)).frame(width: 40, height: 38)
+                Image(systemName: "ellipsis.circle").font(.system(size: 18, weight: .regular)).frame(width: 40, height: 38)
             }
             .contentShape(Capsule())
             .contentShape(.hoverEffect, Capsule())
@@ -4168,7 +4168,7 @@ private struct EditorWorkspaceView: View {
     private struct SelectionIconStyle: ButtonStyle {
         func makeBody(configuration: Configuration) -> some View {
             configuration.label
-                .font(.system(size: 15, weight: .regular))
+                .font(.system(size: 18, weight: .regular))
                 .contentShape(Capsule())
                 .contentShape(.hoverEffect, Capsule())
                 .background {
@@ -6087,7 +6087,8 @@ struct NotabilityBrushPopover: View {
     }
 
     private var calligraphySettingsCard: some View {
-        let inkColor = Color.markSample(viewModel.settings.colorHex(for: .calligraphyBrush))
+        let inkHex = viewModel.settings.colorHex(for: .calligraphyBrush)
+        let inkColor = Color.markSample(inkHex)
         let baseW = viewModel.settings.width(for: .calligraphyBrush)
         let flex = viewModel.settings.calligraphyFlex
         let taper = viewModel.settings.calligraphyTaper
@@ -6096,157 +6097,139 @@ struct NotabilityBrushPopover: View {
         let stability = viewModel.settings.calligraphyStability
         return VStack(alignment: .leading, spacing: 11) {
             HStack {
-                Label("书法笔手感", systemImage: "paintbrush.pointed.fill")
-                    .font(.subheadline.weight(.semibold))
+                HStack(spacing: 6) {
+                    MarkTool(tool: .calligraphyBrush, hex: inkHex)
+                        .frame(width: 18, height: 18)
+                    Text("书法笔手感")
+                        .font(.subheadline.weight(.semibold))
+                }
                 Spacer()
                 Text(String(format: "%.2f mm", baseW / 2.83465))
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
             }
 
-            // Live calligraphic 2-character preview ("相 見" from《无题》) rendered with the exact
-            // wolf-hair brush math so all 5 sliders visibly transform 横/竖/撇/折/钩 in real time.
+            // Live 4-stroke calligraphy preview (横 · 竖 · 撇 · 捺) using exact wolf-hair brush math,
+            // with zero artificial wave distortion at 0% stabilization.
             ZStack {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .fill(Color.secondary.opacity(0.09))
                 Canvas { ctx, size in
-                    struct CalGlyphStroke {
-                        let pts: [(Double, Double, Double)] // normalized (x, y, pressure)
+                    struct CalBasicStroke {
+                        let pts: [(Double, Double, Double)] // normalized (x, y, pressure) inside its cell
                         let hasDunEntry: Bool
                         let hasSharpExit: Bool
                     }
-                    // Character 1: 相 (木 + 目) — showcases 横, 竖切锋顿笔, 撇出锋, 折顿
-                    let xiang: [CalGlyphStroke] = [
-                        // 木: 横
-                        CalGlyphStroke(pts: [(0.08, 0.36, 0.56), (0.24, 0.33, 0.36), (0.42, 0.29, 0.62)], hasDunEntry: true, hasSharpExit: false),
-                        // 木: 竖 (经典切锋顿笔起笔 + 劲挺竖画)
-                        CalGlyphStroke(pts: [(0.27, 0.11, 0.72), (0.27, 0.32, 0.44), (0.27, 0.62, 0.42), (0.26, 0.89, 0.14)], hasDunEntry: true, hasSharpExit: true),
-                        // 木: 撇 (锋利出锋)
-                        CalGlyphStroke(pts: [(0.26, 0.35, 0.52), (0.19, 0.52, 0.34), (0.07, 0.74, 0.06)], hasDunEntry: false, hasSharpExit: true),
-                        // 木: 点
-                        CalGlyphStroke(pts: [(0.30, 0.44, 0.30), (0.37, 0.51, 0.68), (0.42, 0.56, 0.42)], hasDunEntry: false, hasSharpExit: false),
-                        // 目: 左竖
-                        CalGlyphStroke(pts: [(0.52, 0.22, 0.66), (0.52, 0.50, 0.44), (0.52, 0.82, 0.48)], hasDunEntry: true, hasSharpExit: false),
-                        // 目: 横折钩
-                        CalGlyphStroke(pts: [(0.53, 0.23, 0.42), (0.72, 0.19, 0.38), (0.86, 0.18, 0.82), (0.85, 0.48, 0.50), (0.84, 0.81, 0.58), (0.76, 0.75, 0.08)], hasDunEntry: false, hasSharpExit: true),
-                        // 目: 内三横
-                        CalGlyphStroke(pts: [(0.56, 0.40, 0.46), (0.70, 0.38, 0.34), (0.80, 0.36, 0.48)], hasDunEntry: true, hasSharpExit: false),
-                        CalGlyphStroke(pts: [(0.56, 0.58, 0.44), (0.70, 0.56, 0.34), (0.80, 0.54, 0.46)], hasDunEntry: true, hasSharpExit: false),
-                        CalGlyphStroke(pts: [(0.54, 0.77, 0.48), (0.70, 0.75, 0.40), (0.82, 0.74, 0.52)], hasDunEntry: true, hasSharpExit: false),
-                    ]
-                    // Character 2: 見 (目 + 儿) — showcases 竖折, 撇, 竖弯钩出锋
-                    let jian: [CalGlyphStroke] = [
-                        // 上部左竖
-                        CalGlyphStroke(pts: [(0.26, 0.14, 0.68), (0.26, 0.34, 0.44), (0.26, 0.54, 0.48)], hasDunEntry: true, hasSharpExit: false),
-                        // 上部横折
-                        CalGlyphStroke(pts: [(0.28, 0.15, 0.42), (0.54, 0.12, 0.36), (0.72, 0.11, 0.82), (0.71, 0.33, 0.48), (0.70, 0.53, 0.54)], hasDunEntry: false, hasSharpExit: false),
-                        // 内横
-                        CalGlyphStroke(pts: [(0.31, 0.28, 0.42), (0.52, 0.26, 0.34), (0.65, 0.25, 0.44)], hasDunEntry: true, hasSharpExit: false),
-                        CalGlyphStroke(pts: [(0.31, 0.40, 0.42), (0.52, 0.38, 0.34), (0.65, 0.37, 0.44)], hasDunEntry: true, hasSharpExit: false),
-                        CalGlyphStroke(pts: [(0.29, 0.52, 0.48), (0.52, 0.50, 0.40), (0.68, 0.49, 0.52)], hasDunEntry: true, hasSharpExit: false),
-                        // 下部撇 (飘逸出锋)
-                        CalGlyphStroke(pts: [(0.42, 0.55, 0.58), (0.33, 0.72, 0.36), (0.14, 0.90, 0.05)], hasDunEntry: true, hasSharpExit: true),
-                        // 下部竖弯钩 (顿笔转折 + 锐利向上出锋钩)
-                        CalGlyphStroke(pts: [(0.56, 0.55, 0.62), (0.55, 0.74, 0.46), (0.60, 0.85, 0.66), (0.78, 0.86, 0.62), (0.89, 0.82, 0.54), (0.87, 0.68, 0.05)], hasDunEntry: true, hasSharpExit: true),
+                    let strokes: [CalBasicStroke] = [
+                        // 1) 横 — oblique 切锋顿笔 entry, lean slightly rising waist, crisp return press
+                        CalBasicStroke(
+                            pts: [(0.10, 0.56, 0.72), (0.36, 0.52, 0.36), (0.68, 0.46, 0.42), (0.90, 0.44, 0.74)],
+                            hasDunEntry: true,
+                            hasSharpExit: false
+                        ),
+                        // 2) 竖 — crisp 45° 切锋顿笔 head, strong vertical bone, sharp 悬针出锋 needle tip
+                        CalBasicStroke(
+                            pts: [(0.48, 0.10, 0.78), (0.50, 0.34, 0.46), (0.50, 0.66, 0.44), (0.49, 0.92, 0.06)],
+                            hasDunEntry: true,
+                            hasSharpExit: true
+                        ),
+                        // 3) 撇 — oblique entry, graceful leftward curve, razor-sharp 出锋 tail
+                        CalBasicStroke(
+                            pts: [(0.74, 0.12, 0.68), (0.62, 0.38, 0.44), (0.42, 0.68, 0.28), (0.14, 0.91, 0.05)],
+                            hasDunEntry: true,
+                            hasSharpExit: true
+                        ),
+                        // 4) 捺 — light 露锋 entry, progressive heavy 按笔 捺脚 swell, sharp rightward 出锋
+                        CalBasicStroke(
+                            pts: [(0.16, 0.14, 0.18), (0.36, 0.42, 0.44), (0.58, 0.72, 0.86), (0.76, 0.82, 0.68), (0.93, 0.81, 0.06)],
+                            hasDunEntry: false,
+                            hasSharpExit: true
+                        ),
                     ]
 
-                    let glyphH = min(size.height - 16, 74)
-                    let glyphW = glyphH * 0.92
-                    let gap: CGFloat = 18
-                    let startX = (size.width - (glyphW * 2 + gap)) * 0.5
-                    let startY = (size.height - glyphH) * 0.5
-                    let previewBase = min(4.2, max(1.8, baseW * 0.68))
+                    let padX: CGFloat = 14
+                    let padY: CGFloat = 10
+                    let gap: CGFloat = 8
+                    let cellW = (size.width - padX * 2 - gap * 3) / 4.0
+                    let cellH = size.height - padY * 2
+                    let previewBase = min(6.2, max(2.6, baseW * 1.05))
                     let nibAngle = 45.0 * Double.pi / 180.0
-                    let tremorAmp = CGFloat(pow(max(0, 1.0 - stability), 1.55) * 1.15)
+                    // Stability gently smooths pressure variation without introducing any waviness at 0%.
+                    let smoothPressureBlend = BrushMath.clamp(stability * 0.22, 0, 0.22)
 
-                    func drawGlyph(_ strokes: [CalGlyphStroke], originX: CGFloat, seedOffset: Double) {
-                        for (sIdx, gs) in strokes.enumerated() {
-                            guard gs.pts.count >= 2 else { continue }
-                            var sampled: [(CGPoint, Double)] = []
-                            let segs = gs.pts.count - 1
-                            let sub = 10
-                            for seg in 0..<segs {
-                                let p0 = gs.pts[max(0, seg - 1)]
-                                let p1 = gs.pts[seg]
-                                let p2 = gs.pts[seg + 1]
-                                let p3 = gs.pts[min(segs, seg + 2)]
-                                for k in 0..<(seg == segs - 1 ? sub + 1 : sub) {
-                                    let t = Double(k) / Double(sub)
-                                    let t2 = t * t, t3 = t2 * t
-                                    let x = 0.5 * ((2 * p1.0) + (-p0.0 + p2.0) * t + (2 * p0.0 - 5 * p1.0 + 4 * p2.0 - p3.0) * t2 + (-p0.0 + 3 * p1.0 - 3 * p2.0 + p3.0) * t3)
-                                    let y = 0.5 * ((2 * p1.1) + (-p0.1 + p2.1) * t + (2 * p0.1 - 5 * p1.1 + 4 * p2.1 - p3.1) * t2 + (-p0.1 + 3 * p1.1 - 3 * p2.1 + p3.1) * t3)
-                                    let pr = p1.2 + (p2.2 - p1.2) * t
-                                    let phase = Double(sIdx) * 3.7 + seedOffset + (Double(seg) + t) * 7.5
-                                    let jx = tremorAmp * CGFloat(sin(phase * 3.1) * 0.55)
-                                    let jy = tremorAmp * CGFloat(cos(phase * 2.7) * 0.55)
-                                    sampled.append((CGPoint(x: originX + CGFloat(x) * glyphW + jx, y: startY + CGFloat(y) * glyphH + jy), pr))
-                                }
+                    let gridColor = Color.secondary.opacity(0.12)
+                    for idx in 0..<4 {
+                        let cellX = padX + CGFloat(idx) * (cellW + gap)
+                        let rect = CGRect(x: cellX, y: padY, width: cellW, height: cellH)
+                        ctx.stroke(Path(roundedRect: rect, cornerRadius: 5), with: .color(gridColor), lineWidth: 0.6)
+
+                        let gs = strokes[idx]
+                        var sampled: [(CGPoint, Double)] = []
+                        let segs = gs.pts.count - 1
+                        let sub = 14
+                        for seg in 0..<segs {
+                            let p0 = gs.pts[max(0, seg - 1)]
+                            let p1 = gs.pts[seg]
+                            let p2 = gs.pts[seg + 1]
+                            let p3 = gs.pts[min(segs, seg + 2)]
+                            for k in 0..<(seg == segs - 1 ? sub + 1 : sub) {
+                                let t = Double(k) / Double(sub)
+                                let t2 = t * t, t3 = t2 * t
+                                let x = 0.5 * ((2 * p1.0) + (-p0.0 + p2.0) * t + (2 * p0.0 - 5 * p1.0 + 4 * p2.0 - p3.0) * t2 + (-p0.0 + 3 * p1.0 - 3 * p2.0 + p3.0) * t3)
+                                let y = 0.5 * ((2 * p1.1) + (-p0.1 + p2.1) * t + (2 * p0.1 - 5 * p1.1 + 4 * p2.1 - p3.1) * t2 + (-p0.1 + 3 * p1.1 - 3 * p2.1 + p3.1) * t3)
+                                let rawPr = p1.2 + (p2.2 - p1.2) * t
+                                let pr = BrushMath.lerp(rawPr, 0.45, smoothPressureBlend)
+                                sampled.append((CGPoint(x: cellX + CGFloat(x) * cellW, y: padY + CGFloat(y) * cellH), pr))
                             }
-                            let count = sampled.count
-                            guard count >= 2 else { continue }
-                            var leftPts: [CGPoint] = []
-                            var rightPts: [CGPoint] = []
-                            leftPts.reserveCapacity(count)
-                            rightPts.reserveCapacity(count)
-                            var rFirst: CGFloat = 0.5
-                            for i in 0..<count {
-                                let tAll = Double(i) / Double(count - 1)
-                                let a = sampled[max(0, i - 1)].0
-                                let b = sampled[min(count - 1, i + 1)].0
-                                let dx = Double(b.x - a.x), dy = Double(b.y - a.y)
-                                let len = max(0.001, hypot(dx, dy))
-                                let dir = atan2(dy, dx)
-                                let u = BrushMath.clamp((sampled[i].1 - 0.025) / 0.86, 0, 1)
-                                let shaped = 0.20 * pow(u, 0.92) + 0.80 * pow(u, 1.68)
-                                let gain = BrushMath.lerp(BrushMath.lerp(0.66, 0.10, flex), BrushMath.lerp(1.18, 1.98, flex), shaped)
-                                let flat = FlowBezier.chiselFactor(direction: dir, nibAngle: nibAngle, chisel: chisel)
-                                var w = previewBase * gain * flat
-                                if gs.hasDunEntry && tAll < 0.20 {
-                                    let te = tAll / 0.20
-                                    let instantDun = cos(te * .pi * 0.5)
-                                    let downBias = BrushMath.smoothstep(0.32, 0.85, sin(dir))
-                                    w *= 1.0 + (0.34 + 0.16 * downBias) * entry * instantDun
-                                }
-                                if gs.hasSharpExit && tAll > 0.72 {
-                                    let tip = (tAll - 0.72) / 0.28
-                                    w *= max(0.05, 1.0 - 0.95 * taper * pow(tip, 1.22))
-                                }
-                                let r = CGFloat(max(0.22, w * 0.5))
-                                if i == 0 { rFirst = r }
-                                let nx = CGFloat(-dy / len), ny = CGFloat(dx / len)
-                                let pt = sampled[i].0
-                                leftPts.append(CGPoint(x: pt.x + nx * r, y: pt.y + ny * r))
-                                rightPts.append(CGPoint(x: pt.x - nx * r, y: pt.y - ny * r))
-                            }
-                            var ribbon = Path()
-                            ribbon.move(to: leftPts[0])
-                            for pt in leftPts.dropFirst() { ribbon.addLine(to: pt) }
-                            for pt in rightPts.reversed() { ribbon.addLine(to: pt) }
-                            ribbon.closeSubpath()
-                            ctx.fill(ribbon, with: .color(inkColor))
-                            let p0 = sampled[0].0
-                            ctx.fill(Path(ellipseIn: CGRect(x: p0.x - rFirst, y: p0.y - rFirst, width: rFirst * 2, height: rFirst * 2)), with: .color(inkColor))
                         }
+                        let count = sampled.count
+                        guard count >= 2 else { continue }
+                        var leftPts: [CGPoint] = []
+                        var rightPts: [CGPoint] = []
+                        leftPts.reserveCapacity(count)
+                        rightPts.reserveCapacity(count)
+                        var rFirst: CGFloat = 0.6
+                        for i in 0..<count {
+                            let tAll = Double(i) / Double(count - 1)
+                            let a = sampled[max(0, i - 1)].0
+                            let b = sampled[min(count - 1, i + 1)].0
+                            let dx = Double(b.x - a.x), dy = Double(b.y - a.y)
+                            let len = max(0.001, hypot(dx, dy))
+                            let dir = atan2(dy, dx)
+                            let u = BrushMath.clamp((sampled[i].1 - 0.025) / 0.86, 0, 1)
+                            let shaped = 0.20 * pow(u, 0.92) + 0.80 * pow(u, 1.68)
+                            let gain = BrushMath.lerp(BrushMath.lerp(0.66, 0.10, flex), BrushMath.lerp(1.18, 1.98, flex), shaped)
+                            let flat = FlowBezier.chiselFactor(direction: dir, nibAngle: nibAngle, chisel: chisel)
+                            var w = previewBase * gain * flat
+                            if gs.hasDunEntry && tAll < 0.22 {
+                                let te = tAll / 0.22
+                                let instantDun = cos(te * .pi * 0.5)
+                                let downBias = BrushMath.smoothstep(0.32, 0.85, sin(dir))
+                                w *= 1.0 + (0.36 + 0.18 * downBias) * entry * instantDun
+                            }
+                            if gs.hasSharpExit && tAll > 0.70 {
+                                let tip = (tAll - 0.70) / 0.30
+                                w *= max(0.04, 1.0 - 0.96 * taper * pow(tip, 1.18))
+                            }
+                            let r = CGFloat(max(0.24, w * 0.5))
+                            if i == 0 { rFirst = r }
+                            let nx = CGFloat(-dy / len), ny = CGFloat(dx / len)
+                            let pt = sampled[i].0
+                            leftPts.append(CGPoint(x: pt.x + nx * r, y: pt.y + ny * r))
+                            rightPts.append(CGPoint(x: pt.x - nx * r, y: pt.y - ny * r))
+                        }
+                        var ribbon = Path()
+                        ribbon.move(to: leftPts[0])
+                        for pt in leftPts.dropFirst() { ribbon.addLine(to: pt) }
+                        for pt in rightPts.reversed() { ribbon.addLine(to: pt) }
+                        ribbon.closeSubpath()
+                        ctx.fill(ribbon, with: .color(inkColor))
+                        let p0 = sampled[0].0
+                        ctx.fill(Path(ellipseIn: CGRect(x: p0.x - rFirst, y: p0.y - rFirst, width: rFirst * 2, height: rFirst * 2)), with: .color(inkColor))
                     }
-
-                    // Subtle faint 米字格 guides for authentic calligraphy preview aesthetics
-                    let gridColor = Color.secondary.opacity(0.14)
-                    for boxX in [startX, startX + glyphW + gap] {
-                        let rect = CGRect(x: boxX, y: startY, width: glyphW, height: glyphH)
-                        ctx.stroke(Path(roundedRect: rect, cornerRadius: 4), with: .color(gridColor), lineWidth: 0.6)
-                        var cross = Path()
-                        cross.move(to: CGPoint(x: rect.midX, y: rect.minY))
-                        cross.addLine(to: CGPoint(x: rect.midX, y: rect.maxY))
-                        cross.move(to: CGPoint(x: rect.minX, y: rect.midY))
-                        cross.addLine(to: CGPoint(x: rect.maxX, y: rect.midY))
-                        ctx.stroke(cross, with: .color(gridColor), style: StrokeStyle(lineWidth: 0.5, dash: [2, 2]))
-                    }
-
-                    drawGlyph(xiang, originX: startX, seedOffset: 0.0)
-                    drawGlyph(jian, originX: startX + glyphW + gap, seedOffset: 11.3)
                 }
             }
-            .frame(height: 92)
+            .frame(height: 82)
 
             VStack(alignment: .leading, spacing: 10) {
                 compactSlider(title: "提按弹性", value: Binding(
@@ -6265,7 +6248,7 @@ struct NotabilityBrushPopover: View {
                     get: { viewModel.settings.calligraphyEntry },
                     set: { viewModel.settings.calligraphyEntry = $0 }
                 ))
-                compactSlider(title: "运笔稳锋", value: Binding(
+                compactSlider(title: "笔画稳定", value: Binding(
                     get: { viewModel.settings.calligraphyStability },
                     set: { viewModel.settings.calligraphyStability = $0 }
                 ))

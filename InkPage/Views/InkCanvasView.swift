@@ -3754,6 +3754,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let opacity: Double
         let eraserMode: EraserMode
         let night: Bool
+        var calChisel: Double = 0
+        var calTilt: Double = 0
     }
     private var cursorStyle: CursorStyle?
     private var recentHover: (tool: ToolKind, time: Double, location: CGPoint, ratio: Double)?
@@ -3976,7 +3978,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private func syncTextLockAppearance(_ editor: UITextView) {
         if let lockBtn = textLockButton {
             var cfg = lockBtn.configuration ?? .plain()
-            cfg.image = UIImage(systemName: textLocked ? "lock.fill" : "lock.open")
+            cfg.image = UIImage(systemName: textLocked ? "lock.fill" : "lock.open", withConfiguration: UIImage.SymbolConfiguration(pointSize: 18, weight: .regular))
             cfg.background.backgroundColor = textLocked ? UIColor.systemOrange.withAlphaComponent(0.16) : .clear
             lockBtn.configuration = cfg
             lockBtn.tintColor = textLocked ? .systemOrange : .label
@@ -4536,10 +4538,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         vc.present(alert, animated: true)
     }
 
-    private func makePillAccessoryButton(title: String? = nil, image: UIImage? = nil, minWidth: CGFloat = 34) -> UIButton {
+    private func makePillAccessoryButton(title: String? = nil, image: UIImage? = nil, minWidth: CGFloat = 36) -> UIButton {
         let btn = UIButton(type: .system)
         var cfg = UIButton.Configuration.plain()
-        cfg.contentInsets = NSDirectionalEdgeInsets(top: 5, leading: title != nil ? 9 : 6, bottom: 5, trailing: title != nil ? 9 : 6)
+        cfg.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: title != nil ? 9 : 5, bottom: 4, trailing: title != nil ? 9 : 5)
         cfg.cornerStyle = .medium
         cfg.title = title
         cfg.image = image
@@ -4554,7 +4556,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         btn.configuration = cfg
         btn.tintColor = .label
         btn.translatesAutoresizingMaskIntoConstraints = false
-        btn.heightAnchor.constraint(equalToConstant: 34).isActive = true
+        btn.heightAnchor.constraint(equalToConstant: 36).isActive = true
         btn.widthAnchor.constraint(greaterThanOrEqualToConstant: minWidth).isActive = true
         btn.isPointerInteractionEnabled = true
         return btn
@@ -4591,13 +4593,13 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }
         if let colorBtn = kbColorButton {
             var cfg = colorBtn.configuration ?? .plain()
-            cfg.image = InkBoxIcons.colorSwatch(box.currentTextColor, size: 17)
+            cfg.image = InkBoxIcons.colorSwatch(box.currentTextColor, size: 21)
             colorBtn.configuration = cfg
         }
         func markToggle(_ btn: UIButton?, glyph: InkBoxIcons.Glyph, active: Bool) {
             guard let btn else { return }
             var cfg = btn.configuration ?? .plain()
-            cfg.image = InkBoxIcons.icon(glyph, size: 17, weight: active ? 1.75 : 1.2)
+            cfg.image = InkBoxIcons.icon(glyph, size: 22, weight: active ? 1.85 : 1.35)
             cfg.background.backgroundColor = active ? selectionTint.withAlphaComponent(0.18) : .clear
             btn.configuration = cfg
             btn.tintColor = active ? selectionTint : .label
@@ -4668,7 +4670,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         kbFontButton = fontBtn
 
         // Size stepper: [-] [18] [+]
-        let minusBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.minus, size: 17, weight: 1.2), minWidth: 32)
+        let minusBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.minus, size: 22, weight: 1.35), minWidth: 32)
         minusBtn.accessibilityLabel = "减小字号"
         minusBtn.addTarget(self, action: #selector(smallerType), for: .touchUpInside)
 
@@ -4683,12 +4685,12 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         })
         kbSizeButton = sizeBtn
 
-        let plusBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.plus, size: 17, weight: 1.2), minWidth: 32)
+        let plusBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.plus, size: 22, weight: 1.35), minWidth: 32)
         plusBtn.accessibilityLabel = "增大字号"
         plusBtn.addTarget(self, action: #selector(largerType), for: .touchUpInside)
 
         // Color swatch picker
-        let colorBtn = makePillAccessoryButton(image: InkBoxIcons.colorSwatch(.label, size: 17), minWidth: 34)
+        let colorBtn = makePillAccessoryButton(image: InkBoxIcons.colorSwatch(.label, size: 21), minWidth: 34)
         colorBtn.accessibilityLabel = "文字颜色"
         colorBtn.showsMenuAsPrimaryAction = true
         let inkColors: [(String, String)] = [
@@ -4710,28 +4712,28 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         kbColorButton = colorBtn
 
         // B / I / U / S toggles
-        let boldBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.bold, size: 17, weight: 1.2), minWidth: 32)
+        let boldBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.bold, size: 22, weight: 1.35), minWidth: 32)
         boldBtn.accessibilityLabel = "粗体"
         boldBtn.addTarget(self, action: #selector(boldType), for: .touchUpInside)
         kbBoldButton = boldBtn
 
-        let italicBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.italic, size: 17, weight: 1.2), minWidth: 32)
+        let italicBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.italic, size: 22, weight: 1.35), minWidth: 32)
         italicBtn.accessibilityLabel = "斜体"
         italicBtn.addTarget(self, action: #selector(italicType), for: .touchUpInside)
         kbItalicButton = italicBtn
 
-        let underlineBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.underline, size: 17, weight: 1.2), minWidth: 32)
+        let underlineBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.underline, size: 22, weight: 1.35), minWidth: 32)
         underlineBtn.accessibilityLabel = "下划线"
         underlineBtn.addTarget(self, action: #selector(underlineType), for: .touchUpInside)
         kbUnderlineButton = underlineBtn
 
-        let strikeBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.strikethrough, size: 17, weight: 1.2), minWidth: 32)
+        let strikeBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.strikethrough, size: 22, weight: 1.35), minWidth: 32)
         strikeBtn.accessibilityLabel = "删除线"
         strikeBtn.addTarget(self, action: #selector(strikeType), for: .touchUpInside)
         kbStrikeButton = strikeBtn
 
         // Text background highlight menu
-        let hlBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.textHighlight, size: 17, weight: 1.2), minWidth: 34)
+        let hlBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.textHighlight, size: 22, weight: 1.35), minWidth: 34)
         hlBtn.accessibilityLabel = "文字高亮"
         hlBtn.showsMenuAsPrimaryAction = true
         let hlColors: [(String, String?)] = [
@@ -4750,26 +4752,26 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         kbHighlightButton = hlBtn
 
         // Link insertion
-        let linkBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.link, size: 17, weight: 1.2), minWidth: 34)
+        let linkBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.link, size: 22, weight: 1.35), minWidth: 34)
         linkBtn.accessibilityLabel = "插入链接"
         linkBtn.addAction(UIAction { [weak self] _ in self?.presentLinkDialog() }, for: .touchUpInside)
 
         // List buttons: checklist, bullet, numbered
-        let checkBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.checklist, size: 17, weight: 1.2), minWidth: 34)
+        let checkBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.checklist, size: 22, weight: 1.35), minWidth: 34)
         checkBtn.accessibilityLabel = "待办清单"
         checkBtn.addAction(UIAction { [weak self] _ in
             guard let self, let ed = self.inlineText as? BoxEditor, !self.textLocked else { return }
             ed.toggleListPrefix("check")
         }, for: .touchUpInside)
 
-        let bulletBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.bulletList, size: 17, weight: 1.2), minWidth: 34)
+        let bulletBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.bulletList, size: 22, weight: 1.35), minWidth: 34)
         bulletBtn.accessibilityLabel = "无序列表"
         bulletBtn.addAction(UIAction { [weak self] _ in
             guard let self, let ed = self.inlineText as? BoxEditor, !self.textLocked else { return }
             ed.toggleListPrefix("bullet")
         }, for: .touchUpInside)
 
-        let numBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.numberedList, size: 17, weight: 1.2), minWidth: 34)
+        let numBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.numberedList, size: 22, weight: 1.35), minWidth: 34)
         numBtn.accessibilityLabel = "有序列表"
         numBtn.addAction(UIAction { [weak self] _ in
             guard let self, let ed = self.inlineText as? BoxEditor, !self.textLocked else { return }
@@ -4777,14 +4779,14 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }, for: .touchUpInside)
 
         // Indent / Outdent
-        let outdentBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.outdent, size: 17, weight: 1.2), minWidth: 34)
+        let outdentBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.outdent, size: 22, weight: 1.35), minWidth: 34)
         outdentBtn.accessibilityLabel = "减少缩进"
         outdentBtn.addAction(UIAction { [weak self] _ in
             guard let self, let ed = self.inlineText as? BoxEditor, !self.textLocked else { return }
             ed.paragraph(shift: -16)
         }, for: .touchUpInside)
 
-        let indentBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.indent, size: 17, weight: 1.2), minWidth: 34)
+        let indentBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.indent, size: 22, weight: 1.35), minWidth: 34)
         indentBtn.accessibilityLabel = "增加缩进"
         indentBtn.addAction(UIAction { [weak self] _ in
             guard let self, let ed = self.inlineText as? BoxEditor, !self.textLocked else { return }
@@ -4792,7 +4794,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }, for: .touchUpInside)
 
         // Alignment + Line spacing menu
-        let alignBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.alignLeft, size: 17, weight: 1.2), minWidth: 34)
+        let alignBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.alignLeft, size: 22, weight: 1.35), minWidth: 34)
         alignBtn.accessibilityLabel = "对齐与行距"
         alignBtn.showsMenuAsPrimaryAction = true
         alignBtn.menu = UIMenu(children: [
@@ -4820,7 +4822,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         kbAlignButton = alignBtn
 
         // Speak button
-        let speakBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.speak, size: 17, weight: 1.2), minWidth: 34)
+        let speakBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.speak, size: 22, weight: 1.35), minWidth: 34)
         speakBtn.accessibilityLabel = "朗读文本"
         speakBtn.addAction(UIAction { [weak self] _ in
             (self?.inlineText as? BoxEditor)?.speak()
@@ -4838,7 +4840,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }
 
         // Pinned right Done / Dismiss keyboard button
-        let doneBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.dismissKeyboard, size: 17, weight: 1.2), minWidth: 40)
+        let doneBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.dismissKeyboard, size: 22, weight: 1.35), minWidth: 40)
         doneBtn.accessibilityLabel = "完成编辑"
         doneBtn.tintColor = selectionTint
         doneBtn.addTarget(self, action: #selector(closeType), for: .touchUpInside)
@@ -4916,7 +4918,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }
         func makeNotabilityButton(systemName: String, label: String, tint: UIColor = .label) -> UIButton {
             makeNotabilityButton(
-                image: UIImage(systemName: systemName, withConfiguration: UIImage.SymbolConfiguration(pointSize: 15, weight: .regular)),
+                image: UIImage(systemName: systemName, withConfiguration: UIImage.SymbolConfiguration(pointSize: 18, weight: .regular)),
                 label: label,
                 tint: tint
             )
@@ -4930,23 +4932,23 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         paperBtn.addTarget(self, action: #selector(toggleTextPalettePopover), for: .touchUpInside)
         textPaperButton = paperBtn
 
-        let dupBtn = makeNotabilityButton(image: MarkActionIcon.templateUIImage(.duplicate, size: 17), label: "复制一份")
+        let dupBtn = makeNotabilityButton(image: MarkActionIcon.templateUIImage(.duplicate, size: 22), label: "复制一份")
         dupBtn.addAction(UIAction { [weak self] _ in self?.commitTextAction(0) }, for: .touchUpInside)
 
-        let cutBtn = makeNotabilityButton(image: MarkActionIcon.templateUIImage(.cut, size: 17), label: "剪切")
+        let cutBtn = makeNotabilityButton(image: MarkActionIcon.templateUIImage(.cut, size: 22), label: "剪切")
         cutBtn.addAction(UIAction { [weak self] _ in self?.commitTextAction(1) }, for: .touchUpInside)
 
-        let copyBtn = makeNotabilityButton(image: MarkActionIcon.templateUIImage(.copy, size: 17), label: "拷贝")
+        let copyBtn = makeNotabilityButton(image: MarkActionIcon.templateUIImage(.copy, size: 22), label: "拷贝")
         copyBtn.addAction(UIAction { [weak self] _ in self?.commitTextAction(2) }, for: .touchUpInside)
 
         let lockBtn = makeNotabilityButton(systemName: textLocked ? "lock.fill" : "lock.open", label: "锁定文本框")
         lockBtn.addAction(UIAction { [weak self] _ in self?.toggleTextLock() }, for: .touchUpInside)
         textLockButton = lockBtn
 
-        let upBtn = makeNotabilityButton(image: MarkActionIcon.templateUIImage(.moveUp, size: 17), label: "上移一层")
+        let upBtn = makeNotabilityButton(image: MarkActionIcon.templateUIImage(.moveUp, size: 22), label: "上移一层")
         upBtn.addAction(UIAction { [weak self] _ in self?.commitTextAction(3) }, for: .touchUpInside)
 
-        let downBtn = makeNotabilityButton(image: MarkActionIcon.templateUIImage(.moveDown, size: 17), label: "下移一层")
+        let downBtn = makeNotabilityButton(image: MarkActionIcon.templateUIImage(.moveDown, size: 22), label: "下移一层")
         downBtn.addAction(UIAction { [weak self] _ in self?.commitTextAction(4) }, for: .touchUpInside)
 
         let delBtn = makeNotabilityButton(systemName: "trash", label: "删除文本框", tint: .systemRed)
@@ -4965,8 +4967,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
         let material: UIVisualEffectView
         if #available(iOS 26.0, *) {
+            // Keep outer UIGlassEffect non-interactive (buttons handle their own hover/press) so iOS 26
+            // menu presentation portals never orphan contentView subviews into an empty glass capsule.
             let glass = UIGlassEffect(style: .regular)
-            glass.isInteractive = true
+            glass.isInteractive = false
             material = UIVisualEffectView(effect: glass)
             material.cornerConfiguration = .capsule()
         } else {
@@ -4975,7 +4979,14 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             material.layer.cornerCurve = .continuous
             material.clipsToBounds = true
         }
+        actions.translatesAutoresizingMaskIntoConstraints = false
         material.contentView.addSubview(actions)
+        NSLayoutConstraint.activate([
+            actions.leadingAnchor.constraint(equalTo: material.contentView.leadingAnchor, constant: 5),
+            actions.trailingAnchor.constraint(equalTo: material.contentView.trailingAnchor, constant: -5),
+            actions.topAnchor.constraint(equalTo: material.contentView.topAnchor, constant: 3),
+            actions.bottomAnchor.constraint(equalTo: material.contentView.bottomAnchor, constant: -3)
+        ])
         addSubview(material)
         textActions = actions
         textBackdrop = material
@@ -5691,10 +5702,28 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 x: center.x,
                 y: y > topLimit ? y : editor.frame.maxY + 34 * unit
             )
-            textActions?.frame = panel.bounds.insetBy(dx: 5, dy: 3)
-            // Always interactive and full opacity immediately upon creating the text box (even when empty)!
-            textActions?.isUserInteractionEnabled = true
-            textActions?.alpha = 1
+            if let actions = textActions {
+                if actions.superview !== panel.contentView {
+                    actions.removeFromSuperview()
+                    actions.translatesAutoresizingMaskIntoConstraints = false
+                    panel.contentView.addSubview(actions)
+                    NSLayoutConstraint.activate([
+                        actions.leadingAnchor.constraint(equalTo: panel.contentView.leadingAnchor, constant: 5),
+                        actions.trailingAnchor.constraint(equalTo: panel.contentView.trailingAnchor, constant: -5),
+                        actions.topAnchor.constraint(equalTo: panel.contentView.topAnchor, constant: 3),
+                        actions.bottomAnchor.constraint(equalTo: panel.contentView.bottomAnchor, constant: -3)
+                    ])
+                }
+                actions.isHidden = false
+                actions.isUserInteractionEnabled = true
+                actions.alpha = 1
+                for sub in actions.arrangedSubviews {
+                    sub.isHidden = false
+                    sub.alpha = 1
+                }
+                panel.layoutIfNeeded()
+                actions.layoutIfNeeded()
+            }
             if let pop = textPalettePopover {
                 let showPop = textPaletteOpen && !shouldHide
                 pop.isHidden = !showPop
@@ -6005,11 +6034,15 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         var width = settings.width(for: tool)
         let hex = settings.colorHex(for: tool)
         var alpha: CGFloat = 0.9
+        var calHoverNib: Double = 45.0 * Double.pi / 180.0
+        var calHoverTilt: Double = 0.0
         let variable = tool != .pencil && tool.isDrawingTool && settings.lineStyle(for: tool) == .variable
-        if variable {
+        if variable || tool == .calligraphyBrush {
             var altitude = CGFloat.pi / 2
-            if #available(iOS 16.4, *), tool == .pencil || tool == .inkFeather {
+            var azimuth: CGFloat = 0
+            if #available(iOS 16.4, *), tool == .pencil || tool == .inkFeather || tool == .calligraphyBrush {
                 altitude = gesture.altitudeAngle
+                azimuth = gesture.azimuthAngle(in: self)
             }
             // No UUID, date, sample array or color parsing on position-only events.
             if hoverTip?.tool != tool { hoverTip = makeStroke(points: [], tool: tool, settings: settings) }
@@ -6028,17 +6061,42 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 stroke.flowTaper = settings.calligraphyTaper
                 stroke.flowChisel = settings.calligraphyChisel
                 stroke.flowEntry = settings.calligraphyEntry
+                // Match InkStream's live Apple Pencil azimuth/altitude nib coupling 1-to-1
+                let altD = Double(altitude)
+                let baseAngle = 45.0 * Double.pi / 180.0
+                if altD > 0.01 && altD < 1.34 {
+                    let tiltBlend = BrushMath.smoothstep(1.34, 1.08, altD)
+                    calHoverTilt = tiltBlend
+                    let liveAngle = Double(azimuth) + 10.5 * Double.pi / 180.0
+                    let diff = atan2(sin(liveAngle - baseAngle), cos(liveAngle - baseAngle))
+                    calHoverNib = baseAngle + diff * tiltBlend
+                } else {
+                    calHoverNib = baseAngle
+                    calHoverTilt = 0.0
+                }
             }
             if tool == .inkFeather {
                 stroke.flowFlex = settings.featherFlex
                 stroke.flowTiltShade = settings.featherTiltShade
             }
             if tool == .fountainPen { stroke.inkVersion = 5 }
-            let sample = InkPoint(x: 0, y: 0, pressure: (tool == .fountainPen || tool == .aeroPen) ? 0.08 : (tool == .calligraphyBrush ? 0.24 : 0.28),
-                                  altitude: altitude, azimuth: 0, time: 0)
-            width = tool == .fountainPen ? BrushMath.entryWidth(stroke,sample) : BrushMath.width(for: stroke, point: sample, direction: 0, velocity: 0)
+            if tool == .calligraphyBrush {
+                // Evaluate actual writing width perpendicular to the nib edge so hover matches landing width 1-to-1
+                width = BrushMath.calligraphyWidth(
+                    stroke,
+                    pressure: 0.28,
+                    speed: 0,
+                    direction: calHoverNib + Double.pi * 0.5,
+                    nib: calHoverNib,
+                    altitude: Double(altitude)
+                )
+            } else {
+                let sample = InkPoint(x: 0, y: 0, pressure: (tool == .fountainPen || tool == .aeroPen) ? 0.08 : 0.28,
+                                      altitude: altitude, azimuth: azimuth, time: 0)
+                width = tool == .fountainPen ? BrushMath.entryWidth(stroke,sample) : BrushMath.width(for: stroke, point: sample, direction: 0, velocity: 0)
+            }
             alpha = 1
-            recentHover = (tool, CACurrentMediaTime(), p, width/stroke.baseWidth)
+            recentHover = (tool, CACurrentMediaTime(), p, width/max(0.01, stroke.baseWidth))
         }
         let r = tool == .laserPointer ? laserDiameter(settings)/2 : width / 2 * scaleX
         if tool == .tape {
@@ -6050,13 +6108,31 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 hoverAngle += gesture.rollAngle
             }
             cursor.setAffineTransform(CGAffineTransform(rotationAngle: -hoverAngle))
+        } else if tool == .calligraphyBrush {
+            cursor.setAffineTransform(CGAffineTransform(rotationAngle: CGFloat(calHoverNib)))
+        } else if tool == .pencil, settings.tiltShading {
+            if #available(iOS 16.4, *) {
+                let az = gesture.azimuthAngle(in: self)
+                let alt = Double(gesture.altitudeAngle)
+                let tilt = BrushMath.clamp((Double.pi / 2.0 - alt) / (Double.pi / 2.0), 0.0, 1.0)
+                let t = BrushMath.clamp((tilt - 0.06) / 0.66, 0.0, 1.0)
+                let angleEffect = t * t * (3.0 - 2.0 * t)
+                let sx = CGFloat(1.0 + 0.85 * angleEffect)
+                let sy = CGFloat(max(0.45, 1.0 - 0.42 * angleEffect))
+                cursor.setAffineTransform(CGAffineTransform(rotationAngle: az).scaledBy(x: sx, y: sy))
+            } else {
+                cursor.setAffineTransform(.identity)
+            }
         } else {
             cursor.setAffineTransform(.identity)
         }
         // Position-only hover events need no path allocation or raster change.
+        let qChisel = tool == .calligraphyBrush ? (settings.calligraphyChisel * 50.0).rounded() / 50.0 : 0.0
+        let qTilt = tool == .calligraphyBrush ? (calHoverTilt * 25.0).rounded() / 25.0 : 0.0
         let style = CursorStyle(tool: tool, hex: night ? NightPaper.hex(hex) : hex, radius: CGFloat(r),
                                 zoom: zoomRenderScale, opacity: Double(settings.highlighterOpacity),
-                                eraserMode: settings.eraserMode, night: night)
+                                eraserMode: settings.eraserMode, night: night,
+                                calChisel: qChisel, calTilt: qTilt)
         if cursor.path != nil, let old = cursorStyle, old == style { return }
         cursorStyle = style
         let color = UIColor(hex:night ? NightPaper.hex(hex) : hex)
@@ -6122,6 +6198,25 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 let d = (r-grain)*sqrt((CGFloat(i)+random())/42)
                 path.append(UIBezierPath(ovalIn:CGRect(x:d*cos(angle)-grain,y:d*sin(angle)-grain,width:2*grain,height:2*grain)))
             }
+        case .calligraphyBrush:
+            // Live calligraphic wolf-hair nib footprint: major axis = writing width along nib edge,
+            // minor axis reflects 切锋 chisel flatness + Pencil tilt, pointed tip shows brush direction.
+            let rx = max(1.6 / zoomRenderScale, r)
+            let flatRatio = CGFloat(max(0.28, 1.0 - 0.62 * style.calChisel - 0.14 * style.calTilt))
+            let ry = max(1.0 / zoomRenderScale, rx * flatRatio)
+            let nibPath = UIBezierPath()
+            nibPath.move(to: CGPoint(x: -rx * 1.12, y: 0))
+            nibPath.addCurve(to: CGPoint(x: rx, y: 0),
+                             controlPoint1: CGPoint(x: -rx * 0.35, y: -ry * 1.25),
+                             controlPoint2: CGPoint(x: rx * 0.65, y: -ry * 1.05))
+            nibPath.addCurve(to: CGPoint(x: -rx * 1.12, y: 0),
+                             controlPoint1: CGPoint(x: rx * 0.65, y: ry * 1.05),
+                             controlPoint2: CGPoint(x: -rx * 0.35, y: ry * 1.25))
+            nibPath.close()
+            path = nibPath
+            cursor.fillColor = color.withAlphaComponent(0.76).cgColor
+            cursor.strokeColor = (night ? UIColor.white : UIColor.black).withAlphaComponent(0.28).cgColor
+            cursor.lineWidth = 0.85 / zoomRenderScale
         default: break
         }
         cursor.path = path.cgPath
@@ -10549,45 +10644,74 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 }
             }
         }
+        let isCal = (lockedTool == .calligraphyBrush)
+        let minPredCount = isCal ? 2 : 3
         guard touch.type == .pencil, touch.phase == .moved,
-              let predicted = event?.predictedTouches(for: touch), livePoints.count >= 3,
+              let predicted = event?.predictedTouches(for: touch), livePoints.count >= minPredCount,
               let tip = lastRawPoint, let filteredTip = livePoints.last else { return }
-        let a = livePoints[livePoints.count-3], b = livePoints[livePoints.count-2]
-        let dx = tip.x-b.x, dy = tip.y-b.y
-        let distance = hypot(dx,dy)
-        let dot = dx*(b.x-a.x) + dy*(b.y-a.y)
-        guard distance > 0.05, dot > 0.68 * distance * hypot(b.x-a.x,b.y-a.y) else { return }
         let pixelScale = Double(max(0.01, scaleX * zoomRenderScale))
-        let speed = distance * pixelScale / max(0.001,tip.time-b.time)
+        // For calligraphy brush, bridge stabilizer lag up to the raw nib first so live ink tracks directly under the tip.
+        if isCal && tip.pressure >= 0.04 {
+            let lagDist = hypot(tip.x - filteredTip.x, tip.y - filteredTip.y) * pixelScale
+            if lagDist > 0.25 {
+                var bridge = tip
+                bridge.pressure = max(tip.pressure, filteredTip.pressure * 0.92)
+                predictions.append(bridge)
+            }
+        }
+        let b = livePoints[livePoints.count - 2]
+        let dx = tip.x - b.x, dy = tip.y - b.y
+        let distance = hypot(dx, dy)
+        let alignment: Double
+        if livePoints.count >= 3 {
+            let a = livePoints[livePoints.count - 3]
+            let prevDist = hypot(b.x - a.x, b.y - a.y)
+            let dot = dx * (b.x - a.x) + dy * (b.y - a.y)
+            guard distance > 0.05, dot > 0.68 * distance * prevDist else { return }
+            alignment = dot / max(0.000001, distance * prevDist)
+        } else {
+            guard distance > 0.05 else { return }
+            alignment = 1.0
+        }
+        let speed = distance * pixelScale / max(0.001, tip.time - b.time)
         let screenHz = Double(max(60, window?.screen.maximumFramesPerSecond ?? 60))
-        let horizon = (lockedTool == .aeroPen || lockedTool == .calligraphyBrush || lockedTool == .fountainPen || lockedTool == .ballpoint)
-            ? min(0.020, 1.15 / screenHz)
-            : min(0.014, 0.90 / screenHz)
-        let maxPredPt: Double = (lockedTool == .aeroPen || lockedTool == .calligraphyBrush || lockedTool == .fountainPen || lockedTool == .ballpoint) ? 9.0 : 4.5
+        let horizon: Double
+        let maxPredPt: Double
+        if isCal {
+            horizon = min(0.024, 1.65 / screenHz)
+            maxPredPt = 13.5
+        } else if lockedTool == .aeroPen || lockedTool == .fountainPen || lockedTool == .ballpoint {
+            horizon = min(0.020, 1.15 / screenHz)
+            maxPredPt = 9.0
+        } else {
+            horizon = min(0.014, 0.90 / screenHz)
+            maxPredPt = 4.5
+        }
         let limit = min(distance * 1.9, BrushMath.clamp(speed * horizon, 1.2, maxPredPt) / pixelScale)
         // Reduce visible corrections on corners and before lift. Only the
         // transient tail uses prediction, never the stored samples.
-        let alignment = dot / max(0.000001,distance * hypot(b.x-a.x,b.y-a.y))
-        let straight = BrushMath.clamp((alignment - 0.68) / 0.30,0,1)
-        let release = BrushMath.clamp((b.pressure-tip.pressure)/max(0.05,b.pressure),0,1)
-        let confidence = (lockedTool == .aeroPen || lockedTool == .calligraphyBrush || lockedTool == .fountainPen || lockedTool == .inkFeather) ? straight * (1-release) : 1.0
-        let reach = (tip.pressure < 0.15 ? min(limit,1.5/pixelScale) : limit) * confidence
+        let straight = BrushMath.clamp((alignment - 0.68) / 0.30, 0, 1)
+        let release = BrushMath.clamp((b.pressure - tip.pressure) / max(0.05, b.pressure), 0, 1)
+        let confidence = (lockedTool == .aeroPen || isCal || lockedTool == .fountainPen || lockedTool == .inkFeather) ? straight * (1 - release) : 1.0
+        let lowPThreshold = isCal ? 0.06 : 0.15
+        let reach = (tip.pressure < lowPThreshold ? min(limit, 1.5 / pixelScale) : limit) * confidence
         guard reach * pixelScale > 0.2 else { return }
         guard tip.pressure >= 0.04 else { return }
+        let anchor = isCal ? tip : filteredTip
         for sample in predicted.prefix(3) {
             guard var p = inkPoint(from: sample, settings: settings, filtered: false),
-                  p.time > tip.time, p.time-tip.time <= horizon else { break }
-            let x = p.x-tip.x, y = p.y-tip.y
-            let d = hypot(x,y)
-            guard d > 0.01, x*dx+y*dy > 0.78*d*distance else { break }
-            let ratio = min(1,reach/d)
-            p.x = tip.x + x*ratio
-            p.y = tip.y + y*ratio
-            // Limit the entire visible extension, including filter lag.
-            let extensionLength = hypot(p.x-filteredTip.x,p.y-filteredTip.y)
+                  p.time > tip.time, p.time - tip.time <= horizon else { break }
+            let x = p.x - tip.x, y = p.y - tip.y
+            let d = hypot(x, y)
+            guard d > 0.01, x * dx + y * dy > 0.78 * d * distance else { break }
+            let ratio = min(1, reach / d)
+            p.x = tip.x + x * ratio
+            p.y = tip.y + y * ratio
+            // Limit the entire visible extension (from tip for calligraphy, or including filter lag for other pens).
+            let extensionLength = hypot(p.x - anchor.x, p.y - anchor.y)
             if extensionLength > reach {
-                p.x = filteredTip.x + (p.x-filteredTip.x)*reach/extensionLength
-                p.y = filteredTip.y + (p.y-filteredTip.y)*reach/extensionLength
+                p.x = anchor.x + (p.x - anchor.x) * reach / extensionLength
+                p.y = anchor.y + (p.y - anchor.y) * reach / extensionLength
             }
             p.pressure = tip.pressure
             predictions.append(p)
@@ -10651,7 +10775,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             if touch.type == .pencil && strongLevel >= 0.02 {
                 let dx = x - location.x, dy = y - location.y
                 let distance = hypot(dx, dy) * scaleX * zoomRenderScale
-                let allowance = 1.6 + 26.0 * pow(strongLevel, 1.35)
+                let allowance = activeTool == .calligraphyBrush
+                    ? (1.1 + 7.5 * pow(strongLevel, 1.25))
+                    : (1.6 + 26.0 * pow(strongLevel, 1.35))
                 if distance > allowance {
                     x = location.x + dx * allowance / distance
                     y = location.y + dy * allowance / distance

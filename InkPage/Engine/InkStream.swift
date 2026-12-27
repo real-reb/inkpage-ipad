@@ -574,8 +574,9 @@ final class InkStream {
                         let luFengCut = 0.42 * calligraphyEntryParam * fastSweep * (1.0 - BrushMath.smoothstep(0.0, 0.72, tEntry))
                         w *= max(0.38, 1.0 + dunBoost - luFengCut)
                     }
-                    // 转折顿笔 (tight local probe ~1.1*bw so earlier segments never retroactively swell):
-                    let calCornerProbe = max(1.0, stroke.baseWidth * 1.10)
+                    // 转折顿笔 & 竖勾顿笔 (calibrated to real diag3 turn telemetry p_turn=0.13-0.38, v=21-191;
+                    // tight local probe ~1.15*bw so earlier segments never retroactively swell):
+                    let calCornerProbe = max(1.0, stroke.baseWidth * 1.15)
                     var cLo = i
                     while cLo > 0 && (lengths[i] - lengths[cLo]) < calCornerProbe { cLo -= 1 }
                     var cHi = i
@@ -586,10 +587,16 @@ final class InkStream {
                         let m1 = hypot(u1x, u1y), m2 = hypot(u2x, u2y)
                         if m1 > 0.14 && m2 > 0.14 {
                             let ang = acos(BrushMath.clamp((u1x * u2x + u1y * u2y) / (m1 * m2), -1, 1))
-                            let bend = BrushMath.smoothstep(42.0 * .pi / 180.0, 110.0 * .pi / 180.0, ang)
-                            let slowCorner = 1.0 - BrushMath.smoothstep(110, 560, v * (2.4 / max(0.5, stroke.baseWidth)))
-                            let pressCorner = BrushMath.smoothstep(0.18, 0.52, p.pressure)
-                            w *= 1.0 + (0.08 + 0.10 * calligraphyEntryParam) * bend * slowCorner * pressCorner
+                            let bend = BrushMath.smoothstep(38.0 * .pi / 180.0, 102.0 * .pi / 180.0, ang)
+                            let slowCorner = 1.0 - BrushMath.smoothstep(130, 580, v * (2.4 / max(0.5, stroke.baseWidth)))
+                            let pressCorner = BrushMath.smoothstep(0.08, 0.36, p.pressure)
+                            // 横折 shoulder (rightward -> downward) gets crisp 折顿; 竖-勾 rebound (upward-left flick) gets decisive 钩顿
+                            let isHengZhe = (u1x > 0.35 * m1 && u2y > 0.35 * m2) ? 1.0 : 0.0
+                            let isHookHeel = (ang > 75.0 * .pi / 180.0 && u2y < -0.15 * m2) ? 1.0 : 0.0
+                            let cornerGain = 0.10 + 0.14 * calligraphyEntryParam
+                                + isHengZhe * (0.08 + 0.12 * calligraphyEntryParam)
+                                + isHookHeel * (0.10 + 0.14 * calligraphyEntryParam)
+                            w *= 1.0 + cornerGain * bend * slowCorner * pressCorner
                         }
                     }
                 case .aeroPen:
@@ -694,16 +701,16 @@ final class InkStream {
                 let lightTipGate = 1.0 - BrushMath.smoothstep(0.06, 0.22, last.pressure)
                 let lightFlickGate = max(lightTipGate * (0.45 + 0.55 * motion), (1.0 - BrushMath.smoothstep(0.12, 0.30, last.pressure)) * motion)
                 let exitTrigger = max(dropGate, lightFlickGate)
-                let calDesired = min(7.2, stroke.baseWidth * (1.05 + 0.95 * taperStrength))
-                let calTaper = min(calDesired, min(state.length * 0.22, state.length - phase))
-                let calShort = BrushMath.smoothstep(stroke.baseWidth * 0.85, max(1.8, stroke.baseWidth * 2.0), state.length)
+                let calDesired = min(8.0, stroke.baseWidth * (1.15 + 1.05 * taperStrength))
+                let calTaper = min(calDesired, min(state.length * 0.24, state.length - phase))
+                let calShort = BrushMath.smoothstep(stroke.baseWidth * 0.80, max(1.7, stroke.baseWidth * 1.9), state.length)
                 let distFromEnd = state.length - lengths[i]
                 let touchdownGuard = max(0.8, stroke.baseWidth * 0.75)
                 if endChunk && stroke.restedAtLift != true && exitTrigger > 0.02 && lengths[i] > touchdownGuard && calTaper > 0.08 && distFromEnd < calTaper && taperStrength > 0.02 {
                     let u = BrushMath.clamp(distFromEnd / calTaper, 0, 1) // 1 at taper start -> 0 at exit tip
                     let tip = 1.0 - u
-                    let cut = BrushMath.clamp(0.96 * exitTrigger * taperStrength, 0, 0.96)
-                    let bladeProfile = pow(tip, 1.22)
+                    let cut = BrushMath.clamp(0.97 * exitTrigger * taperStrength, 0, 0.97)
+                    let bladeProfile = pow(tip, 1.15)
                     w *= 1.0 - calShort * cut * bladeProfile
                 }
                 let exitFloor = stroke.baseWidth * BrushMath.lerp(0.18, 0.035, taperStrength)

@@ -206,11 +206,11 @@ final class MetalLiveInkView: UIView {
 
     /// Computes exact per-stamp key & alpha identical to `StrokeRenderer.drawDust`, and appends a degenerate-separated
     /// triangle-strip quad of half-size `r = width * 0.64` (graphite granule size scales proportionally with brush width!).
-    private static func emitPencilDustStamp(_ p: InkPoint, index: Int, stroke: InkStroke, into out: inout [InkGPUVertex], endTimes: inout [Float]?) {
+    private static func emitPencilDustStamp(_ p: InkPoint, index: Int, stroke: InkStroke, direction: Double? = nil, into out: inout [InkGPUVertex], endTimes: inout [Float]?) {
         let soft = stroke.inkVersion == 9 || stroke.inkVersion == 11
         let f = BrushMath.pencilPressureFactor(for: stroke, pressure: p.pressure)
         let band = soft ? min(4, Int(f * 5)) : min(7, Int(f * 8))
-        let width = BrushMath.width(for: stroke, point: p, direction: 0, velocity: 0)
+        let profile = BrushMath.pencilAngleProfile(for: stroke, point: p, direction: direction)
         var hash = UInt32(truncatingIfNeeded: index) &+ (stroke.graphiteSeed ?? 0)
         hash = (hash ^ (hash >> 16)) &* 0x7feb352d
         hash = (hash ^ (hash >> 15)) &* 0x846ca68b
@@ -235,8 +235,10 @@ final class MetalLiveInkView: UIView {
         } else {
             baseAlpha = soft ? (0.12 + 0.48 * f) : (0.13 + 0.77 * f)
         }
+        let finalAlpha = BrushMath.clamp(baseAlpha * profile.alphaScale, 0.04, 0.96)
 
-        let r = Float(width * 0.64)
+        let rx = Float(profile.rx), ry = Float(profile.ry)
+        let ca = Float(cos(profile.angle)), sa = Float(sin(profile.angle))
         let cx = Float(p.x), cy = Float(p.y)
         let col = Float(key % 8)
         let row = Float(key / 8)
@@ -244,12 +246,16 @@ final class MetalLiveInkView: UIView {
         let u1 = ((col + 1.0) * 128.0 - 0.5) / 1024.0
         let v0 = (row * 128.0 + 0.5) / 1024.0
         let v1 = ((row + 1.0) * 128.0 - 0.5) / 1024.0
-        let sh = SIMD4<Float>(0, r, r, Float(baseAlpha))
+        let sh = SIMD4<Float>(0, rx, ry, Float(finalAlpha))
 
-        let tl = InkGPUVertex(xyuv: SIMD4<Float>(cx - r, cy - r, u0, v0), shape: sh)
-        let bl = InkGPUVertex(xyuv: SIMD4<Float>(cx - r, cy + r, u0, v1), shape: sh)
-        let tr = InkGPUVertex(xyuv: SIMD4<Float>(cx + r, cy - r, u1, v0), shape: sh)
-        let br = InkGPUVertex(xyuv: SIMD4<Float>(cx + r, cy + r, u1, v1), shape: sh)
+        @inline(__always)
+        func corner(_ lx: Float, _ ly: Float, _ u: Float, _ v: Float) -> InkGPUVertex {
+            InkGPUVertex(xyuv: SIMD4<Float>(cx + lx * ca - ly * sa, cy + lx * sa + ly * ca, u, v), shape: sh)
+        }
+        let tl = corner(-rx, -ry, u0, v0)
+        let bl = corner(-rx,  ry, u0, v1)
+        let tr = corner( rx, -ry, u1, v0)
+        let br = corner( rx,  ry, u1, v1)
         out.append(tl)
         out.append(tl)
         out.append(bl)
@@ -283,7 +289,7 @@ final class MetalLiveInkView: UIView {
                     azimuth: a.azimuth + (b.azimuth - a.azimuth) * t,
                     time: a.time + (b.time - a.time) * t
                 )
-                emitPencilDustStamp(sample, index: idx, stroke: stroke, into: &out, endTimes: &optTimes)
+                emitPencilDustStamp(sample, index: idx, stroke: stroke, direction: atan2(dy, dx), into: &out, endTimes: &optTimes)
                 next += step
                 idx += 1
             }
@@ -316,9 +322,11 @@ final class MetalLiveInkView: UIView {
     /// eliminating micro-capsule SDF seams/splits during slow calligraphy strokes while staying 1:1 with lifted ink.
     static func simplifyLiveCapsules(_ points: [InkPoint], _ widths: [Double], baseWidth: Double) -> ([InkPoint], [Double]) {
         guard points.count > 2, points.count == widths.count else { return (points, widths) }
-        let posTol = max(0.05, min(0.22, baseWidth * 0.035))
-        let widthTol = max(0.035, baseWidth * 0.028)
-        let maxLen = max(2.8, baseWidth * 2.2)
+        // Tight curve-preserving tolerances: merge only slow-draw sub-pixel jitter capsules while
+        // keeping live calligraphy & highlighter curves 1:1 smooth with the final committed stroke.
+        let posTol = max(0.015, min(0.045, baseWidth * 0.008))
+        let widthTol = max(0.015, baseWidth * 0.012)
+        let maxLen = max(1.6, baseWidth * 0.85)
         var outPts = [InkPoint]()
         var outW = [Double]()
         outPts.reserveCapacity(points.count / 2 + 2)
@@ -473,8 +481,10 @@ final class MetalLiveInkView: UIView {
                           height: max(1, ceil(area.height * clampedDensity)))
         if metal.drawableSize != size { metal.drawableSize = size }
 
-        let mapW = max(0.5, area.width)
-        let mapH = max(0.5, area.height)
+        // Align NDC mapping to exact drawable pixel extent (`size / clampedDensity`) so fractional
+        // zoomed Note areas have 0.00 px positional shift when handing off to staticInkLayer.
+        let mapW = max(0.5, size.width / clampedDensity)
+        let mapH = max(0.5, size.height / clampedDensity)
         transformVec = SIMD4<Float>(
             Float(2 * sx / mapW),
             Float(-2 * sy / mapH),
@@ -536,7 +546,7 @@ final class MetalLiveInkView: UIView {
                             azimuth: a.azimuth + (b.azimuth - a.azimuth) * t,
                             time: a.time + (b.time - a.time) * t
                         )
-                        Self.emitPencilDustStamp(sample, index: pencilCursor.index, stroke: stroke, into: &added, endTimes: &noTimes)
+                        Self.emitPencilDustStamp(sample, index: pencilCursor.index, stroke: stroke, direction: atan2(dy, dx), into: &added, endTimes: &noTimes)
                         pencilCursor.next += step
                         pencilCursor.index += 1
                     }
@@ -560,7 +570,7 @@ final class MetalLiveInkView: UIView {
                                 azimuth: prev.azimuth + (b.azimuth - prev.azimuth) * t,
                                 time: prev.time + (b.time - prev.time) * t
                             )
-                            Self.emitPencilDustStamp(sample, index: predIdx, stroke: stroke, into: &tail, endTimes: &noTimes)
+                            Self.emitPencilDustStamp(sample, index: predIdx, stroke: stroke, direction: atan2(dy, dx), into: &tail, endTimes: &noTimes)
                             predNext += step
                             predIdx += 1
                         }
@@ -1048,7 +1058,7 @@ static inline float sdUnevenCapsuleLive(float2 p, float h, float r1, float r2) {
 fragment float4 inkFragment(Raster in [[stage_in]], constant Uniforms &u [[buffer(1)]]) {
     float d = sdUnevenCapsuleLive(in.uv, in.shape.x, in.shape.y, in.shape.z);
     float fw = max(length(float2(dfdx(d), dfdy(d))), 0.00001f);
-    float a = smoothstep(0.50f * fw, -0.50f * fw, d);
+    float a = smoothstep(0.75f * fw, -0.75f * fw, d);
     if (a <= 0.001f) { discard_fragment(); }
     if (u.style.x > 0.02f) {
         float2 cell = floor(in.page * float2(3.0f, 7.0f));
@@ -1060,7 +1070,7 @@ fragment float4 inkFragment(Raster in [[stage_in]], constant Uniforms &u [[buffe
 fragment float4 inkAlphaFragment(Raster in [[stage_in]], constant Uniforms &u [[buffer(1)]]) {
     float d = sdUnevenCapsuleLive(in.uv, in.shape.x, in.shape.y, in.shape.z);
     float fw = max(length(float2(dfdx(d), dfdy(d))), 0.00001f);
-    float a = smoothstep(0.50f * fw, -0.50f * fw, d);
+    float a = smoothstep(0.75f * fw, -0.75f * fw, d);
     if (a <= 0.001f) { discard_fragment(); }
     if (u.style.x > 0.02f) {
         float2 cell = floor(in.page * float2(3.0f, 7.0f));

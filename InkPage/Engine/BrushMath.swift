@@ -244,6 +244,43 @@ enum BrushMath {
         }
     }
 
+    /// Oriented graphite contact footprint & texture overlap density driven by Apple Pencil
+    /// altitude + azimuth vs. stroke travel direction (like Freeform's angled chisel & Tape tool).
+    struct PencilAngleProfile {
+        let rx: Double          // semi-axis along azimuth (exposed tilted graphite lead length)
+        let ry: Double          // semi-axis perpendicular to azimuth (lead core thickness)
+        let angle: Double       // orientation angle in radians (matches Apple Pencil azimuth)
+        let alphaScale: Double  // graphite overlap density multiplier (high when pulling along axis, airy when shading sideways)
+    }
+
+    static func pencilAngleProfile(for stroke: InkStroke, point: InkPoint, direction: Double?) -> PencilAngleProfile {
+        let baseR = width(for: stroke, point: point, direction: 0, velocity: 0) * 0.64
+        guard stroke.tiltShading ?? true else {
+            return PencilAngleProfile(rx: baseR, ry: baseR, angle: 0, alphaScale: 1.0)
+        }
+        // Upright Apple Pencil (~pi/2) or finger -> circular core; tilting exposes the elongated side of the lead.
+        let tilt = clamp(1.0 - point.altitude / (Double.pi / 2.0), 0, 1)
+        let angleEffect = smoothstep(0.06, 0.72, tilt)
+        if angleEffect <= 0.001 {
+            return PencilAngleProfile(rx: baseR, ry: baseR, angle: 0, alphaScale: 1.0)
+        }
+        // Elongated chisel footprint along azimuth: wide swath when sweeping sideways, narrow edge when pulling along shaft.
+        let rx = baseR * (1.0 + 0.85 * angleEffect)
+        let ry = baseR * max(0.45, 1.0 - 0.42 * angleEffect)
+        // Graphite texture overlap density: pulling parallel concentrates overlapping granules (darker/denser),
+        // sweeping broadside spreads granules over wider paper tooth (airier/textured).
+        let alphaScale: Double
+        if let dir = direction {
+            let c = cos(dir - point.azimuth)
+            let c2 = c * c
+            let s2 = 1.0 - c2
+            alphaScale = clamp(1.0 + angleEffect * (0.42 * c2 - 0.28 * s2), 0.56, 1.46)
+        } else {
+            alphaScale = clamp(1.0 - 0.14 * angleEffect, 0.70, 1.0)
+        }
+        return PencilAngleProfile(rx: rx, ry: ry, angle: point.azimuth, alphaScale: alphaScale)
+    }
+
     /// Rendered half-width of a stroke used for whole-stroke eraser hit-testing.
     /// Tightly matched to visual stroke edges so eraser never exceeds its preview ring.
     static func effectiveHalfWidth(for stroke: InkStroke) -> Double {

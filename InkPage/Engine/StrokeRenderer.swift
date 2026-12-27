@@ -1794,11 +1794,11 @@ enum StrokeRenderer {
             ? atlas(stroke.colorHex,ink:ink.cgColor,level:level,side:side) : nil
         if sprites != nil { context.interpolationQuality = .medium }
         let soft = stroke.inkVersion == 9 || stroke.inkVersion == 11
-        func stamp(_ p:InkPoint, _ index:Int) {
+        func stamp(_ p:InkPoint, _ index:Int, _ direction: Double? = nil) {
             guard clip.contains(p.cgPoint) else { return }
             let f = BrushMath.pencilPressureFactor(for: stroke, pressure: p.pressure)
             let band = soft ? min(4,Int(f * 5)) : min(7,Int(f * 8))
-            let width = BrushMath.width(for:stroke,point:p,direction:0,velocity:0)
+            let profile = BrushMath.pencilAngleProfile(for: stroke, point: p, direction: direction)
             var hash = UInt32(truncatingIfNeeded:index) &+ (stroke.graphiteSeed ?? 0)
             hash = (hash ^ (hash >> 16)) &* 0x7feb352d
             hash = (hash ^ (hash >> 15)) &* 0x846ca68b
@@ -1822,15 +1822,26 @@ enum StrokeRenderer {
             } else {
                 baseAlpha = soft ? (0.12 + 0.48 * f) : (0.13 + 0.77 * f)
             }
-            context.setAlpha(CGFloat(baseAlpha) * opacity * (p.time > cursor ? 0.22 : 1))
+            let finalAlpha = BrushMath.clamp(baseAlpha * profile.alphaScale, 0.04, 0.96)
+            context.setAlpha(CGFloat(finalAlpha) * opacity * (p.time > cursor ? 0.22 : 1))
+            let rx = profile.rx, ry = profile.ry
+            let isAngled = abs(rx - ry) > 1e-4
             if let image = sprites?.image(key) {
-                let r = width * 0.64
-                context.draw(image,in:CGRect(x:p.x-r,y:p.y-r,width:r*2,height:r*2))
+                if isAngled {
+                    context.saveGState()
+                    context.translateBy(x: p.x, y: p.y)
+                    context.rotate(by: profile.angle)
+                    context.draw(image, in: CGRect(x: -rx, y: -ry, width: rx * 2, height: ry * 2))
+                    context.restoreGState()
+                } else {
+                    context.draw(image, in: CGRect(x: p.x - rx, y: p.y - ry, width: rx * 2, height: ry * 2))
+                }
                 return
             }
             context.saveGState()
-            context.translateBy(x:p.x,y:p.y)
-            context.scaleBy(x:width,y:width)
+            context.translateBy(x: p.x, y: p.y)
+            if isAngled { context.rotate(by: profile.angle) }
+            context.scaleBy(x: rx / 0.64, y: ry / 0.64)
             context.addPath(dust[key])
             context.fillPath()
             context.restoreGState()
@@ -1878,8 +1889,9 @@ enum StrokeRenderer {
                     p.y += dy*t
                     p.pressure += (b.pressure-a.pressure)*t
                     p.altitude += (b.altitude-a.altitude)*t
+                    p.azimuth += (b.azimuth-a.azimuth)*t
                     p.time += (b.time-a.time)*t
-                    stamp(p,idx+j)
+                    stamp(p,idx+j,atan2(dy,dx))
                 }
             }
             next += Double(count)*step-length

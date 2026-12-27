@@ -251,7 +251,9 @@ final class MetalWhiteboardView: UIView {
             metal.device = res.device
             metal.isOpaque = true
             metal.maximumDrawableCount = 3
-            metal.presentsWithTransaction = false
+            // Bind drawable presentation to CoreAnimation transactions so translucent pencil & highlighter
+            // handoff with MetalLiveInkView swaps atomically in the exact same Vsync (zero 2x dark flash!).
+            metal.presentsWithTransaction = true
             metal.framebufferOnly = true
             metal.pixelFormat = .bgra8Unorm
             metal.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
@@ -644,7 +646,7 @@ final class MetalWhiteboardView: UIView {
         switch item {
         case .stroke(let s):
             let ns = NightPaper.stroke(s, night)
-            if ns.tool == .pencil, [7, 8, 9, 11].contains(ns.inkVersion ?? 0) {
+            if ns.tool == .pencil, ns.shapeFilled != true, [7, 8, 9, 11].contains(ns.inkVersion ?? 0) {
                 StrokeRenderer.drawDust(ns, context: ctx, opacity: 1.0)
             } else {
                 StrokeRenderer.draw(ns, context: ctx, includeGrain: true)
@@ -1250,17 +1252,19 @@ final class MetalWhiteboardView: UIView {
         command.addCompletedHandler { _ in
             sem.signal()
         }
-        command.present(drawable)
         command.commit()
+        command.waitUntilScheduled()
         if !callbacks.isEmpty {
-            // Wait until the handoff frame is scheduled (<0.5ms on Apple Silicon), then retire MetalLiveInkView
-            // inside the SAME CoreAnimation transaction so translucent pencil & highlighter NEVER suffer a
-            // 1-frame blank blink or 2x double-alpha dark flash on pen lift!
-            command.waitUntilScheduled()
+            // Atomic same-Vsync handoff: `drawable.present()` (with `presentsWithTransaction = true`) and
+            // retiring `MetalLiveInkView` commit inside the EXACT SAME CoreAnimation transaction so
+            // translucent pencil & highlighter NEVER suffer a 1-frame blank blink or 2x dark flash on lift!
             CATransaction.begin()
             CATransaction.setDisableActions(true)
+            drawable.present()
             callbacks.forEach { $0() }
             CATransaction.commit()
+        } else {
+            drawable.present()
         }
         lastSubmitTime = drawStart
 

@@ -27,7 +27,7 @@ fragment float4 inkFragment(Raster in [[stage_in]], constant Uniforms &u [[buffe
     // CoreGraphics static CGPath coverage 1:1 with zero L1 outer-edge bloat or shrink on pen lift.
     float d = sdUnevenCapsuleExact(in.uv, in.shape.x, in.shape.y, in.shape.z);
     float px = max(length(float2(dfdx(d), dfdy(d))), 0.00001f);
-    float a = saturate(0.5f - d / px);
+    float a = smoothstep(0.75f * px, -0.75f * px, d);
     if (a <= 0.001f) { discard_fragment(); }
     if (u.style.x > 0.5f) {
         float2 cell = floor(in.page*float2(3,7));

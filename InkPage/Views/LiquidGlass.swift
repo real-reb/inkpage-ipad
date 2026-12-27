@@ -928,8 +928,8 @@ struct MarkTool: View {
     }
 }
 
-/// Minimalist 32x32-proportioned Chinese calligraphy brush icon (slender bamboo shaft +
-/// ferrule + pointed wolf-hair ink tip) matching ToolaeroPenBody/Detail geometry.
+/// Unified pointed calligraphy brush icon matching SF Symbol `paintbrush.pointed.fill`
+/// silhouette, with the handle in `bodyColor` and the pointed brush tip in active `inkColor`.
 private struct CalligraphyBrushIcon: View {
     let bodyColor: Color
     let inkColor: Color
@@ -942,38 +942,31 @@ private struct CalligraphyBrushIcon: View {
             func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
                 CGPoint(x: ox + x * s, y: oy + y * s)
             }
-            let strokeStyle = StrokeStyle(lineWidth: 2.1 * s, lineCap: .round, lineJoin: .round)
 
-            // Slender bamboo/wood brush handle (upper-right diagonal)
-            var shaft = Path()
-            shaft.move(to: pt(15.2, 13.0))
-            shaft.addLine(to: pt(24.6, 3.6))
-            shaft.addQuadCurve(to: pt(28.4, 7.4), control: pt(27.8, 4.2))
-            shaft.addLine(to: pt(19.0, 16.8))
-            shaft.closeSubpath()
-            ctx.stroke(shaft, with: .color(bodyColor), style: strokeStyle)
+            // Tapered brush handle (upper-right diagonal, matching paintbrush.pointed.fill)
+            var handle = Path()
+            handle.move(to: pt(12.6, 15.6))
+            handle.addCurve(to: pt(26.6, 3.6),
+                            control1: pt(16.8, 10.8),
+                            control2: pt(22.4, 6.2))
+            handle.addQuadCurve(to: pt(28.4, 5.4), control: pt(28.2, 3.8))
+            handle.addCurve(to: pt(16.4, 19.4),
+                            control1: pt(25.8, 9.6),
+                            control2: pt(21.2, 15.2))
+            handle.closeSubpath()
+            ctx.fill(handle, with: .color(bodyColor))
 
-            // Ferrule / brush collar (笔斗)
-            var collar = Path()
-            collar.move(to: pt(12.8, 15.4))
-            collar.addLine(to: pt(15.2, 13.0))
-            collar.addLine(to: pt(19.0, 16.8))
-            collar.addLine(to: pt(16.6, 19.2))
-            collar.closeSubpath()
-            ctx.stroke(collar, with: .color(bodyColor), style: strokeStyle)
-
-            // Pointed wolf-hair calligraphy tuft (笔毫/笔锋) tinted with active ink color
-            var tuft = Path()
-            tuft.move(to: pt(12.8, 15.4))
-            tuft.addCurve(to: pt(4.4, 27.6),
-                          control1: pt(8.6, 17.6),
-                          control2: pt(6.6, 23.6))
-            tuft.addCurve(to: pt(16.6, 19.2),
-                          control1: pt(8.4, 25.4),
-                          control2: pt(14.4, 23.4))
-            tuft.closeSubpath()
-            ctx.fill(tuft, with: .color(inkColor))
-            ctx.stroke(tuft, with: .color(inkColor), style: StrokeStyle(lineWidth: 1.0 * s, lineCap: .round, lineJoin: .round))
+            // Pointed S-curved brush head / tuft (笔头) tinted in active brush ink color
+            var tip = Path()
+            tip.move(to: pt(11.3, 17.0))
+            tip.addCurve(to: pt(3.2, 27.2),
+                         control1: pt(7.2, 18.6),
+                         control2: pt(7.0, 25.0))
+            tip.addCurve(to: pt(15.0, 20.7),
+                         control1: pt(8.6, 28.4),
+                         control2: pt(14.8, 25.6))
+            tip.closeSubpath()
+            ctx.fill(tip, with: .color(inkColor))
         }
         .aspectRatio(1, contentMode: .fit)
     }
