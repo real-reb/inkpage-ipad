@@ -4713,7 +4713,7 @@ private struct EditorWorkspaceView: View {
                         Button(role: .destructive) {
                             activeViewModel.deleteBookmark(bookmark)
                         } label: {
-                            Image(systemName: "trash").font(.caption)
+                            Image(systemName: "trash").font(.caption).foregroundStyle(.red)
                         }
                     }
                 }
@@ -4746,7 +4746,7 @@ private struct EditorWorkspaceView: View {
                         Button(role: .destructive) {
                             activeViewModel.deleteOutlineItem(entry)
                         } label: {
-                            Image(systemName: "trash").font(.caption)
+                            Image(systemName: "trash").font(.caption).foregroundStyle(.red)
                         }
                     }
                 }
@@ -6237,7 +6237,6 @@ struct NotabilityBrushPopover: View {
                     let cellH = size.height - padY * 2
                     let previewBase = min(7.0, max(2.8, baseW * 1.15))
                     let nibAngle = 45.0 * Double.pi / 180.0 - calligraphyPreviewRollAngle
-                    let aspect = BrushMath.calligraphyAspect(chisel: chisel)
                     let smoothPressureBlend = BrushMath.clamp(stability * 0.22, 0, 0.22)
 
                     let gridColor = Color.secondary.opacity(0.12)
@@ -6272,22 +6271,29 @@ struct NotabilityBrushPopover: View {
                         for i in 0..<count {
                             let tAll = Double(i) / Double(count - 1)
                             let u = BrushMath.clamp((sampled[i].1 - 0.025) / 0.86, 0, 1)
-                            let shaped = 0.34 * pow(u, 0.88) + 0.66 * pow(u, 1.48)
-                            let gain = BrushMath.lerp(BrushMath.lerp(0.58, 0.10, flex), BrushMath.lerp(1.18, 1.98, flex), shaped)
-                            var w = previewBase * gain
-                            if tAll < 0.22 && entry > 0.02 {
-                                let te = tAll / 0.22
-                                let tipFloor = BrushMath.lerp(0.42, 0.08, entry)
-                                w *= max(0.07, BrushMath.lerp(tipFloor, 1.0, pow(te, 0.72)))
+                            let shaped = 0.20 * pow(u, 0.92) + 0.80 * pow(u, 1.68)
+                            let gain = BrushMath.lerp(BrushMath.lerp(0.66, 0.10, flex), BrushMath.lerp(1.18, 1.98, flex), shaped)
+                            let segPrev = sampled[max(0, i - 1)].0
+                            let segNext = sampled[min(count - 1, i + 1)].0
+                            let segDir = atan2(Double(segNext.y - segPrev.y), Double(segNext.x - segPrev.x))
+                            let flat = FlowBezier.chiselFactor(direction: segDir, nibAngle: nibAngle, chisel: chisel)
+                            var w = previewBase * gain * flat
+                            if tAll < 0.20 {
+                                let te = tAll / 0.20
+                                if gs.hasDunEntry {
+                                    w *= 1.0 + 0.34 * entry * cos(te * Double.pi * 0.5)
+                                } else {
+                                    w *= max(0.38, 1.0 - 0.42 * entry * (1.0 - BrushMath.smoothstep(0.0, 0.72, te)))
+                                }
                             }
                             if gs.hasSharpExit && tAll > 0.68 {
                                 let tip = (tAll - 0.68) / 0.32
-                                w *= max(0.04, 1.0 - 0.96 * taper * pow(tip, 1.15))
+                                w *= max(0.04, 1.0 - 0.96 * taper * pow(tip, 1.22))
                             }
                             let pt = sampled[i].0
-                            spineNodes.append(BakedInkNode(x: Double(pt.x), y: Double(pt.y), w: max(0.35, w), a: nibAngle))
+                            spineNodes.append(BakedInkNode(x: Double(pt.x), y: Double(pt.y), w: max(0.35, w)))
                         }
-                        let cgPath = InkStream.ribbonPath(from: spineNodes, aspect: aspect)
+                        let cgPath = InkStream.ribbonPath(from: spineNodes)
                         ctx.fill(Path(cgPath), with: .color(inkColor))
                     }
                 }
@@ -9016,7 +9022,7 @@ private struct DeletedNoteRow: View {
             }
             Spacer()
             Button("恢复") { deleting = false; confirm = true }
-            Button(role:.destructive) { deleting = true; confirm = true } label: { Label("永久删除",systemImage:"trash").labelStyle(.iconOnly) }
+            Button(role:.destructive) { deleting = true; confirm = true } label: { Label("永久删除",systemImage:"trash").labelStyle(.iconOnly).foregroundStyle(.red) }
         }.buttonStyle(.borderless)
         .task(id: thumbKey) {
             let store = library, note = item

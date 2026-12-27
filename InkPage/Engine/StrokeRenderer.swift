@@ -182,6 +182,13 @@ enum StrokeRenderer {
         } else {
             sourceStrokes = content.strokes
         }
+        let sourceStrokesByID: [UUID: InkStroke] = content.strokes.contains(where: { $0.fillContourStrokeIDs?.isEmpty == false })
+            ? Dictionary(content.strokes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            : [:]
+        func contours(for stroke: InkStroke) -> [InkStroke] {
+            guard let ids = stroke.fillContourStrokeIDs, !ids.isEmpty else { return [] }
+            return ids.compactMap { sourceStrokesByID[$0] }
+        }
         let grouped = Dictionary(grouping: sourceStrokes) { owner($0.layerID) }
         for layer in effectiveLayers where layer.visible {
             let strokes = grouped[layer.id] ?? []
@@ -209,11 +216,12 @@ enum StrokeRenderer {
                     }
                 }
                 let effOpacity = CGFloat(layer.opacity) * (dimmed ? 0.20 : 1.0)
+                let cStrokes = contours(for: stroke)
                 guard let replay, let onset = replay.offset(stroke),
                       replay.elapsed - onset < (stroke.points.last?.time ?? 0) else {
                     if stroke.tool == .pencil, [7,8,9,11].contains(stroke.inkVersion ?? 0) {
                         if stroke.shapeFilled == true {
-                            drawStrokeFill(stroke, context: context, alphaScale: dimmedFill ? 0.20 : 1.0)
+                            drawStrokeFill(stroke, context: context, alphaScale: dimmedFill ? 0.20 : 1.0, contourStrokes: cStrokes)
                         }
                         if infiniteBoard {
                             drawDust(stroke,context:context,opacity: dimmed ? 1.0 : effOpacity, preferSprites: preferSprites)
@@ -222,7 +230,7 @@ enum StrokeRenderer {
                         }
                         return
                     }
-                    draw(stroke, context: context, includeGrain: includeGrain, preferSprites: preferSprites, fillAlphaScale: dimmedFill ? 0.20 : 1.0)
+                    draw(stroke, context: context, includeGrain: includeGrain, preferSprites: preferSprites, fillAlphaScale: dimmedFill ? 0.20 : 1.0, contourStrokes: cStrokes)
                     return
                 }
                 let cursor = replay.elapsed - onset
@@ -1941,10 +1949,10 @@ enum StrokeRenderer {
         ribbons.setObject(ribbon, forKey: stroke.id as NSUUID, cost: 1024 + stroke.points.count * (stroke.inkVersion == 4 ? 1280 : 320))
     }
 
-    static func draw(_ stroke: InkStroke, context: CGContext, includeGrain: Bool = true, cacheGeometry: Bool = true, preferSprites: Bool = false, fillAlphaScale: CGFloat = 1.0) {
+    static func draw(_ stroke: InkStroke, context: CGContext, includeGrain: Bool = true, cacheGeometry: Bool = true, preferSprites: Bool = false, fillAlphaScale: CGFloat = 1.0, contourStrokes: [InkStroke] = []) {
         guard !stroke.points.isEmpty else { return }
         if stroke.shapeFilled == true {
-            drawStrokeFill(stroke, context: context, alphaScale: fillAlphaScale)
+            drawStrokeFill(stroke, context: context, alphaScale: fillAlphaScale, contourStrokes: contourStrokes)
         }
         if stroke.isFillOnlyRegion == true { return }
         if stroke.tool == .pencil && (stroke.inkVersion == 7 || stroke.inkVersion == 8 || stroke.inkVersion == 9 || stroke.inkVersion == 11) { drawDust(stroke,context:context,preferSprites:preferSprites); return }
@@ -2158,6 +2166,7 @@ enum StrokeRenderer {
     }
 
     /// Closed interior fill path for both geometric shapes and freehand closed loops.
+    /// Uses exact sampled polyline vertices for freehand loops so acute corners & tips fill 100% cleanly without quad-curve corner rounding gaps.
     static func closedFillPath(for stroke: InkStroke) -> CGPath {
         if stroke.tool == .shape || stroke.shapeKind != nil {
             return shapeCGPath(for: stroke)
@@ -2165,12 +2174,7 @@ enum StrokeRenderer {
         let pts = stroke.points.map(\.cgPoint)
         let path = CGMutablePath()
         guard pts.count >= 3 else { return path }
-        path.move(to: pts[0])
-        for i in 1..<(pts.count - 1) {
-            let mid = CGPoint(x: (pts[i].x + pts[i + 1].x) * 0.5, y: (pts[i].y + pts[i + 1].y) * 0.5)
-            path.addQuadCurve(to: mid, control: pts[i])
-        }
-        path.addLine(to: pts[pts.count - 1])
+        path.addLines(between: pts)
         path.closeSubpath()
         return path
     }
@@ -2318,29 +2322,133 @@ enum StrokeRenderer {
         fillHex: String,
         baseColor: UIColor,
         fillOpacity: Double,
+        contourWidth: Double,
         context: CGContext
     ) {
         let seed = stroke.graphiteSeed ?? 0x5EED_91A3
-        guard let tile = pencilShadingTile(hex: fillHex, baseColor: baseColor, seed: seed, opacity: fillOpacity) else {
+        if let tile = pencilShadingTile(hex: fillHex, baseColor: baseColor, seed: seed, opacity: fillOpacity) {
+            // Single clean clipped pass of high-DPI scattered graphite powder.
+            let tileRect = CGRect(x: 0, y: 0, width: 192, height: 192)
+            context.saveGState()
+            context.addPath(path)
+            context.clip(using: .winding)
+            context.interpolationQuality = .high
+            context.draw(tile, in: tileRect, byTiling: true)
+            context.restoreGState()
+        } else {
             context.saveGState()
             context.addPath(path)
             context.setFillColor(baseColor.withAlphaComponent(CGFloat(fillOpacity * 0.72)).cgColor)
             context.fillPath(using: .winding)
             context.restoreGState()
-            return
         }
 
-        // Single clean clipped pass of high-DPI scattered graphite powder (ZERO double-alpha outer fringe ring!)
-        let tileRect = CGRect(x: 0, y: 0, width: 192, height: 192)
+        // Seamless edge transition: scatter contour-scale bitten graphite dust granules right across
+        // the outline boundary so interior shading blends organically into the pencil contour with ZERO hard seam.
+        var poly: [CGPoint] = []
+        var cur = CGPoint.zero
+        var firstPt = CGPoint.zero
+        path.applyWithBlock { elemPtr in
+            let el = elemPtr.pointee
+            switch el.type {
+            case .moveToPoint:
+                cur = el.points[0]; firstPt = cur; poly.append(cur)
+            case .addLineToPoint:
+                cur = el.points[0]; poly.append(cur)
+            case .addQuadCurveToPoint:
+                let p0 = cur, p1 = el.points[0], p2 = el.points[1]
+                for s in 1...4 {
+                    let t = CGFloat(s) * 0.25, mt = 1 - t
+                    poly.append(CGPoint(x: mt*mt*p0.x + 2*mt*t*p1.x + t*t*p2.x, y: mt*mt*p0.y + 2*mt*t*p1.y + t*t*p2.y))
+                }
+                cur = p2
+            case .addCurveToPoint:
+                let p0 = cur, p1 = el.points[0], p2 = el.points[1], p3 = el.points[2]
+                for s in 1...5 {
+                    let t = CGFloat(s) * 0.20, mt = 1 - t
+                    let mt2 = mt * mt, t2 = t * t
+                    poly.append(CGPoint(
+                        x: mt2*mt*p0.x + 3*mt2*t*p1.x + 3*mt*t2*p2.x + t2*t*p3.x,
+                        y: mt2*mt*p0.y + 3*mt2*t*p1.y + 3*mt*t2*p2.y + t2*t*p3.y
+                    ))
+                }
+                cur = p3
+            case .closeSubpath:
+                poly.append(firstPt); cur = firstPt
+            @unknown default:
+                break
+            }
+        }
+        guard poly.count >= 2 else { return }
+        let dusts = dustPaths(level: 3)
+        let bridgeW = max(1.6, contourWidth)
+        let step = max(0.9, bridgeW * 0.42)
+        let bandIdx = min(4, max(1, Int(BrushMath.clamp(fillOpacity, 0.2, 1.0) * 4.5)))
+        let rGranule = bridgeW * 0.46
+        var rng = SplitMix64(seed: UInt64(seed) ^ 0xA531_7E0F)
         context.saveGState()
-        context.addPath(path)
-        context.clip(using: .winding)
-        context.interpolationQuality = .high
-        context.draw(tile, in: tileRect, byTiling: true)
+        context.setFillColor(baseColor.cgColor)
+        var acc = 0.0
+        for i in 0..<(poly.count - 1) {
+            let a = poly[i], b = poly[i + 1]
+            let dx = Double(b.x - a.x), dy = Double(b.y - a.y)
+            let len = hypot(dx, dy)
+            guard len > 1e-4 else { continue }
+            let nx = -dy / len, ny = dx / len
+            var d = acc
+            while d <= len {
+                let t = d / len
+                let jitterN = (rng.nextDouble() - 0.52) * bridgeW * 0.68
+                let px = Double(a.x) + dx * t + nx * jitterN
+                let py = Double(a.y) + dy * t + ny * jitterN
+                let key = min(63, max(0, bandIdx * 8 + Int(rng.nextDouble() * 8.0)))
+                let alpha = BrushMath.clamp(fillOpacity * (0.22 + 0.34 * rng.nextDouble()), 0.04, 0.72)
+                context.setAlpha(CGFloat(alpha))
+                context.saveGState()
+                context.translateBy(x: px, y: py)
+                context.scaleBy(x: rGranule / 0.64, y: rGranule / 0.64)
+                context.addPath(dusts[key])
+                context.fillPath()
+                context.restoreGState()
+                d += step
+            }
+            acc = d - len
+        }
         context.restoreGState()
     }
 
-    private static func drawStrokeFill(_ stroke: InkStroke, context: CGContext, alphaScale: CGFloat = 1.0) {
+    private static func punchContourStroke(_ cs: InkStroke, in context: CGContext) {
+        if cs.tool == .shape || cs.shapeKind != nil {
+            let pts = cs.points.map(\.cgPoint)
+            let isClosed = pts.count >= 4 && hypot(pts.first!.x - pts.last!.x, pts.first!.y - pts.last!.y) < 0.5
+            let rounded = cs.shapeRoundedCorners ?? false
+            context.setLineWidth(CGFloat(cs.baseWidth))
+            context.setLineCap(.round)
+            if isClosed && !rounded && (cs.shapeKind == .rectangle || cs.shapeKind == .triangle || pts.count <= 6) {
+                context.setLineJoin(.miter)
+                context.setMiterLimit(8)
+            } else {
+                context.setLineJoin(.round)
+            }
+            context.beginPath()
+            context.addPath(shapeCGPath(for: cs))
+            context.drawPath(using: .stroke)
+        } else if let spine = cs.bakedSpine, spine.count >= 2 {
+            let ribbon = InkStream.ribbonPath(from: spine)
+            context.beginPath()
+            context.addPath(ribbon)
+            context.fillPath(using: .winding)
+        } else if cs.points.count >= 2 {
+            context.setLineWidth(CGFloat(cs.baseWidth))
+            context.setLineCap(.round)
+            context.setLineJoin(.round)
+            context.beginPath()
+            context.addLines(between: cs.points.map(\.cgPoint))
+            context.drawPath(using: .stroke)
+        }
+    }
+
+    private static func drawStrokeFill(_ stroke: InkStroke, context: CGContext, alphaScale: CGFloat = 1.0, contourStrokes: [InkStroke] = []) {
         let path = closedFillPath(for: stroke)
         let box = path.boundingBoxOfPath
         guard !box.isNull, !box.isEmpty else { return }
@@ -2348,9 +2456,10 @@ enum StrokeRenderer {
         let baseColor = UIColor(hex: fillHex)
         let fillTool = stroke.effectiveFillTool
         let fillOp = CGFloat(stroke.effectiveFillOpacity) * alphaScale
-        // Pencil-on-pencil uses contour-adaptive discrete graphite particles with smooth edge feathering
-        // instead of a hard polygon cutout, preserving organic paper-tooth pores right into the contour.
-        let punchOutline = (stroke.isFillOnlyRegion != true) && (stroke.tool == .highlighter || fillTool == .highlighter || (stroke.tool == .pencil && fillTool != .pencil))
+        let isMultiTranslucent = stroke.isFillOnlyRegion == true && !contourStrokes.isEmpty
+            && (fillTool == .highlighter || contourStrokes.contains { $0.tool == .highlighter || ($0.tool == .pencil && fillTool != .pencil) })
+        let punchOutline = (stroke.isFillOnlyRegion != true && (stroke.tool == .highlighter || fillTool == .highlighter || (stroke.tool == .pencil && fillTool != .pencil)))
+            || isMultiTranslucent
 
         context.saveGState()
         defer { context.restoreGState() }
@@ -2361,7 +2470,25 @@ enum StrokeRenderer {
 
         switch fillTool {
         case .pencil:
-            let op = BrushMath.clamp(Double(fillOp), 0.02, 1.0)
+            var op = BrushMath.clamp(Double(fillOp), 0.02, 1.0)
+            let sampleContours: [InkStroke] = stroke.isFillOnlyRegion == true
+                ? contourStrokes.filter { $0.tool == .pencil }
+                : (stroke.tool == .pencil ? [stroke] : [])
+            if !sampleContours.isEmpty {
+                var fSum = 0.0, fCnt = 0
+                for cs in sampleContours {
+                    let strideN = max(1, cs.points.count / 24)
+                    for idx in stride(from: 0, to: cs.points.count, by: strideN) {
+                        fSum += BrushMath.pencilPressureFactor(for: cs, pressure: cs.points[idx].pressure)
+                        fCnt += 1
+                    }
+                }
+                if fCnt > 0 {
+                    let meanF = fSum / Double(fCnt)
+                    op = BrushMath.clamp(op * (0.45 + 0.55 * pow(meanF, 0.85)), 0.14, 0.96)
+                }
+            }
+            let contourW = sampleContours.first?.baseWidth ?? max(2.4, stroke.baseWidth)
             drawAdaptivePencilFill(
                 stroke: stroke,
                 path: path,
@@ -2369,6 +2496,7 @@ enum StrokeRenderer {
                 fillHex: fillHex,
                 baseColor: baseColor,
                 fillOpacity: op,
+                contourWidth: contourW,
                 context: context
             )
 
@@ -2397,33 +2525,12 @@ enum StrokeRenderer {
             context.setBlendMode(.destinationOut)
             context.setFillColor(UIColor.black.cgColor)
             context.setStrokeColor(UIColor.black.cgColor)
-            if stroke.tool == .shape || stroke.shapeKind != nil {
-                let pts = stroke.points.map(\.cgPoint)
-                let isClosed = pts.count >= 4 && hypot(pts.first!.x - pts.last!.x, pts.first!.y - pts.last!.y) < 0.5
-                let rounded = stroke.shapeRoundedCorners ?? false
-                context.setLineWidth(CGFloat(stroke.baseWidth))
-                context.setLineCap(.round)
-                if isClosed && !rounded && (stroke.shapeKind == .rectangle || stroke.shapeKind == .triangle || pts.count <= 6) {
-                    context.setLineJoin(.miter)
-                    context.setMiterLimit(8)
-                } else {
-                    context.setLineJoin(.round)
+            if stroke.isFillOnlyRegion == true {
+                for cs in contourStrokes {
+                    punchContourStroke(cs, in: context)
                 }
-                context.beginPath()
-                context.addPath(shapeCGPath(for: stroke))
-                context.drawPath(using: .stroke)
-            } else if let spine = stroke.bakedSpine, spine.count >= 2 {
-                let ribbon = InkStream.ribbonPath(from: spine)
-                context.beginPath()
-                context.addPath(ribbon)
-                context.fillPath(using: .winding)
             } else {
-                context.setLineWidth(CGFloat(stroke.baseWidth))
-                context.setLineCap(.round)
-                context.setLineJoin(.round)
-                context.beginPath()
-                context.addPath(path)
-                context.drawPath(using: .stroke)
+                punchContourStroke(stroke, in: context)
             }
             context.restoreGState()
             context.endTransparencyLayer()
@@ -3431,8 +3538,18 @@ enum EraserEngine {
         var result: [InkStroke] = []
         result.reserveCapacity(strokes.count)
         for stroke in strokes {
-            if highlighterOnly && stroke.tool != .highlighter {
+            let effHl = stroke.tool == .highlighter || (stroke.shapeFilled == true && stroke.effectiveFillTool == .highlighter)
+            if highlighterOnly && !effHl {
                 result.append(stroke)
+                continue
+            }
+            if stroke.isFillOnlyRegion == true {
+                // Fill-only region is atomic even in partial-erase mode: never slice its perimeter polygon into open strips.
+                let hitBorder = BrushMath.strokeHit(stroke, center: center, radius: radius)
+                let hitInside = closedFillPath(for: stroke).contains(center, using: .winding)
+                if !(hitBorder || hitInside) {
+                    result.append(stroke)
+                }
                 continue
             }
             switch mode {

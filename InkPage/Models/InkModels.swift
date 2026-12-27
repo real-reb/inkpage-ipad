@@ -524,6 +524,9 @@ struct InkStroke: Codable, Identifiable, Equatable {
     /// True when this stroke is a standalone fill-only region created by multi-stroke smart fill
     /// (renders only its interior fill without drawing an extra perimeter outline).
     var isFillOnlyRegion: Bool? = nil
+    /// IDs of the surrounding contour strokes for multi-stroke fill-only regions so translucent fills
+    /// can cleanly knock out the inner half of contour strokes without a dark double-alpha overlap ring.
+    var fillContourStrokeIDs: [UUID]? = nil
     var shapeFillColorHex: String? = nil
     var shapeFillTool: ToolKind? = nil
     var shapeFillOpacity: Double? = nil
@@ -1225,11 +1228,11 @@ struct ToolSettings: Codable, Equatable {
     var aeroAutoSmooth = PenDefaults.smoothing
     // 书法笔 (Wolf-hair Chinese calligraphy brush defaults tuned for Xiaokai / running script)
     enum CalligraphyDefaults {
-        static let stability = 0.14
-        static let flex = 0.82
-        static let taper = 0.78
-        static let chisel = 0.62
-        static let entry = 0.66
+        static let stability = 0.08
+        static let flex = 0.88
+        static let taper = 0.86
+        static let chisel = 0.44
+        static let entry = 0.68
     }
     var calligraphyStability = CalligraphyDefaults.stability
     var calligraphyFlex = CalligraphyDefaults.flex

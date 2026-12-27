@@ -114,8 +114,8 @@ enum BrushMath {
         // - Everyday press (0.25..0.50) stays lean & bony (0.40x..0.92x) like Xiaokai / running script
         // - Deliberate press (0.62..0.95) swells cleanly up to ~1.98x for 顿笔, 点画, and 捺脚
         let u = clamp((pressure - 0.025) / 0.86, 0, 1)
-        let shaped = 0.34 * pow(u, 0.88) + 0.66 * pow(u, 1.48)
-        let minMult = lerp(0.58, 0.10, flex)
+        let shaped = 0.20 * pow(u, 0.92) + 0.80 * pow(u, 1.68)
+        let minMult = lerp(0.66, 0.10, flex)
         let maxMult = lerp(1.18, 1.98, flex)
         let gain = lerp(minMult, maxMult, shaped)
 
@@ -125,33 +125,25 @@ enum BrushMath {
         let motion = smoothstep(80, 1180, scaledSpeed)
         let thinning = (0.12 + 0.36 * flex) * motion
 
-        // For the true oriented anisotropic nib (swept ellipse of aspect k = minor/major),
-        // directional thin/thick contrast comes geometrically from the rotated nib footprint itself
-        // (matching Apple Freeform chisel & real wolf-hair calligraphy brush 1:1 on barrel roll).
-        // We keep a subtle side-belly expansion on Apple Pencil tilt without double-attenuating major radius.
-        let tilt = clamp(1.0 - altitude / (Double.pi / 2), 0, 1)
-        let crossNib = abs(sin(direction - nib))
-        let tiltBoost = 1.0 + 0.22 * tilt * flex * (0.35 + 0.65 * crossNib)
+        // Build 111 oblique wolf-hair cut angle (切锋) driven by Apple Pencil azimuth / ~45° calligraphy default:
+        // horizontal strokes stay crisp and taut while downward 竖 / diagonal 捺 strokes carry richer bone.
+        let flat = FlowBezier.chiselFactor(direction: direction, nibAngle: nib, chisel: chisel)
 
-        let raw = stroke.baseWidth * gain * (1.0 - thinning) * tiltBoost
-        let floorMult = lerp(0.46, 0.07, flex)
+        // Subtle side-belly expansion when tilting Apple Pencil (侧锋).
+        let tilt = clamp(1.0 - altitude / (Double.pi / 2), 0, 1)
+        let tiltBoost = 1.0 + 0.20 * tilt * flex
+
+        let raw = stroke.baseWidth * gain * (1.0 - thinning) * flat * tiltBoost
+        let floorMult = lerp(0.50, 0.08, flex)
         return max(stroke.baseWidth * floorMult, raw)
     }
 
-    /// Minor-to-major aspect ratio (k = b/a in 0.20...0.88) for the oriented elliptical calligraphy nib.
-    /// Higher `flowChisel` flattens the blade so Apple Pencil Pro barrel roll (`rollAngle`) produces
-    /// dramatic, crisp oblique terminals, razor hairlines along the blade, and bold ribbons across it.
     static func calligraphyAspect(chisel: Double, tilt: Double = 0.0) -> Double {
-        let c = clamp(chisel, 0, 1)
-        let t = clamp(tilt, 0, 1)
-        let flat = clamp(0.16 + 0.64 * c + 0.08 * t, 0.12, 0.80)
-        return clamp(1.0 - flat, 0.20, 0.88)
+        return 1.0
     }
 
     static func calligraphyAspect(for stroke: InkStroke) -> Double {
-        guard stroke.tool == .calligraphyBrush else { return 1.0 }
-        let chisel = stroke.flowChisel ?? ToolSettings.CalligraphyDefaults.chisel
-        return calligraphyAspect(chisel: chisel)
+        return 1.0
     }
 
     static func entryWidth(_ stroke: InkStroke, _ point: InkPoint) -> Double {
@@ -271,28 +263,31 @@ enum BrushMath {
 
     static func pencilAngleProfile(for stroke: InkStroke, point: InkPoint, direction: Double?) -> PencilAngleProfile {
         let baseR = width(for: stroke, point: point, direction: 0, velocity: 0) * 0.64
-        guard stroke.tiltShading ?? true else {
-            return PencilAngleProfile(rx: baseR, ry: baseR, angle: 0, alphaScale: 1.0)
-        }
-        // Upright Apple Pencil (~pi/2) or finger -> circular core; tilting exposes the elongated side of the lead.
+        // Upright Apple Pencil (~pi/2) or finger -> circular core; tilting exposes the elongated side of the lead
+        // and rotates along Apple Pencil azimuth even if broad side-shading is disabled.
         let tilt = clamp(1.0 - point.altitude / (Double.pi / 2.0), 0, 1)
         let angleEffect = smoothstep(0.06, 0.72, tilt)
         if angleEffect <= 0.001 {
             return PencilAngleProfile(rx: baseR, ry: baseR, angle: 0, alphaScale: 1.0)
         }
-        // Elongated chisel footprint along azimuth: wide swath when sweeping sideways, narrow edge when pulling along shaft.
-        let rx = baseR * (1.0 + 0.85 * angleEffect)
-        let ry = baseR * max(0.45, 1.0 - 0.42 * angleEffect)
-        // Graphite texture overlap density: pulling parallel concentrates overlapping granules (darker/denser),
-        // sweeping broadside spreads granules over wider paper tooth (airier/textured).
+        let shadingEnabled = stroke.tiltShading ?? true
+        let rxScale = shadingEnabled ? 0.85 : 0.48
+        let ryScale = shadingEnabled ? 0.42 : 0.24
+        let ryFloor = shadingEnabled ? 0.45 : 0.62
+        let rx = baseR * (1.0 + rxScale * angleEffect)
+        let ry = baseR * max(ryFloor, 1.0 - ryScale * angleEffect)
         let alphaScale: Double
-        if let dir = direction {
-            let c = cos(dir - point.azimuth)
-            let c2 = c * c
-            let s2 = 1.0 - c2
-            alphaScale = clamp(1.0 + angleEffect * (0.42 * c2 - 0.28 * s2), 0.56, 1.46)
+        if shadingEnabled {
+            if let dir = direction {
+                let c = cos(dir - point.azimuth)
+                let c2 = c * c
+                let s2 = 1.0 - c2
+                alphaScale = clamp(1.0 + angleEffect * (0.42 * c2 - 0.28 * s2), 0.56, 1.46)
+            } else {
+                alphaScale = clamp(1.0 - 0.14 * angleEffect, 0.70, 1.0)
+            }
         } else {
-            alphaScale = clamp(1.0 - 0.14 * angleEffect, 0.70, 1.0)
+            alphaScale = 1.0
         }
         return PencilAngleProfile(rx: rx, ry: ry, angle: point.azimuth, alphaScale: alphaScale)
     }

@@ -346,7 +346,7 @@ final class MetalWhiteboardView: UIView {
 
     private static func isDirectVectorStroke(_ stroke: InkStroke) -> Bool {
         guard !stroke.points.isEmpty else { return false }
-        if stroke.tool == .shape || stroke.shapeKind != nil || stroke.shapeFilled == true { return false }
+        if stroke.tool == .shape || stroke.shapeKind != nil || stroke.shapeFilled == true || stroke.isFillOnlyRegion == true { return false }
         if let style = stroke.lineStyle, style == .dashed || style == .dotted { return false }
         return true
     }
@@ -571,14 +571,14 @@ final class MetalWhiteboardView: UIView {
     // MARK: - Object Texture Cache (Texts, Images, Tapes, Shapes, Pencil Graphite, Dashed/Dotted)
 
     private enum RasterItem {
-        case stroke(InkStroke)
+        case stroke(InkStroke, contours: [InkStroke] = [])
         case text(TextAnnotation)
         case image(ImageAnnotation)
         case tape(TapeAnnotation)
 
         var id: UUID {
             switch self {
-            case .stroke(let s): return s.id
+            case .stroke(let s, _): return s.id
             case .text(let t): return t.id
             case .image(let i): return i.id
             case .tape(let t): return t.id
@@ -587,7 +587,7 @@ final class MetalWhiteboardView: UIView {
 
         var worldRect: CGRect {
             switch self {
-            case .stroke(let s):
+            case .stroke(let s, _):
                 let pad = max(8.0, s.baseWidth * 1.8)
                 return InkGeometry.strokeBounds(s).insetBy(dx: -pad, dy: -pad)
             case .text(let t):
@@ -607,11 +607,15 @@ final class MetalWhiteboardView: UIView {
         var fingerprint: Int {
             var h = Hasher()
             switch self {
-            case .stroke(let s):
+            case .stroke(let s, let contours):
                 h.combine(1); h.combine(s.colorHex); h.combine(s.baseWidth); h.combine(s.points.count)
                 h.combine(s.shapeKind); h.combine(s.shapeFilled); h.combine(s.isFillOnlyRegion); h.combine(s.shapeFillColorHex)
                 h.combine(s.shapeFillTool); h.combine(s.shapeFillOpacity); h.combine(s.shapeRoundedCorners)
                 h.combine(s.shapeRotation); h.combine(s.lineStyle); h.combine(s.highlighterOpacity); h.combine(s.graphiteSeed)
+                h.combine(contours.count)
+                for cs in contours {
+                    h.combine(cs.id); h.combine(cs.baseWidth); h.combine(cs.points.count)
+                }
                 if let f = s.points.first {
                     let count = s.points.count
                     let step = max(1, count / 12)
@@ -683,12 +687,13 @@ final class MetalWhiteboardView: UIView {
         ctx.translateBy(x: -worldRect.minX, y: -worldRect.minY)
         UIGraphicsPushContext(ctx)
         switch item {
-        case .stroke(let s):
+        case .stroke(let s, let contours):
             let ns = NightPaper.stroke(s, night)
+            let nContours = contours.map { NightPaper.stroke($0, night) }
             if ns.tool == .pencil, ns.shapeFilled != true, [7, 8, 9, 11].contains(ns.inkVersion ?? 0) {
                 StrokeRenderer.drawDust(ns, context: ctx, opacity: 1.0)
             } else {
-                StrokeRenderer.draw(ns, context: ctx, includeGrain: true)
+                StrokeRenderer.draw(ns, context: ctx, includeGrain: true, contourStrokes: nContours)
             }
         case .text(let t):
             var copy = t
@@ -912,8 +917,8 @@ final class MetalWhiteboardView: UIView {
         let zoom = max(scene.zoom, 0.05)
         let ox = scene.cameraOffset.x
         let oy = scene.cameraOffset.y
-        let mapW = max(0.5, targetW / screenScale)
-        let mapH = max(0.5, targetH / screenScale)
+        let mapW = max(0.5, bounds.width)
+        let mapH = max(0.5, bounds.height)
         let tx = Float(2 * zoom / mapW)
         let ty = Float(-2 * zoom / mapH)
         let tz = Float(2 * ox / mapW - 1)
@@ -927,6 +932,9 @@ final class MetalWhiteboardView: UIView {
 
         // Build draw list in exact painter order BEFORE acquiring nextDrawable() to minimize drawable hold time!
         let activeStrokes = scene.erasingStrokes ?? scene.content.strokes
+        let activeStrokesByID: [UUID: InkStroke] = activeStrokes.contains(where: { $0.fillContourStrokeIDs?.isEmpty == false })
+            ? Dictionary(activeStrokes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            : [:]
         let effectiveLayers = scene.layers.isEmpty ? [InkLayer(name: "图层 1")] : scene.layers
         let layerIDs = Set(effectiveLayers.map(\.id))
         let firstLayerID = effectiveLayers[0].id
@@ -1003,7 +1011,8 @@ final class MetalWhiteboardView: UIView {
                    rawStroke.shapeFilled == true {
                     strokeForRaster.shapeFillOpacity = rawStroke.effectiveFillOpacity * 0.20
                 }
-                let item = RasterItem.stroke(strokeForRaster)
+                let contours = (strokeForRaster.fillContourStrokeIDs ?? []).compactMap { activeStrokesByID[$0] }
+                let item = RasterItem.stroke(strokeForRaster, contours: contours)
                 let rect = item.worldRect
                 let allowSync = handoff
                 guard rect.intersects(visibleWorld),
@@ -1258,10 +1267,10 @@ final class MetalWhiteboardView: UIView {
                 }
                 let localSlot = jobIndex - loadedUnionBatchStart
                 guard localSlot >= 0, localSlot < scratchTextures.count else { continue }
-                if activePipelineTag != 2 {
-                    encoder.setRenderPipelineState(res.quadPipeline)
+                if activePipelineTag != 4 {
+                    encoder.setRenderPipelineState(res.unionQuadPipeline)
                     encoder.setFragmentSamplerState(res.sampler, index: 0)
-                    activePipelineTag = 2
+                    activePipelineTag = 4
                 }
                 var qu = QuadUniforms(transform: identityTransform, tint: SIMD4<Float>(1, 1, 1, alpha))
                 encoder.setVertexBytes(fullNDCQuad, length: MemoryLayout<QuadVertex>.stride * 4, index: 0)
@@ -1271,10 +1280,10 @@ final class MetalWhiteboardView: UIView {
                 encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
 
             case .objectQuad(let texture, let rect, let alpha):
-                if activePipelineTag != 2 {
-                    encoder.setRenderPipelineState(res.quadPipeline)
+                if activePipelineTag != 4 {
+                    encoder.setRenderPipelineState(res.unionQuadPipeline)
                     encoder.setFragmentSamplerState(res.sampler, index: 0)
-                    activePipelineTag = 2
+                    activePipelineTag = 4
                 }
                 let x0 = Float(rect.minX), y0 = Float(rect.minY)
                 let x1 = Float(rect.maxX), y1 = Float(rect.maxY)
@@ -1440,9 +1449,9 @@ vertex InkRaster wbInkVertex(uint i [[vertex_id]],
 }
 
 static inline float sdUnevenCapsuleWB(float2 p, float h, float r1, float r2) {
-    if (h < 0.0001f) { return length(p) - max(r1, r2); }
+    if (h < 0.0005f) { return length(p) - max(r1, r2); }
     float b = (r1 - r2) / h;
-    if (abs(b) >= 0.999f) {
+    if (abs(b) >= 0.985f) {
         return min(length(p) - r1, length(p - float2(h, 0.0f)) - r2);
     }
     float2 q = float2(abs(p.y), p.x);

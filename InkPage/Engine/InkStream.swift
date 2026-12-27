@@ -628,21 +628,39 @@ final class InkStream {
                         }
                     }
                 case .calligraphyBrush:
-                    // Directly follow Apple Pencil Pro barrel roll (`rollAngle`) + tilt azimuth encoded in `p.azimuth`
-                    // with minimal lag so twisting the pencil rotates the oriented calligraphic blade in real time.
-                    let calNib = p.azimuth
-                    points[i].azimuth = calNib
+                    // Build 111 wolf-hair tuft coupling (+10.5° oblique tilt when angled, 45° default when upright)
+                    // while preserving causal backward tangent smoothing and non-bulbous anti-segmentation slope guard.
+                    let pencilTilted = p.altitude > 0.01 && p.altitude < 1.34
+                    let calNib: Double
+                    if pencilTilted {
+                        let liveAngle = state.nibDamper.update(
+                            azimuth: p.azimuth + 10.5 * .pi / 180.0,
+                            altitude: p.altitude,
+                            followRoll: true
+                        )
+                        let tiltBlend = BrushMath.smoothstep(1.34, 1.08, p.altitude)
+                        let baseAngle = (stroke.nibAngleDegrees ?? 45.0) * .pi / 180.0
+                        calNib = BrushMath.lerp(baseAngle, liveAngle, tiltBlend)
+                    } else {
+                        calNib = (stroke.nibAngleDegrees ?? 45.0) * .pi / 180.0
+                    }
                     w = BrushMath.calligraphyWidth(stroke, pressure: p.pressure, speed: v,
                                                    direction: direction, nib: calNib, altitude: p.altitude)
-                    // Clean monotonic exposed entry blade (露锋切入 -> 顺势按笔):
-                    // The oriented elliptical nib naturally forms the crisp 45° oblique shoulder (切锋)
-                    // without ANY synthetic symmetric sausage bulge underneath!
-                    let entrySpan = max(1.3, stroke.baseWidth * 1.55)
-                    if lengths[i] < entrySpan && calligraphyEntryParam > 0.02 {
+                    // Build 111 起笔切锋顿笔 vs 露锋入纸:
+                    let entrySpan = max(1.2, stroke.baseWidth * 1.45)
+                    if lengths[i] < entrySpan {
                         let tEntry = BrushMath.clamp(lengths[i] / entrySpan, 0, 1)
-                        let tipFloor = BrushMath.lerp(0.42, 0.08, calligraphyEntryParam)
-                        let bladeRamp = BrushMath.lerp(tipFloor, 1.0, pow(tEntry, 0.72))
-                        w *= max(0.07, bladeRamp)
+                        let scaledEntryV = rawV * (2.4 / max(0.5, stroke.baseWidth))
+                        let slowStart = 1.0 - BrushMath.smoothstep(140, 620, scaledEntryV)
+                        let downBias = BrushMath.smoothstep(0.32, 0.85, sin(direction))
+                        let pressWeight = BrushMath.smoothstep(0.10, 0.36, p.pressure)
+                        let deliberate = max(pressWeight, slowStart * (0.68 + 0.32 * downBias))
+                        let instantDun = cos(tEntry * .pi * 0.5)
+                        let vertHeadGain = 1.0 + 0.42 * downBias
+                        let dunBoost = 0.34 * calligraphyEntryParam * deliberate * slowStart * vertHeadGain * instantDun
+                        let fastSweep = BrushMath.smoothstep(240, 720, scaledEntryV) * (1.0 - pressWeight)
+                        let luFengCut = 0.42 * calligraphyEntryParam * fastSweep * (1.0 - BrushMath.smoothstep(0.0, 0.72, tEntry))
+                        w *= max(0.38, 1.0 + dunBoost - luFengCut)
                     }
                 case .aeroPen:
                     let flex = stroke.flowFlex ?? 0.78
@@ -757,16 +775,16 @@ final class InkStream {
                 let lightTipGate = 1.0 - BrushMath.smoothstep(0.06, 0.22, last.pressure)
                 let lightFlickGate = max(lightTipGate * (0.45 + 0.55 * motion), (1.0 - BrushMath.smoothstep(0.12, 0.30, last.pressure)) * motion)
                 let exitTrigger = max(dropGate, lightFlickGate)
-                let calDesired = min(8.0, stroke.baseWidth * (1.15 + 1.05 * taperStrength))
-                let calTaper = min(calDesired, min(state.length * 0.24, state.length - phase))
-                let calShort = BrushMath.smoothstep(stroke.baseWidth * 0.80, max(1.7, stroke.baseWidth * 1.9), state.length)
+                let calDesired = min(7.2, stroke.baseWidth * (1.05 + 0.95 * taperStrength))
+                let calTaper = min(calDesired, min(state.length * 0.22, state.length - phase))
+                let calShort = BrushMath.smoothstep(stroke.baseWidth * 0.85, max(1.8, stroke.baseWidth * 2.0), state.length)
                 let distFromEnd = state.length - lengths[i]
                 let touchdownGuard = max(0.8, stroke.baseWidth * 0.75)
                 if endChunk && stroke.restedAtLift != true && exitTrigger > 0.02 && lengths[i] > touchdownGuard && calTaper > 0.08 && distFromEnd < calTaper && taperStrength > 0.02 {
                     let u = BrushMath.clamp(distFromEnd / calTaper, 0, 1) // 1 at taper start -> 0 at exit tip
                     let tip = 1.0 - u
-                    let cut = BrushMath.clamp(0.97 * exitTrigger * taperStrength, 0, 0.97)
-                    let bladeProfile = pow(tip, 1.15)
+                    let cut = BrushMath.clamp(0.96 * exitTrigger * taperStrength, 0, 0.96)
+                    let bladeProfile = pow(tip, 1.22)
                     w *= 1.0 - calShort * cut * bladeProfile
                 }
                 let exitFloor = stroke.baseWidth * BrushMath.lerp(0.18, 0.035, taperStrength)
@@ -811,8 +829,8 @@ final class InkStream {
             grain = featherDeposits(stroke, points: points, widths: widths)
         }
         if let sink { sink(points,widths); return path }
-        spineOut = compressSpine(points: points, widths: widths, baseWidth: stroke.baseWidth, storeAngles: isCalligraphy)
-        return Self.ribbonPath(from: spineOut, aspect: BrushMath.calligraphyAspect(for: stroke))
+        spineOut = compressSpine(points: points, widths: widths, baseWidth: stroke.baseWidth, storeAngles: false)
+        return Self.ribbonPath(from: spineOut)
     }
 }
 

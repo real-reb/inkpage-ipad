@@ -3275,6 +3275,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let dominantOpacity: Double
         let layerID: UUID?
         let earliestContourStrokeID: UUID?
+        let contourStrokeIDs: [UUID]
     }
 
     /// Samples a stroke's centerline polyline for barrier rasterization (handles both geometric shapes and freehand strokes).
@@ -3399,10 +3400,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let clampedUnion = unionRect.intersection(searchBox).insetBy(dx: -16, dy: -16)
         guard !clampedUnion.isEmpty, clampedUnion.width >= 16, clampedUnion.height >= 16 else { return nil }
 
-        let maxDim: CGFloat = 420
-        let cellSize = max(1.0, max(clampedUnion.width, clampedUnion.height) / maxDim)
-        let cols = min(440, max(16, Int(ceil(clampedUnion.width / cellSize)) + 2))
-        let rows = min(440, max(16, Int(ceil(clampedUnion.height / cellSize)) + 2))
+        let maxDim: CGFloat = 480
+        let cellSize = max(0.65, max(clampedUnion.width, clampedUnion.height) / maxDim)
+        let cols = min(500, max(16, Int(ceil(clampedUnion.width / cellSize)) + 2))
+        let rows = min(500, max(16, Int(ceil(clampedUnion.height / cellSize)) + 2))
         let originX = clampedUnion.minX - cellSize
         let originY = clampedUnion.minY - cellSize
         let total = cols * rows
@@ -3412,8 +3413,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         guard startCol > 0, startCol < cols - 1, startRow > 0, startRow < rows - 1 else { return nil }
 
         var ownerGrid = [Int32](repeating: -1, count: total)
+        var centerGrid = [UInt8](repeating: 0, count: total)
         var maxHalfThickPx = 1
-        // Rasterize every candidate stroke as a barrier, recording its candidate index as owner.
+        // Rasterize every candidate stroke as a barrier (ownerGrid) AND mark its 1px centerline (centerGrid)
+        // so outward dilation can reach deep into acute corners while stopping cleanly at the stroke centerline.
         for (cIdx, entry) in candidates.enumerated() {
             let cid = Int32(cIdx)
             let halfThickPx = max(1, Int(round((CGFloat(entry.stroke.baseWidth) * 0.5 + 0.4) / cellSize)))
@@ -3423,11 +3426,14 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             for i in 0..<(poly.count - 1) {
                 let p0 = poly[i], p1 = poly[i + 1]
                 let dist = hypot(p1.x - p0.x, p1.y - p0.y)
-                let steps = max(1, Int(ceil(dist / (cellSize * 0.5))))
+                let steps = max(1, Int(ceil(dist / (cellSize * 0.35))))
                 for s in 0...steps {
                     let t = CGFloat(s) / CGFloat(steps)
                     let gx = Int(floor((p0.x + (p1.x - p0.x) * t - originX) / cellSize))
                     let gy = Int(floor((p0.y + (p1.y - p0.y) * t - originY) / cellSize))
+                    if gx >= 0 && gx < cols && gy >= 0 && gy < rows {
+                        centerGrid[gy * cols + gx] = 1
+                    }
                     let minY = max(0, gy - halfThickPx), maxY = min(rows - 1, gy + halfThickPx)
                     let minX = max(0, gx - halfThickPx), maxX = min(cols - 1, gx + halfThickPx)
                     if minY > maxY || minX > maxX { continue }
@@ -3490,8 +3496,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         var toolWeights: [ToolKind: Int] = [:]
         var earliestContentIndex = Int.max
         var earliestStrokeID: UUID? = nil
+        var contourStrokeIDs: [UUID] = []
         for (cIdx, hits) in boundaryHits.enumerated() where hits > 0 {
             let entry = candidates[cIdx]
+            contourStrokeIDs.append(entry.stroke.id)
             toolWeights[entry.stroke.tool, default: 0] += hits
             if entry.indexInContent < earliestContentIndex {
                 earliestContentIndex = entry.indexInContent
@@ -3523,19 +3531,22 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             }
         }()
 
-        // Dilate the flood-filled mask outward into adjacent barrier cells (up to `maxHalfThickPx` rings)
-        // without ever crossing into exterior empty cells, so the fill tucks right underneath the stroke
-        // centerlines with ZERO visible gap even for thick highlighters, pencils, or zoomed-out shapes!
+        // Dilate the flood-filled mask outward using 8-connected steps into adjacent barrier cells
+        // ONLY up to the 1px stroke centerline (`centerGrid`), reaching deep into acute corners without ever crossing outside!
         var filledCells = queue
         var frontier = queue
-        let dilateRings = min(6, max(1, maxHalfThickPx))
+        let dilateRings = max(2, maxHalfThickPx + 2)
         for _ in 0..<dilateRings {
             var nextFrontier: [Int] = []
             for idx in frontier {
+                if centerGrid[idx] != 0 { continue }
                 let cx = idx % cols
                 let cy = idx / cols
                 guard cx > 1 && cx < cols - 2 && cy > 1 && cy < rows - 2 else { continue }
-                let neighbors = [idx - 1, idx + 1, idx - cols, idx + cols]
+                let neighbors = [
+                    idx - 1, idx + 1, idx - cols, idx + cols,
+                    idx - cols - 1, idx - cols + 1, idx + cols - 1, idx + cols + 1
+                ]
                 for nIdx in neighbors where visited[nIdx] == 0 && ownerGrid[nIdx] >= 0 {
                     visited[nIdx] = 1
                     nextFrontier.append(nIdx)
@@ -3624,7 +3635,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }
         guard loopVerts.count >= 3 else { return nil }
 
-        // Light 1-pass stair-step smoothing + subtle outward tuck (mask is already dilated to stroke centerline).
+        // Light corner-preserving stair-step smoothing (never rounds acute vertices inward!)
         var smoothed = loopVerts
         if smoothed.count >= 4 {
             let n = smoothed.count
@@ -3633,26 +3644,20 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 let a = smoothed[(i + n - 1) % n]
                 let b = smoothed[i]
                 let c = smoothed[(i + 1) % n]
-                next[i] = CGPoint(x: a.x * 0.22 + b.x * 0.56 + c.x * 0.22,
-                                  y: a.y * 0.22 + b.y * 0.56 + c.y * 0.22)
+                let v1x = b.x - a.x, v1y = b.y - a.y
+                let v2x = c.x - b.x, v2y = c.y - b.y
+                let m1 = hypot(v1x, v1y), m2 = hypot(v2x, v2y)
+                let cosA = (m1 > 1e-4 && m2 > 1e-4) ? (v1x * v2x + v1y * v2y) / (m1 * m2) : 1.0
+                if cosA < 0.85 {
+                    next[i] = b
+                } else {
+                    next[i] = CGPoint(x: a.x * 0.18 + b.x * 0.64 + c.x * 0.18,
+                                      y: a.y * 0.18 + b.y * 0.64 + c.y * 0.18)
+                }
             }
             smoothed = next
         }
-        let expand = cellSize * 0.45
-        let m = smoothed.count
-        var expanded = [CGPoint](repeating: .zero, count: m)
-        for i in 0..<m {
-            let a = smoothed[(i + m - 1) % m]
-            let b = smoothed[i]
-            let c = smoothed[(i + 1) % m]
-            let tx = c.x - a.x
-            let ty = c.y - a.y
-            let tLen = max(0.0001, hypot(tx, ty))
-            // For clockwise screen-space loop, outward normal is (ty/tLen, -tx/tLen).
-            expanded[i] = CGPoint(x: b.x + (ty / tLen) * expand,
-                                  y: b.y - (tx / tLen) * expand)
-        }
-        let simplified = rdpSimplifyClosed(expanded, epsilon: cellSize * 0.55)
+        let simplified = rdpSimplifyClosed(smoothed, epsilon: cellSize * 0.30)
         guard simplified.count >= 3 else { return nil }
 
         return MultiStrokeEnclosedRegion(
@@ -3662,7 +3667,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             dominantColorHex: rep.colorHex,
             dominantOpacity: domOpacity,
             layerID: rep.layerID ?? activeLayerID,
-            earliestContourStrokeID: earliestStrokeID
+            earliestContourStrokeID: earliestStrokeID,
+            contourStrokeIDs: contourStrokeIDs
         )
     }
 
@@ -3745,6 +3751,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     )
                     fillStroke.shapeFilled = true
                     fillStroke.isFillOnlyRegion = true
+                    fillStroke.fillContourStrokeIDs = multi.contourStrokeIDs
                     fillStroke.shapeFillColorHex = multi.dominantColorHex
                     fillStroke.shapeFillTool = multi.dominantTool
                     fillStroke.shapeFillOpacity = multi.dominantOpacity
@@ -5591,6 +5598,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             var config = UIButton.Configuration.plain()
             config.contentInsets = .zero
             config.image = image
+            config.baseForegroundColor = tint
             config.cornerStyle = .capsule
             button.configuration = config
             button.configurationUpdateHandler = { [weak self] control in
@@ -6766,40 +6774,21 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 stroke.flowTaper = settings.calligraphyTaper
                 stroke.flowChisel = settings.calligraphyChisel
                 stroke.flowEntry = settings.calligraphyEntry
-                // Match InkStream's live Apple Pencil azimuth/altitude + barrel roll nib coupling 1-to-1.
-                // Barrel roll (Apple Pencil Pro) rotates nib direction at ALL tilt angles (upright or tilted).
                 let altD = Double(altitude)
                 let baseAngle = 45.0 * Double.pi / 180.0
                 let tiltBlend = (altD > 0.01 && altD < 1.34) ? BrushMath.smoothstep(1.34, 1.08, altD) : 0.0
                 calHoverTilt = tiltBlend
-                var rollOffset = 0.0
-                if #available(iOS 17.5, *) {
-                    rollOffset = Double(gesture.rollAngle)
-                }
-                let tiltAz = Double(azimuth) + 10.5 * Double.pi / 180.0
-                let azDiff = atan2(sin(tiltAz - baseAngle), cos(tiltAz - baseAngle))
-                calHoverNib = baseAngle + azDiff * tiltBlend - rollOffset
+                calHoverNib = baseAngle + atan2(sin(Double(azimuth) + 10.5 * Double.pi / 180.0 - baseAngle),
+                                                cos(Double(azimuth) + 10.5 * Double.pi / 180.0 - baseAngle)) * tiltBlend
             }
             if tool == .inkFeather {
                 stroke.flowFlex = settings.featherFlex
                 stroke.flowTiltShade = settings.featherTiltShade
             }
             if tool == .fountainPen { stroke.inkVersion = 5 }
-            if tool == .calligraphyBrush {
-                // Evaluate actual writing width perpendicular to the nib edge so hover matches landing width 1-to-1
-                width = BrushMath.calligraphyWidth(
-                    stroke,
-                    pressure: 0.28,
-                    speed: 0,
-                    direction: calHoverNib + Double.pi * 0.5,
-                    nib: calHoverNib,
-                    altitude: Double(altitude)
-                )
-            } else {
-                let sample = InkPoint(x: 0, y: 0, pressure: (tool == .fountainPen || tool == .aeroPen) ? 0.08 : 0.28,
-                                      altitude: altitude, azimuth: azimuth, time: 0)
-                width = tool == .fountainPen ? BrushMath.entryWidth(stroke,sample) : BrushMath.width(for: stroke, point: sample, direction: 0, velocity: 0)
-            }
+            let sample = InkPoint(x: 0, y: 0, pressure: (tool == .fountainPen || tool == .aeroPen) ? 0.08 : (tool == .calligraphyBrush ? 0.34 : 0.28),
+                                  altitude: altitude, azimuth: azimuth, time: 0)
+            width = tool == .fountainPen ? BrushMath.entryWidth(stroke,sample) : BrushMath.width(for: stroke, point: sample, direction: 0, velocity: 0)
             alpha = 1
             recentHover = (tool, CACurrentMediaTime(), p, width/max(0.01, stroke.baseWidth))
         }
@@ -6815,15 +6804,18 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             cursor.setAffineTransform(CGAffineTransform(rotationAngle: -hoverAngle))
         } else if tool == .calligraphyBrush {
             cursor.setAffineTransform(CGAffineTransform(rotationAngle: CGFloat(calHoverNib)))
-        } else if tool == .pencil, settings.tiltShading {
+        } else if tool == .pencil {
             if #available(iOS 16.4, *) {
                 let az = gesture.azimuthAngle(in: self)
                 let alt = Double(gesture.altitudeAngle)
                 let tilt = BrushMath.clamp((Double.pi / 2.0 - alt) / (Double.pi / 2.0), 0.0, 1.0)
                 let t = BrushMath.clamp((tilt - 0.06) / 0.66, 0.0, 1.0)
                 let angleEffect = t * t * (3.0 - 2.0 * t)
-                let sx = CGFloat(1.0 + 0.85 * angleEffect)
-                let sy = CGFloat(max(0.45, 1.0 - 0.42 * angleEffect))
+                let rxScale = settings.tiltShading ? 0.85 : 0.48
+                let ryScale = settings.tiltShading ? 0.42 : 0.24
+                let ryFloor = settings.tiltShading ? 0.45 : 0.62
+                let sx = CGFloat(1.0 + rxScale * angleEffect)
+                let sy = CGFloat(max(ryFloor, 1.0 - ryScale * angleEffect))
                 cursor.setAffineTransform(CGAffineTransform(rotationAngle: az).scaledBy(x: sx, y: sy))
             } else {
                 cursor.setAffineTransform(.identity)
@@ -11519,24 +11511,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             pressure = filterPressure.filter(pressure, timestamp: touch.timestamp,
                                              minCutoff: 16, beta: 0.45)
         }
-        var effectiveAzimuth = Double(touch.azimuthAngle(in: self))
-        if (lockedTool ?? settings.selectedTool) == .calligraphyBrush {
-            let baseAngle = 45.0 * Double.pi / 180.0
-            let altD = Double(touch.altitudeAngle)
-            let tiltBlend = (altD > 0.01 && altD < 1.34) ? BrushMath.smoothstep(1.34, 1.08, altD) : 0.0
-            var rollOffset = 0.0
-            if #available(iOS 17.5, *) {
-                rollOffset = Double(touch.rollAngle)
-            }
-            let tiltAz = effectiveAzimuth + 10.5 * Double.pi / 180.0
-            let azDiff = atan2(sin(tiltAz - baseAngle), cos(tiltAz - baseAngle))
-            effectiveAzimuth = baseAngle + azDiff * tiltBlend - rollOffset
-        }
         return InkPoint(
             x: x, y: y,
             pressure: BrushMath.clamp(pressure, 0, 1),
             altitude: Double(touch.altitudeAngle),
-            azimuth: effectiveAzimuth,
+            azimuth: Double(touch.azimuthAngle(in: self)),
             time: touch.timestamp - strokeStartTime
         )
     }
@@ -11724,7 +11703,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     var updatedPieces = before
                     let checkStart = prev ?? center
                     let checkMid = CGPoint(x: (checkStart.x + center.x) * 0.5, y: (checkStart.y + center.y) * 0.5)
-                    for pi in updatedPieces.indices {
+                    for pi in updatedPieces.indices.reversed() {
                         let st = updatedPieces[pi]
                         guard st.shapeFilled == true else { continue }
                         if settings.eraserHighlighterOnly && st.effectiveFillTool != .highlighter { continue }
@@ -11732,10 +11711,16 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                         if fillPath.contains(center, using: .winding)
                             || fillPath.contains(checkStart, using: .winding)
                             || fillPath.contains(checkMid, using: .winding) {
-                            updatedPieces[pi].shapeFilled = false
-                            updatedPieces[pi].shapeFillColorHex = nil
-                            updatedPieces[pi].shapeFillTool = nil
-                            updatedPieces[pi].shapeFillOpacity = nil
+                            if st.isFillOnlyRegion == true {
+                                // Remove multi-stroke fill-only regions completely so their perimeter polygon
+                                // never remains behind as an extra zombie outline after erasing the fill!
+                                updatedPieces.remove(at: pi)
+                            } else {
+                                updatedPieces[pi].shapeFilled = false
+                                updatedPieces[pi].shapeFillColorHex = nil
+                                updatedPieces[pi].shapeFillTool = nil
+                                updatedPieces[pi].shapeFillOpacity = nil
+                            }
                             fillStripped = true
                         }
                     }

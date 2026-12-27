@@ -541,10 +541,10 @@ final class MetalLiveInkView: UIView {
                           height: max(1, ceil(area.height * clampedDensity)))
         if metal.drawableSize != size { metal.drawableSize = size }
 
-        // Align NDC mapping to exact drawable pixel extent (`size / clampedDensity`) so fractional
-        // zoomed Note areas have 0.00 px positional shift when handing off to staticInkLayer.
-        let mapW = max(0.5, size.width / clampedDensity)
-        let mapH = max(0.5, size.height / clampedDensity)
+        // CAMetalLayer maps [-1, +1] NDC across the full `frame = area` bounds regardless of integer pixel ceiling.
+        // Using exact `area.width` / `area.height` aligns live Metal ink 0.00px with `staticInkLayer` & `MetalWhiteboardView`.
+        let mapW = max(0.5, area.width)
+        let mapH = max(0.5, area.height)
         transformVec = SIMD4<Float>(
             Float(2 * sx / mapW),
             Float(-2 * sy / mapH),
@@ -714,6 +714,9 @@ final class MetalLiveInkView: UIView {
                           origin: CGPoint, sx: CGFloat, sy: CGFloat, layerOpacity: CGFloat) -> Bool {
         guard let (device, _, _) = Self.sharedResources else { return false }
         if let finalStroke, !finalStroke.points.isEmpty {
+            // Rebuild once from the committed `finalStroke` so any behind-tip stabilization smoothing
+            // or final end-chunk taper matches MetalWhiteboardView & staticInkLayer 1:1 with zero shift.
+            resetUnsealedActiveStroke()
             _ = buildActiveVertices(finalStroke, predictions: [], area: area, density: density,
                                     origin: origin, sx: sx, sy: sy, layerOpacity: layerOpacity, device: device)
         }
