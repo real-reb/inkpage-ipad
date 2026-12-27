@@ -93,40 +93,7 @@ final class MetalLiveInkView: UIView {
     private var pendingPresentCallbacks: [() -> Void] = []
     private var isPencilStroke = false
     private var lastPresentTime: CFTimeInterval = 0
-    private var diagLastGeoKey: String = ""
-    private var diagLoggedFirstPresent = false
     private let frameSemaphore = DispatchSemaphore(value: 3)
-
-    private static func diagFmt(_ v: CGFloat) -> String { String(format: "%.3f", Double(v)) }
-    private static func diagFmt(_ v: Float) -> String { String(format: "%.6f", Double(v)) }
-    private static func diagFmtRect(_ r: CGRect) -> String {
-        "(\(diagFmt(r.origin.x)),\(diagFmt(r.origin.y)),\(diagFmt(r.size.width)),\(diagFmt(r.size.height)))"
-    }
-    private static func diagVertexRange(buffer: MTLBuffer?, count: Int, transform: SIMD4<Float>, texW: CGFloat, texH: CGFloat) -> String {
-        guard let buffer, count > 0 else { return "verts=0" }
-        let ptr = buffer.contents().bindMemory(to: InkGPUVertex.self, capacity: count)
-        var minX = Float.greatestFiniteMagnitude, maxX = -Float.greatestFiniteMagnitude
-        var minY = Float.greatestFiniteMagnitude, maxY = -Float.greatestFiniteMagnitude
-        for i in 0..<count {
-            let xy = ptr[i].xyuv
-            if xy.x < minX { minX = xy.x }
-            if xy.x > maxX { maxX = xy.x }
-            if xy.y < minY { minY = xy.y }
-            if xy.y > maxY { maxY = xy.y }
-        }
-        let midX = (minX + maxX) * 0.5
-        let midY = (minY + maxY) * 0.5
-        let ndcMinX = minX * transform.x + transform.z
-        let ndcMidX = midX * transform.x + transform.z
-        let ndcMaxX = maxX * transform.x + transform.z
-        let ndcMidY = midY * transform.y + transform.w
-        let pxMinX = (Double(ndcMinX) * 0.5 + 0.5) * Double(texW)
-        let pxMidX = (Double(ndcMidX) * 0.5 + 0.5) * Double(texW)
-        let pxMaxX = (Double(ndcMaxX) * 0.5 + 0.5) * Double(texW)
-        let pxMidY = (0.5 - Double(ndcMidY) * 0.5) * Double(texH)
-        return String(format: "verts=%d worldX=[%.3f..%.3f] worldY=[%.3f..%.3f] pxX=[%.2f,mid=%.2f,%.2f] pxMidY=%.2f",
-                      count, minX, maxX, minY, maxY, pxMinX, pxMidX, pxMaxX, pxMidY)
-    }
     var fallback: (() -> Void)?
 
     var activeStream: InkStream { stream }
@@ -159,7 +126,6 @@ final class MetalLiveInkView: UIView {
         tail.removeAll(keepingCapacity: true)
         lastCommittedPoint = nil
         lastCommittedWidth = nil
-        diagLoggedFirstPresent = false
     }
 
     func cancelActiveStroke() {
@@ -461,6 +427,61 @@ final class MetalLiveInkView: UIView {
         }
     }
 
+    /// Affine-transformed oriented elliptical uneven capsules for `.calligraphyBrush`.
+    /// Maps each segment into nib-stretched space (rotate by -theta, scale minor axis by 1/aspect)
+    /// so the existing `sdUnevenCapsule` SDF shader renders exact swept oriented-ellipse calligraphy
+    /// strokes with 1:1 Apple Pencil Pro barrel roll (`rollAngle`) rotation and exact dfdx/dfdy AA!
+    static func appendAnisotropicCapsules(_ points: [InkPoint], _ widths: [Double], aspect: Double,
+                                          padding: Double, into out: inout [InkGPUVertex]) {
+        let k = BrushMath.clamp(aspect, 0.18, 1.0)
+        if k >= 0.99 {
+            appendCapsules(points, widths, padding: padding, strokeForPencilWeight: nil, into: &out)
+            return
+        }
+        guard !points.isEmpty else { return }
+        let segCount = max(1, points.count - 1)
+        out.reserveCapacity(out.count + segCount * 6)
+        let padStretched = padding / k
+        for i in 0..<segCount {
+            let j = min(i + 1, points.count - 1)
+            let a = points[i], b = points[j]
+            let wi = i < widths.count ? widths[i] : widths.last ?? 1.0
+            let wj = j < widths.count ? widths[j] : wi
+            let r1 = wi * 0.5
+            let r2 = wj * 0.5
+            let th = atan2(sin(a.azimuth) + sin(b.azimuth), cos(a.azimuth) + cos(b.azimuth))
+            let ct = cos(th), st = sin(th)
+            let dx = b.x - a.x, dy = b.y - a.y
+            // Segment vector in nib-stretched space
+            let sx = dx * ct + dy * st
+            let sy = (-dx * st + dy * ct) / k
+            let h = hypot(sx, sy)
+            let ux = h > 1e-6 ? sx / h : 1.0
+            let uy = h > 1e-6 ? sy / h : 0.0
+            let r = max(r1, r2) + padStretched
+            let shape = SIMD4<Float>(Float(h), Float(r1), Float(r2), 0)
+            @inline(__always)
+            func vertex(_ lx: Double, _ ly: Double) -> InkGPUVertex {
+                let nx = lx * ux - ly * uy
+                let ny = (lx * uy + ly * ux) * k
+                let wx = a.x + nx * ct - ny * st
+                let wy = a.y + nx * st + ny * ct
+                return InkGPUVertex(
+                    xyuv: SIMD4<Float>(Float(wx), Float(wy), Float(lx), Float(ly)),
+                    shape: shape
+                )
+            }
+            let first = vertex(-r, -r)
+            let last = vertex(h + r, r)
+            out.append(first)
+            out.append(first)
+            out.append(vertex(-r, r))
+            out.append(vertex(h + r, -r))
+            out.append(last)
+            out.append(last)
+        }
+    }
+
     /// Extracts flat RGB + effective stroke alpha for any brush (safe even for CGPattern-backed brushes like InkFeather).
     static func resolvedRGBA(for stroke: InkStroke, layerOpacity: CGFloat = 1.0) -> (r: Float, g: Float, b: Float, a: CGFloat) {
         let base = UIColor(hex: stroke.colorHex)
@@ -514,6 +535,7 @@ final class MetalLiveInkView: UIView {
             metal.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
         }
         if alpha != 1.0 { alpha = 1.0 }
+        if metal.contentsScale != clampedDensity { metal.contentsScale = clampedDensity }
         if frame != area { frame = area }
         let size = CGSize(width: max(1, ceil(area.width * clampedDensity)),
                           height: max(1, ceil(area.height * clampedDensity)))
@@ -529,13 +551,6 @@ final class MetalLiveInkView: UIView {
             Float(2 * (origin.x - area.minX) / mapW - 1),
             Float(1 - 2 * (origin.y - area.minY) / mapH)
         )
-        let geoKey = "\(Self.diagFmtRect(area))|\(Self.diagFmt(density))|\(Self.diagFmt(origin.x)),\(Self.diagFmt(origin.y))|\(Self.diagFmt(sx))|\(Self.diagFmt(size.width))x\(Self.diagFmt(size.height))|\(Self.diagFmt(layer.contentsScale))"
-        if geoKey != diagLastGeoKey {
-            diagLastGeoKey = geoKey
-            InkDiagnostics.shared.record(
-                "[WB_DIAG][LIVE_GEO] area=\(Self.diagFmtRect(area)) frame=\(Self.diagFmtRect(frame)) bounds=\(Self.diagFmtRect(bounds)) pos=(\(Self.diagFmt(layer.position.x)),\(Self.diagFmt(layer.position.y))) anchor=(\(Self.diagFmt(layer.anchorPoint.x)),\(Self.diagFmt(layer.anchorPoint.y))) dens=\(Self.diagFmt(density)) clamp=\(Self.diagFmt(clampedDensity)) cScale=\(Self.diagFmt(layer.contentsScale)) grav=\(layer.contentsGravity.rawValue) drawSz=(\(Self.diagFmt(metal.drawableSize.width)),\(Self.diagFmt(metal.drawableSize.height))) map=(\(Self.diagFmt(mapW)),\(Self.diagFmt(mapH))) origin=(\(Self.diagFmt(origin.x)),\(Self.diagFmt(origin.y))) s=(\(Self.diagFmt(sx)),\(Self.diagFmt(sy))) t=(\(Self.diagFmt(transformVec.x)),\(Self.diagFmt(transformVec.y)),\(Self.diagFmt(transformVec.z)),\(Self.diagFmt(transformVec.w)))"
-            )
-        }
         return true
     }
 
@@ -626,6 +641,7 @@ final class MetalLiveInkView: UIView {
             }
         } else {
             let bw = stroke.baseWidth
+            let calAspect = BrushMath.calligraphyAspect(for: stroke)
             stream.mesh(stroke, predictions: predictions, append: { points, widths in
                 var (sp, sw) = Self.simplifyLiveCapsules(points, widths, baseWidth: bw)
                 if let prevPt = self.lastCommittedPoint, let prevW = self.lastCommittedWidth,
@@ -637,7 +653,11 @@ final class MetalLiveInkView: UIView {
                     self.lastCommittedPoint = lastPt
                     self.lastCommittedWidth = lastW
                 }
-                Self.appendCapsules(sp, sw, padding: padding, strokeForPencilWeight: nil, into: &added)
+                if calAspect < 0.99 {
+                    Self.appendAnisotropicCapsules(sp, sw, aspect: calAspect, padding: padding, into: &added)
+                } else {
+                    Self.appendCapsules(sp, sw, padding: padding, strokeForPencilWeight: nil, into: &added)
+                }
             }, tail: { points, widths in
                 var (sp, sw) = Self.simplifyLiveCapsules(points, widths, baseWidth: bw)
                 if let prevPt = self.lastCommittedPoint, let prevW = self.lastCommittedWidth,
@@ -645,7 +665,11 @@ final class MetalLiveInkView: UIView {
                     sp.insert(prevPt, at: 0)
                     sw.insert(prevW, at: 0)
                 }
-                Self.appendCapsules(sp, sw, padding: padding, strokeForPencilWeight: nil, into: &self.tail)
+                if calAspect < 0.99 {
+                    Self.appendAnisotropicCapsules(sp, sw, aspect: calAspect, padding: padding, into: &self.tail)
+                } else {
+                    Self.appendCapsules(sp, sw, padding: padding, strokeForPencilWeight: nil, into: &self.tail)
+                }
             })
         }
         if !added.isEmpty {
@@ -733,19 +757,9 @@ final class MetalLiveInkView: UIView {
             grain: activeGrain
         )
         queuedStrokes.append(entry)
-        let sealStats = Self.diagVertexRange(
-            buffer: sealedBuffer,
-            count: totalVertices,
-            transform: transformVec,
-            texW: metal.drawableSize.width,
-            texH: metal.drawableSize.height
-        )
-        InkDiagnostics.shared.record(
-            "[WB_DIAG][LIVE_SEAL] id=\(id.uuidString.prefix(8)) pencil=\(isPencilStroke) translucent=\(entry.isTranslucent) committed=\(count) tail=\(tail.count) \(sealStats) t=(\(Self.diagFmt(transformVec.x)),\(Self.diagFmt(transformVec.y)),\(Self.diagFmt(transformVec.z)),\(Self.diagFmt(transformVec.w))) drawSz=(\(Self.diagFmt(metal.drawableSize.width)),\(Self.diagFmt(metal.drawableSize.height))) frame=\(Self.diagFmtRect(frame))"
-        )
         resetUnsealedActiveStroke()
         needsEmptyClearPass = false
-        presentFrame(allowEmptyClear: false)
+        presentFrame(allowEmptyClear: false, syncWithTransaction: true)
         return true
     }
 
@@ -759,9 +773,6 @@ final class MetalLiveInkView: UIView {
         }
         let changed = queuedStrokes.count != before
         guard changed || onPresented != nil else { return }
-        InkDiagnostics.shared.record(
-            "[WB_DIAG][LIVE_RETIRE] ids=\(ids.map { String($0.uuidString.prefix(8)) }.joined(separator: ",")) remQ=\(queuedStrokes.count) hasActive=\(count > 0 || !tail.isEmpty) willHide=\(!hasQueuedOrActiveStrokes)"
-        )
         if hasQueuedOrActiveStrokes {
             needsEmptyClearPass = false
             presentFrame(allowEmptyClear: false, syncWithTransaction: true)
@@ -873,13 +884,6 @@ final class MetalLiveInkView: UIView {
         var activeScratchSlot: Int?
         var nextScratchSlot = 0
         let targetSize = CGSize(width: drawable.texture.width, height: drawable.texture.height)
-        if hasContent && (!diagLoggedFirstPresent || syncWithTransaction) {
-            diagLoggedFirstPresent = true
-            let presFrame = layer.presentation().map { Self.diagFmtRect($0.frame) } ?? "nil"
-            InkDiagnostics.shared.record(
-                "[WB_DIAG][LIVE_PRESENT] syncTx=\(syncWithTransaction) tex=(\(drawable.texture.width),\(drawable.texture.height)) drawSz=(\(Self.diagFmt(metal.drawableSize.width)),\(Self.diagFmt(metal.drawableSize.height))) frame=\(Self.diagFmtRect(frame)) presFrame=\(presFrame) cScale=\(Self.diagFmt(layer.contentsScale)) pencil=\(isPencilStroke) q=\(queuedStrokes.count) act=\(count)+\(tail.count)"
-            )
-        }
 
         if hasContent, Self.quadPipeline != nil {
             for (idx, q) in queuedStrokes.enumerated() where !q.isPencil && (q.isTranslucent || nextScratchSlot < 4) {

@@ -209,40 +209,91 @@ final class InkStream {
             }
         }
         deposits = bands
-        let finalPath = fullSpine.count >= 2 ? Self.ribbonPath(from: fullSpine) : result
+        let finalPath = fullSpine.count >= 2 ? Self.ribbonPath(from: fullSpine, aspect: BrushMath.calligraphyAspect(for: stroke)) : result
         return (finalPath, bands, fullSpine)
     }
 
     /// Rebuilds the exact capsule-union CGPath from a persisted `BakedInkNode` spine so
     /// committed note strokes match `MetalLiveInkView` / `MetalWhiteboardView` pixel-for-pixel
     /// at touchdown, sharp turns, and pen lift without running `BrushMath.ribbonPolygon`.
-    static func ribbonPath(from spine: [BakedInkNode]) -> CGPath {
+    static func ribbonPath(from spine: [BakedInkNode], aspect: Double = 1.0) -> CGPath {
         let path = CGMutablePath()
+        let k = BrushMath.clamp(aspect, 0.18, 1.0)
         guard spine.count >= 2 else {
             if let p = spine.first {
                 let r = CGFloat(max(0.1, p.w * 0.5))
-                path.move(to: CGPoint(x: CGFloat(p.x) + r, y: CGFloat(p.y)))
-                path.addArc(center: CGPoint(x: p.x, y: p.y), radius: r,
-                            startAngle: 0, endAngle: .pi * 2, clockwise: false)
-                path.closeSubpath()
+                if k < 0.99, let ang = p.a {
+                    let sub = CGMutablePath()
+                    sub.move(to: CGPoint(x: r, y: 0))
+                    sub.addArc(center: .zero, radius: r, startAngle: 0, endAngle: .pi * 2, clockwise: false)
+                    sub.closeSubpath()
+                    let xf = CGAffineTransform(translationX: CGFloat(p.x), y: CGFloat(p.y))
+                        .rotated(by: CGFloat(ang))
+                        .scaledBy(x: 1, y: CGFloat(k))
+                    path.addPath(sub, transform: xf)
+                } else {
+                    path.move(to: CGPoint(x: CGFloat(p.x) + r, y: CGFloat(p.y)))
+                    path.addArc(center: CGPoint(x: p.x, y: p.y), radius: r,
+                                startAngle: 0, endAngle: .pi * 2, clockwise: false)
+                    path.closeSubpath()
+                }
             }
             return path
         }
         for i in 0..<(spine.count - 1) {
-            appendCapsule(from: spine[i], to: spine[i + 1], into: path)
+            appendCapsule(from: spine[i], to: spine[i + 1], aspect: k, into: path)
         }
         return path
     }
 
-    /// Appends one strictly convex, positive-winding (+1) uneven capsule (exact vector
-    /// equivalent of `sdUnevenCapsuleLive`) so `CGContext.fillPath()` computes a clean union.
-    private static func appendCapsule(from a: BakedInkNode, to b: BakedInkNode, into path: CGMutablePath) {
+    /// Appends one strictly convex, positive-winding (+1) uneven capsule (or affine-transformed
+    /// oriented elliptical capsule when `aspect < 0.99`, exact vector equivalent of `sdUnevenCapsuleLive`).
+    private static func appendCapsule(from a: BakedInkNode, to b: BakedInkNode, aspect: Double = 1.0, into path: CGMutablePath) {
         let r1 = max(0.1, a.w * 0.5)
         let r2 = max(0.1, b.w * 0.5)
         let dx = b.x - a.x
         let dy = b.y - a.y
-        let h = hypot(dx, dy)
 
+        if aspect < 0.99, let a1 = a.a ?? b.a {
+            let a2 = b.a ?? a1
+            let th = atan2(sin(a1) + sin(a2), cos(a1) + cos(a2))
+            let ct = cos(th), st = sin(th)
+            let sx = dx * ct + dy * st
+            let sy = (-dx * st + dy * ct) / aspect
+            let h = hypot(sx, sy)
+            let sub = CGMutablePath()
+            if h < 1e-4 || abs(r1 - r2) >= h * 0.999 {
+                let cx = CGFloat(r1 >= r2 ? 0.0 : sx)
+                let cy = CGFloat(r1 >= r2 ? 0.0 : sy)
+                let r = CGFloat(max(r1, r2))
+                sub.move(to: CGPoint(x: cx + r, y: cy))
+                sub.addArc(center: CGPoint(x: cx, y: cy), radius: r,
+                           startAngle: 0, endAngle: .pi * 2, clockwise: false)
+                sub.closeSubpath()
+            } else {
+                let theta = atan2(sy, sx)
+                let cosPhi = max(-0.999999, min(0.999999, (r1 - r2) / h))
+                let phi = acos(cosPhi)
+                let alphaL = theta + phi
+                let alphaR = theta - phi
+                let startPt = CGPoint(x: r1 * cos(alphaL), y: r1 * sin(alphaL))
+                let endBR = CGPoint(x: sx + r2 * cos(alphaR), y: sy + r2 * sin(alphaR))
+                sub.move(to: startPt)
+                sub.addArc(center: .zero, radius: CGFloat(r1),
+                           startAngle: CGFloat(alphaL), endAngle: CGFloat(alphaR + .pi * 2), clockwise: false)
+                sub.addLine(to: endBR)
+                sub.addArc(center: CGPoint(x: sx, y: sy), radius: CGFloat(r2),
+                           startAngle: CGFloat(alphaR), endAngle: CGFloat(alphaL), clockwise: false)
+                sub.closeSubpath()
+            }
+            let xf = CGAffineTransform(translationX: CGFloat(a.x), y: CGFloat(a.y))
+                .rotated(by: CGFloat(th))
+                .scaledBy(x: 1, y: CGFloat(aspect))
+            path.addPath(sub, transform: xf)
+            return
+        }
+
+        let h = hypot(dx, dy)
         // Degenerate segment or one circle completely encloses the other: emit a single circle.
         if h < 1e-4 || abs(r1 - r2) >= h * 0.999 {
             let cx = CGFloat(r1 >= r2 ? a.x : b.x)
@@ -274,12 +325,16 @@ final class InkStream {
         path.closeSubpath()
     }
 
-    private static func compressSpine(points: [InkPoint], widths: [Double], baseWidth: Double) -> [BakedInkNode] {
+    private static func compressSpine(points: [InkPoint], widths: [Double], baseWidth: Double, storeAngles: Bool = false) -> [BakedInkNode] {
         let n = min(points.count, widths.count)
         guard n > 0 else { return [] }
         func quantize(_ v: Double) -> Double { (v * 200.0).rounded() / 200.0 }
+        func quantizeAng(_ v: Double) -> Double { (v * 100.0).rounded() / 100.0 }
         if n <= 2 {
-            return (0..<n).map { BakedInkNode(x: quantize(points[$0].x), y: quantize(points[$0].y), w: quantize(widths[$0])) }
+            return (0..<n).map {
+                BakedInkNode(x: quantize(points[$0].x), y: quantize(points[$0].y), w: quantize(widths[$0]),
+                             a: storeAngles ? quantizeAng(points[$0].azimuth) : nil)
+            }
         }
         let posTol = 0.025
         let widthTol = max(0.015, baseWidth * 0.008)
@@ -317,7 +372,13 @@ final class InkStream {
                 let pw = aw + (bw - aw) * t
                 let posErr = hypot(points[i].x - px, points[i].y - py) / posTol
                 let wErr = abs(widths[i] - pw) / widthTol
-                let err = max(posErr, wErr)
+                var err = max(posErr, wErr)
+                if storeAngles {
+                    let da = atan2(sin(points[hi].azimuth - points[lo].azimuth), cos(points[hi].azimuth - points[lo].azimuth))
+                    let pa = points[lo].azimuth + da * t
+                    let aDiff = abs(atan2(sin(points[i].azimuth - pa), cos(points[i].azimuth - pa)))
+                    err = max(err, aDiff / 0.045)
+                }
                 if err > maxRatio {
                     maxRatio = err
                     splitIdx = i
@@ -332,7 +393,8 @@ final class InkStream {
         var out = [BakedInkNode]()
         out.reserveCapacity(n / 3 + 2)
         for i in 0..<n where keep[i] {
-            out.append(BakedInkNode(x: quantize(points[i].x), y: quantize(points[i].y), w: quantize(widths[i])))
+            out.append(BakedInkNode(x: quantize(points[i].x), y: quantize(points[i].y), w: quantize(widths[i]),
+                                    a: storeAngles ? quantizeAng(points[i].azimuth) : nil))
         }
         return out
     }
@@ -566,36 +628,21 @@ final class InkStream {
                         }
                     }
                 case .calligraphyBrush:
-                    // Always honor InkPoint.azimuth which encodes base 45° + tilt azimuth + Apple Pencil Pro barrel roll
-                    // across ALL tilt angles (upright or tilted).
-                    let calNib = state.nibDamper.update(
-                        azimuth: p.azimuth,
-                        altitude: min(p.altitude, 1.0),
-                        followRoll: true
-                    )
+                    // Directly follow Apple Pencil Pro barrel roll (`rollAngle`) + tilt azimuth encoded in `p.azimuth`
+                    // with minimal lag so twisting the pencil rotates the oriented calligraphic blade in real time.
+                    let calNib = p.azimuth
+                    points[i].azimuth = calNib
                     w = BrushMath.calligraphyWidth(stroke, pressure: p.pressure, speed: v,
                                                    direction: direction, nib: calNib, altitude: p.altitude)
-                    // Sharp pointed Chinese wolf-hair entry blade (进笔笔锋 / 露锋入纸 -> 切锋顿笔肩 -> 瘦硬笔腰):
-                    // Enters from a true razor-sharp needle point (0.10..0.22x), flares cleanly into an oblique
-                    // shoulder around tEntry=0.38..0.55, then settles into the bony waist.
-                    let entrySpan = max(2.0, stroke.baseWidth * 2.40)
-                    if lengths[i] < entrySpan {
+                    // Clean monotonic exposed entry blade (露锋切入 -> 顺势按笔):
+                    // The oriented elliptical nib naturally forms the crisp 45° oblique shoulder (切锋)
+                    // without ANY synthetic symmetric sausage bulge underneath!
+                    let entrySpan = max(1.3, stroke.baseWidth * 1.55)
+                    if lengths[i] < entrySpan && calligraphyEntryParam > 0.02 {
                         let tEntry = BrushMath.clamp(lengths[i] / entrySpan, 0, 1)
-                        let scaledEntryV = rawV * (2.4 / max(0.5, stroke.baseWidth))
-                        let slowStart = 1.0 - BrushMath.smoothstep(140, 620, scaledEntryV)
-                        let downBias = BrushMath.smoothstep(0.32, 0.85, sin(direction))
-                        let chiselCross = abs(sin(direction - calNib))
-                        let pressWeight = BrushMath.smoothstep(0.06, 0.32, p.pressure)
-                        let deliberate = max(pressWeight, slowStart * (0.60 + 0.40 * downBias))
-                        let tipFloor = BrushMath.lerp(0.24, 0.10, calligraphyEntryParam)
-                        let bladeRamp = BrushMath.lerp(tipFloor, 1.0, BrushMath.smoothstep(0.0, 0.36, tEntry))
-                        let shoulderPhase = BrushMath.clamp((tEntry - 0.08) / 0.82, 0, 1)
-                        let shoulderBell = sin(shoulderPhase * .pi)
-                        let shoulderGain = (0.26 + 0.24 * downBias) * (0.45 + 0.55 * chiselCross)
-                        let shoulderBoost = shoulderGain * calligraphyEntryParam * deliberate * slowStart * shoulderBell
-                        let fastSweep = BrushMath.smoothstep(220, 680, scaledEntryV) * (1.0 - pressWeight)
-                        let luFengCut = 0.38 * calligraphyEntryParam * fastSweep * (1.0 - BrushMath.smoothstep(0.0, 0.68, tEntry))
-                        w *= max(0.09, bladeRamp * (1.0 + shoulderBoost) - luFengCut)
+                        let tipFloor = BrushMath.lerp(0.42, 0.08, calligraphyEntryParam)
+                        let bladeRamp = BrushMath.lerp(tipFloor, 1.0, pow(tEntry, 0.72))
+                        w *= max(0.07, bladeRamp)
                     }
                 case .aeroPen:
                     let flex = stroke.flowFlex ?? 0.78
@@ -764,8 +811,8 @@ final class InkStream {
             grain = featherDeposits(stroke, points: points, widths: widths)
         }
         if let sink { sink(points,widths); return path }
-        spineOut = compressSpine(points: points, widths: widths, baseWidth: stroke.baseWidth)
-        return Self.ribbonPath(from: spineOut)
+        spineOut = compressSpine(points: points, widths: widths, baseWidth: stroke.baseWidth, storeAngles: isCalligraphy)
+        return Self.ribbonPath(from: spineOut, aspect: BrushMath.calligraphyAspect(for: stroke))
     }
 }
 

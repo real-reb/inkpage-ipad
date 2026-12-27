@@ -77,31 +77,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     var isInfiniteWhiteboard: Bool = false {
         didSet { if isInfiniteWhiteboard != oldValue { invalidateCache() } }
     }
-    var wbDiagLastLiftTime: CFTimeInterval = 0
-    var isWithinPostLiftDiagWindow: Bool {
-        isInfiniteWhiteboard && (CACurrentMediaTime() - wbDiagLastLiftTime) < 1.5
-    }
     var cameraOffset: CGPoint = .zero {
-        didSet {
-            if !changingCamera && cameraOffset != oldValue {
-                if isWithinPostLiftDiagWindow {
-                    let dt = Int((CACurrentMediaTime() - wbDiagLastLiftTime) * 1000)
-                    InkDiagnostics.shared.record(String(format: "[WB_DIAG][CAM_POST_LIFT] src=offsetDidSet dt=%dms old=(%.3f,%.3f) new=(%.3f,%.3f) dx=%.3f dy=%.3f zoom=%.4f", dt, oldValue.x, oldValue.y, cameraOffset.x, cameraOffset.y, cameraOffset.x - oldValue.x, cameraOffset.y - oldValue.y, whiteboardZoom))
-                }
-                cameraChanged()
-            }
-        }
+        didSet { if !changingCamera && cameraOffset != oldValue { cameraChanged() } }
     }
     var whiteboardZoom: CGFloat = 1.0 {
-        didSet {
-            if !changingCamera && whiteboardZoom != oldValue {
-                if isWithinPostLiftDiagWindow {
-                    let dt = Int((CACurrentMediaTime() - wbDiagLastLiftTime) * 1000)
-                    InkDiagnostics.shared.record(String(format: "[WB_DIAG][CAM_POST_LIFT] src=zoomDidSet dt=%dms oldZ=%.4f newZ=%.4f cam=(%.3f,%.3f)", dt, oldValue, whiteboardZoom, cameraOffset.x, cameraOffset.y))
-                }
-                cameraChanged()
-            }
-        }
+        didSet { if !changingCamera && whiteboardZoom != oldValue { cameraChanged() } }
     }
     private var changingCamera = false
     var isBoardPinching = false
@@ -114,10 +94,6 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
     func setCamera(zoom: CGFloat, offset: CGPoint) {
         guard zoom != whiteboardZoom || offset != cameraOffset else { return }
-        if isWithinPostLiftDiagWindow {
-            let dt = Int((CACurrentMediaTime() - wbDiagLastLiftTime) * 1000)
-            InkDiagnostics.shared.record(String(format: "[WB_DIAG][CAM_POST_LIFT] src=setCamera dt=%dms old=(%.3f,%.3f,z=%.4f) new=(%.3f,%.3f,z=%.4f)", dt, cameraOffset.x, cameraOffset.y, whiteboardZoom, offset.x, offset.y, zoom))
-        }
         changingCamera = true
         whiteboardZoom = zoom
         cameraOffset = offset
@@ -3423,10 +3399,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let clampedUnion = unionRect.intersection(searchBox).insetBy(dx: -16, dy: -16)
         guard !clampedUnion.isEmpty, clampedUnion.width >= 16, clampedUnion.height >= 16 else { return nil }
 
-        let maxDim: CGFloat = 220
-        let cellSize = max(1.5, max(clampedUnion.width, clampedUnion.height) / maxDim)
-        let cols = min(240, max(16, Int(ceil(clampedUnion.width / cellSize)) + 2))
-        let rows = min(240, max(16, Int(ceil(clampedUnion.height / cellSize)) + 2))
+        let maxDim: CGFloat = 420
+        let cellSize = max(1.0, max(clampedUnion.width, clampedUnion.height) / maxDim)
+        let cols = min(440, max(16, Int(ceil(clampedUnion.width / cellSize)) + 2))
+        let rows = min(440, max(16, Int(ceil(clampedUnion.height / cellSize)) + 2))
         let originX = clampedUnion.minX - cellSize
         let originY = clampedUnion.minY - cellSize
         let total = cols * rows
@@ -3436,10 +3412,12 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         guard startCol > 0, startCol < cols - 1, startRow > 0, startRow < rows - 1 else { return nil }
 
         var ownerGrid = [Int32](repeating: -1, count: total)
+        var maxHalfThickPx = 1
         // Rasterize every candidate stroke as a barrier, recording its candidate index as owner.
         for (cIdx, entry) in candidates.enumerated() {
             let cid = Int32(cIdx)
-            let halfThickPx = max(1, Int(ceil((CGFloat(entry.stroke.baseWidth) * 0.5 + 1.4) / cellSize)))
+            let halfThickPx = max(1, Int(round((CGFloat(entry.stroke.baseWidth) * 0.5 + 0.4) / cellSize)))
+            if halfThickPx > maxHalfThickPx { maxHalfThickPx = halfThickPx }
             let r2 = halfThickPx * halfThickPx
             let poly = entry.poly
             for i in 0..<(poly.count - 1) {
@@ -3545,15 +3523,38 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             }
         }()
 
-        // Trace the outer boundary loop of the flood-filled mask using directed grid edges.
+        // Dilate the flood-filled mask outward into adjacent barrier cells (up to `maxHalfThickPx` rings)
+        // without ever crossing into exterior empty cells, so the fill tucks right underneath the stroke
+        // centerlines with ZERO visible gap even for thick highlighters, pencils, or zoomed-out shapes!
+        var filledCells = queue
+        var frontier = queue
+        let dilateRings = min(6, max(1, maxHalfThickPx))
+        for _ in 0..<dilateRings {
+            var nextFrontier: [Int] = []
+            for idx in frontier {
+                let cx = idx % cols
+                let cy = idx / cols
+                guard cx > 1 && cx < cols - 2 && cy > 1 && cy < rows - 2 else { continue }
+                let neighbors = [idx - 1, idx + 1, idx - cols, idx + cols]
+                for nIdx in neighbors where visited[nIdx] == 0 && ownerGrid[nIdx] >= 0 {
+                    visited[nIdx] = 1
+                    nextFrontier.append(nIdx)
+                    filledCells.append(nIdx)
+                }
+            }
+            if nextFrontier.isEmpty { break }
+            frontier = nextFrontier
+        }
+
+        // Trace the outer boundary loop of the dilated mask using directed grid edges.
         // Key each corner vertex (vx, vy) as vx + vy * (cols + 1).
         let strideV = cols + 1
         var outgoing: [Int: [Int]] = [:]
-        outgoing.reserveCapacity(interiorCells)
+        outgoing.reserveCapacity(filledCells.count)
         var startEdgeKey = Int.max
         var startNextKey = -1
 
-        for idx in queue {
+        for idx in filledCells {
             let c = idx % cols
             let r = idx / cols
             let tl = r * strideV + c
@@ -3623,23 +3624,21 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }
         guard loopVerts.count >= 3 else { return nil }
 
-        // Smooth grid stair-steps lightly (2 passes) & nudge outward by ~0.75 cellSize so fill tucks cleanly under contour strokes.
+        // Light 1-pass stair-step smoothing + subtle outward tuck (mask is already dilated to stroke centerline).
         var smoothed = loopVerts
-        for _ in 0..<2 {
+        if smoothed.count >= 4 {
             let n = smoothed.count
             var next = [CGPoint](repeating: .zero, count: n)
             for i in 0..<n {
                 let a = smoothed[(i + n - 1) % n]
                 let b = smoothed[i]
                 let c = smoothed[(i + 1) % n]
-                let nx: CGFloat = a.x * 0.25 + b.x * 0.5 + c.x * 0.25
-                let ny: CGFloat = a.y * 0.25 + b.y * 0.5 + c.y * 0.25
-                next[i] = CGPoint(x: nx, y: ny)
+                next[i] = CGPoint(x: a.x * 0.22 + b.x * 0.56 + c.x * 0.22,
+                                  y: a.y * 0.22 + b.y * 0.56 + c.y * 0.22)
             }
             smoothed = next
         }
-        // Outward normal expansion so fill reaches under stroke centerlines without a white inner gap.
-        let expand = cellSize * 0.85
+        let expand = cellSize * 0.45
         let m = smoothed.count
         var expanded = [CGPoint](repeating: .zero, count: m)
         for i in 0..<m {
@@ -6003,7 +6002,19 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         model.textTap(page: pageIndex, point: point, target: target, create: box != nil)
         guard model.showTextEditor else { return }
         let existing = model.editingText
-        textOrigin = existing.map { CGPoint(x: $0.x, y: $0.y) } ?? point
+        if let existing {
+            textOrigin = CGPoint(x: existing.x, y: existing.y)
+        } else if box != nil {
+            textOrigin = point
+        } else {
+            let size = model.settings.width(for: .text)
+            let face = UserDefaults.standard.string(forKey: "box.face") ?? ""
+            let font = UIFont(name: face, size: size) ?? StrokeRenderer.annotationFont(size: size, bold: model.settings.textBold, italic: false)
+            let ins = BoxPaper.current.contentInsets
+            let aligned = CGPoint(x: point.x - ins.left, y: point.y - ins.top - font.lineHeight * 0.5)
+            textOrigin = aligned
+            model.pendingTextPoint = aligned
+        }
         textWidth = existing?.width ?? box?.width ?? 180
         boxHeight = existing?.minimumHeight ?? box?.height ?? 0
         textAngle = existing?.rotation ?? 0
@@ -6870,7 +6881,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 : color.withAlphaComponent(0.65)
             cursor.strokeColor = rimColor.cgColor
             cursor.lineWidth = 0.9 / zoomRenderScale
-        case .text: path = UIBezierPath(rect: CGRect(x: 0, y: 0, width: 1.5, height: 2*r))
+        case .text: path = UIBezierPath(rect: CGRect(x: 0, y: -r, width: 1.5, height: 2*r))
         case .shape:
             path = UIBezierPath()
             path.move(to: CGPoint(x: -7, y: 0))
@@ -6896,7 +6907,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             // Live calligraphic wolf-hair nib footprint: major axis = writing width along nib edge,
             // minor axis reflects 切锋 chisel flatness + Pencil tilt, pointed tip shows brush direction.
             let rx = max(1.6 / zoomRenderScale, r)
-            let flatRatio = CGFloat(max(0.28, 1.0 - 0.62 * style.calChisel - 0.14 * style.calTilt))
+            let flatRatio = CGFloat(BrushMath.calligraphyAspect(chisel: style.calChisel, tilt: style.calTilt))
             let ry = max(1.0 / zoomRenderScale, rx * flatRatio)
             let nibPath = UIBezierPath()
             nibPath.move(to: CGPoint(x: -rx * 1.12, y: 0))
@@ -6965,15 +6976,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         updateCenterButton()
         updateBackingScaleIfNeeded()
         if usesMetalWhiteboard {
-            let mbChanged = metalBoard != nil && metalBoard?.frame != bounds
             if metalBoard?.frame != bounds { metalBoard?.frame = bounds }
-            if sizeChanged || mbChanged || isWithinPostLiftDiagWindow {
-                let fR: (CGRect?) -> String = { r in
-                    guard let r else { return "nil" }
-                    return String(format: "(%.2f,%.2f,%.2f,%.2f)", r.origin.x, r.origin.y, r.size.width, r.size.height)
-                }
-                InkDiagnostics.shared.record("[WB_DIAG][LAYOUT] sizeChg=\(sizeChanged) mbChg=\(mbChanged) bounds=\(fR(bounds)) frame=\(fR(frame)) mb=\(fR(metalBoard?.frame)) gpu=\(fR(gpuInk?.frame)) surf=\(fR(surface.frame)) cam=(\(String(format: "%.2f,%.2f", cameraOffset.x, cameraOffset.y))) zoom=\(String(format: "%.4f", whiteboardZoom))")
-            }
             if sizeChanged { renderMetalWhiteboard() }
             return
         }
@@ -8862,7 +8865,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 var pt = $0; pt.x += dx; pt.y += dy; return pt
             }
             if let spine = stroke.bakedSpine {
-                copy.bakedSpine = spine.map { BakedInkNode(x: $0.x + dx, y: $0.y + dy, w: $0.w) }
+                copy.bakedSpine = spine.map { BakedInkNode(x: $0.x + dx, y: $0.y + dy, w: $0.w, a: $0.a) }
             }
             return copy
         }
@@ -9937,17 +9940,6 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             armSmartFill(at: point, viewLoc: viewLoc, tool: currentTool, settings: settings)
             let start = max(0, livePoints.count - (currentTool == .pencil ? 1 : 20))
             append(touch: touch, event: event, settings: settings)
-            if isInfiniteWhiteboard {
-                let fR: (CGRect?) -> String = { r in
-                    guard let r else { return "nil" }
-                    return String(format: "(%.2f,%.2f,%.2f,%.2f)", r.origin.x, r.origin.y, r.size.width, r.size.height)
-                }
-                let sa = safeAreaInsets
-                let p0 = livePoints.first.map { String(format: "(%.3f,%.3f)", $0.x, $0.y) } ?? "nil"
-                InkDiagnostics.shared.record(
-                    "[WB_DIAG][BEGAN] tool=\(currentTool.rawValue) usesMetalWB=\(usesMetalWhiteboard) cpuOnly=\(cpuOnly) bounds=\(fR(bounds)) frame=\(fR(frame)) safe=(\(String(format: "%.1f,%.1f,%.1f,%.1f", sa.left, sa.top, sa.right, sa.bottom))) scrScale=\(String(format: "%.2f", window?.screen.scale ?? UIScreen.main.scale)) cam=(\(String(format: "%.3f,%.3f", offsetX, offsetY))) zoom=\(String(format: "%.4f", scaleX)) zrs=\(String(format: "%.3f", zoomRenderScale)) viewPt=(\(String(format: "%.3f,%.3f", viewLoc.x, viewLoc.y))) pagePt=\(p0) mb=\(fR(metalBoard?.frame)) gpu=\(fR(gpuInk?.frame)) surf=\(fR(surface.frame)) surfHid=\(surface.isHidden) surfScale=\(String(format: "%.2f", surface.contentScaleFactor))"
-                )
-            }
             let previous = previewDamage
             let width = settings.width(for: currentTool)
             previewDamage = damage(predictions[...], width: width)
@@ -10796,25 +10788,6 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     let avgF = forces.reduce(0, +) / Double(max(1, forces.count))
                     InkDiagnostics.shared.record("lift samples=\(livePoints.count) preview_delta_pt=\(String(format: "%.2f", shift)) held=\(stroke.restedAtLift == true) force=\(String(format: "%.2f/%.2f/%.2f", minF, avgF, maxF))")
                 }
-                var diagLiveMinX = Double.greatestFiniteMagnitude
-                var diagLiveMaxX = -Double.greatestFiniteMagnitude
-                var diagLiveMinY = Double.greatestFiniteMagnitude
-                var diagLiveMaxY = -Double.greatestFiniteMagnitude
-                if isInfiniteWhiteboard {
-                    for p in livePoints {
-                        if p.x < diagLiveMinX { diagLiveMinX = p.x }
-                        if p.x > diagLiveMaxX { diagLiveMaxX = p.x }
-                        if p.y < diagLiveMinY { diagLiveMinY = p.y }
-                        if p.y > diagLiveMaxY { diagLiveMaxY = p.y }
-                    }
-                    let f0 = livePoints.first.map { String(format: "(%.3f,%.3f)", $0.x, $0.y) } ?? "nil"
-                    let fL = livePoints.last.map { String(format: "(%.3f,%.3f)", $0.x, $0.y) } ?? "nil"
-                    InkDiagnostics.shared.record(
-                        String(format: "[WB_DIAG][LIFT_PRE] id=%@ tool=%@ usingGPU=%@ snapped=%@ pts=%d liveX=[%.3f..%.3f] liveY=[%.3f..%.3f] first=%@ last=%@ cam=(%.3f,%.3f) zoom=%.4f bounds=(%.2f,%.2f)",
-                               String(stroke.id.uuidString.prefix(8)), currentTool.rawValue, usingGPU ? "true" : "false", snapPreview != nil ? "true" : "false",
-                               livePoints.count, diagLiveMinX, diagLiveMaxX, diagLiveMinY, diagLiveMaxY, f0, fL, offsetX, offsetY, scaleX, bounds.width, bounds.height)
-                    )
-                }
                 if stroke.points.count > 1 && stroke.shapeKind == nil && stroke.tool != .shape {
                     if stroke.tool == .pencil {
                         // Grain positions depend on the original sample distances.
@@ -10827,27 +10800,6 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                         let liveStream = usingGPU ? InkStream() : inkStream
                         StrokeRenderer.freeze(&stroke, stream: liveStream)
                     }
-                }
-                if isInfiniteWhiteboard {
-                    wbDiagLastLiftTime = CACurrentMediaTime()
-                    let spineInfo: String
-                    if let sp = stroke.bakedSpine, !sp.isEmpty {
-                        let sMinX = sp.map(\.x).min() ?? 0
-                        let sMaxX = sp.map(\.x).max() ?? 0
-                        let sMinY = sp.map(\.y).min() ?? 0
-                        let sMaxY = sp.map(\.y).max() ?? 0
-                        spineInfo = String(format: "spine=%d spineX=[%.3f..%.3f] spineY=[%.3f..%.3f] dMinX=%.4f dMaxX=%.4f",
-                                           sp.count, sMinX, sMaxX, sMinY, sMaxY, sMinX - diagLiveMinX, sMaxX - diagLiveMaxX)
-                    } else {
-                        spineInfo = "spine=none"
-                    }
-                    let pMinX = stroke.points.map(\.x).min() ?? 0
-                    let pMaxX = stroke.points.map(\.x).max() ?? 0
-                    InkDiagnostics.shared.record(
-                        String(format: "[WB_DIAG][LIFT_POST] id=%@ tool=%@ rested=%@ %@ ptsX=[%.3f..%.3f]",
-                               String(stroke.id.uuidString.prefix(8)), stroke.tool.rawValue, stroke.restedAtLift == true ? "true" : "false",
-                               spineInfo, pMinX, pMaxX)
-                    )
                 }
                 // Always commit ONE unified InkStroke on the starting page; adjacent pages render its
                 // seamless overflow slice with 0.000px alignment, zero severing, and zero false connectors!

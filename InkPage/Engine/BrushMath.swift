@@ -125,19 +125,33 @@ enum BrushMath {
         let motion = smoothstep(80, 1180, scaledSpeed)
         let thinning = (0.12 + 0.36 * flex) * motion
 
-        // Map chisel slider + tilt into authentic Chinese wolf-hair oblique contrast (<= 0.54)
-        // so curved strokes stay supple without flat-marker ribbon kinks while clearly responding to barrel roll.
+        // For the true oriented anisotropic nib (swept ellipse of aspect k = minor/major),
+        // directional thin/thick contrast comes geometrically from the rotated nib footprint itself
+        // (matching Apple Freeform chisel & real wolf-hair calligraphy brush 1:1 on barrel roll).
+        // We keep a subtle side-belly expansion on Apple Pencil tilt without double-attenuating major radius.
         let tilt = clamp(1.0 - altitude / (Double.pi / 2), 0, 1)
-        let effectiveChisel = clamp(chisel * 0.62 + 0.14 * tilt * (0.45 + 0.55 * flex), 0, 0.54)
-        let flat = FlowBezier.chiselFactor(direction: direction, nibAngle: nib, chisel: effectiveChisel)
-
-        // Side-belly expansion when tilting Apple Pencil (侧锋) weighted by cross-nib engagement.
         let crossNib = abs(sin(direction - nib))
-        let tiltBoost = 1.0 + 0.24 * tilt * flex * (0.35 + 0.65 * crossNib)
+        let tiltBoost = 1.0 + 0.22 * tilt * flex * (0.35 + 0.65 * crossNib)
 
-        let raw = stroke.baseWidth * gain * (1.0 - thinning) * flat * tiltBoost
-        let floorMult = lerp(0.50, 0.08, flex)
+        let raw = stroke.baseWidth * gain * (1.0 - thinning) * tiltBoost
+        let floorMult = lerp(0.46, 0.07, flex)
         return max(stroke.baseWidth * floorMult, raw)
+    }
+
+    /// Minor-to-major aspect ratio (k = b/a in 0.20...0.88) for the oriented elliptical calligraphy nib.
+    /// Higher `flowChisel` flattens the blade so Apple Pencil Pro barrel roll (`rollAngle`) produces
+    /// dramatic, crisp oblique terminals, razor hairlines along the blade, and bold ribbons across it.
+    static func calligraphyAspect(chisel: Double, tilt: Double = 0.0) -> Double {
+        let c = clamp(chisel, 0, 1)
+        let t = clamp(tilt, 0, 1)
+        let flat = clamp(0.16 + 0.64 * c + 0.08 * t, 0.12, 0.80)
+        return clamp(1.0 - flat, 0.20, 0.88)
+    }
+
+    static func calligraphyAspect(for stroke: InkStroke) -> Double {
+        guard stroke.tool == .calligraphyBrush else { return 1.0 }
+        let chisel = stroke.flowChisel ?? ToolSettings.CalligraphyDefaults.chisel
+        return calligraphyAspect(chisel: chisel)
     }
 
     static func entryWidth(_ stroke: InkStroke, _ point: InkPoint) -> Double {

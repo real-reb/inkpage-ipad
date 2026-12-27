@@ -1535,7 +1535,7 @@ final class EditorViewModel: ObservableObject {
                     var point = $0; point.x += dx; point.y += dy; return point
                 }
                 if let spine = stroke.bakedSpine {
-                    copy.bakedSpine = spine.map { BakedInkNode(x: $0.x + dx, y: $0.y + dy, w: $0.w) }
+                    copy.bakedSpine = spine.map { BakedInkNode(x: $0.x + dx, y: $0.y + dy, w: $0.w, a: $0.a) }
                 }
                 return copy
             }
@@ -1589,7 +1589,7 @@ final class EditorViewModel: ObservableObject {
                 var p = $0; p.x += dx; p.y += dy; return p
             }
             if let spine = stroke.bakedSpine {
-                copy.bakedSpine = spine.map { BakedInkNode(x: $0.x + dx, y: $0.y + dy, w: $0.w) }
+                copy.bakedSpine = spine.map { BakedInkNode(x: $0.x + dx, y: $0.y + dy, w: $0.w, a: $0.a) }
             }
             movedStrokes.append(copy)
             return true
@@ -1669,7 +1669,7 @@ final class EditorViewModel: ObservableObject {
                 var copy = stroke
                 copy.points = stroke.points.map { var p = $0; p.x += dx; p.y += dy; return p }
                 if let spine = stroke.bakedSpine {
-                    copy.bakedSpine = spine.map { BakedInkNode(x: $0.x + dx, y: $0.y + dy, w: $0.w) }
+                    copy.bakedSpine = spine.map { BakedInkNode(x: $0.x + dx, y: $0.y + dy, w: $0.w, a: $0.a) }
                 }
                 movedStrokes.append(copy)
                 combined.strokeIDs.insert(copy.id)
@@ -1854,7 +1854,7 @@ final class EditorViewModel: ObservableObject {
                     var pt = $0; pt.x += Double(d.x); pt.y += Double(d.y); return pt
                 }
                 if let spine = stroke.bakedSpine {
-                    copy.bakedSpine = spine.map { BakedInkNode(x: $0.x + Double(d.x), y: $0.y + Double(d.y), w: $0.w) }
+                    copy.bakedSpine = spine.map { BakedInkNode(x: $0.x + Double(d.x), y: $0.y + Double(d.y), w: $0.w, a: $0.a) }
                 }
                 newUnion = newUnion.union(InkGeometry.strokeBounds(copy))
                 return copy
@@ -2342,7 +2342,7 @@ final class EditorViewModel: ObservableObject {
                 }
                 if let spine = stroke.bakedSpine {
                     copy.bakedSpine = spine.map {
-                        BakedInkNode(x: scaled($0.x, center: centerX), y: scaled($0.y, center: centerY), w: $0.w * factor)
+                        BakedInkNode(x: scaled($0.x, center: centerX), y: scaled($0.y, center: centerY), w: $0.w * factor, a: $0.a)
                     }
                 }
                 return copy
@@ -3558,14 +3558,51 @@ final class EditorViewModel: ObservableObject {
         return image
     }
 
-    // MARK: - Cached Layer Thumbnails (off-main-thread rendering, zero UI stalls)
+    // MARK: - Cached Layer Thumbnails (viewport-scoped, off-main-thread rendering, zero UI stalls)
 
-    private func layerThumbCacheKey(pageID: UUID, layerID: UUID) -> NSString {
-        "\(item.id.uuidString)-\(pageID.uuidString)-\(layerID.uuidString)" as NSString
+    @MainActor func currentVisibleRect(for page: Int) -> CGRect {
+        if item.isWhiteboard {
+            if whiteboardViewportRect.width > 1 && whiteboardViewportRect.height > 1 {
+                return whiteboardViewportRect
+            }
+            return CGRect(x: -400, y: -300, width: 800, height: 600)
+        }
+        let fullPage = CGRect(origin: .zero, size: pageSize(page))
+        if let pdfView = linkedPDFs.allObjects.first(where: { $0.window != nil && !$0.bounds.isEmpty }),
+           let doc = pdfView.document,
+           let pdfPage = doc.page(at: page) {
+            let crop = pdfPage.bounds(for: .cropBox)
+            let visPDF = pdfView.convert(pdfView.bounds, to: pdfPage)
+            let visTopLeft = CGRect(
+                x: visPDF.minX - crop.minX,
+                y: crop.height - (visPDF.maxY - crop.minY),
+                width: visPDF.width,
+                height: visPDF.height
+            )
+            let clipped = visTopLeft.intersection(CGRect(origin: .zero, size: crop.size))
+            if !clipped.isNull && clipped.width >= 4 && clipped.height >= 4 {
+                return clipped
+            }
+        }
+        return fullPage
     }
 
-    func cachedLayerThumbnail(page: Int, layerID: UUID) -> UIImage? {
-        let key = layerThumbCacheKey(pageID: pageID(for: page), layerID: layerID)
+    func layerViewportSignature(for rect: CGRect) -> String {
+        let q: (CGFloat) -> Int = { Int(($0 / 4.0).rounded()) }
+        return "\(q(rect.minX))_\(q(rect.minY))_\(q(rect.width))_\(q(rect.height))"
+    }
+
+    private func layerThumbCacheKey(pageID: UUID, layerID: UUID, viewportSig: String) -> NSString {
+        "\(item.id.uuidString)-\(pageID.uuidString)-\(layerID.uuidString)-\(viewportSig)" as NSString
+    }
+
+    private func layerThumbLatestKey(pageID: UUID, layerID: UUID) -> NSString {
+        "\(item.id.uuidString)-\(pageID.uuidString)-\(layerID.uuidString)-latest" as NSString
+    }
+
+    @MainActor func cachedLayerThumbnail(page: Int, layerID: UUID, viewportRect: CGRect? = nil) -> UIImage? {
+        let vp = viewportRect ?? currentVisibleRect(for: page)
+        let key = layerThumbCacheKey(pageID: pageID(for: page), layerID: layerID, viewportSig: layerViewportSignature(for: vp))
         let rev = previewRevision(for: page)
         if let entry = layerThumbnails.object(forKey: key), entry.revision == rev {
             return entry.image
@@ -3578,21 +3615,21 @@ final class EditorViewModel: ObservableObject {
     }
 
     func latestLayerThumbnail(page: Int, layerID: UUID) -> UIImage? {
-        let key = layerThumbCacheKey(pageID: pageID(for: page), layerID: layerID)
+        let key = layerThumbLatestKey(pageID: pageID(for: page), layerID: layerID)
         if let entry = layerThumbnails.object(forKey: key) { return entry.image }
         if let shared = Self.sharedLayerThumbnails.object(forKey: key) { return shared.image }
         return nil
     }
 
-    @MainActor func renderLayerThumbnail(page: Int, layerID: UUID) async -> UIImage? {
-        if let cached = cachedLayerThumbnail(page: page, layerID: layerID) { return cached }
+    @MainActor func renderLayerThumbnail(page: Int, layerID: UUID, viewportRect: CGRect? = nil) async -> UIImage? {
+        let vp = viewportRect ?? currentVisibleRect(for: page)
+        let vpSig = layerViewportSignature(for: vp)
+        if let cached = cachedLayerThumbnail(page: page, layerID: layerID, viewportRect: vp) { return cached }
         let targetPageID = pageID(for: page)
         let rev = previewRevision(for: page)
-        let isBoard = item.isWhiteboard
         let pageContent = ink.content(for: page)
         let firstLayerID = ink.layers.first?.id
         let isFirst = (layerID == firstLayerID)
-        let pageSz = isBoard ? CGSize(width: 600, height: 460) : pageSize(page)
 
         let ownedStrokes = pageContent.strokes.filter { ($0.layerID ?? firstLayerID) == layerID || (isFirst && $0.layerID == nil) }
         let ownedImages = pageContent.images.filter { ($0.layerID ?? firstLayerID) == layerID || (isFirst && $0.layerID == nil) }
@@ -3622,8 +3659,7 @@ final class EditorViewModel: ObservableObject {
                             images: ownedImages,
                             texts: ownedTexts,
                             tapes: ownedTapes,
-                            isBoard: isBoard,
-                            pageSize: pageSz
+                            viewportRect: vp
                         )
                     }
                     finish(rendered)
@@ -3635,11 +3671,14 @@ final class EditorViewModel: ObservableObject {
             op.cancel()
         }
         guard !Task.isCancelled, let image else { return nil }
-        let key = layerThumbCacheKey(pageID: targetPageID, layerID: layerID)
+        let key = layerThumbCacheKey(pageID: targetPageID, layerID: layerID, viewportSig: vpSig)
+        let latestKey = layerThumbLatestKey(pageID: targetPageID, layerID: layerID)
         let entry = PreviewEntry(image, revision: rev)
         let cost = Int(image.size.width * image.size.height * image.scale * image.scale * 4)
         layerThumbnails.setObject(entry, forKey: key, cost: cost)
+        layerThumbnails.setObject(entry, forKey: latestKey, cost: cost)
         Self.sharedLayerThumbnails.setObject(entry, forKey: key, cost: cost)
+        Self.sharedLayerThumbnails.setObject(entry, forKey: latestKey, cost: cost)
         return image
     }
 
@@ -3648,8 +3687,7 @@ final class EditorViewModel: ObservableObject {
         images: [ImageAnnotation],
         texts: [TextAnnotation],
         tapes: [TapeAnnotation],
-        isBoard: Bool,
-        pageSize: CGSize
+        viewportRect: CGRect
     ) -> UIImage {
         let thumbSize = CGSize(width: 54, height: 42)
         let format = UIGraphicsImageRendererFormat()
@@ -3657,12 +3695,28 @@ final class EditorViewModel: ObservableObject {
         format.opaque = true
         return UIGraphicsImageRenderer(size: thumbSize, format: format).image { rc in
             let cg = rc.cgContext
-            // Clean bright paper background with subtle micro-grid feel for empty/sparse layers
             UIColor.white.setFill()
             cg.fill(CGRect(origin: .zero, size: thumbSize))
 
-            guard !strokes.isEmpty || !images.isEmpty || !texts.isEmpty || !tapes.isEmpty else {
-                // Subtle empty-layer diagonal hairline cue
+            let sourceRect = (viewportRect.width > 1 && viewportRect.height > 1)
+                ? viewportRect
+                : CGRect(x: 0, y: 0, width: 600, height: 460)
+
+            let visibleImages = images.filter {
+                CGRect(x: $0.x, y: $0.y, width: $0.width, height: $0.height).intersects(sourceRect)
+            }
+            let visibleTexts = texts.filter {
+                CGRect(x: $0.x, y: $0.y, width: max(20, $0.width), height: max(18, $0.fontSize * 1.4)).intersects(sourceRect)
+            }
+            let visibleTapes = tapes.filter {
+                $0.points.count >= 2 && InkGeometry.bounds(of: $0.points.map(\.cgPoint)).insetBy(dx: -CGFloat($0.width), dy: -CGFloat($0.width)).intersects(sourceRect)
+            }
+            let visibleStrokes = strokes.filter {
+                !$0.points.isEmpty && InkGeometry.strokeBounds($0).intersects(sourceRect)
+            }
+
+            guard !visibleStrokes.isEmpty || !visibleImages.isEmpty || !visibleTexts.isEmpty || !visibleTapes.isEmpty else {
+                // Subtle empty-in-viewport diagonal hairline cue
                 cg.setStrokeColor(UIColor.systemGray5.cgColor)
                 cg.setLineWidth(0.75)
                 cg.move(to: CGPoint(x: 10, y: thumbSize.height - 10))
@@ -3671,46 +3725,18 @@ final class EditorViewModel: ObservableObject {
                 return
             }
 
-            let sourceRect: CGRect
-            if isBoard {
-                // Compute bounds from THIS layer's own content so distant layers never crush this layer into a dot
-                var union = CGRect.null
-                for s in strokes { union = union.union(InkGeometry.strokeBounds(s)) }
-                for im in images {
-                    union = union.union(CGRect(x: im.x, y: im.y, width: im.width, height: im.height))
-                }
-                for tx in texts {
-                    union = union.union(CGRect(x: tx.x, y: tx.y, width: max(20, tx.width), height: max(18, tx.fontSize * 1.4)))
-                }
-                for tp in tapes {
-                    union = union.union(InkGeometry.bounds(of: tp.points.map(\.cgPoint)))
-                }
-                if union.isNull || (union.width < 1 && union.height < 1) {
-                    sourceRect = CGRect(x: 0, y: 0, width: 320, height: 240)
-                } else {
-                    let minSpanW: CGFloat = 180
-                    let minSpanH: CGFloat = 140
-                    let w = max(union.width, minSpanW)
-                    let h = max(union.height, minSpanH)
-                    let centered = CGRect(x: union.midX - w * 0.5, y: union.midY - h * 0.5, width: w, height: h)
-                    let pad = max(20, max(w, h) * 0.14)
-                    sourceRect = centered.insetBy(dx: -pad, dy: -pad)
-                }
-            } else {
-                sourceRect = CGRect(origin: .zero, size: CGSize(width: max(1, pageSize.width), height: max(1, pageSize.height)))
-            }
-
-            let padPx: CGFloat = 5.0
+            let padPx: CGFloat = 2.0
             let availW = max(1, thumbSize.width - padPx * 2)
             let availH = max(1, thumbSize.height - padPx * 2)
             let scale = min(availW / max(1, sourceRect.width), availH / max(1, sourceRect.height))
             let ox = padPx + (availW - sourceRect.width * scale) * 0.5 - sourceRect.minX * scale
             let oy = padPx + (availH - sourceRect.height * scale) * 0.5 - sourceRect.minY * scale
 
+            cg.clip(to: CGRect(origin: .zero, size: thumbSize))
             cg.setLineCap(.round)
             cg.setLineJoin(.round)
 
-            for im in images {
+            for im in visibleImages {
                 let r = CGRect(x: ox + CGFloat(im.x) * scale, y: oy + CGFloat(im.y) * scale,
                                width: max(3, CGFloat(im.width) * scale), height: max(3, CGFloat(im.height) * scale))
                 if let raw = Data(base64Encoded: im.imageBase64), let uiImg = UIImage(data: raw) {
@@ -3727,7 +3753,7 @@ final class EditorViewModel: ObservableObject {
                     cg.fillPath()
                 }
             }
-            for tx in texts {
+            for tx in visibleTexts {
                 let r = CGRect(x: ox + CGFloat(tx.x) * scale, y: oy + CGFloat(tx.y) * scale,
                                width: max(4, CGFloat(max(20, tx.width)) * scale),
                                height: max(2, CGFloat(max(18, tx.fontSize * 1.4)) * scale))
@@ -3735,7 +3761,7 @@ final class EditorViewModel: ObservableObject {
                 cg.addPath(UIBezierPath(roundedRect: r, cornerRadius: 1).cgPath)
                 cg.fillPath()
             }
-            for tp in tapes where tp.points.count >= 2 {
+            for tp in visibleTapes {
                 cg.beginPath()
                 cg.move(to: CGPoint(x: ox + CGFloat(tp.points[0].x) * scale, y: oy + CGFloat(tp.points[0].y) * scale))
                 for pt in tp.points.dropFirst() {
@@ -3745,8 +3771,8 @@ final class EditorViewModel: ObservableObject {
                 cg.setLineWidth(max(1.0, min(3.0, CGFloat(tp.width) * scale)))
                 cg.strokePath()
             }
-            for s in strokes where !s.points.isEmpty {
-                let step = max(1, s.points.count / 28)
+            for s in visibleStrokes {
+                let step = max(1, s.points.count / 40)
                 let path = CGMutablePath()
                 let first = s.points[0]
                 path.move(to: CGPoint(x: ox + CGFloat(first.x) * scale, y: oy + CGFloat(first.y) * scale))
@@ -3773,7 +3799,7 @@ final class EditorViewModel: ObservableObject {
                 }
                 let col = UIColor(hex: s.colorHex).withAlphaComponent(s.tool == .highlighter ? 0.38 : 0.90)
                 cg.setStrokeColor(col.cgColor)
-                cg.setLineWidth(max(0.45, min(2.2, CGFloat(s.baseWidth) * scale * 1.15)))
+                cg.setLineWidth(max(0.65, min(2.8, CGFloat(s.baseWidth) * scale * 1.15)))
                 cg.addPath(path)
                 cg.strokePath()
             }

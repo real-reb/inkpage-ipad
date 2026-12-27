@@ -498,6 +498,7 @@ struct BakedInkNode: Codable, Equatable {
     var x: Double
     var y: Double
     var w: Double
+    var a: Double? = nil
 }
 
 struct InkStroke: Codable, Identifiable, Equatable {
@@ -1224,11 +1225,11 @@ struct ToolSettings: Codable, Equatable {
     var aeroAutoSmooth = PenDefaults.smoothing
     // 书法笔 (Wolf-hair Chinese calligraphy brush defaults tuned for Xiaokai / running script)
     enum CalligraphyDefaults {
-        static let stability = 0.08
-        static let flex = 0.88
-        static let taper = 0.86
-        static let chisel = 0.44
-        static let entry = 0.68
+        static let stability = 0.14
+        static let flex = 0.82
+        static let taper = 0.78
+        static let chisel = 0.62
+        static let entry = 0.66
     }
     var calligraphyStability = CalligraphyDefaults.stability
     var calligraphyFlex = CalligraphyDefaults.flex

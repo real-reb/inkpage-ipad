@@ -2006,12 +2006,12 @@ enum StrokeRenderer {
                (stroke.lineStyle == nil || stroke.lineStyle == .variable),
                stroke.inkVersion != 4,
                !(stroke.tool == .inkFeather && stroke.inkVersion != 6) {
-                path = InkStream.ribbonPath(from: spine)
+                path = InkStream.ribbonPath(from: spine, aspect: BrushMath.calligraphyAspect(for: stroke))
                 deposits = []
             } else if let spine = stroke.bakedSpine, spine.count >= 2,
                       (stroke.lineStyle == nil || stroke.lineStyle == .variable) {
                 _ = stream.path(stroke, predictions: [], finished: false, clip: .infinite)
-                path = InkStream.ribbonPath(from: spine)
+                path = InkStream.ribbonPath(from: spine, aspect: BrushMath.calligraphyAspect(for: stroke))
                 deposits = stream.deposits
             } else {
                 path = stream.path(stroke, predictions: [], finished: false, clip: .infinite)
@@ -2193,10 +2193,14 @@ enum StrokeRenderer {
     /// - Diagonal hand-shaded stroke bands (~45°) & broad organic pressure clouds
     /// - Subtle cross-grain depth & fine paper-tooth micro-pores
     /// - Rich, dense pigment coverage matching authentic colored-pencil shading
+    /// Synthesizes a seamless 512×512 paper-space scattered graphite powder ('撒石墨粉') tile:
+    /// - Fine-to-medium crisp scattered graphite granules with organic hand-rubbed tonal clouding
+    /// - Natural paper-tooth micro-pores so paper breathes cleanly through the pigment
+    /// - Zero diagonal stripe artifacts and zero double-alpha border fringe
     private static func pencilShadingTile(hex: String, baseColor: UIColor, seed: UInt32, opacity: Double) -> CGImage? {
         let opBucket = Int((BrushMath.clamp(opacity, 0.05, 1.0) * 20.0).rounded())
         let seedBucket = seed & 0x1F
-        let key = "v46_pf_\(hex)_\(seedBucket)_\(opBucket)" as NSString
+        let key = "v52_gp_\(hex)_\(seedBucket)_\(opBucket)" as NSString
         if let cached = graphiteFillImages.object(forKey: key) {
             return cached
         }
@@ -2208,7 +2212,7 @@ enum StrokeRenderer {
         }
         let cr = Double(rF), cg = Double(gF), cb = Double(bF)
 
-        let dim = 256
+        let dim = 512
         let bytesPerRow = dim * 4
         var pixels = [UInt8](repeating: 0, count: bytesPerRow * dim)
 
@@ -2225,17 +2229,17 @@ enum StrokeRenderer {
         }
 
         @inline(__always)
-        func periodicNoise(_ x: Double, _ y: Double, _ px: Int, _ py: Int, _ salt: UInt64) -> Double {
+        func periodicNoise(_ x: Double, _ y: Double, _ period: Int, _ salt: UInt64) -> Double {
             let fx = floor(x)
             let fy = floor(y)
             let tx = x - fx
             let ty = y - fy
             let sx = tx * tx * (3.0 - 2.0 * tx)
             let sy = ty * ty * (3.0 - 2.0 * ty)
-            let ix0 = ((Int(fx) % px) + px) % px
-            let iy0 = ((Int(fy) % py) + py) % py
-            let ix1 = (ix0 + 1) % px
-            let iy1 = (iy0 + 1) % py
+            let ix0 = ((Int(fx) % period) + period) % period
+            let iy0 = ((Int(fy) % period) + period) % period
+            let ix1 = (ix0 + 1) % period
+            let iy1 = (iy0 + 1) % period
             let n00 = hash2(ix0, iy0, salt)
             let n10 = hash2(ix1, iy0, salt)
             let n01 = hash2(ix0, iy1, salt)
@@ -2245,7 +2249,7 @@ enum StrokeRenderer {
             return nx0 + (nx1 - nx0) * sy
         }
 
-        let opCurve = pow(BrushMath.clamp(opacity, 0.08, 1.0), 0.48)
+        let opCurve = pow(BrushMath.clamp(opacity, 0.08, 1.0), 0.58)
         let invDim = 1.0 / Double(dim)
 
         for py in 0..<dim {
@@ -2253,38 +2257,27 @@ enum StrokeRenderer {
             let rowOff = py * bytesPerRow
             for px in 0..<dim {
                 let u = Double(px) * invDim
-                // Seamless diagonal coordinates: s runs along bottom-left->top-right strokes,
-                // t runs perpendicular across parallel pencil strokes.
-                let s = u + v
-                let t = u - v
 
-                // 1) Broad organic hand-shading pressure clouds
-                let c1 = periodicNoise(s * 2.0, t * 3.0, 2, 3, s0 ^ 0x1111)
-                let c2 = periodicNoise(s * 4.0, t * 7.0, 4, 7, s0 ^ 0x2222)
-                let cloud = 0.62 * c1 + 0.38 * c2
+                // 1) Soft organic hand-rubbed graphite clouding (isotropic — no ugly diagonal stripes)
+                let c1 = periodicNoise(u * 4.0, v * 4.0, 4, s0 ^ 0x1111)
+                let c2 = periodicNoise(u * 10.0, v * 10.0, 10, s0 ^ 0x2222)
+                let c3 = periodicNoise(u * 24.0, v * 24.0, 24, s0 ^ 0x3333)
+                let cloud = 0.45 * c1 + 0.35 * c2 + 0.20 * c3
 
-                // 2) Directional diagonal pencil-stroke bands + subtle cross-hatch depth
-                let b1 = periodicNoise(s * 3.0, t * 20.0, 3, 20, s0 ^ 0x3333)
-                let b2 = periodicNoise(s * 6.0, t * 44.0, 6, 44, s0 ^ 0x4444)
-                let cross = periodicNoise(t * 4.0, s * 16.0, 4, 16, s0 ^ 0x5555)
-                let strokes = 0.50 * b1 + 0.34 * b2 + 0.16 * cross
+                // 2) Crisp multi-scale scattered graphite powder granules + paper-tooth grain
+                let toothMed = periodicNoise(u * 64.0, v * 64.0, 64, s0 ^ 0x4444)
+                let toothFine = periodicNoise(u * 160.0, v * 160.0, 160, s0 ^ 0x5555)
+                let speckle = hash2(px, py, s0 ^ 0x6666)
+                let powder = 0.42 * toothFine + 0.36 * speckle + 0.22 * toothMed
 
-                // 3) Fine paper-tooth micro-grain
-                let toothCoarse = periodicNoise(u * 64.0, v * 64.0, 64, 64, s0 ^ 0x6666)
-                let toothFine = hash2(px, py, s0 ^ 0x7777)
-                let tooth = 0.55 * toothCoarse + 0.45 * toothFine
+                let raw = BrushMath.clamp((cloud * 0.52 + powder * 0.88 - 0.22) / 0.72, 0.0, 1.0)
+                let granule = raw * raw * (3.0 - 2.0 * raw)
+                let microSpeck = speckle > 0.78 ? (0.22 * (speckle - 0.78) / 0.22) : 0.0
+                let pore = (toothMed < 0.22 && speckle < 0.45) ? 0.38 : 1.0
+                let density = BrushMath.clamp((granule + microSpeck) * pore, 0.0, 1.0)
 
-                // Combine pressure + diagonal stroke ribs + paper tooth deposition
-                let pressure = 0.50 * cloud + 0.50 * strokes
-                let raw = BrushMath.clamp((pressure * 1.24 + (tooth - 0.48) * 0.58 - 0.10) / 0.78, 0.0, 1.0)
-                let cov = raw * raw * (3.0 - 2.0 * raw)
-                // Crisp microscopic paper-tooth pores shine through lighter strokes
-                let poreMask = (tooth < 0.15 && pressure < 0.46) ? (0.42 + 0.58 * (tooth / 0.15)) : (0.78 + 0.22 * tooth)
-                let density = BrushMath.clamp(cov * poreMask, 0.0, 1.0)
-
-                let alpha = BrushMath.clamp((0.30 + 0.68 * density) * opCurve, 0.0, 0.96)
-                // Subtle deeper tone in heavy-pressure diagonal ridges (realistic layered colored pencil)
-                let shade = 0.88 + 0.12 * (1.0 - density)
+                let alpha = BrushMath.clamp((0.18 + 0.80 * density) * opCurve, 0.0, 0.96)
+                let shade = 0.86 + 0.14 * (1.0 - density)
                 let pr = UInt8(BrushMath.clamp((cr * shade * alpha * 255.0).rounded(), 0, 255))
                 let pg = UInt8(BrushMath.clamp((cg * shade * alpha * 255.0).rounded(), 0, 255))
                 let pb = UInt8(BrushMath.clamp((cb * shade * alpha * 255.0).rounded(), 0, 255))
@@ -2337,27 +2330,11 @@ enum StrokeRenderer {
             return
         }
 
-        let tileRect = CGRect(x: 0, y: 0, width: 128, height: 128)
-        // 1) Main dense diagonal colored-pencil shading clipped to the closed interior
+        // Single clean clipped pass of high-DPI scattered graphite powder (ZERO double-alpha outer fringe ring!)
+        let tileRect = CGRect(x: 0, y: 0, width: 192, height: 192)
         context.saveGState()
         context.addPath(path)
         context.clip(using: .winding)
-        context.interpolationQuality = .high
-        context.draw(tile, in: tileRect, byTiling: true)
-        context.restoreGState()
-
-        // 2) Soft powdery graphite fringe along the contour so edges look hand-shaded rather than laser-cut
-        let fringeWidth = max(1.8, min(4.2, CGFloat(stroke.baseWidth) * 0.95))
-        let fringePath = path.copy(
-            strokingWithWidth: fringeWidth,
-            lineCap: .round,
-            lineJoin: .round,
-            miterLimit: 4.0
-        )
-        context.saveGState()
-        context.addPath(fringePath)
-        context.clip(using: .winding)
-        context.setAlpha(0.42)
         context.interpolationQuality = .high
         context.draw(tile, in: tileRect, byTiling: true)
         context.restoreGState()

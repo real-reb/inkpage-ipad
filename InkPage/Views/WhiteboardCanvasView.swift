@@ -69,18 +69,6 @@ struct WhiteboardCanvasView: UIViewRepresentable {
         let shouldScaleLasso = scaleEvent != nil && scaleEvent!.token != context.coordinator.lastSelectionScaleToken
         if let scaleEvent { context.coordinator.lastSelectionScaleToken = scaleEvent.token }
 
-        if canvas.isWithinPostLiftDiagWindow {
-            let dt = Int((CACurrentMediaTime() - canvas.wbDiagLastLiftTime) * 1000)
-            let rev = viewModel.pageRevision(for: 0)
-            InkDiagnostics.shared.record(
-                String(format: "[WB_DIAG][UPDATE_UI] dt=%dms activeTouch=%@ rev=%d appliedRev=%d cam=(%.3f,%.3f) zoom=%.4f bounds=(%.2f,%.2f) hasFocus=%@ zoomReset=%@",
-                       dt, canvas.hasActiveTouch ? "true" : "false", rev, canvas.appliedContentRevision,
-                       canvas.cameraOffset.x, canvas.cameraOffset.y, canvas.whiteboardZoom,
-                       canvas.bounds.width, canvas.bounds.height,
-                       viewModel.requestedFocusRect != nil ? "true" : "false",
-                       viewModel.zoomResetToken != context.coordinator.lastZoomResetToken ? "true" : "false")
-            )
-        }
         if !canvas.hasActiveTouch {
             let rev = viewModel.pageRevision(for: 0)
             if canvas.appliedContentRevision != rev {
@@ -489,6 +477,7 @@ struct WhiteboardCanvasView: UIViewRepresentable {
                 x: centerView.x - worldCenter.x,
                 y: centerView.y - worldCenter.y
             )
+            viewModel?.whiteboardViewportRect = canvas.visibleWorldRect
             viewModel?.reportZoomChanged(percentage: 100, interactive: true)
         }
 
@@ -503,6 +492,7 @@ struct WhiteboardCanvasView: UIViewRepresentable {
                 x: canvas.bounds.width / 2 - worldRect.midX * targetZoom,
                 y: canvas.bounds.height / 2 - worldRect.midY * targetZoom
             )
+            viewModel?.whiteboardViewportRect = canvas.visibleWorldRect
             viewModel?.reportZoomChanged(percentage: Int(round(targetZoom * 100)), interactive: true)
         }
 

@@ -256,7 +256,6 @@ final class MetalWhiteboardView: UIView {
     private var pendingPresentedCallbacks: [() -> Void] = []
     private var needsRedraw = false
     private var link: CADisplayLink?
-    private var diagPostHandoffFrames = 0
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -513,20 +512,32 @@ final class MetalWhiteboardView: UIView {
         } else if let spine = stroke.bakedSpine, spine.count >= 2 {
             let totalDur = max(0.01, (stroke.points.last?.time ?? 0) - (stroke.points.first?.time ?? 0))
             let denom = max(1, spine.count - 1)
+            let defaultAng = (stroke.nibAngleDegrees ?? 45.0) * .pi / 180.0
             let rawPts = spine.enumerated().map { idx, node in
-                InkPoint(x: node.x, y: node.y, pressure: 0.5, altitude: .pi / 2, azimuth: 0,
+                InkPoint(x: node.x, y: node.y, pressure: 0.5, altitude: .pi / 2, azimuth: node.a ?? defaultAng,
                          time: totalDur * Double(idx) / Double(denom))
             }
             let rawW = spine.map(\.w)
+            let calAspect = BrushMath.calligraphyAspect(for: stroke)
+            let hasAngles = calAspect < 0.99 && spine.contains(where: { $0.a != nil })
             // Use `bakedSpine` verbatim (already losslessly compressed by InkStream.compressSpine)
             // so lifting from MetalLiveInkView to MetalWhiteboardView has ZERO width contraction!
-            MetalLiveInkView.appendCapsules(rawPts, rawW, padding: padding, into: &vertices)
+            if hasAngles {
+                MetalLiveInkView.appendAnisotropicCapsules(rawPts, rawW, aspect: calAspect, padding: padding, into: &vertices)
+            } else {
+                MetalLiveInkView.appendCapsules(rawPts, rawW, padding: padding, into: &vertices)
+            }
             for point in rawPts.dropFirst(rawPts.count == 1 ? 0 : 1) { times.append(Float(point.time)) }
         } else {
             let stream = InkStream()
+            let calAspect = BrushMath.calligraphyAspect(for: stroke)
             let collect: InkStream.MeshSink = { rawPts, rawW in
                 let (pts, widths) = Self.simplifyCapsules(rawPts, rawW, baseWidth: stroke.baseWidth, isPencil: false)
-                MetalLiveInkView.appendCapsules(pts, widths, padding: padding, strokeForPencilWeight: nil, into: &vertices)
+                if calAspect < 0.99 {
+                    MetalLiveInkView.appendAnisotropicCapsules(pts, widths, aspect: calAspect, padding: padding, into: &vertices)
+                } else {
+                    MetalLiveInkView.appendCapsules(pts, widths, padding: padding, strokeForPencilWeight: nil, into: &vertices)
+                }
                 for point in pts.dropFirst(pts.count == 1 ? 0 : 1) { times.append(Float(point.time)) }
             }
             stream.mesh(stroke, predictions: [], finished: true, append: collect, tail: collect)
@@ -870,9 +881,6 @@ final class MetalWhiteboardView: UIView {
               bounds.width > 0.5, bounds.height > 0.5 else { return }
         let drawStart = CACurrentMediaTime()
         let handoff = !pendingPresentedCallbacks.isEmpty
-        if handoff { diagPostHandoffFrames = 2 }
-        let shouldDiag = handoff || diagPostHandoffFrames > 0
-        if diagPostHandoffFrames > 0 { diagPostHandoffFrames -= 1 }
         // Pace non-display-link commits so duplicate updateUIView calls never double-submit inside
         // one VSync, while NEVER skipping an actual CADisplayLink tick (eliminates 29ms skipped frames!).
         let hz = Double(max(60, window?.screen.maximumFramesPerSecond ?? 60))
@@ -887,6 +895,9 @@ final class MetalWhiteboardView: UIView {
         }
 
         let screenScale = window?.screen.scale ?? UIScreen.main.scale
+        if metal.contentsScale != screenScale {
+            metal.contentsScale = screenScale
+        }
         let targetW = max(1, ceil(bounds.width * screenScale))
         let targetH = max(1, ceil(bounds.height * screenScale))
         let targetSize = CGSize(width: targetW, height: targetH)
@@ -1303,52 +1314,6 @@ final class MetalWhiteboardView: UIView {
         }
 
         encoder.endEncoding()
-        if shouldDiag {
-            let f3: (CGFloat) -> String = { String(format: "%.3f", Double($0)) }
-            let f6: (Float) -> String = { String(format: "%.6f", Double($0)) }
-            let fRect: (CGRect) -> String = { "(\(f3($0.origin.x)),\(f3($0.origin.y)),\(f3($0.size.width)),\(f3($0.size.height)))" }
-            let msaaStr = msaaTexture.map { "(\($0.width),\($0.height))" } ?? "none"
-            InkDiagnostics.shared.record(
-                "[WB_DIAG][WB_DRAW] handoff=\(handoff) fromDL=\(fromDisplayLink) frame=\(fRect(frame)) bounds=\(fRect(bounds)) pos=(\(f3(layer.position.x)),\(f3(layer.position.y))) anchor=(\(f3(layer.anchorPoint.x)),\(f3(layer.anchorPoint.y))) cScale=\(f3(layer.contentsScale)) grav=\(layer.contentsGravity.rawValue) scrScale=\(f3(screenScale)) targetSz=(\(f3(targetW)),\(f3(targetH))) tex=(\(drawable.texture.width),\(drawable.texture.height)) msaa=\(msaaStr) cam=(\(f3(ox)),\(f3(oy))) zoom=\(f3(zoom)) map=(\(f3(mapW)),\(f3(mapH))) t=(\(f6(tx)),\(f6(ty)),\(f6(tz)),\(f6(tw))) cmds=\(commands.count) unions=\(unionJobs.count)"
-            )
-            if let lastS = activeStrokes.last {
-                let isDir = Self.isDirectVectorStroke(lastS)
-                if isDir, let mesh = strokeCache[lastS.id] {
-                    let vCount = mesh.vertexCount
-                    let ptr = mesh.buffer.contents().bindMemory(to: InkGPUVertex.self, capacity: vCount)
-                    var minX = Float.greatestFiniteMagnitude, maxX = -Float.greatestFiniteMagnitude
-                    var minY = Float.greatestFiniteMagnitude, maxY = -Float.greatestFiniteMagnitude
-                    for i in 0..<vCount {
-                        let xy = ptr[i].xyuv
-                        if xy.x < minX { minX = xy.x }
-                        if xy.x > maxX { maxX = xy.x }
-                        if xy.y < minY { minY = xy.y }
-                        if xy.y > maxY { maxY = xy.y }
-                    }
-                    let midX = (minX + maxX) * 0.5
-                    let midY = (minY + maxY) * 0.5
-                    let pxMinX = (Double(minX * tx + tz) * 0.5 + 0.5) * Double(drawable.texture.width)
-                    let pxMidX = (Double(midX * tx + tz) * 0.5 + 0.5) * Double(drawable.texture.width)
-                    let pxMaxX = (Double(maxX * tx + tz) * 0.5 + 0.5) * Double(drawable.texture.width)
-                    let pxMidY = (0.5 - Double(midY * ty + tw) * 0.5) * Double(drawable.texture.height)
-                    InkDiagnostics.shared.record(
-                        String(format: "[WB_DIAG][WB_STROKE] id=%@ tool=%@ direct=true translucent=%@ verts=%d worldX=[%.3f..%.3f] worldY=[%.3f..%.3f] pxX=[%.2f,mid=%.2f,%.2f] pxMidY=%.2f",
-                               String(lastS.id.uuidString.prefix(8)), lastS.tool.rawValue, mesh.isTranslucent ? "true" : "false",
-                               vCount, minX, maxX, minY, maxY, pxMinX, pxMidX, pxMaxX, pxMidY)
-                    )
-                } else {
-                    let objStr: String
-                    if let tex = objectCache[lastS.id] {
-                        objStr = "tex=(\(tex.texture.width),\(tex.texture.height)) cropped=\(tex.isCropped) worldRect=\(fRect(tex.worldRect))"
-                    } else {
-                        objStr = "uncached"
-                    }
-                    InkDiagnostics.shared.record(
-                        "[WB_DIAG][WB_STROKE] id=\(lastS.id.uuidString.prefix(8)) tool=\(lastS.tool.rawValue) direct=\(isDir) \(objStr)"
-                    )
-                }
-            }
-        }
         let encodeEnd = CACurrentMediaTime()
         let sem = frameSemaphore
         let callbacks = pendingPresentedCallbacks

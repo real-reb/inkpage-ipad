@@ -416,6 +416,7 @@ private struct EditorWorkspaceView: View {
     @State private var showingSplitPicker = false
     @State private var conversion: ConversionRequest?
     @State private var sidebarTab = 0
+    @State private var calligraphyPreviewRollAngle: Double = 0
     @State private var showingAddOutline = false
     @State private var newOutlineTitle = ""
     @State private var templatePickerPage: Int? = nil
@@ -623,33 +624,31 @@ private struct EditorWorkspaceView: View {
 
             if !narrowRightOverlay {
                 if showingTranscriptSidebar {
-                    Divider()
-                        .transition(.opacity)
-                    TranscriptSidebarView(audio: activeAudio) {
-                        withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
-                            showingTranscriptSidebar = false
+                    HStack(spacing: 0) {
+                        Divider()
+                        TranscriptSidebarView(audio: activeAudio) {
+                            withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                                showingTranscriptSidebar = false
+                            }
                         }
+                        .frame(width: 320)
                     }
-                    .frame(width: 320)
-                    .transition(.asymmetric(
-                        insertion: .move(edge: .trailing).combined(with: .opacity),
-                        removal: .move(edge: .trailing).combined(with: .opacity)
-                    ))
+                    .zIndex(20)
+                    .transition(.move(edge: .trailing))
                 } else if showingThumbnails {
-                    Divider()
-                        .transition(.opacity)
-                    thumbnailSidebar(width: 268)
-                        .transition(.asymmetric(
-                            insertion: .move(edge: .trailing).combined(with: .opacity),
-                            removal: .move(edge: .trailing).combined(with: .opacity)
-                        ))
+                    HStack(spacing: 0) {
+                        Divider()
+                        thumbnailSidebar(width: 268)
+                    }
+                    .zIndex(20)
+                    .transition(.move(edge: .trailing))
                 }
             }
         }
         .frame(width: rootGeo.size.width, height: rootGeo.size.height)
 
         // In narrow Slide Over / Split View (< 700pt), present right sidebars (Page Manager, Search, Transcript)
-        // as full-height slide-over drawers so they ALWAYS expand 100% cleanly without being crushed by the canvas!
+        // as full-height slide-over drawers with direct non-nested transitions so closing ALWAYS slides out smoothly!
         if narrowRightOverlay && hasRightSidebar {
             Color.black.opacity(0.26)
                 .ignoresSafeArea()
@@ -660,20 +659,16 @@ private struct EditorWorkspaceView: View {
                         showingTranscriptSidebar = false
                     }
                 }
+                .zIndex(20)
                 .transition(.opacity)
-
-            Group {
-                if showingTranscriptSidebar {
-                    TranscriptSidebarView(audio: activeAudio) {
-                        withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
-                            showingTranscriptSidebar = false
-                        }
-                    }
-                    .frame(width: rightDrawerWidth)
-                } else if showingThumbnails {
-                    thumbnailSidebar(width: rightDrawerWidth)
+        }
+        if narrowRightOverlay && showingTranscriptSidebar {
+            TranscriptSidebarView(audio: activeAudio) {
+                withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                    showingTranscriptSidebar = false
                 }
             }
+            .frame(width: rightDrawerWidth)
             .frame(maxHeight: .infinity)
             .background(Color(uiColor: .secondarySystemGroupedBackground))
             .overlay(alignment: .leading) {
@@ -682,10 +677,20 @@ private struct EditorWorkspaceView: View {
                     .frame(width: 0.5)
             }
             .shadow(color: .black.opacity(0.22), radius: 22, x: -6, y: 0)
-            .transition(.asymmetric(
-                insertion: .move(edge: .trailing),
-                removal: .move(edge: .trailing)
-            ))
+            .zIndex(21)
+            .transition(.move(edge: .trailing))
+        } else if narrowRightOverlay && showingThumbnails {
+            thumbnailSidebar(width: rightDrawerWidth)
+                .frame(maxHeight: .infinity)
+                .background(Color(uiColor: .secondarySystemGroupedBackground))
+                .overlay(alignment: .leading) {
+                    Rectangle()
+                        .fill(Color.primary.opacity(0.10))
+                        .frame(width: 0.5)
+                }
+                .shadow(color: .black.opacity(0.22), radius: 22, x: -6, y: 0)
+                .zIndex(21)
+                .transition(.move(edge: .trailing))
         }
         }
         .frame(width: rootGeo.size.width, height: rootGeo.size.height)
@@ -2275,11 +2280,20 @@ private struct EditorWorkspaceView: View {
         }
     }
 
+    private func isLowContrastInk(_ hex: String) -> Bool {
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 1
+        guard UIColor(hex: hex).getRed(&r, green: &g, blue: &b, alpha: &a) else { return false }
+        let lum = 0.299 * r + 0.587 * g + 0.114 * b
+        return colorScheme == .dark ? (lum < 0.18) : (lum > 0.84)
+    }
+
     private var verticalThicknessDots: some View {
         let activeSlot = settings.selectedWidthSlot(for: tool)
+        let activeHex = settings.colorHex(for: tool)
+        let lowContrast = tool != .eraser && isLowContrastInk(activeHex)
         let dotColor: Color = tool == .eraser
             ? Color.primary.opacity(0.75)
-            : Color.markSample(settings.colorHex(for: tool))
+            : Color.markSample(activeHex)
 
         return VStack(spacing: 8) {
             ForEach(0..<3, id: \.self) { slot in
@@ -2293,9 +2307,17 @@ private struct EditorWorkspaceView: View {
                     }
                 } label: {
                     if tool == .pencil {
+                        let pencilBg: Color = lowContrast
+                            ? (colorScheme == .dark ? Color.white.opacity(isSelected ? 0.24 : 0.14)
+                                                    : Color.black.opacity(isSelected ? 0.28 : 0.18))
+                            : Color.primary.opacity(isSelected ? 0.1 : 0)
                         StrokeRenderer.graphiteSwatch(width: diameter * 0.68, color: dotColor, density: settings.pencilOpacity)
                             .frame(width: 28, height: 28)
-                            .background(Color.primary.opacity(isSelected ? 0.1 : 0), in: RoundedRectangle(cornerRadius: 9))
+                            .background(pencilBg, in: RoundedRectangle(cornerRadius: 9))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 9)
+                                    .strokeBorder(isSelected && lowContrast ? Color.markAccent : Color.clear, lineWidth: 1.4)
+                            )
                             .contentShape(Rectangle())
                     } else {
                         ZStack {
@@ -2306,6 +2328,14 @@ private struct EditorWorkspaceView: View {
                             }
                             Circle()
                                 .fill(dotColor)
+                                .overlay(
+                                    Circle()
+                                        .strokeBorder(
+                                            lowContrast ? Color.primary.opacity(colorScheme == .dark ? 0.42 : 0.34) : Color.clear,
+                                            lineWidth: 1.0
+                                        )
+                                )
+                                .shadow(color: lowContrast && colorScheme != .dark ? Color.black.opacity(0.10) : .clear, radius: 1, y: 0.5)
                                 .frame(width: diameter, height: diameter)
                         }
                         .frame(width: 25, height: 25)
@@ -2369,6 +2399,7 @@ private struct EditorWorkspaceView: View {
                                 )
                             Circle()
                                 .fill(Color.markSample(favorite.colorHex))
+                                .overlay(Circle().strokeBorder(Color.primary.opacity(0.24), lineWidth: 0.7))
                                 .frame(width: 7, height: 7)
                                 .offset(x: 1, y: 1)
                         }
@@ -3142,9 +3173,11 @@ private struct EditorWorkspaceView: View {
 
     private var notabilityThicknessDots: some View {
         let activeSlot = settings.selectedWidthSlot(for: tool)
+        let activeHex = settings.colorHex(for: tool)
+        let lowContrast = tool != .eraser && isLowContrastInk(activeHex)
         let dotColor: Color = tool == .eraser
             ? Color.primary.opacity(0.75)
-            : Color.markSample(settings.colorHex(for: tool))
+            : Color.markSample(activeHex)
 
         return HStack(spacing: 10) {
             ForEach(0..<3, id: \.self) { slot in
@@ -3158,9 +3191,17 @@ private struct EditorWorkspaceView: View {
                     }
                 } label: {
                     if tool == .pencil {
+                        let pencilBg: Color = lowContrast
+                            ? (colorScheme == .dark ? Color.white.opacity(isSelected ? 0.24 : 0.14)
+                                                    : Color.black.opacity(isSelected ? 0.28 : 0.18))
+                            : Color.primary.opacity(isSelected ? 0.1 : 0)
                         StrokeRenderer.graphiteSwatch(width:diameter*0.68,color:dotColor,density:settings.pencilOpacity)
                             .frame(width:32,height:32)
-                            .background(Color.primary.opacity(isSelected ? 0.1 : 0),in:RoundedRectangle(cornerRadius:10))
+                            .background(pencilBg,in:RoundedRectangle(cornerRadius:10))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10)
+                                    .strokeBorder(isSelected && lowContrast ? Color.markAccent : Color.clear, lineWidth: 1.4)
+                            )
                             .contentShape(Rectangle())
                     } else {
                         ZStack {
@@ -3171,6 +3212,14 @@ private struct EditorWorkspaceView: View {
                             }
                             Circle()
                                 .fill(dotColor)
+                                .overlay(
+                                    Circle()
+                                        .strokeBorder(
+                                            lowContrast ? Color.primary.opacity(colorScheme == .dark ? 0.42 : 0.34) : Color.clear,
+                                            lineWidth: 1.0
+                                        )
+                                )
+                                .shadow(color: lowContrast && colorScheme != .dark ? Color.black.opacity(0.10) : .clear, radius: 1, y: 0.5)
                                 .frame(width: diameter, height: diameter)
                         }
                         .frame(width: 25, height: 25)
@@ -3234,19 +3283,25 @@ private struct EditorWorkspaceView: View {
     // MARK: - Notability Wavy Stroke Preview Button & Brush Popover
 
     private var notabilityWaveStyleButton: some View {
-        Button {
+        let activeHex = settings.colorHex(for: tool)
+        let lowContrast = isLowContrastInk(activeHex)
+        let pillFill: Color = lowContrast
+            ? (colorScheme == .dark ? Color.white.opacity(showingBrushPopover ? 0.28 : 0.18)
+                                    : Color.black.opacity(showingBrushPopover ? 0.32 : 0.22))
+            : (showingBrushPopover ? Color.secondary.opacity(0.14) : Color.clear)
+        return Button {
             showingBrushPopover.toggle()
         } label: {
             NotabilityWaveShapeView(
                 style: settings.lineStyle(for: tool),
-                color: Color.markSample(settings.colorHex(for: tool))
+                color: Color.markSample(activeHex)
             )
             .frame(width: 46, height: 24)
             .padding(.horizontal, 4)
             .padding(.vertical, 2)
             .background(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(showingBrushPopover ? Color.secondary.opacity(0.14) : Color.clear)
+                    .fill(pillFill)
             )
         }
         .buttonStyle(.plain)
@@ -3288,6 +3343,7 @@ private struct EditorWorkspaceView: View {
                                 )
                             Circle()
                                 .fill(Color.markSample(favorite.colorHex))
+                                .overlay(Circle().strokeBorder(Color.primary.opacity(0.24), lineWidth: 0.7))
                                 .frame(width: 7, height: 7)
                                 .offset(x: 1, y: 1)
                         }
@@ -4355,7 +4411,7 @@ private struct EditorWorkspaceView: View {
                 .liquidGlass(cornerRadius: 999, interactive: false)
 
                 Button {
-                    withAnimation(.easeOut(duration: 0.24)) {
+                    withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
                         sidebarSearchFocused = false
                         showingThumbnails = false
                     }
@@ -6178,9 +6234,9 @@ struct NotabilityBrushPopover: View {
                     let gap: CGFloat = 8
                     let cellW = (size.width - padX * 2 - gap * 3) / 4.0
                     let cellH = size.height - padY * 2
-                    let previewBase = min(6.2, max(2.6, baseW * 1.05))
-                    let nibAngle = 45.0 * Double.pi / 180.0
-                    // Stability gently smooths pressure variation without introducing any waviness at 0%.
+                    let previewBase = min(7.0, max(2.8, baseW * 1.15))
+                    let nibAngle = 45.0 * Double.pi / 180.0 - calligraphyPreviewRollAngle
+                    let aspect = BrushMath.calligraphyAspect(chisel: chisel)
                     let smoothPressureBlend = BrushMath.clamp(stability * 0.22, 0, 0.22)
 
                     let gridColor = Color.secondary.opacity(0.12)
@@ -6192,7 +6248,7 @@ struct NotabilityBrushPopover: View {
                         let gs = strokes[idx]
                         var sampled: [(CGPoint, Double)] = []
                         let segs = gs.pts.count - 1
-                        let sub = 14
+                        let sub = 12
                         for seg in 0..<segs {
                             let p0 = gs.pts[max(0, seg - 1)]
                             let p1 = gs.pts[seg]
@@ -6210,55 +6266,32 @@ struct NotabilityBrushPopover: View {
                         }
                         let count = sampled.count
                         guard count >= 2 else { continue }
-                        var leftPts: [CGPoint] = []
-                        var rightPts: [CGPoint] = []
-                        leftPts.reserveCapacity(count)
-                        rightPts.reserveCapacity(count)
-                        var rFirst: CGFloat = 0.6
+                        var spineNodes: [BakedInkNode] = []
+                        spineNodes.reserveCapacity(count)
                         for i in 0..<count {
                             let tAll = Double(i) / Double(count - 1)
-                            let a = sampled[max(0, i - 1)].0
-                            let b = sampled[min(count - 1, i + 1)].0
-                            let dx = Double(b.x - a.x), dy = Double(b.y - a.y)
-                            let len = max(0.001, hypot(dx, dy))
-                            let dir = atan2(dy, dx)
                             let u = BrushMath.clamp((sampled[i].1 - 0.025) / 0.86, 0, 1)
                             let shaped = 0.34 * pow(u, 0.88) + 0.66 * pow(u, 1.48)
                             let gain = BrushMath.lerp(BrushMath.lerp(0.58, 0.10, flex), BrushMath.lerp(1.18, 1.98, flex), shaped)
-                            let effChisel = BrushMath.clamp(chisel * 0.62, 0, 0.54)
-                            let flat = FlowBezier.chiselFactor(direction: dir, nibAngle: nibAngle, chisel: effChisel)
-                            var w = previewBase * gain * flat
-                            if tAll < 0.28 {
-                                let te = tAll / 0.28
-                                let downBias = BrushMath.smoothstep(0.32, 0.85, sin(dir))
-                                let tipFloor = gs.hasDunEntry ? BrushMath.lerp(0.24, 0.10, entry) : 0.08
-                                let bladeRamp = BrushMath.lerp(tipFloor, 1.0, BrushMath.smoothstep(0.0, 0.36, te))
-                                let shPhase = BrushMath.clamp((te - 0.08) / 0.82, 0, 1)
-                                let shBoost = gs.hasDunEntry ? (0.28 + 0.24 * downBias) * entry * sin(shPhase * .pi) : 0.0
-                                w *= max(0.08, bladeRamp * (1.0 + shBoost))
+                            var w = previewBase * gain
+                            if tAll < 0.22 && entry > 0.02 {
+                                let te = tAll / 0.22
+                                let tipFloor = BrushMath.lerp(0.42, 0.08, entry)
+                                w *= max(0.07, BrushMath.lerp(tipFloor, 1.0, pow(te, 0.72)))
                             }
                             if gs.hasSharpExit && tAll > 0.68 {
                                 let tip = (tAll - 0.68) / 0.32
-                                w *= max(0.04, 1.0 - 0.96 * taper * pow(tip, 1.18))
+                                w *= max(0.04, 1.0 - 0.96 * taper * pow(tip, 1.15))
                             }
-                            let r = CGFloat(max(0.18, w * 0.5))
-                            if i == 0 { rFirst = r }
-                            let nx = CGFloat(-dy / len), ny = CGFloat(dx / len)
                             let pt = sampled[i].0
-                            leftPts.append(CGPoint(x: pt.x + nx * r, y: pt.y + ny * r))
-                            rightPts.append(CGPoint(x: pt.x - nx * r, y: pt.y - ny * r))
+                            spineNodes.append(BakedInkNode(x: Double(pt.x), y: Double(pt.y), w: max(0.35, w), a: nibAngle))
                         }
-                        var ribbon = Path()
-                        ribbon.move(to: leftPts[0])
-                        for pt in leftPts.dropFirst() { ribbon.addLine(to: pt) }
-                        for pt in rightPts.reversed() { ribbon.addLine(to: pt) }
-                        ribbon.closeSubpath()
-                        ctx.fill(ribbon, with: .color(inkColor))
-                        if rFirst > 0.35 {
-                            let p0 = sampled[0].0
-                            ctx.fill(Path(ellipseIn: CGRect(x: p0.x - rFirst, y: p0.y - rFirst, width: rFirst * 2, height: rFirst * 2)), with: .color(inkColor))
-                        }
+                        let cgPath = InkStream.ribbonPath(from: spineNodes, aspect: aspect)
+                        ctx.fill(Path(cgPath), with: .color(inkColor))
                     }
+                }
+                CalligraphyRollHoverBridge { roll in
+                    calligraphyPreviewRollAngle = roll
                 }
             }
             .frame(height: 82)
@@ -6275,7 +6308,7 @@ struct NotabilityBrushPopover: View {
                 compactSlider(title: "切锋角度感", value: Binding(
                     get: { viewModel.settings.calligraphyChisel },
                     set: { viewModel.settings.calligraphyChisel = $0 }
-                ), range: 0...0.72)
+                ), range: 0...1.0)
                 compactSlider(title: "起笔顿锋", value: Binding(
                     get: { viewModel.settings.calligraphyEntry },
                     set: { viewModel.settings.calligraphyEntry = $0 }
@@ -8019,9 +8052,11 @@ private struct LayerThumbnailView: View {
     @State private var rendered: (key: String, image: UIImage)?
 
     var body: some View {
-        let key = "\(viewModel.pageID(for: page).uuidString)-\(layer.id.uuidString)-\(viewModel.previewRevision(for: page))"
+        let viewport = viewModel.currentVisibleRect(for: page)
+        let vpSig = viewModel.layerViewportSignature(for: viewport)
+        let key = "\(viewModel.pageID(for: page).uuidString)-\(layer.id.uuidString)-\(viewModel.previewRevision(for: page))-\(vpSig)"
         let exact = (rendered?.key == key ? rendered?.image : nil)
-            ?? viewModel.cachedLayerThumbnail(page: page, layerID: layer.id)
+            ?? viewModel.cachedLayerThumbnail(page: page, layerID: layer.id, viewportRect: viewport)
         let displayImage = exact
             ?? rendered?.image
             ?? viewModel.latestLayerThumbnail(page: page, layerID: layer.id)
@@ -8041,7 +8076,7 @@ private struct LayerThumbnailView: View {
             }
             await Task.yield()
             guard !Task.isCancelled,
-                  let next = await viewModel.renderLayerThumbnail(page: page, layerID: layer.id),
+                  let next = await viewModel.renderLayerThumbnail(page: page, layerID: layer.id, viewportRect: viewport),
                   !Task.isCancelled else { return }
             rendered = (key, next)
         }
@@ -9380,3 +9415,38 @@ private struct ConvertToTextIconView: View {
     }
 }
 
+
+
+/// Transparent UIHoverGestureRecognizer overlay that streams Apple Pencil Pro `rollAngle`
+/// directly into the Calligraphy Brush live preview card so rotating the pencil updates nib angle live.
+private struct CalligraphyRollHoverBridge: UIViewRepresentable {
+    let onRollChanged: (Double) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(onRollChanged: onRollChanged) }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.backgroundColor = .clear
+        view.isUserInteractionEnabled = true
+        let hover = UIHoverGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleHover(_:)))
+        view.addGestureRecognizer(hover)
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        context.coordinator.onRollChanged = onRollChanged
+    }
+
+    final class Coordinator: NSObject {
+        var onRollChanged: (Double) -> Void
+        init(onRollChanged: @escaping (Double) -> Void) { self.onRollChanged = onRollChanged }
+        @objc func handleHover(_ gesture: UIHoverGestureRecognizer) {
+            if #available(iOS 17.5, *) {
+                let roll = Double(gesture.rollAngle)
+                if roll.isFinite {
+                    onRollChanged(roll)
+                }
+            }
+        }
+    }
+}
