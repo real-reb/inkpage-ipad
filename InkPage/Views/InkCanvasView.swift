@@ -6003,7 +6003,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             if tool == .calligraphyBrush {
                 stroke.inkVersion = 10
                 stroke.calibratedPressure = true
-                stroke.nibAngleDegrees = 44.0
+                stroke.nibAngleDegrees = 45.0
                 stroke.flowFlex = settings.calligraphyFlex
                 stroke.flowTaper = settings.calligraphyTaper
                 stroke.flowChisel = settings.calligraphyChisel
@@ -10707,7 +10707,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         } else if tool == .calligraphyBrush {
             stroke.inkVersion = 10
             stroke.calibratedPressure = true
-            stroke.nibAngleDegrees = 44.0
+            stroke.nibAngleDegrees = 45.0
             stroke.flowFlex = settings.calligraphyFlex
             stroke.flowTaper = settings.calligraphyTaper
             stroke.flowChisel = settings.calligraphyChisel

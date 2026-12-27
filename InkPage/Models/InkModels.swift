@@ -129,7 +129,7 @@ enum ToolKind: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .fountainPen: return 2.0         // Notability-matched default pen width
         case .aeroPen: return 1.60            // Calibrated Notability-style plump fountain pen default
-        case .calligraphyBrush: return 3.20   // Calibrated Xiaokai / running-script wolf-hair brush default
+        case .calligraphyBrush: return 2.80   // Calibrated slender wolf-hair Xiaokai / running-script default
         case .inkFeather: return 2.27         // 0.80 mm
         case .ballpoint: return 1.8
         case .pencil: return 3.0
@@ -1210,11 +1210,11 @@ struct ToolSettings: Codable, Equatable {
     var aeroAutoSmooth = PenDefaults.smoothing
     // 书法笔 (Wolf-hair Chinese calligraphy brush defaults tuned for Xiaokai / running script)
     enum CalligraphyDefaults {
-        static let stability = 0.16
+        static let stability = 0.18
         static let flex = 0.88
-        static let taper = 0.82
-        static let chisel = 0.34
-        static let entry = 0.62
+        static let taper = 0.84
+        static let chisel = 0.42
+        static let entry = 0.66
     }
     var calligraphyStability = CalligraphyDefaults.stability
     var calligraphyFlex = CalligraphyDefaults.flex
@@ -1384,7 +1384,7 @@ struct ToolSettings: Codable, Equatable {
         switch tool {
         case .fountainPen: return [1.5, 2.5, 4.2]
         case .aeroPen: return [1.10, 1.60, 2.80]       // Calibrated Notability-style widths
-        case .calligraphyBrush: return [2.00, 3.20, 5.20]
+        case .calligraphyBrush: return [1.80, 2.80, 4.60]
         case .inkFeather: return [1.42, 2.27, 4.25]    // 0.50 / 0.80 / 1.50 mm
         case .ballpoint: return [1.2, 2.0, 3.4]
         case .pencil: return [2.0, 3.4, 6.0]

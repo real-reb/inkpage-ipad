@@ -536,41 +536,38 @@ final class InkStream {
                 case .calligraphyBrush:
                     let nibAngle = stroke.followsPencil == true
                         ? dampedNib
-                        : (stroke.nibAngleDegrees ?? 44.0) * .pi / 180.0
+                        : (stroke.nibAngleDegrees ?? 45.0) * .pi / 180.0
                     w = BrushMath.calligraphyWidth(stroke, pressure: p.pressure, speed: v,
                                                    direction: direction, nib: nibAngle, altitude: p.altitude)
-                    // 起笔顿锋 vs 露锋入纸 (causal entry shaping):
-                    // Light/fast touchdown enters razor-sharp (露锋); deliberate firm touchdown
-                    // gets a crisp oblique initial press swell (顿笔切锋) within the first ~1.6*bw.
-                    let entrySpan = max(1.4, stroke.baseWidth * 1.65)
+                    // 起笔切锋顿笔 vs 露锋入纸 (instant-lock at touchdown t=0 — ZERO delayed outward bloom!):
+                    // Firm/slow touchdown reaches full 顿笔 width IMMEDIATELY at t=0 (cos peak at 0), then
+                    // tightens cleanly into the lean stroke waist; light touchdown enters razor-sharp (露锋).
+                    let entrySpan = max(1.1, stroke.baseWidth * 1.35)
                     if lengths[i] < entrySpan {
                         let tEntry = BrushMath.clamp(lengths[i] / entrySpan, 0, 1)
-                        let pressWeight = BrushMath.smoothstep(0.14, 0.44, p.pressure)
-                        let slowWeight = 1.0 - BrushMath.smoothstep(180, 720, rawV * (2.4 / max(0.5, stroke.baseWidth)))
-                        // Bell peak near tEntry ~ 0.32 for 顿笔 shoulder, tapering into body
-                        let dunBell = sin(tEntry * .pi) * (1.0 - 0.35 * tEntry)
-                        let dunBoost = 0.28 * calligraphyEntryParam * pressWeight * slowWeight * dunBell
-                        // Fine exposed tip (露锋) when entering lightly
-                        let luFengCut = 0.34 * calligraphyEntryParam * (1.0 - pressWeight) * (1.0 - BrushMath.smoothstep(0.0, 0.75, tEntry))
-                        w *= max(0.45, 1.0 + dunBoost - luFengCut)
+                        let pressWeight = BrushMath.smoothstep(0.14, 0.40, p.pressure)
+                        let slowWeight = 1.0 - BrushMath.smoothstep(200, 760, rawV * (2.4 / max(0.5, stroke.baseWidth)))
+                        let instantDun = cos(tEntry * .pi * 0.5)
+                        let dunBoost = 0.28 * calligraphyEntryParam * pressWeight * slowWeight * instantDun
+                        let luFengCut = 0.38 * calligraphyEntryParam * (1.0 - pressWeight) * (1.0 - BrushMath.smoothstep(0.0, 0.70, tEntry))
+                        w *= max(0.42, 1.0 + dunBoost - luFengCut)
                     }
-                    // 转折顿笔 (authentic calligraphy corner swell on slow/pressed bends like 月/國/明/風):
-                    // Unlike aeroPen which flattens corners, deliberate bends gain a crisp controlled swell,
-                    // while fast airy loops remain slender.
+                    // 转折顿笔 (tight local probe ~1.1*bw so earlier segments never retroactively swell):
+                    let calCornerProbe = max(1.0, stroke.baseWidth * 1.10)
                     var cLo = i
-                    while cLo > 0 && (lengths[i] - lengths[cLo]) < cornerProbe { cLo -= 1 }
+                    while cLo > 0 && (lengths[i] - lengths[cLo]) < calCornerProbe { cLo -= 1 }
                     var cHi = i
-                    while cHi < points.count - 1 && (lengths[cHi] - lengths[i]) < cornerProbe { cHi += 1 }
+                    while cHi < points.count - 1 && (lengths[cHi] - lengths[i]) < calCornerProbe { cHi += 1 }
                     if cLo < i && i < cHi {
                         let u1x = p.x - points[cLo].x, u1y = p.y - points[cLo].y
                         let u2x = points[cHi].x - p.x, u2y = points[cHi].y - p.y
                         let m1 = hypot(u1x, u1y), m2 = hypot(u2x, u2y)
                         if m1 > 0.14 && m2 > 0.14 {
                             let ang = acos(BrushMath.clamp((u1x * u2x + u1y * u2y) / (m1 * m2), -1, 1))
-                            let bend = BrushMath.smoothstep(38.0 * .pi / 180.0, 108.0 * .pi / 180.0, ang)
-                            let slowCorner = 1.0 - BrushMath.smoothstep(120, 620, v * (2.4 / max(0.5, stroke.baseWidth)))
-                            let pressCorner = BrushMath.smoothstep(0.16, 0.50, p.pressure)
-                            w *= 1.0 + (0.12 + 0.14 * calligraphyEntryParam) * bend * slowCorner * pressCorner
+                            let bend = BrushMath.smoothstep(42.0 * .pi / 180.0, 110.0 * .pi / 180.0, ang)
+                            let slowCorner = 1.0 - BrushMath.smoothstep(110, 560, v * (2.4 / max(0.5, stroke.baseWidth)))
+                            let pressCorner = BrushMath.smoothstep(0.18, 0.52, p.pressure)
+                            w *= 1.0 + (0.08 + 0.10 * calligraphyEntryParam) * bend * slowCorner * pressCorner
                         }
                     }
                 case .aeroPen:
@@ -607,12 +604,12 @@ final class InkStream {
                 // and lets width swell naturally just *after* the turn rather than bloating at the vertex.
                 let tau: Double
                 if isCalligraphy {
-                    // Elastic wolf-hair tuft damping (Chu & Tai plasticity + Xu inner stress recovery):
-                    // Fast lift thinning (tauDown) snaps cleanly into razor-thin 牵丝;
-                    // Responsive press swell (tauUp) forms crisp 顿笔 without staircase artifacts.
-                    let tauUp = BrushMath.lerp(0.86, 0.54, calligraphyFlexParam)
-                    let tauDown = BrushMath.lerp(0.36, 0.20, calligraphyFlexParam)
-                    tau = max(0.22, stroke.baseWidth * (w > old ? tauUp : tauDown))
+                    // Near-instant width lock right under the Pencil nib (ZERO delayed outward spreading!):
+                    // tauUp is tight (0.18..0.28*bw) so pressing down locks full thickness immediately;
+                    // tauDown is razor-fast (0.14..0.24*bw) so lifting snaps cleanly into 牵丝/出锋.
+                    let tauUp = BrushMath.lerp(0.28, 0.18, calligraphyFlexParam)
+                    let tauDown = BrushMath.lerp(0.24, 0.14, calligraphyFlexParam)
+                    tau = max(0.14, stroke.baseWidth * (w > old ? tauUp : tauDown))
                 } else if profiled && !calibrated {
                     tau = max(0.20, stroke.baseWidth * (0.50 - 0.20 * edge))
                 } else if calibrated {
@@ -666,33 +663,28 @@ final class InkStream {
                 continue
             }
             if isCalligraphy {
-                // 收笔出锋 (blade/needle exit taper for 撇/悬针/提/钩) vs 顿收回锋 (restedAtLift == true):
+                // Pressure-release-gated compact exit blade (<= 1.65*bw, capped at 4.8pt):
+                // While pressing & writing steadily (low pressureDrop), cut == 0 so ink emerges at 100%
+                // final width the instant the nib touches down (ZERO outward blooming, ZERO retroactive thickening!).
+                // The moment pressure drops or the pen flicks lightly off paper, the very tip sharpens cleanly into 出锋.
                 let taperStrength = BrushMath.clamp(flowTaperParam, 0, 1)
-                let calDesired = stroke.baseWidth * (2.4 + release * 3.8 + 2.8 * taperStrength)
-                let calTaper = min(calDesired, min(state.length * 0.44, state.length - phase))
-                let calShort = BrushMath.smoothstep(stroke.baseWidth * 1.1, max(2.2, stroke.baseWidth * 3.0), state.length)
+                let dropGate = BrushMath.smoothstep(0.015, 0.095, pressureDrop)
+                let lightFlickGate = (1.0 - BrushMath.smoothstep(0.12, 0.28, last.pressure)) * motion
+                let exitTrigger = max(dropGate, lightFlickGate)
+                let calDesired = min(4.8, stroke.baseWidth * (0.85 + 0.80 * taperStrength))
+                let calTaper = min(calDesired, min(state.length * 0.14, state.length - phase))
+                let calShort = BrushMath.smoothstep(stroke.baseWidth * 1.1, max(2.2, stroke.baseWidth * 2.4), state.length)
                 let distFromEnd = state.length - lengths[i]
-                let touchdownGuard = max(0.8, stroke.baseWidth * 0.75)
-                if endChunk && lengths[i] > touchdownGuard && calTaper > 0.08 && distFromEnd < calTaper && taperStrength > 0.02 {
+                let touchdownGuard = max(1.0, stroke.baseWidth * 0.95)
+                if endChunk && stroke.restedAtLift != true && exitTrigger > 0.02 && lengths[i] > touchdownGuard && calTaper > 0.08 && distFromEnd < calTaper && taperStrength > 0.02 {
                     let u = BrushMath.clamp(distFromEnd / calTaper, 0, 1) // 1 at taper start -> 0 at exit tip
                     let tip = 1.0 - u
-                    // Smoothly scale exit taper by real-time `release` (lift velocity + pressure drop) so:
-                    // - Fast flicks (撇/悬针/提/钩) draw a razor-sharp 出锋 live AND stay identical on lift (0 shrink);
-                    // - Slow pauses (顿收/垂露) naturally ease off taper BEFORE lift so restedAtLift never pops!
-                    let restScale = stroke.restedAtLift == true ? 0.72 : 1.0
-                    let cut = BrushMath.clamp((0.20 + 0.74 * release) * taperStrength * restScale, 0, 0.94)
-                    // Concave blade profile (pow 1.45) produces an elongated wolf-hair needle exit
-                    // instead of a blunt quadratic stub.
-                    let bladeProfile = pow(tip, 1.45)
+                    let cut = BrushMath.clamp(0.92 * exitTrigger * taperStrength, 0, 0.94)
+                    let bladeProfile = pow(tip, 1.35)
                     w *= 1.0 - calShort * cut * bladeProfile
                 }
-                let restBlend = stroke.restedAtLift == true ? 0.0 : release
-                let exitFloor = stroke.baseWidth * BrushMath.lerp(
-                    BrushMath.lerp(0.40, 0.24, calligraphyFlexParam),
-                    BrushMath.lerp(0.24, 0.065, taperStrength),
-                    restBlend
-                )
-                widths.append(max(min(0.18, exitFloor), max(exitFloor, w)))
+                let exitFloor = stroke.baseWidth * BrushMath.lerp(0.20, 0.06, taperStrength)
+                widths.append(max(min(0.16, exitFloor), max(exitFloor, w)))
                 continue
             }
             if isFlowBezier {

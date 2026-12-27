@@ -6093,6 +6093,7 @@ struct NotabilityBrushPopover: View {
         let taper = viewModel.settings.calligraphyTaper
         let chisel = viewModel.settings.calligraphyChisel
         let entry = viewModel.settings.calligraphyEntry
+        let stability = viewModel.settings.calligraphyStability
         return VStack(alignment: .leading, spacing: 11) {
             HStack {
                 Label("书法笔手感", systemImage: "paintbrush.pointed.fill")
@@ -6103,58 +6104,82 @@ struct NotabilityBrushPopover: View {
                     .foregroundStyle(.secondary)
             }
 
-            // Live calligraphy stroke preview (起笔顿锋 -> 提按牵丝 -> 重按行笔 -> 出锋收笔)
+            // Live calligraphy stroke preview responding to ALL 5 sliders:
+            // 起笔顿锋 -> 斜折切锋 -> 轻提牵丝 -> 重按行笔 -> 出锋收笔 (+ 运笔稳锋 jitter damping)
             ZStack {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .fill(Color.secondary.opacity(0.10))
                 Canvas { ctx, size in
-                    let n = 64
+                    let n = 84
                     let padX: CGFloat = 18
-                    let spanW = max(20, size.width - padX * 2)
-                    let midY = size.height * 0.44
-                    let amp = size.height * 0.17
-                    let previewBase = min(6.2, max(2.2, baseW * 1.15))
-                    let nibAngle = 44.0 * Double.pi / 180.0
+                    let spanW = max(24, size.width - padX * 2)
+                    let topY = size.height * 0.22
+                    let botY = size.height * 0.68
+                    let midY = (topY + botY) * 0.5
+                    let previewBase = min(6.2, max(2.2, baseW * 1.30))
+                    let nibAngle = 45.0 * Double.pi / 180.0
+                    let tremorAmp = CGFloat(pow(max(0, 1.0 - stability), 1.45) * 2.2)
 
+                    // Multi-angle calligraphic S-fold curve sweeping through 45° (thin) & 135° (broad)
+                    // so 切锋角度感, 提按弹性, 起笔顿锋, 出锋锋利度, and 运笔稳锋 are ALL immediately visible.
                     var pts: [CGPoint] = []
-                    var radii: [CGFloat] = []
                     pts.reserveCapacity(n)
-                    radii.reserveCapacity(n)
-
                     for i in 0..<n {
                         let t = Double(i) / Double(n - 1)
-                        let x = padX + CGFloat(t) * spanW
-                        let y = midY - CGFloat(sin(t * Double.pi * 2.0 - 0.35)) * amp
-                        pts.append(CGPoint(x: x, y: y))
+                        let baseX = padX + CGFloat(t) * spanW
+                        // Sharp calligraphic rise -> steep diagonal drop (135° broad) -> light up-right 提 (45° thin) -> sweeping 捺出锋
+                        let wave: Double
+                        if t < 0.28 {
+                            let u = t / 0.28
+                            wave = -0.35 - 0.55 * sin(u * .pi * 0.5) // upward-right 横
+                        } else if t < 0.54 {
+                            let u = (t - 0.28) / 0.26
+                            wave = -0.90 + 1.80 * (0.5 - 0.5 * cos(u * .pi)) // steep down-right/fold
+                        } else if t < 0.74 {
+                            let u = (t - 0.54) / 0.20
+                            wave = 0.90 - 1.35 * (0.5 - 0.5 * cos(u * .pi)) // crisp up-right 提 (parallel to 45° nib)
+                        } else {
+                            let u = (t - 0.74) / 0.26
+                            wave = -0.45 + 0.95 * pow(u, 1.15) // sweeping 捺/出锋
+                        }
+                        let jitter = tremorAmp * CGFloat(sin(t * 46.0) * 0.65 + cos(t * 79.0) * 0.35) * CGFloat(sin(t * .pi))
+                        let y = midY + CGFloat(wave) * (botY - topY) * 0.46 + jitter
+                        pts.append(CGPoint(x: baseX, y: y))
+                    }
 
-                        // Synthetic calligraphic pressure profile:
-                        // 顿笔起笔 -> 轻提牵丝 -> 重按行笔 -> 提锋出尖
-                        let pEntry = 0.56 * exp(-pow((t - 0.08) / 0.09, 2))
-                        let pLift = -0.34 * exp(-pow((t - 0.36) / 0.13, 2))
-                        let pPress = 0.68 * exp(-pow((t - 0.66) / 0.16, 2))
-                        let pressure = BrushMath.clamp(0.32 + pEntry + pLift + pPress - 0.30 * pow(t, 2.2), 0.04, 0.92)
+                    var radii: [CGFloat] = []
+                    radii.reserveCapacity(n)
+                    for i in 0..<n {
+                        let t = Double(i) / Double(n - 1)
+                        let a = pts[max(0, i - 1)]
+                        let b = pts[min(n - 1, i + 1)]
+                        let dir = atan2(Double(b.y - a.y), Double(b.x - a.x))
 
-                        let dx = spanW / CGFloat(n - 1)
-                        let dy = -CGFloat(cos(t * Double.pi * 2.0 - 0.35) * Double.pi * 2.0) * amp / CGFloat(n - 1)
-                        let dir = atan2(Double(dy), Double(dx))
+                        // Synthetic pressure: 顿笔起笔 -> 折按 -> 轻提牵丝 -> 重按捺 -> 提锋出尖
+                        let pEntry = 0.44 * exp(-pow((t - 0.05) / 0.07, 2))
+                        let pFold = 0.48 * exp(-pow((t - 0.34) / 0.09, 2))
+                        let pLift = -0.36 * exp(-pow((t - 0.63) / 0.10, 2))
+                        let pPress = 0.58 * exp(-pow((t - 0.80) / 0.09, 2))
+                        let pressure = BrushMath.clamp(0.30 + pEntry + pFold + pLift + pPress - 0.28 * pow(t, 2.4), 0.04, 0.94)
 
-                        let u = BrushMath.clamp((pressure - 0.025) / 0.80, 0, 1)
-                        let shaped = 0.28 * pow(u, 0.92) + 0.72 * pow(u, 1.55)
-                        let gain = BrushMath.lerp(BrushMath.lerp(0.70, 0.14, flex), BrushMath.lerp(1.22, 2.08, flex), shaped)
+                        let u = BrushMath.clamp((pressure - 0.025) / 0.82, 0, 1)
+                        let shaped = 0.22 * pow(u, 0.95) + 0.78 * pow(u, 1.72)
+                        let gain = BrushMath.lerp(BrushMath.lerp(0.68, 0.11, flex), BrushMath.lerp(1.18, 1.94, flex), shaped)
                         let flat = FlowBezier.chiselFactor(direction: dir, nibAngle: nibAngle, chisel: chisel)
                         var w = previewBase * gain * flat
 
-                        // Entry 顿笔 boost
+                        // 起笔顿锋 (0 = plain taper, 1 = crisp calligraphic 顿笔 shoulder)
                         if t < 0.16 {
                             let te = t / 0.16
-                            w *= 1.0 + 0.26 * entry * sin(te * .pi)
+                            let dunShape = sin(te * .pi) * (1.0 - 0.25 * te)
+                            w *= BrushMath.lerp(0.55 + 0.45 * te, 1.0 + 0.58 * dunShape, entry)
                         }
-                        // Exit 出锋 blade taper
-                        if t > 0.72 {
-                            let tip = (t - 0.72) / 0.28
-                            w *= max(0.07, 1.0 - 0.90 * taper * pow(tip, 1.45))
+                        // 出锋收笔 (0 = rounded finish, 1 = razor-sharp wolf-hair needle blade)
+                        if t > 0.78 {
+                            let tip = (t - 0.78) / 0.22
+                            w *= max(0.06, 1.0 - 0.92 * taper * pow(tip, 1.35))
                         }
-                        radii.append(CGFloat(max(0.35, w * 0.5)))
+                        radii.append(CGFloat(max(0.30, w * 0.5)))
                     }
 
                     var leftPts: [CGPoint] = []
@@ -6186,6 +6211,8 @@ struct NotabilityBrushPopover: View {
                     HStack {
                         Text("起笔顿锋")
                         Spacer()
+                        Text("折按切锋")
+                        Spacer()
                         Text("提按牵丝")
                         Spacer()
                         Text("出锋收笔")
@@ -6196,7 +6223,7 @@ struct NotabilityBrushPopover: View {
                     .padding(.bottom, 4)
                 }
             }
-            .frame(height: 60)
+            .frame(height: 66)
 
             VStack(alignment: .leading, spacing: 10) {
                 compactSlider(title: "提按弹性", value: Binding(
@@ -6210,7 +6237,7 @@ struct NotabilityBrushPopover: View {
                 compactSlider(title: "切锋角度感", value: Binding(
                     get: { viewModel.settings.calligraphyChisel },
                     set: { viewModel.settings.calligraphyChisel = $0 }
-                ), range: 0...0.65)
+                ), range: 0...0.72)
                 compactSlider(title: "起笔顿锋", value: Binding(
                     get: { viewModel.settings.calligraphyEntry },
                     set: { viewModel.settings.calligraphyEntry = $0 }
