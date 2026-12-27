@@ -343,7 +343,7 @@ final class InkStream {
               append: @escaping MeshSink, tail: @escaping MeshSink) {
         var unused = [CGPath]()
         var unusedSpine = [BakedInkNode]()
-        while stroke.points.count > cursor + strideSize + 16 {
+        while stroke.points.count > cursor + strideSize + 28 {
             _ = Self.build(stroke,from:cursor,to:cursor+strideSize,predictions:[],finished:false,
                            state:&state,grain:&unused,spineOut:&unusedSpine,sink:append)
             cursor += strideSize
@@ -534,23 +534,45 @@ final class InkStream {
                         }
                     }
                 case .calligraphyBrush:
-                    let nibAngle = stroke.followsPencil == true
-                        ? dampedNib
-                        : (stroke.nibAngleDegrees ?? 45.0) * .pi / 180.0
+                    // Always couple Apple Pencil real azimuth/altitude into the wolf-hair tuft direction when tilted
+                    // (natural ~34° holding angle maps smoothly to ~45° oblique 切锋 and follows wrist rotation;
+                    // upright/finger smoothly falls back to classic 45° oblique 切锋).
+                    let pencilTilted = p.altitude > 0.01 && p.altitude < 1.34
+                    let calNib: Double
+                    if pencilTilted {
+                        let liveAngle = state.nibDamper.update(
+                            azimuth: p.azimuth + 10.5 * .pi / 180.0,
+                            altitude: p.altitude,
+                            followRoll: true
+                        )
+                        let tiltBlend = BrushMath.smoothstep(1.34, 1.08, p.altitude)
+                        let baseAngle = (stroke.nibAngleDegrees ?? 45.0) * .pi / 180.0
+                        calNib = BrushMath.lerp(baseAngle, liveAngle, tiltBlend)
+                    } else {
+                        calNib = (stroke.nibAngleDegrees ?? 45.0) * .pi / 180.0
+                    }
                     w = BrushMath.calligraphyWidth(stroke, pressure: p.pressure, speed: v,
-                                                   direction: direction, nib: nibAngle, altitude: p.altitude)
-                    // 起笔切锋顿笔 vs 露锋入纸 (instant-lock at touchdown t=0 — ZERO delayed outward bloom!):
-                    // Firm/slow touchdown reaches full 顿笔 width IMMEDIATELY at t=0 (cos peak at 0), then
-                    // tightens cleanly into the lean stroke waist; light touchdown enters razor-sharp (露锋).
-                    let entrySpan = max(1.1, stroke.baseWidth * 1.35)
+                                                   direction: direction, nib: calNib, altitude: p.altitude)
+                    // 起笔切锋顿笔 vs 露锋入纸 (instant-lock at touchdown t=0, compensating for Apple Pencil's
+                    // estimated p[0]=0.08 initial force artifact!):
+                    // - Deliberate/slow start & especially downward 竖 strokes (sin(dir) > 0.40) immediately form
+                    //   a crisp oblique 切锋顿笔 head at t=0 and tighten into a lean bony waist.
+                    // - Fast light sweeps (撇/连笔/牵丝) enter razor-sharp as 露锋入纸.
+                    let entrySpan = max(1.2, stroke.baseWidth * 1.45)
                     if lengths[i] < entrySpan {
                         let tEntry = BrushMath.clamp(lengths[i] / entrySpan, 0, 1)
-                        let pressWeight = BrushMath.smoothstep(0.14, 0.40, p.pressure)
-                        let slowWeight = 1.0 - BrushMath.smoothstep(200, 760, rawV * (2.4 / max(0.5, stroke.baseWidth)))
+                        let scaledEntryV = rawV * (2.4 / max(0.5, stroke.baseWidth))
+                        let slowStart = 1.0 - BrushMath.smoothstep(140, 620, scaledEntryV)
+                        let downBias = BrushMath.smoothstep(0.32, 0.85, sin(direction))
+                        // Look at current pressure OR deliberate slow/vertical landing so p[0]=0.08 never starves 竖起笔!
+                        let pressWeight = BrushMath.smoothstep(0.10, 0.36, p.pressure)
+                        let deliberate = max(pressWeight, slowStart * (0.68 + 0.32 * downBias))
                         let instantDun = cos(tEntry * .pi * 0.5)
-                        let dunBoost = 0.28 * calligraphyEntryParam * pressWeight * slowWeight * instantDun
-                        let luFengCut = 0.38 * calligraphyEntryParam * (1.0 - pressWeight) * (1.0 - BrushMath.smoothstep(0.0, 0.70, tEntry))
-                        w *= max(0.42, 1.0 + dunBoost - luFengCut)
+                        let vertHeadGain = 1.0 + 0.42 * downBias
+                        let dunBoost = 0.34 * calligraphyEntryParam * deliberate * slowStart * vertHeadGain * instantDun
+                        let fastSweep = BrushMath.smoothstep(240, 720, scaledEntryV) * (1.0 - pressWeight)
+                        let luFengCut = 0.42 * calligraphyEntryParam * fastSweep * (1.0 - BrushMath.smoothstep(0.0, 0.72, tEntry))
+                        w *= max(0.38, 1.0 + dunBoost - luFengCut)
                     }
                     // 转折顿笔 (tight local probe ~1.1*bw so earlier segments never retroactively swell):
                     let calCornerProbe = max(1.0, stroke.baseWidth * 1.10)
@@ -668,23 +690,24 @@ final class InkStream {
                 // final width the instant the nib touches down (ZERO outward blooming, ZERO retroactive thickening!).
                 // The moment pressure drops or the pen flicks lightly off paper, the very tip sharpens cleanly into 出锋.
                 let taperStrength = BrushMath.clamp(flowTaperParam, 0, 1)
-                let dropGate = BrushMath.smoothstep(0.015, 0.095, pressureDrop)
-                let lightFlickGate = (1.0 - BrushMath.smoothstep(0.12, 0.28, last.pressure)) * motion
+                let dropGate = BrushMath.smoothstep(0.012, 0.085, pressureDrop)
+                let lightTipGate = 1.0 - BrushMath.smoothstep(0.06, 0.22, last.pressure)
+                let lightFlickGate = max(lightTipGate * (0.45 + 0.55 * motion), (1.0 - BrushMath.smoothstep(0.12, 0.30, last.pressure)) * motion)
                 let exitTrigger = max(dropGate, lightFlickGate)
-                let calDesired = min(4.8, stroke.baseWidth * (0.85 + 0.80 * taperStrength))
-                let calTaper = min(calDesired, min(state.length * 0.14, state.length - phase))
-                let calShort = BrushMath.smoothstep(stroke.baseWidth * 1.1, max(2.2, stroke.baseWidth * 2.4), state.length)
+                let calDesired = min(7.2, stroke.baseWidth * (1.05 + 0.95 * taperStrength))
+                let calTaper = min(calDesired, min(state.length * 0.22, state.length - phase))
+                let calShort = BrushMath.smoothstep(stroke.baseWidth * 0.85, max(1.8, stroke.baseWidth * 2.0), state.length)
                 let distFromEnd = state.length - lengths[i]
-                let touchdownGuard = max(1.0, stroke.baseWidth * 0.95)
+                let touchdownGuard = max(0.8, stroke.baseWidth * 0.75)
                 if endChunk && stroke.restedAtLift != true && exitTrigger > 0.02 && lengths[i] > touchdownGuard && calTaper > 0.08 && distFromEnd < calTaper && taperStrength > 0.02 {
                     let u = BrushMath.clamp(distFromEnd / calTaper, 0, 1) // 1 at taper start -> 0 at exit tip
                     let tip = 1.0 - u
-                    let cut = BrushMath.clamp(0.92 * exitTrigger * taperStrength, 0, 0.94)
-                    let bladeProfile = pow(tip, 1.35)
+                    let cut = BrushMath.clamp(0.96 * exitTrigger * taperStrength, 0, 0.96)
+                    let bladeProfile = pow(tip, 1.22)
                     w *= 1.0 - calShort * cut * bladeProfile
                 }
-                let exitFloor = stroke.baseWidth * BrushMath.lerp(0.20, 0.06, taperStrength)
-                widths.append(max(min(0.16, exitFloor), max(exitFloor, w)))
+                let exitFloor = stroke.baseWidth * BrushMath.lerp(0.18, 0.035, taperStrength)
+                widths.append(max(min(0.12, exitFloor), max(exitFloor, w)))
                 continue
             }
             if isFlowBezier {

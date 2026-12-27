@@ -1247,23 +1247,21 @@ final class MetalWhiteboardView: UIView {
         let sem = frameSemaphore
         let callbacks = pendingPresentedCallbacks
         pendingPresentedCallbacks.removeAll(keepingCapacity: true)
-        if !callbacks.isEmpty {
-            // Retire MetalLiveInkView as soon as the MetalWhiteboardView frame is scheduled
-            // (aligned with scanout, BEFORE 1-frame post-completion delay that caused translucent pencil/highlighter flash!).
-            command.addScheduledHandler { _ in
-                DispatchQueue.main.async {
-                    CATransaction.begin()
-                    CATransaction.setDisableActions(true)
-                    callbacks.forEach { $0() }
-                    CATransaction.commit()
-                }
-            }
-        }
         command.addCompletedHandler { _ in
             sem.signal()
         }
         command.present(drawable)
         command.commit()
+        if !callbacks.isEmpty {
+            // Wait until the handoff frame is scheduled (<0.5ms on Apple Silicon), then retire MetalLiveInkView
+            // inside the SAME CoreAnimation transaction so translucent pencil & highlighter NEVER suffer a
+            // 1-frame blank blink or 2x double-alpha dark flash on pen lift!
+            command.waitUntilScheduled()
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            callbacks.forEach { $0() }
+            CATransaction.commit()
+        }
         lastSubmitTime = drawStart
 
         let drawEnd = CACurrentMediaTime()

@@ -821,7 +821,7 @@ private struct EditorWorkspaceView: View {
                 }
             }
         }
-        .ignoresSafeArea(.container, edges: .top)
+        .ignoresSafeArea(.container, edges: [.top, .bottom])
         .onReceive(store.$externalReloadNoteID) { event in
             guard let event else { return }
             if primaryViewModel.item.id == event.id {
@@ -5910,7 +5910,7 @@ struct NotabilityBrushPopover: View {
     private var currentStyle: StrokeLineStyle { viewModel.settings.lineStyle(for: tool) }
 
     private var stabilizationLabel: String {
-        let s = viewModel.settings.stabilization
+        let s = viewModel.settings.stabilization(for: tool)
         if s < 0.05 { return "关" }
         if s < 0.35 { return "低" }
         if s < 0.68 { return "中" }
@@ -6020,8 +6020,8 @@ struct NotabilityBrushPopover: View {
                     HStack(spacing: 12) {
                         Slider(
                             value: Binding(
-                                get: { viewModel.settings.stabilization },
-                                set: { viewModel.settings.stabilization = $0 }
+                                get: { viewModel.settings.stabilization(for: tool) },
+                                set: { viewModel.settings.setStabilization($0, for: tool) }
                             ),
                             in: 0...1
                         )
@@ -6104,126 +6104,149 @@ struct NotabilityBrushPopover: View {
                     .foregroundStyle(.secondary)
             }
 
-            // Live calligraphy stroke preview responding to ALL 5 sliders:
-            // 起笔顿锋 -> 斜折切锋 -> 轻提牵丝 -> 重按行笔 -> 出锋收笔 (+ 运笔稳锋 jitter damping)
+            // Live calligraphic 2-character preview ("相 見" from《无题》) rendered with the exact
+            // wolf-hair brush math so all 5 sliders visibly transform 横/竖/撇/折/钩 in real time.
             ZStack {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(Color.secondary.opacity(0.10))
+                    .fill(Color.secondary.opacity(0.09))
                 Canvas { ctx, size in
-                    let n = 84
-                    let padX: CGFloat = 18
-                    let spanW = max(24, size.width - padX * 2)
-                    let topY = size.height * 0.22
-                    let botY = size.height * 0.68
-                    let midY = (topY + botY) * 0.5
-                    let previewBase = min(6.2, max(2.2, baseW * 1.30))
+                    struct CalGlyphStroke {
+                        let pts: [(Double, Double, Double)] // normalized (x, y, pressure)
+                        let hasDunEntry: Bool
+                        let hasSharpExit: Bool
+                    }
+                    // Character 1: 相 (木 + 目) — showcases 横, 竖切锋顿笔, 撇出锋, 折顿
+                    let xiang: [CalGlyphStroke] = [
+                        // 木: 横
+                        CalGlyphStroke(pts: [(0.08, 0.36, 0.56), (0.24, 0.33, 0.36), (0.42, 0.29, 0.62)], hasDunEntry: true, hasSharpExit: false),
+                        // 木: 竖 (经典切锋顿笔起笔 + 劲挺竖画)
+                        CalGlyphStroke(pts: [(0.27, 0.11, 0.72), (0.27, 0.32, 0.44), (0.27, 0.62, 0.42), (0.26, 0.89, 0.14)], hasDunEntry: true, hasSharpExit: true),
+                        // 木: 撇 (锋利出锋)
+                        CalGlyphStroke(pts: [(0.26, 0.35, 0.52), (0.19, 0.52, 0.34), (0.07, 0.74, 0.06)], hasDunEntry: false, hasSharpExit: true),
+                        // 木: 点
+                        CalGlyphStroke(pts: [(0.30, 0.44, 0.30), (0.37, 0.51, 0.68), (0.42, 0.56, 0.42)], hasDunEntry: false, hasSharpExit: false),
+                        // 目: 左竖
+                        CalGlyphStroke(pts: [(0.52, 0.22, 0.66), (0.52, 0.50, 0.44), (0.52, 0.82, 0.48)], hasDunEntry: true, hasSharpExit: false),
+                        // 目: 横折钩
+                        CalGlyphStroke(pts: [(0.53, 0.23, 0.42), (0.72, 0.19, 0.38), (0.86, 0.18, 0.82), (0.85, 0.48, 0.50), (0.84, 0.81, 0.58), (0.76, 0.75, 0.08)], hasDunEntry: false, hasSharpExit: true),
+                        // 目: 内三横
+                        CalGlyphStroke(pts: [(0.56, 0.40, 0.46), (0.70, 0.38, 0.34), (0.80, 0.36, 0.48)], hasDunEntry: true, hasSharpExit: false),
+                        CalGlyphStroke(pts: [(0.56, 0.58, 0.44), (0.70, 0.56, 0.34), (0.80, 0.54, 0.46)], hasDunEntry: true, hasSharpExit: false),
+                        CalGlyphStroke(pts: [(0.54, 0.77, 0.48), (0.70, 0.75, 0.40), (0.82, 0.74, 0.52)], hasDunEntry: true, hasSharpExit: false),
+                    ]
+                    // Character 2: 見 (目 + 儿) — showcases 竖折, 撇, 竖弯钩出锋
+                    let jian: [CalGlyphStroke] = [
+                        // 上部左竖
+                        CalGlyphStroke(pts: [(0.26, 0.14, 0.68), (0.26, 0.34, 0.44), (0.26, 0.54, 0.48)], hasDunEntry: true, hasSharpExit: false),
+                        // 上部横折
+                        CalGlyphStroke(pts: [(0.28, 0.15, 0.42), (0.54, 0.12, 0.36), (0.72, 0.11, 0.82), (0.71, 0.33, 0.48), (0.70, 0.53, 0.54)], hasDunEntry: false, hasSharpExit: false),
+                        // 内横
+                        CalGlyphStroke(pts: [(0.31, 0.28, 0.42), (0.52, 0.26, 0.34), (0.65, 0.25, 0.44)], hasDunEntry: true, hasSharpExit: false),
+                        CalGlyphStroke(pts: [(0.31, 0.40, 0.42), (0.52, 0.38, 0.34), (0.65, 0.37, 0.44)], hasDunEntry: true, hasSharpExit: false),
+                        CalGlyphStroke(pts: [(0.29, 0.52, 0.48), (0.52, 0.50, 0.40), (0.68, 0.49, 0.52)], hasDunEntry: true, hasSharpExit: false),
+                        // 下部撇 (飘逸出锋)
+                        CalGlyphStroke(pts: [(0.42, 0.55, 0.58), (0.33, 0.72, 0.36), (0.14, 0.90, 0.05)], hasDunEntry: true, hasSharpExit: true),
+                        // 下部竖弯钩 (顿笔转折 + 锐利向上出锋钩)
+                        CalGlyphStroke(pts: [(0.56, 0.55, 0.62), (0.55, 0.74, 0.46), (0.60, 0.85, 0.66), (0.78, 0.86, 0.62), (0.89, 0.82, 0.54), (0.87, 0.68, 0.05)], hasDunEntry: true, hasSharpExit: true),
+                    ]
+
+                    let glyphH = min(size.height - 16, 74)
+                    let glyphW = glyphH * 0.92
+                    let gap: CGFloat = 18
+                    let startX = (size.width - (glyphW * 2 + gap)) * 0.5
+                    let startY = (size.height - glyphH) * 0.5
+                    let previewBase = min(4.2, max(1.8, baseW * 0.68))
                     let nibAngle = 45.0 * Double.pi / 180.0
-                    let tremorAmp = CGFloat(pow(max(0, 1.0 - stability), 1.45) * 2.2)
+                    let tremorAmp = CGFloat(pow(max(0, 1.0 - stability), 1.55) * 1.15)
 
-                    // Multi-angle calligraphic S-fold curve sweeping through 45° (thin) & 135° (broad)
-                    // so 切锋角度感, 提按弹性, 起笔顿锋, 出锋锋利度, and 运笔稳锋 are ALL immediately visible.
-                    var pts: [CGPoint] = []
-                    pts.reserveCapacity(n)
-                    for i in 0..<n {
-                        let t = Double(i) / Double(n - 1)
-                        let baseX = padX + CGFloat(t) * spanW
-                        // Sharp calligraphic rise -> steep diagonal drop (135° broad) -> light up-right 提 (45° thin) -> sweeping 捺出锋
-                        let wave: Double
-                        if t < 0.28 {
-                            let u = t / 0.28
-                            wave = -0.35 - 0.55 * sin(u * .pi * 0.5) // upward-right 横
-                        } else if t < 0.54 {
-                            let u = (t - 0.28) / 0.26
-                            wave = -0.90 + 1.80 * (0.5 - 0.5 * cos(u * .pi)) // steep down-right/fold
-                        } else if t < 0.74 {
-                            let u = (t - 0.54) / 0.20
-                            wave = 0.90 - 1.35 * (0.5 - 0.5 * cos(u * .pi)) // crisp up-right 提 (parallel to 45° nib)
-                        } else {
-                            let u = (t - 0.74) / 0.26
-                            wave = -0.45 + 0.95 * pow(u, 1.15) // sweeping 捺/出锋
+                    func drawGlyph(_ strokes: [CalGlyphStroke], originX: CGFloat, seedOffset: Double) {
+                        for (sIdx, gs) in strokes.enumerated() {
+                            guard gs.pts.count >= 2 else { continue }
+                            var sampled: [(CGPoint, Double)] = []
+                            let segs = gs.pts.count - 1
+                            let sub = 10
+                            for seg in 0..<segs {
+                                let p0 = gs.pts[max(0, seg - 1)]
+                                let p1 = gs.pts[seg]
+                                let p2 = gs.pts[seg + 1]
+                                let p3 = gs.pts[min(segs, seg + 2)]
+                                for k in 0..<(seg == segs - 1 ? sub + 1 : sub) {
+                                    let t = Double(k) / Double(sub)
+                                    let t2 = t * t, t3 = t2 * t
+                                    let x = 0.5 * ((2 * p1.0) + (-p0.0 + p2.0) * t + (2 * p0.0 - 5 * p1.0 + 4 * p2.0 - p3.0) * t2 + (-p0.0 + 3 * p1.0 - 3 * p2.0 + p3.0) * t3)
+                                    let y = 0.5 * ((2 * p1.1) + (-p0.1 + p2.1) * t + (2 * p0.1 - 5 * p1.1 + 4 * p2.1 - p3.1) * t2 + (-p0.1 + 3 * p1.1 - 3 * p2.1 + p3.1) * t3)
+                                    let pr = p1.2 + (p2.2 - p1.2) * t
+                                    let phase = Double(sIdx) * 3.7 + seedOffset + (Double(seg) + t) * 7.5
+                                    let jx = tremorAmp * CGFloat(sin(phase * 3.1) * 0.55)
+                                    let jy = tremorAmp * CGFloat(cos(phase * 2.7) * 0.55)
+                                    sampled.append((CGPoint(x: originX + CGFloat(x) * glyphW + jx, y: startY + CGFloat(y) * glyphH + jy), pr))
+                                }
+                            }
+                            let count = sampled.count
+                            guard count >= 2 else { continue }
+                            var leftPts: [CGPoint] = []
+                            var rightPts: [CGPoint] = []
+                            leftPts.reserveCapacity(count)
+                            rightPts.reserveCapacity(count)
+                            var rFirst: CGFloat = 0.5
+                            for i in 0..<count {
+                                let tAll = Double(i) / Double(count - 1)
+                                let a = sampled[max(0, i - 1)].0
+                                let b = sampled[min(count - 1, i + 1)].0
+                                let dx = Double(b.x - a.x), dy = Double(b.y - a.y)
+                                let len = max(0.001, hypot(dx, dy))
+                                let dir = atan2(dy, dx)
+                                let u = BrushMath.clamp((sampled[i].1 - 0.025) / 0.86, 0, 1)
+                                let shaped = 0.20 * pow(u, 0.92) + 0.80 * pow(u, 1.68)
+                                let gain = BrushMath.lerp(BrushMath.lerp(0.66, 0.10, flex), BrushMath.lerp(1.18, 1.98, flex), shaped)
+                                let flat = FlowBezier.chiselFactor(direction: dir, nibAngle: nibAngle, chisel: chisel)
+                                var w = previewBase * gain * flat
+                                if gs.hasDunEntry && tAll < 0.20 {
+                                    let te = tAll / 0.20
+                                    let instantDun = cos(te * .pi * 0.5)
+                                    let downBias = BrushMath.smoothstep(0.32, 0.85, sin(dir))
+                                    w *= 1.0 + (0.34 + 0.16 * downBias) * entry * instantDun
+                                }
+                                if gs.hasSharpExit && tAll > 0.72 {
+                                    let tip = (tAll - 0.72) / 0.28
+                                    w *= max(0.05, 1.0 - 0.95 * taper * pow(tip, 1.22))
+                                }
+                                let r = CGFloat(max(0.22, w * 0.5))
+                                if i == 0 { rFirst = r }
+                                let nx = CGFloat(-dy / len), ny = CGFloat(dx / len)
+                                let pt = sampled[i].0
+                                leftPts.append(CGPoint(x: pt.x + nx * r, y: pt.y + ny * r))
+                                rightPts.append(CGPoint(x: pt.x - nx * r, y: pt.y - ny * r))
+                            }
+                            var ribbon = Path()
+                            ribbon.move(to: leftPts[0])
+                            for pt in leftPts.dropFirst() { ribbon.addLine(to: pt) }
+                            for pt in rightPts.reversed() { ribbon.addLine(to: pt) }
+                            ribbon.closeSubpath()
+                            ctx.fill(ribbon, with: .color(inkColor))
+                            let p0 = sampled[0].0
+                            ctx.fill(Path(ellipseIn: CGRect(x: p0.x - rFirst, y: p0.y - rFirst, width: rFirst * 2, height: rFirst * 2)), with: .color(inkColor))
                         }
-                        let jitter = tremorAmp * CGFloat(sin(t * 46.0) * 0.65 + cos(t * 79.0) * 0.35) * CGFloat(sin(t * .pi))
-                        let y = midY + CGFloat(wave) * (botY - topY) * 0.46 + jitter
-                        pts.append(CGPoint(x: baseX, y: y))
                     }
 
-                    var radii: [CGFloat] = []
-                    radii.reserveCapacity(n)
-                    for i in 0..<n {
-                        let t = Double(i) / Double(n - 1)
-                        let a = pts[max(0, i - 1)]
-                        let b = pts[min(n - 1, i + 1)]
-                        let dir = atan2(Double(b.y - a.y), Double(b.x - a.x))
-
-                        // Synthetic pressure: 顿笔起笔 -> 折按 -> 轻提牵丝 -> 重按捺 -> 提锋出尖
-                        let pEntry = 0.44 * exp(-pow((t - 0.05) / 0.07, 2))
-                        let pFold = 0.48 * exp(-pow((t - 0.34) / 0.09, 2))
-                        let pLift = -0.36 * exp(-pow((t - 0.63) / 0.10, 2))
-                        let pPress = 0.58 * exp(-pow((t - 0.80) / 0.09, 2))
-                        let pressure = BrushMath.clamp(0.30 + pEntry + pFold + pLift + pPress - 0.28 * pow(t, 2.4), 0.04, 0.94)
-
-                        let u = BrushMath.clamp((pressure - 0.025) / 0.82, 0, 1)
-                        let shaped = 0.22 * pow(u, 0.95) + 0.78 * pow(u, 1.72)
-                        let gain = BrushMath.lerp(BrushMath.lerp(0.68, 0.11, flex), BrushMath.lerp(1.18, 1.94, flex), shaped)
-                        let flat = FlowBezier.chiselFactor(direction: dir, nibAngle: nibAngle, chisel: chisel)
-                        var w = previewBase * gain * flat
-
-                        // 起笔顿锋 (0 = plain taper, 1 = crisp calligraphic 顿笔 shoulder)
-                        if t < 0.16 {
-                            let te = t / 0.16
-                            let dunShape = sin(te * .pi) * (1.0 - 0.25 * te)
-                            w *= BrushMath.lerp(0.55 + 0.45 * te, 1.0 + 0.58 * dunShape, entry)
-                        }
-                        // 出锋收笔 (0 = rounded finish, 1 = razor-sharp wolf-hair needle blade)
-                        if t > 0.78 {
-                            let tip = (t - 0.78) / 0.22
-                            w *= max(0.06, 1.0 - 0.92 * taper * pow(tip, 1.35))
-                        }
-                        radii.append(CGFloat(max(0.30, w * 0.5)))
+                    // Subtle faint 米字格 guides for authentic calligraphy preview aesthetics
+                    let gridColor = Color.secondary.opacity(0.14)
+                    for boxX in [startX, startX + glyphW + gap] {
+                        let rect = CGRect(x: boxX, y: startY, width: glyphW, height: glyphH)
+                        ctx.stroke(Path(roundedRect: rect, cornerRadius: 4), with: .color(gridColor), lineWidth: 0.6)
+                        var cross = Path()
+                        cross.move(to: CGPoint(x: rect.midX, y: rect.minY))
+                        cross.addLine(to: CGPoint(x: rect.midX, y: rect.maxY))
+                        cross.move(to: CGPoint(x: rect.minX, y: rect.midY))
+                        cross.addLine(to: CGPoint(x: rect.maxX, y: rect.midY))
+                        ctx.stroke(cross, with: .color(gridColor), style: StrokeStyle(lineWidth: 0.5, dash: [2, 2]))
                     }
 
-                    var leftPts: [CGPoint] = []
-                    var rightPts: [CGPoint] = []
-                    for i in 0..<n {
-                        let a = pts[max(0, i - 1)]
-                        let b = pts[min(n - 1, i + 1)]
-                        let dx = b.x - a.x, dy = b.y - a.y
-                        let len = max(0.001, hypot(dx, dy))
-                        let nx = -dy / len, ny = dx / len
-                        let r = radii[i]
-                        leftPts.append(CGPoint(x: pts[i].x + nx * r, y: pts[i].y + ny * r))
-                        rightPts.append(CGPoint(x: pts[i].x - nx * r, y: pts[i].y - ny * r))
-                    }
-                    var ribbon = Path()
-                    if let first = leftPts.first {
-                        ribbon.move(to: first)
-                        for p in leftPts.dropFirst() { ribbon.addLine(to: p) }
-                        for p in rightPts.reversed() { ribbon.addLine(to: p) }
-                        ribbon.closeSubpath()
-                    }
-                    ctx.fill(ribbon, with: .color(inkColor))
-                    if let p0 = pts.first, let r0 = radii.first {
-                        ctx.fill(Path(ellipseIn: CGRect(x: p0.x - r0, y: p0.y - r0, width: r0 * 2, height: r0 * 2)), with: .color(inkColor))
-                    }
-                }
-                VStack {
-                    Spacer()
-                    HStack {
-                        Text("起笔顿锋")
-                        Spacer()
-                        Text("折按切锋")
-                        Spacer()
-                        Text("提按牵丝")
-                        Spacer()
-                        Text("出锋收笔")
-                    }
-                    .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 10)
-                    .padding(.bottom, 4)
+                    drawGlyph(xiang, originX: startX, seedOffset: 0.0)
+                    drawGlyph(jian, originX: startX + glyphW + gap, seedOffset: 11.3)
                 }
             }
-            .frame(height: 66)
+            .frame(height: 92)
 
             VStack(alignment: .leading, spacing: 10) {
                 compactSlider(title: "提按弹性", value: Binding(
@@ -6338,8 +6361,8 @@ struct NotabilityBrushPopover: View {
                 ))
 
                 compactSlider(title: "笔画稳定", value: Binding(
-                    get: { viewModel.settings.stabilization },
-                    set: { viewModel.settings.stabilization = $0 }
+                    get: { viewModel.settings.stabilization(for: .pencil) },
+                    set: { viewModel.settings.setStabilization($0, for: .pencil) }
                 ))
 
                 Toggle("铅笔倾斜阴影", isOn: Binding(
@@ -7812,6 +7835,105 @@ struct LayersPanel: View {
         }
     }
 
+    @ViewBuilder
+    private func layerThumbnail(for layer: InkLayer) -> some View {
+        let pageIdx = viewModel.currentPage
+        let pageContent = viewModel.ink.content(for: pageIdx)
+        let firstLayerID = viewModel.ink.layers.first?.id
+        let isFirst = (layer.id == firstLayerID)
+        let isBoard = viewModel.item.isWhiteboard
+        let ownedStrokes = pageContent.strokes.filter { ($0.layerID ?? firstLayerID) == layer.id || (isFirst && $0.layerID == nil) }
+        let ownedImages = pageContent.images.filter { ($0.layerID ?? firstLayerID) == layer.id || (isFirst && $0.layerID == nil) }
+        let ownedTexts = pageContent.texts.filter { ($0.layerID ?? firstLayerID) == layer.id || (isFirst && $0.layerID == nil) }
+        let ownedTapes = pageContent.tapes.filter { ($0.layerID ?? firstLayerID) == layer.id || (isFirst && $0.layerID == nil) }
+
+        Canvas { ctx, size in
+            // Clean paper backdrop
+            ctx.fill(Path(CGRect(origin: .zero, size: size)), with: .color(.white))
+            guard !ownedStrokes.isEmpty || !ownedImages.isEmpty || !ownedTexts.isEmpty || !ownedTapes.isEmpty else { return }
+
+            let sourceRect: CGRect
+            if isBoard {
+                var union = CGRect.null
+                for s in pageContent.strokes { union = union.union(InkGeometry.strokeBounds(s)) }
+                for im in pageContent.images {
+                    union = union.union(CGRect(x: im.x, y: im.y, width: im.width, height: im.height))
+                }
+                for tx in pageContent.texts {
+                    union = union.union(CGRect(x: tx.x, y: tx.y, width: max(20, tx.width), height: max(18, tx.fontSize * 1.4)))
+                }
+                for tp in pageContent.tapes {
+                    union = union.union(InkGeometry.bounds(of: tp.points.map(\.cgPoint)))
+                }
+                if union.isNull || union.width < 10 || union.height < 10 {
+                    sourceRect = CGRect(x: 0, y: 0, width: 600, height: 600)
+                } else {
+                    let pad = max(24, max(union.width, union.height) * 0.08)
+                    sourceRect = union.insetBy(dx: -pad, dy: -pad)
+                }
+            } else {
+                let pageSz = viewModel.pageSize(pageIdx)
+                sourceRect = CGRect(origin: .zero, size: CGSize(width: max(1, pageSz.width), height: max(1, pageSz.height)))
+            }
+
+            let padPx: CGFloat = 2.5
+            let availW = max(1, size.width - padPx * 2)
+            let availH = max(1, size.height - padPx * 2)
+            let scale = min(availW / max(1, sourceRect.width), availH / max(1, sourceRect.height))
+            let ox = padPx + (availW - sourceRect.width * scale) * 0.5 - sourceRect.minX * scale
+            let oy = padPx + (availH - sourceRect.height * scale) * 0.5 - sourceRect.minY * scale
+
+            for im in ownedImages {
+                let r = CGRect(x: ox + CGFloat(im.x) * scale, y: oy + CGFloat(im.y) * scale,
+                               width: max(2, CGFloat(im.width) * scale), height: max(2, CGFloat(im.height) * scale))
+                ctx.fill(Path(roundedRect: r, cornerRadius: 1), with: .color(Color.blue.opacity(0.22)))
+            }
+            for tx in ownedTexts {
+                let r = CGRect(x: ox + CGFloat(tx.x) * scale, y: oy + CGFloat(tx.y) * scale,
+                               width: max(3, CGFloat(max(20, tx.width)) * scale), height: max(1.5, CGFloat(max(18, tx.fontSize * 1.4)) * scale))
+                ctx.fill(Path(roundedRect: r, cornerRadius: 0.8), with: .color(Color.primary.opacity(0.25)))
+            }
+            for tp in ownedTapes where tp.points.count >= 2 {
+                var p = Path()
+                let pts = tp.points
+                p.move(to: CGPoint(x: ox + CGFloat(pts[0].x) * scale, y: oy + CGFloat(pts[0].y) * scale))
+                for pt in pts.dropFirst() {
+                    p.addLine(to: CGPoint(x: ox + CGFloat(pt.x) * scale, y: oy + CGFloat(pt.y) * scale))
+                }
+                ctx.stroke(p, with: .color(Color(uiColor: UIColor(hex: tp.colorHex)).opacity(0.65)),
+                           style: StrokeStyle(lineWidth: max(1.5, CGFloat(tp.width) * scale), lineCap: .round, lineJoin: .round))
+            }
+            for s in ownedStrokes where !s.points.isEmpty {
+                let step = max(1, s.points.count / 24)
+                var p = Path()
+                let first = s.points[0]
+                p.move(to: CGPoint(x: ox + CGFloat(first.x) * scale, y: oy + CGFloat(first.y) * scale))
+                if s.points.count == 1 {
+                    p.addLine(to: CGPoint(x: ox + CGFloat(first.x) * scale + 0.5, y: oy + CGFloat(first.y) * scale))
+                } else {
+                    var idx = step
+                    while idx < s.points.count {
+                        let pt = s.points[idx]
+                        p.addLine(to: CGPoint(x: ox + CGFloat(pt.x) * scale, y: oy + CGFloat(pt.y) * scale))
+                        idx += step
+                    }
+                    if let last = s.points.last {
+                        p.addLine(to: CGPoint(x: ox + CGFloat(last.x) * scale, y: oy + CGFloat(last.y) * scale))
+                    }
+                }
+                let col = Color(uiColor: UIColor(hex: s.colorHex)).opacity(s.tool == .highlighter ? 0.42 : 0.92)
+                if s.shapeFilled == true {
+                    var fp = p
+                    fp.closeSubpath()
+                    ctx.fill(fp, with: .color(Color(uiColor: UIColor(hex: s.effectiveFillColorHex)).opacity(0.35)))
+                }
+                ctx.stroke(p, with: .color(col),
+                           style: StrokeStyle(lineWidth: max(0.85, min(3.2, CGFloat(s.baseWidth) * scale * 1.15)), lineCap: .round, lineJoin: .round))
+            }
+        }
+        .opacity(layer.visible ? max(0.25, layer.opacity) : 0.30)
+    }
+
     private func layerRow(_ layer: InkLayer) -> some View {
         let active = !isSelecting && viewModel.ink.activeLayer.id == layer.id
         let isPicked = selectedLayerIDs.contains(layer.id)
@@ -7827,14 +7949,14 @@ struct LayersPanel: View {
                         .frame(width: 24, height: 24)
                 }
 
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(Color.white)
-                    .frame(width: 36, height: 36)
+                layerThumbnail(for: layer)
+                    .frame(width: 40, height: 36)
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder(Color.black.opacity(0.08), lineWidth: 0.7)
+                            .strokeBorder(Color.black.opacity(0.10), lineWidth: 0.7)
                     )
-                    .shadow(color: .black.opacity(0.05), radius: 2, y: 1)
+                    .shadow(color: .black.opacity(0.06), radius: 2, y: 1)
 
                 Text(layer.name)
                     .font(.body.weight(active ? .medium : .regular))
@@ -8938,11 +9060,6 @@ private struct WritingPreferences:View {
                 Toggle("手掌防误触",isOn:$settings.palmRejection)
                 Toggle("允许手指书写",isOn:$settings.fingerDrawing)
                 Preference("擦除后切回上一工具","autoReturnPen")
-                HStack {
-                    Text("防抖")
-                    Slider(value:Binding(get:{ settings.stabilization },set:{ settings.stabilization = $0; settings.aeroStability = $0 }),in:0...1)
-                    Text(settings.stabilization,format:.percent.precision(.fractionLength(0)))
-                }
             }
             Section("Apple Pencil") {
                 Preference("触觉反馈","disablePencilHaptics",true)

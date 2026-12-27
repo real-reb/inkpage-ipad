@@ -1210,17 +1210,19 @@ struct ToolSettings: Codable, Equatable {
     var aeroAutoSmooth = PenDefaults.smoothing
     // 书法笔 (Wolf-hair Chinese calligraphy brush defaults tuned for Xiaokai / running script)
     enum CalligraphyDefaults {
-        static let stability = 0.18
+        static let stability = 0.08
         static let flex = 0.88
-        static let taper = 0.84
-        static let chisel = 0.42
-        static let entry = 0.66
+        static let taper = 0.86
+        static let chisel = 0.44
+        static let entry = 0.68
     }
     var calligraphyStability = CalligraphyDefaults.stability
     var calligraphyFlex = CalligraphyDefaults.flex
     var calligraphyTaper = CalligraphyDefaults.taper
     var calligraphyChisel = CalligraphyDefaults.chisel
     var calligraphyEntry = CalligraphyDefaults.entry
+    // Per-brush independent stabilization overrides (ballpoint, pencil, highlighter, etc.)
+    var toolStabilizations: [String: Double] = [:]
     // FlowBezier: 墨羽笔 (InkFeather)
     var featherFlex: Double = 0.84         // 0...1
     var featherInkDensity: Double = 0.89   // 0...1
@@ -1256,6 +1258,7 @@ struct ToolSettings: Codable, Equatable {
         case glassOpacity, toolbarOrder, hiddenTools
         case penProfileVersion, aeroStability, aeroFlex, aeroTaper, aeroChisel, aeroAutoSmooth
         case calligraphyStability, calligraphyFlex, calligraphyTaper, calligraphyChisel, calligraphyEntry
+        case toolStabilizations
         case featherFlex, featherInkDensity, featherTiltShade, featherGrain
     }
 
@@ -1324,6 +1327,7 @@ struct ToolSettings: Codable, Equatable {
         calligraphyTaper = try c.decodeIfPresent(Double.self, forKey: .calligraphyTaper) ?? CalligraphyDefaults.taper
         calligraphyChisel = try c.decodeIfPresent(Double.self, forKey: .calligraphyChisel) ?? CalligraphyDefaults.chisel
         calligraphyEntry = try c.decodeIfPresent(Double.self, forKey: .calligraphyEntry) ?? CalligraphyDefaults.entry
+        toolStabilizations = try c.decodeIfPresent([String: Double].self, forKey: .toolStabilizations) ?? [:]
         featherFlex = try c.decodeIfPresent(Double.self, forKey: .featherFlex) ?? 0.84
         featherInkDensity = try c.decodeIfPresent(Double.self, forKey: .featherInkDensity) ?? 0.89
         featherTiltShade = try c.decodeIfPresent(Double.self, forKey: .featherTiltShade) ?? 0.24
@@ -1342,9 +1346,43 @@ struct ToolSettings: Codable, Equatable {
             seen.append(kind)
         }
         for kind in ToolKind.allCases where !seen.contains(kind) {
-            seen.append(kind)
+            if kind == .calligraphyBrush {
+                if let aeroIdx = seen.firstIndex(of: .aeroPen) {
+                    seen.insert(.calligraphyBrush, at: aeroIdx + 1)
+                } else if let bpIdx = seen.firstIndex(of: .ballpoint) {
+                    seen.insert(.calligraphyBrush, at: bpIdx)
+                } else {
+                    seen.insert(.calligraphyBrush, at: 0)
+                }
+            } else {
+                seen.append(kind)
+            }
         }
         return seen.filter { $0 != .fountainPen && $0 != .inkFeather }
+    }
+
+    /// Independent per-brush stabilization accessor (0...1).
+    func stabilization(for tool: ToolKind) -> Double {
+        switch tool {
+        case .aeroPen:
+            return aeroStability
+        case .calligraphyBrush:
+            return calligraphyStability
+        default:
+            return toolStabilizations[tool.rawValue] ?? stabilization
+        }
+    }
+
+    mutating func setStabilization(_ value: Double, for tool: ToolKind) {
+        let clamped = BrushMath.clamp(value, 0, 1)
+        switch tool {
+        case .aeroPen:
+            aeroStability = clamped
+        case .calligraphyBrush:
+            calligraphyStability = clamped
+        default:
+            toolStabilizations[tool.rawValue] = clamped
+        }
     }
 
     var normalizedToolbarOrder: [ToolKind] {

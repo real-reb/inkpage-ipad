@@ -312,6 +312,70 @@ final class MetalLiveInkView: UIView {
         return Float(BrushMath.clamp((0.11 + 0.65 * pow(f, 1.22)) * tiltAir, 0.06, 0.78))
     }
 
+    /// Collapses collinear sub-0.35pt micro-segments emitted during slow drawing into clean tapered capsules,
+    /// eliminating micro-capsule SDF seams/splits during slow calligraphy strokes while staying 1:1 with lifted ink.
+    static func simplifyLiveCapsules(_ points: [InkPoint], _ widths: [Double], baseWidth: Double) -> ([InkPoint], [Double]) {
+        guard points.count > 2, points.count == widths.count else { return (points, widths) }
+        let posTol = max(0.05, min(0.22, baseWidth * 0.035))
+        let widthTol = max(0.035, baseWidth * 0.028)
+        let maxLen = max(2.8, baseWidth * 2.2)
+        var outPts = [InkPoint]()
+        var outW = [Double]()
+        outPts.reserveCapacity(points.count / 2 + 2)
+        outW.reserveCapacity(widths.count / 2 + 2)
+        var anchor = 0
+        outPts.append(points[0])
+        outW.append(widths[0])
+        var i = 1
+        let lastIdx = points.count - 1
+        while i < lastIdx {
+            let a = points[anchor]
+            let wa = widths[anchor]
+            var best = i
+            var j = i + 1
+            while j <= lastIdx {
+                let b = points[j]
+                let wb = widths[j]
+                let dx = b.x - a.x
+                let dy = b.y - a.y
+                let segLen = hypot(dx, dy)
+                if segLen > maxLen { break }
+                var ok = true
+                if segLen > 1e-5 {
+                    let invLen = 1.0 / segLen
+                    for k in (anchor + 1)..<j {
+                        let pk = points[k]
+                        let t = BrushMath.clamp(((pk.x - a.x) * dx + (pk.y - a.y) * dy) * (invLen * invLen), 0, 1)
+                        let px = a.x + dx * t
+                        let py = a.y + dy * t
+                        if hypot(pk.x - px, pk.y - py) > posTol { ok = false; break }
+                        let wk = wa + (wb - wa) * t
+                        if abs(widths[k] - wk) > widthTol { ok = false; break }
+                    }
+                } else {
+                    for k in (anchor + 1)..<j {
+                        if abs(widths[k] - wa) > widthTol { ok = false; break }
+                    }
+                }
+                if ok {
+                    best = j
+                    j += 1
+                } else {
+                    break
+                }
+            }
+            outPts.append(points[best])
+            outW.append(widths[best])
+            anchor = best
+            i = best + 1
+        }
+        if anchor < lastIdx {
+            outPts.append(points[lastIdx])
+            outW.append(widths[lastIdx])
+        }
+        return (outPts, outW)
+    }
+
     /// Builds degenerate-separated triangle-strip quads for variable-width round-ended tapered capsules.
     static func appendCapsules(_ points: [InkPoint], _ widths: [Double], padding: Double,
                                strokeForPencilWeight: InkStroke? = nil, into out: inout [InkGPUVertex]) {
@@ -506,10 +570,13 @@ final class MetalLiveInkView: UIView {
                 }
             }
         } else {
+            let bw = stroke.baseWidth
             stream.mesh(stroke, predictions: predictions, append: { points, widths in
-                Self.appendCapsules(points, widths, padding: padding, strokeForPencilWeight: nil, into: &added)
+                let (sp, sw) = Self.simplifyLiveCapsules(points, widths, baseWidth: bw)
+                Self.appendCapsules(sp, sw, padding: padding, strokeForPencilWeight: nil, into: &added)
             }, tail: { points, widths in
-                Self.appendCapsules(points, widths, padding: padding, strokeForPencilWeight: nil, into: &self.tail)
+                let (sp, sw) = Self.simplifyLiveCapsules(points, widths, baseWidth: bw)
+                Self.appendCapsules(sp, sw, padding: padding, strokeForPencilWeight: nil, into: &self.tail)
             })
         }
         if !added.isEmpty {
@@ -966,9 +1033,9 @@ vertex Raster inkVertex(uint i [[vertex_id]], device const InkVertex *v [[buffer
     return {float4(p*u.transform.xy + u.transform.zw, 0, 1), v[i].xyuv.zw, v[i].shape, p};
 }
 static inline float sdUnevenCapsuleLive(float2 p, float h, float r1, float r2) {
-    if (h < 0.0001f) { return length(p) - max(r1, r2); }
+    if (h < 0.0005f) { return length(p) - max(r1, r2); }
     float b = (r1 - r2) / h;
-    if (abs(b) >= 0.999f) {
+    if (abs(b) >= 0.985f) {
         return min(length(p) - r1, length(p - float2(h, 0.0f)) - r2);
     }
     float2 q = float2(abs(p.y), p.x);

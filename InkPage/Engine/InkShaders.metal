@@ -9,9 +9,9 @@ vertex Raster inkVertex(uint i [[vertex_id]], device const InkVertex *v [[buffer
     return {float4(p*u.transform.xy + u.transform.zw, 0, 1), v[i].xyuv.zw, v[i].shape, p};
 }
 static inline float sdUnevenCapsuleExact(float2 p, float h, float r1, float r2) {
-    if (h < 0.0001f) { return length(p) - max(r1, r2); }
+    if (h < 0.0005f) { return length(p) - max(r1, r2); }
     float b = (r1 - r2) / h;
-    if (abs(b) >= 0.999f) {
+    if (abs(b) >= 0.985f) {
         return min(length(p) - r1, length(p - float2(h, 0.0f)) - r2);
     }
     float2 q = float2(abs(p.y), p.x);
@@ -28,6 +28,7 @@ fragment float4 inkFragment(Raster in [[stage_in]], constant Uniforms &u [[buffe
     float d = sdUnevenCapsuleExact(in.uv, in.shape.x, in.shape.y, in.shape.z);
     float px = max(length(float2(dfdx(d), dfdy(d))), 0.00001f);
     float a = saturate(0.5f - d / px);
+    if (a <= 0.001f) { discard_fragment(); }
     if (u.style.x > 0.5f) {
         float2 cell = floor(in.page*float2(3,7));
         float grain = fract(sin(dot(cell,float2(12.9898f,78.233f)))*43758.54f);

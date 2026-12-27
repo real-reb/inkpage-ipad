@@ -2209,12 +2209,12 @@ enum StrokeRenderer {
         }
         let avgWidth = max(2.0, sumWidth / Double(anchors.count))
 
-        // Paper-locked jittered grid spacing matched to contour graphite granule scale,
-        // with an upper stamp cap so giant full-page shapes stay fast.
-        let baseStep = max(2.2, avgWidth * 0.56)
+        // Paper-locked jittered grid spacing matched tightly to contour graphite granule scale
+        // so interior fill density blends seamlessly into the pencil outline without pale gaps.
+        let baseStep = max(1.75, avgWidth * 0.44)
         let boxArea = max(1.0, Double(box.width * box.height))
-        let cellStep = max(baseStep, sqrt(boxArea / 1400.0))
-        let scaleBoost = min(1.85, sqrt(max(1.0, cellStep / max(baseStep, 0.001))))
+        let cellStep = max(baseStep, sqrt(boxArea / 2200.0))
+        let scaleBoost = min(1.90, sqrt(max(1.0, cellStep / max(baseStep, 0.001))))
 
         let pixelScale = max(1.0, Double(hypot(context.ctm.a, context.ctm.b)))
         let footprint = maxWidth * scaleBoost * pixelScale * 2.88
@@ -2287,35 +2287,35 @@ enum StrokeRenderer {
                 let localWidth = wSum > 0 ? widthAcc / wSum : avgWidth
                 let localTilt = wSum > 0 ? tiltAcc / wSum : 0.0
 
-                // Natural paper-tooth micro-skip at light pressure so white paper pores breathe naturally
-                let keepProb = BrushMath.clamp(0.54 + 0.42 * localF, 0.52, 0.96)
+                // Natural paper-tooth micro-skip tuned so graphite fills match the contour's real pigment density
+                let keepProb = BrushMath.clamp(0.70 + 0.28 * localF, 0.68, 0.98)
                 if u3 > keepProb { continue }
 
-                // Smooth feathering right against a pencil contour avoids both a razor seam and dark overlap ring
+                // Tight inward feathering right up to the pencil contour eliminates the pale halo gap
+                // while still preventing an artificial double-dark ring along the boundary.
                 var edgeFade = 1.0
                 if isPencilOutline {
                     let dist = sqrt(minD2)
-                    let edgeT = BrushMath.clamp((dist - localWidth * 0.06) / max(localWidth * 0.44, 0.5), 0.0, 1.0)
-                    edgeFade = edgeT * edgeT * (3.0 - 2.0 * edgeT)
-                    if edgeFade < 0.03 { continue }
+                    let edgeT = BrushMath.clamp((dist - localWidth * 0.015) / max(localWidth * 0.24, 0.30), 0.0, 1.0)
+                    edgeFade = 0.25 + 0.75 * (edgeT * edgeT * (3.0 - 2.0 * edgeT))
                 }
 
                 let band = soft ? min(4, Int(localF * 5)) : min(7, Int(localF * 8))
                 let key = band * 8 + variant
-                let tiltAir = 1.0 - 0.24 * localTilt
+                let tiltAir = 1.0 - 0.20 * localTilt
                 let rawAlpha: Double
                 if !hasPressure {
-                    rawAlpha = (isGoodNotesPencil ? 0.46 : (soft ? 0.54 : 0.64)) * contourDensity * tiltAir
+                    rawAlpha = (isGoodNotesPencil ? 0.54 : (soft ? 0.60 : 0.68)) * contourDensity * tiltAir
                 } else if isGoodNotesPencil {
-                    rawAlpha = (0.12 + 0.44 * pow(localF, 1.25)) * contourDensity * tiltAir
+                    rawAlpha = (0.18 + 0.50 * pow(localF, 1.15)) * contourDensity * tiltAir
                 } else {
-                    rawAlpha = (soft ? (0.11 + 0.50 * localF) : (0.13 + 0.72 * localF)) * contourDensity
+                    rawAlpha = (soft ? (0.16 + 0.54 * localF) : (0.18 + 0.74 * localF)) * contourDensity
                 }
-                let grainJitter = 0.84 + 0.28 * Double((h >> 51) & 0xFF) / 255.0
-                let finalAlpha = BrushMath.clamp(rawAlpha * 0.84 * edgeFade * grainJitter * (fillOpacity / max(contourDensity, 0.2)), 0.01, 0.95)
+                let grainJitter = 0.86 + 0.26 * Double((h >> 51) & 0xFF) / 255.0
+                let finalAlpha = BrushMath.clamp(rawAlpha * 0.94 * edgeFade * grainJitter * (fillOpacity / max(contourDensity, 0.2)), 0.02, 0.96)
                 context.setAlpha(CGFloat(finalAlpha))
 
-                let stampWidth = localWidth * scaleBoost * (0.90 + 0.22 * u1)
+                let stampWidth = localWidth * scaleBoost * (0.96 + 0.24 * u1)
                 if let image = sprites?.image(key) {
                     let r = stampWidth * 0.64
                     context.draw(image, in: CGRect(x: px - r, y: py - r, width: r * 2, height: r * 2))

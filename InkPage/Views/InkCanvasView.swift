@@ -847,7 +847,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     context.setAlpha(CGFloat(lyr.opacity))
                 }
                 let dimmedFill = !dimmed && s.shapeFilled == true && dimFills.contains(s.id)
-                if s.tool == .pencil, [7, 8, 9, 11].contains(s.inkVersion ?? 0) {
+                if s.tool == .pencil, s.shapeFilled != true, [7, 8, 9, 11].contains(s.inkVersion ?? 0) {
                     StrokeRenderer.drawDust(s, context: context, opacity: dimmed ? 1.0 : CGFloat(lyr.opacity), preferSprites: true)
                 } else {
                     StrokeRenderer.draw(s, context: context, includeGrain: true, preferSprites: true, fillAlphaScale: dimmedFill ? 0.20 : 1.0)
@@ -3027,6 +3027,25 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         smartHighlightTimer = timer
     }
 
+    private func closedPolygonArea(of stroke: InkStroke) -> CGFloat {
+        let pts = stroke.points
+        guard pts.count >= 3 else {
+            let b = StrokeRenderer.closedFillPath(for: stroke).boundingBoxOfPath
+            return b.isNull ? .greatestFiniteMagnitude : (b.width * b.height)
+        }
+        var sum: Double = 0
+        let n = pts.count
+        for i in 0..<n {
+            let a = pts[i]
+            let b = pts[(i + 1) % n]
+            sum += a.x * b.y - b.x * a.y
+        }
+        let polyArea = abs(sum) * 0.5
+        if polyArea > 1.0 { return CGFloat(polyArea) }
+        let b = StrokeRenderer.closedFillPath(for: stroke).boundingBoxOfPath
+        return b.isNull ? .greatestFiniteMagnitude : (b.width * b.height)
+    }
+
     private func fillableStroke(containing pagePt: CGPoint) -> InkStroke? {
         var best: (stroke: InkStroke, area: CGFloat)?
         for stroke in content.strokes.reversed() {
@@ -3034,8 +3053,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             let path = StrokeRenderer.closedFillPath(for: stroke)
             let bounds = path.boundingBoxOfPath
             guard !bounds.isNull, bounds.contains(pagePt), path.contains(pagePt, using: .winding) else { continue }
-            let area = bounds.width * bounds.height
-            if best == nil || area < best!.area * 0.92 {
+            let area = closedPolygonArea(of: stroke)
+            // Always prefer the strictly innermost (smallest enclosed area) closed loop containing the press point
+            if best == nil || area < best!.area {
                 best = (stroke, area)
             }
         }
@@ -9501,7 +9521,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             append(touch: active, event: event, settings: settings)
             // Stabilization-scaled behind-tip smoothing: 0% is 100% raw; higher stabilization scales
             // window, passes & corner-preserving blend so 0% vs 100% is unmistakably distinct with zero tip lag.
-            let stabLevel = BrushMath.clamp(currentTool == .aeroPen ? settings.aeroStability : (currentTool == .calligraphyBrush ? settings.calligraphyStability : settings.stabilization), 0, 1)
+            let stabLevel = BrushMath.clamp(settings.stabilization(for: currentTool), 0, 1)
             if stabLevel >= 0.02 && livePoints.count >= 4 {
                 let passes = stabLevel < 0.32 ? 1 : (stabLevel < 0.65 ? 2 : (stabLevel < 0.88 ? 3 : 4))
                 let window = min(livePoints.count - 2, 4 + Int(round(stabLevel * 12.0)))
@@ -10426,39 +10446,46 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                         let cosA = (inLen > 1e-4 && stepLen > 1e-4)
                             ? (dx * inDX + dy * inDY) / (stepLen * inLen)
                             : 1.0
-                        let shortLift = dt > 0.0005 && dt <= 0.045 && stepPt >= 0.25 && stepPt <= 5.5 &&
-                            cosA >= -0.10 && liftSpeedPt <= max(inSpeedPt * 2.4, 850.0)
-                        let flickLift = dt > 0.0005 && dt <= 0.035 && stepPt > 5.5 && stepPt <= 12.0 &&
-                            cosA >= 0.55 && liftSpeedPt <= max(inSpeedPt * 1.9, 1150.0)
+                        let isCal = (lockedTool == .calligraphyBrush)
+                        let shortLift = dt > 0.0005 && dt <= 0.048 && stepPt >= 0.25 && stepPt <= (isCal ? 22.0 : 5.5) &&
+                            cosA >= (isCal ? -0.95 : -0.10) && liftSpeedPt <= max(inSpeedPt * (isCal ? 4.2 : 2.4), isCal ? 1900.0 : 850.0)
+                        let flickLift = dt > 0.0005 && dt <= (isCal ? 0.045 : 0.035) && stepPt > (isCal ? 22.0 : 5.5) && stepPt <= (isCal ? 48.0 : 12.0) &&
+                            cosA >= (isCal ? 0.10 : 0.55) && liftSpeedPt <= max(inSpeedPt * (isCal ? 3.2 : 1.9), isCal ? 2600.0 : 1150.0)
                         acceptLift = shortLift || flickLift
                     } else {
-                        acceptLift = dt > 0.0005 && dt <= 0.045 && stepPt >= 0.25 && stepPt <= 6.5 &&
-                            liftSpeedPt <= 850.0
+                        let isCal = (lockedTool == .calligraphyBrush)
+                        acceptLift = dt > 0.0005 && dt <= 0.048 && stepPt >= 0.25 && stepPt <= (isCal ? 18.0 : 6.5) &&
+                            liftSpeedPt <= (isCal ? 1600.0 : 850.0)
                     }
                     if acceptLift {
+                        let isCal = (lockedTool == .calligraphyBrush)
                         var tip = InkPoint(
                             x: Double(p.x),
                             y: Double(p.y),
-                            pressure: max(0.03, min(last.pressure, last.pressure * 0.85)),
+                            pressure: isCal ? 0.03 : max(0.03, min(last.pressure, last.pressure * 0.85)),
                             altitude: Double(sample.altitudeAngle),
                             azimuth: Double(sample.azimuthAngle(in: self)),
                             time: sample.timestamp - strokeStartTime
                         )
                         lastRawPoint = tip
-                        // Bridge any remaining filter lag smoothly to the accepted lift tip.
+                        // Bridge any remaining filter lag smoothly to the accepted lift tip (preserving sharp hooks & flicks).
                         let lagX = tip.x - last.x
                         let lagY = tip.y - last.y
                         let lagPt = hypot(lagX, lagY) * viewScale
                         if lagPt > 2.5 {
-                            let mid = InkPoint(
-                                x: last.x + lagX * 0.5,
-                                y: last.y + lagY * 0.5,
-                                pressure: (last.pressure + tip.pressure) * 0.5,
-                                altitude: (last.altitude + tip.altitude) * 0.5,
-                                azimuth: tip.azimuth,
-                                time: (last.time + tip.time) * 0.5
-                            )
-                            livePoints.append(mid)
+                            let steps = isCal ? min(4, max(2, Int(ceil(lagPt / 6.0)))) : 2
+                            for sIdx in 1..<steps {
+                                let frac = Double(sIdx) / Double(steps)
+                                let mid = InkPoint(
+                                    x: last.x + lagX * frac,
+                                    y: last.y + lagY * frac,
+                                    pressure: last.pressure + (tip.pressure - last.pressure) * frac,
+                                    altitude: last.altitude + (tip.altitude - last.altitude) * frac,
+                                    azimuth: tip.azimuth,
+                                    time: last.time + (tip.time - last.time) * frac
+                                )
+                                livePoints.append(mid)
+                            }
                         }
                         tip.time = max(tip.time, (livePoints.last?.time ?? 0) + 0.0005)
                         livePoints.append(tip)
@@ -10590,14 +10617,15 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     smoothStrength = settings.aeroAutoSmooth
                     stability = settings.aeroStability
                 case .calligraphyBrush:
-                    smoothStrength = 0.22
+                    smoothStrength = 0.0
                     stability = settings.calligraphyStability
                 case .laserPointer:
                     smoothStrength = settings.aeroAutoSmooth
-                    stability = settings.stabilization
+                    stability = settings.stabilization(for: .aeroPen)
                 default:
-                    smoothStrength = settings.stabilization
-                    stability = settings.stabilization
+                    let toolStab = settings.stabilization(for: activeTool)
+                    smoothStrength = toolStab
+                    stability = toolStab
                 }
                 let limitStrength = BrushMath.clamp(max(stability, smoothStrength), 0, 1)
                 strongLevel = limitStrength
@@ -10605,7 +10633,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 x = fx
                 y = fy
             } else {
-                let stabilization = BrushMath.clamp(settings.stabilization, 0, 1)
+                let stabilization = BrushMath.clamp(settings.stabilization(for: activeTool), 0, 1)
                 strongLevel = stabilization
                 if stabilization >= 0.02 {
                     let params = OneEuroFilter.parameters(stabilization: stabilization, ballpoint: activeTool == .ballpoint)

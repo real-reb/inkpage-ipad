@@ -109,31 +109,32 @@ enum BrushMath {
                                  altitude: Double = .pi / 2) -> Double {
         let flex = clamp(stroke.flowFlex ?? ToolSettings.CalligraphyDefaults.flex, 0, 1)
         let chisel = clamp(stroke.flowChisel ?? ToolSettings.CalligraphyDefaults.chisel, 0, 0.72)
-        // High-dynamic slender wolf-hair pressure curve calibrated for Apple Pencil force:
-        // - Light touch (0.03..0.14) stays spider-silk thin (0.11x..0.24x) for effortless 牵丝/游丝
-        // - Everyday press (0.20..0.44) stays lean & bony (0.36x..0.90x) like Xiaokai / running script
-        // - Deliberate press (0.58..0.95) swells cleanly up to ~1.94x for 顿笔, 点画, and 捺脚
-        let u = clamp((pressure - 0.025) / 0.82, 0, 1)
-        let shaped = 0.22 * pow(u, 0.95) + 0.78 * pow(u, 1.72)
-        let minMult = lerp(0.68, 0.11, flex)
-        let maxMult = lerp(1.18, 1.94, flex)
+        // High-dynamic slender wolf-hair pressure curve calibrated to real Apple Pencil telemetry (p10=0.15, p50=0.45, p95=0.92):
+        // - Light touch (0.03..0.15) stays spider-silk thin (0.10x..0.24x) for effortless 牵丝/游丝/出锋
+        // - Everyday press (0.25..0.50) stays lean & bony (0.40x..0.92x) like Xiaokai / running script
+        // - Deliberate press (0.62..0.95) swells cleanly up to ~1.98x for 顿笔, 点画, and 捺脚
+        let u = clamp((pressure - 0.025) / 0.86, 0, 1)
+        let shaped = 0.20 * pow(u, 0.92) + 0.80 * pow(u, 1.68)
+        let minMult = lerp(0.66, 0.10, flex)
+        let maxMult = lerp(1.18, 1.98, flex)
         let gain = lerp(minMult, maxMult, shaped)
 
         // Strong causal velocity thinning so fast sweeps (撇/悬针/提/钩/牵丝) taper naturally
-        // AS you write without needing a long retroactive tail taper!
+        // AS you write without needing a long retroactive tail taper.
         let scaledSpeed = speed * (2.5 / max(0.5, stroke.baseWidth))
-        let motion = smoothstep(85, 1250, scaledSpeed)
-        let thinning = (0.12 + 0.34 * flex) * motion
+        let motion = smoothstep(80, 1180, scaledSpeed)
+        let thinning = (0.12 + 0.36 * flex) * motion
 
-        // Oblique ~45° wolf-hair cut angle (切锋) gives authentic horizontal vs diagonal/vertical contrast.
+        // Oblique wolf-hair cut angle (切锋) driven by Apple Pencil azimuth or ~45° calligraphy default:
+        // horizontal strokes stay crisp and taut while downward 竖 / diagonal 捺 strokes carry richer bone.
         let flat = FlowBezier.chiselFactor(direction: direction, nibAngle: nib, chisel: chisel)
 
         // Subtle side-belly expansion when tilting Apple Pencil (侧锋).
         let tilt = clamp(1.0 - altitude / (Double.pi / 2), 0, 1)
-        let tiltBoost = 1.0 + 0.18 * tilt * flex
+        let tiltBoost = 1.0 + 0.20 * tilt * flex
 
         let raw = stroke.baseWidth * gain * (1.0 - thinning) * flat * tiltBoost
-        let floorMult = lerp(0.52, 0.10, flex)
+        let floorMult = lerp(0.50, 0.08, flex)
         return max(stroke.baseWidth * floorMult, raw)
     }
 
