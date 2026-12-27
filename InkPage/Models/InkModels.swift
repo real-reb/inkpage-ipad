@@ -520,6 +520,9 @@ struct InkStroke: Codable, Identifiable, Equatable {
     var shapeKind: ShapeKind?
     var centeredPressure: Bool? = nil
     var shapeFilled: Bool? = nil
+    /// True when this stroke is a standalone fill-only region created by multi-stroke smart fill
+    /// (renders only its interior fill without drawing an extra perimeter outline).
+    var isFillOnlyRegion: Bool? = nil
     var shapeFillColorHex: String? = nil
     var shapeFillTool: ToolKind? = nil
     var shapeFillOpacity: Double? = nil

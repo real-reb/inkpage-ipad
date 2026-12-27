@@ -3230,7 +3230,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private func fillableStroke(containing pagePt: CGPoint) -> InkStroke? {
         var best: (stroke: InkStroke, area: CGFloat)?
         for stroke in content.strokes.reversed() {
-            guard isEditable(stroke.layerID), stroke.isClosedFillable else { continue }
+            guard isEditable(stroke.layerID), stroke.isFillOnlyRegion != true, stroke.isClosedFillable else { continue }
             let path = StrokeRenderer.closedFillPath(for: stroke)
             let bounds = path.boundingBoxOfPath
             guard !bounds.isNull, bounds.contains(pagePt), path.contains(pagePt, using: .winding) else { continue }
@@ -3243,12 +3243,403 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         return best?.stroke
     }
 
+    private func existingFillOnlyRegion(containing pagePt: CGPoint) -> InkStroke? {
+        var best: (stroke: InkStroke, area: CGFloat)?
+        for stroke in content.strokes.reversed() {
+            guard isEditable(stroke.layerID), stroke.isFillOnlyRegion == true, stroke.shapeFilled == true else { continue }
+            let path = StrokeRenderer.closedFillPath(for: stroke)
+            let bounds = path.boundingBoxOfPath
+            guard !bounds.isNull, bounds.contains(pagePt), path.contains(pagePt, using: .winding) else { continue }
+            let area = closedPolygonArea(of: stroke)
+            if best == nil || area < best!.area {
+                best = (stroke, area)
+            }
+        }
+        return best?.stroke
+    }
+
+    private struct MultiStrokeEnclosedRegion {
+        let polygon: [CGPoint]
+        let area: CGFloat
+        let dominantTool: ToolKind
+        let dominantColorHex: String
+        let dominantOpacity: Double
+        let layerID: UUID?
+        let earliestContourStrokeID: UUID?
+    }
+
+    /// Samples a stroke's centerline polyline for barrier rasterization (handles both geometric shapes and freehand strokes).
+    private func sampledBoundaryPolyline(for stroke: InkStroke) -> [CGPoint] {
+        if stroke.tool == .shape || stroke.shapeKind != nil {
+            let path = StrokeRenderer.shapeCGPath(for: stroke)
+            var pts: [CGPoint] = []
+            var cur = CGPoint.zero
+            var start = CGPoint.zero
+            path.applyWithBlock { elemPtr in
+                let elem = elemPtr.pointee
+                switch elem.type {
+                case .moveToPoint:
+                    cur = elem.points[0]
+                    start = cur
+                    pts.append(cur)
+                case .addLineToPoint:
+                    cur = elem.points[0]
+                    pts.append(cur)
+                case .addQuadCurveToPoint:
+                    let p0 = cur, p1 = elem.points[0], p2 = elem.points[1]
+                    for s in 1...8 {
+                        let t = CGFloat(s) / 8.0, mt = 1.0 - t
+                        pts.append(CGPoint(
+                            x: mt * mt * p0.x + 2 * mt * t * p1.x + t * t * p2.x,
+                            y: mt * mt * p0.y + 2 * mt * t * p1.y + t * t * p2.y
+                        ))
+                    }
+                    cur = p2
+                case .addCurveToPoint:
+                    let p0 = cur, p1 = elem.points[0], p2 = elem.points[1], p3 = elem.points[2]
+                    for s in 1...10 {
+                        let t = CGFloat(s) / 10.0, mt = 1.0 - t
+                        pts.append(CGPoint(
+                            x: mt*mt*mt*p0.x + 3*mt*mt*t*p1.x + 3*mt*t*t*p2.x + t*t*t*p3.x,
+                            y: mt*mt*mt*p0.y + 3*mt*mt*t*p1.y + 3*mt*t*t*p2.y + t*t*t*p3.y
+                        ))
+                    }
+                    cur = p3
+                case .closeSubpath:
+                    pts.append(start)
+                    cur = start
+                @unknown default:
+                    break
+                }
+            }
+            return pts
+        }
+        return stroke.points.map(\.cgPoint)
+    }
+
+    private func rdpSimplifyClosed(_ pts: [CGPoint], epsilon: CGFloat) -> [CGPoint] {
+        guard pts.count > 4 else { return pts }
+        func simplify(_ slice: ArraySlice<CGPoint>) -> [CGPoint] {
+            guard slice.count > 2 else { return Array(slice) }
+            let a = slice.first!, b = slice.last!
+            let dx = b.x - a.x, dy = b.y - a.y
+            let len = max(0.0001, hypot(dx, dy))
+            var maxDist: CGFloat = 0
+            var splitIdx = slice.startIndex
+            for i in (slice.startIndex + 1)..<(slice.endIndex - 1) {
+                let p = slice[i]
+                let d = abs((p.x - a.x) * dy - (p.y - a.y) * dx) / len
+                if d > maxDist {
+                    maxDist = d
+                    splitIdx = i
+                }
+            }
+            if maxDist > epsilon {
+                let left = simplify(slice[slice.startIndex...splitIdx])
+                let right = simplify(slice[splitIdx..<slice.endIndex])
+                return Array(left.dropLast()) + right
+            }
+            return [a, b]
+        }
+        let mid = pts.count / 2
+        let firstHalf = simplify(pts[0...mid])
+        var secondSlice = Array(pts[mid..<pts.count])
+        secondSlice.append(pts[0])
+        let secondHalf = simplify(secondSlice[0..<secondSlice.count])
+        let combined = Array(firstHalf.dropLast()) + Array(secondHalf.dropLast())
+        return combined.count >= 3 ? combined : pts
+    }
+
+    /// Detects an enclosed region around `pagePt` formed by 1 or more separate strokes (even across different tools)
+    /// using local flood fill + contour tracing, and selects the default fill tool/color/opacity by contour perimeter share.
+    private func detectMultiStrokeEnclosedRegion(
+        at pagePt: CGPoint,
+        settings: ToolSettings
+    ) -> MultiStrokeEnclosedRegion? {
+        let searchLimit: CGFloat = isInfiniteWhiteboard
+            ? max(visibleWorldRect.width, visibleWorldRect.height, 420) * 0.95
+            : max(pageSize.width, pageSize.height, 420)
+        let searchBox = CGRect(x: pagePt.x - searchLimit, y: pagePt.y - searchLimit,
+                               width: searchLimit * 2, height: searchLimit * 2)
+
+        var candidates: [(indexInContent: Int, stroke: InkStroke, bounds: CGRect, poly: [CGPoint])] = []
+        var unionRect = CGRect(x: pagePt.x - 10, y: pagePt.y - 10, width: 20, height: 20)
+        for (idx, s) in content.strokes.enumerated() {
+            guard isEditable(s.layerID), s.isFillOnlyRegion != true, s.tool != .eraser, s.points.count >= 2 else { continue }
+            let sb = InkGeometry.strokeBounds(s).insetBy(dx: -CGFloat(s.baseWidth) - 4, dy: -CGFloat(s.baseWidth) - 4)
+            guard sb.intersects(searchBox) else { continue }
+            let poly = sampledBoundaryPolyline(for: s)
+            guard poly.count >= 2 else { continue }
+            candidates.append((idx, s, sb, poly))
+            unionRect = unionRect.union(sb)
+        }
+        guard !candidates.isEmpty else { return nil }
+
+        // Clamp grid domain to a crisp local window around the candidate strokes (padded so leaks reach border).
+        let clampedUnion = unionRect.intersection(searchBox).insetBy(dx: -16, dy: -16)
+        guard !clampedUnion.isEmpty, clampedUnion.width >= 16, clampedUnion.height >= 16 else { return nil }
+
+        let maxDim: CGFloat = 220
+        let cellSize = max(1.5, max(clampedUnion.width, clampedUnion.height) / maxDim)
+        let cols = min(240, max(16, Int(ceil(clampedUnion.width / cellSize)) + 2))
+        let rows = min(240, max(16, Int(ceil(clampedUnion.height / cellSize)) + 2))
+        let originX = clampedUnion.minX - cellSize
+        let originY = clampedUnion.minY - cellSize
+        let total = cols * rows
+
+        let startCol = Int(floor((pagePt.x - originX) / cellSize))
+        let startRow = Int(floor((pagePt.y - originY) / cellSize))
+        guard startCol > 0, startCol < cols - 1, startRow > 0, startRow < rows - 1 else { return nil }
+
+        var ownerGrid = [Int32](repeating: -1, count: total)
+        // Rasterize every candidate stroke as a barrier, recording its candidate index as owner.
+        for (cIdx, entry) in candidates.enumerated() {
+            let cid = Int32(cIdx)
+            let halfThickPx = max(1, Int(ceil((CGFloat(entry.stroke.baseWidth) * 0.5 + 1.4) / cellSize)))
+            let r2 = halfThickPx * halfThickPx
+            let poly = entry.poly
+            for i in 0..<(poly.count - 1) {
+                let p0 = poly[i], p1 = poly[i + 1]
+                let dist = hypot(p1.x - p0.x, p1.y - p0.y)
+                let steps = max(1, Int(ceil(dist / (cellSize * 0.5))))
+                for s in 0...steps {
+                    let t = CGFloat(s) / CGFloat(steps)
+                    let gx = Int(floor((p0.x + (p1.x - p0.x) * t - originX) / cellSize))
+                    let gy = Int(floor((p0.y + (p1.y - p0.y) * t - originY) / cellSize))
+                    let minY = max(0, gy - halfThickPx), maxY = min(rows - 1, gy + halfThickPx)
+                    let minX = max(0, gx - halfThickPx), maxX = min(cols - 1, gx + halfThickPx)
+                    if minY > maxY || minX > maxX { continue }
+                    for yy in minY...maxY {
+                        let dy = yy - gy
+                        let dy2 = dy * dy
+                        let rowBase = yy * cols
+                        for xx in minX...maxX {
+                            let dx = xx - gx
+                            if dx * dx + dy2 <= r2 {
+                                ownerGrid[rowBase + xx] = cid
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // If user pressed directly on top of a barrier stroke, do not fill.
+        if ownerGrid[startRow * cols + startCol] >= 0 { return nil }
+
+        // 4-connected BFS flood fill; touching the grid outer rim means the region is not enclosed.
+        var visited = [UInt8](repeating: 0, count: total)
+        var queue: [Int] = []
+        queue.reserveCapacity(min(total, 8192))
+        let startIdx = startRow * cols + startCol
+        visited[startIdx] = 1
+        queue.append(startIdx)
+
+        var boundaryHits = [Int](repeating: 0, count: candidates.count)
+        var head = 0
+        var touchedBorder = false
+        while head < queue.count {
+            let idx = queue[head]
+            head += 1
+            let cx = idx % cols
+            let cy = idx / cols
+            if cx == 0 || cx == cols - 1 || cy == 0 || cy == rows - 1 {
+                touchedBorder = true
+                break
+            }
+            let neighbors = [idx - 1, idx + 1, idx - cols, idx + cols]
+            for nIdx in neighbors {
+                let owner = ownerGrid[nIdx]
+                if owner >= 0 {
+                    boundaryHits[Int(owner)] += 1
+                } else if visited[nIdx] == 0 {
+                    visited[nIdx] = 1
+                    queue.append(nIdx)
+                }
+            }
+        }
+        if touchedBorder { return nil }
+
+        let interiorCells = queue.count
+        let enclosedArea = CGFloat(interiorCells) * cellSize * cellSize
+        guard enclosedArea >= 180 else { return nil }
+
+        // Compute contour share by ToolKind and pick the dominant tool + representative stroke.
+        var toolWeights: [ToolKind: Int] = [:]
+        var earliestContentIndex = Int.max
+        var earliestStrokeID: UUID? = nil
+        for (cIdx, hits) in boundaryHits.enumerated() where hits > 0 {
+            let entry = candidates[cIdx]
+            toolWeights[entry.stroke.tool, default: 0] += hits
+            if entry.indexInContent < earliestContentIndex {
+                earliestContentIndex = entry.indexInContent
+                earliestStrokeID = entry.stroke.id
+            }
+        }
+        guard let dominantTool = toolWeights.max(by: { $0.value < $1.value })?.key else { return nil }
+
+        // Within the winning tool category, pick the stroke with the largest perimeter share for color/opacity/layer.
+        var bestStroke: InkStroke? = nil
+        var bestStrokeHits = -1
+        for (cIdx, hits) in boundaryHits.enumerated() where hits > 0 {
+            let s = candidates[cIdx].stroke
+            if s.tool == dominantTool && hits > bestStrokeHits {
+                bestStrokeHits = hits
+                bestStroke = s
+            }
+        }
+        guard let rep = bestStroke else { return nil }
+
+        let domOpacity: Double = {
+            switch dominantTool {
+            case .highlighter:
+                return rep.highlighterOpacity ?? settings.highlighterOpacity
+            case .pencil:
+                return rep.pencilOpacity ?? settings.pencilOpacity
+            default:
+                return 1.0
+            }
+        }()
+
+        // Trace the outer boundary loop of the flood-filled mask using directed grid edges.
+        // Key each corner vertex (vx, vy) as vx + vy * (cols + 1).
+        let strideV = cols + 1
+        var outgoing: [Int: [Int]] = [:]
+        outgoing.reserveCapacity(interiorCells)
+        var startEdgeKey = Int.max
+        var startNextKey = -1
+
+        for idx in queue {
+            let c = idx % cols
+            let r = idx / cols
+            let tl = r * strideV + c
+            let tr = tl + 1
+            let bl = (r + 1) * strideV + c
+            let br = bl + 1
+            if visited[idx - cols] == 0 {
+                outgoing[tl, default: []].append(tr)
+                if tl < startEdgeKey { startEdgeKey = tl; startNextKey = tr }
+            }
+            if visited[idx + 1] == 0 {
+                outgoing[tr, default: []].append(br)
+            }
+            if visited[idx + cols] == 0 {
+                outgoing[br, default: []].append(bl)
+            }
+            if visited[idx - 1] == 0 {
+                outgoing[bl, default: []].append(tl)
+            }
+        }
+        guard startNextKey >= 0 else { return nil }
+
+        var loopVerts: [CGPoint] = []
+        var curKey = startEdgeKey
+        var nextKey = startNextKey
+        var prevDir = (1, 0) // started on a top edge going right
+        var steps = 0
+        let maxSteps = max(64, outgoing.count * 4)
+        while steps < maxSteps {
+            let vx = curKey % strideV
+            let vy = curKey / strideV
+            loopVerts.append(CGPoint(x: originX + CGFloat(vx) * cellSize,
+                                     y: originY + CGFloat(vy) * cellSize))
+            // Consume edge curKey -> nextKey
+            if var list = outgoing[curKey], let pos = list.firstIndex(of: nextKey) {
+                list.remove(at: pos)
+                outgoing[curKey] = list
+            }
+            if nextKey == startEdgeKey { break }
+            let nx = nextKey % strideV
+            let ny = nextKey / strideV
+            prevDir = (nx - vx, ny - vy)
+            guard let nextList = outgoing[nextKey], !nextList.isEmpty else { break }
+            // Prefer rightmost turn on ambiguous figure-8 corners so outer contour stays closed.
+            let chosen: Int
+            if nextList.count == 1 {
+                chosen = nextList[0]
+            } else {
+                let rightDir = (-prevDir.1, prevDir.0)
+                let straightDir = prevDir
+                let leftDir = (prevDir.1, -prevDir.0)
+                let prefOrder = [rightDir, straightDir, leftDir]
+                var pick = nextList[0]
+                var bestRank = 99
+                for cand in nextList {
+                    let d = ((cand % strideV) - nx, (cand / strideV) - ny)
+                    if let rank = prefOrder.firstIndex(where: { $0.0 == d.0 && $0.1 == d.1 }), rank < bestRank {
+                        bestRank = rank
+                        pick = cand
+                    }
+                }
+                chosen = pick
+            }
+            curKey = nextKey
+            nextKey = chosen
+            steps += 1
+        }
+        guard loopVerts.count >= 3 else { return nil }
+
+        // Smooth grid stair-steps lightly (2 passes) & nudge outward by ~0.75 cellSize so fill tucks cleanly under contour strokes.
+        var smoothed = loopVerts
+        for _ in 0..<2 {
+            let n = smoothed.count
+            var next = [CGPoint](repeating: .zero, count: n)
+            for i in 0..<n {
+                let a = smoothed[(i + n - 1) % n]
+                let b = smoothed[i]
+                let c = smoothed[(i + 1) % n]
+                next[i] = CGPoint(x: a.x * 0.25 + b.x * 0.5 + c.x * 0.25,
+                                  y: a.y * 0.25 + b.y * 0.5 + c.y * 0.25)
+            }
+            smoothed = next
+        }
+        // Outward normal expansion so fill reaches under stroke centerlines without a white inner gap.
+        let expand = cellSize * 0.85
+        let m = smoothed.count
+        var expanded = [CGPoint](repeating: .zero, count: m)
+        for i in 0..<m {
+            let a = smoothed[(i + m - 1) % m]
+            let b = smoothed[i]
+            let c = smoothed[(i + 1) % m]
+            let tx = c.x - a.x
+            let ty = c.y - a.y
+            let tLen = max(0.0001, hypot(tx, ty))
+            // For clockwise screen-space loop, outward normal is (ty/tLen, -tx/tLen).
+            expanded[i] = CGPoint(x: b.x + (ty / tLen) * expand,
+                                  y: b.y - (tx / tLen) * expand)
+        }
+        let simplified = rdpSimplifyClosed(expanded, epsilon: cellSize * 0.55)
+        guard simplified.count >= 3 else { return nil }
+
+        return MultiStrokeEnclosedRegion(
+            polygon: simplified,
+            area: enclosedArea,
+            dominantTool: dominantTool,
+            dominantColorHex: rep.colorHex,
+            dominantOpacity: domOpacity,
+            layerID: rep.layerID ?? activeLayerID,
+            earliestContourStrokeID: earliestStrokeID
+        )
+    }
+
+    private func hasPotentialFillTarget(at point: CGPoint) -> Bool {
+        if existingFillOnlyRegion(containing: point) != nil { return true }
+        if fillableStroke(containing: point) != nil { return true }
+        // Fast O(N) check: at least 2 editable strokes on the page could bound a multi-stroke enclosed region.
+        var count = 0
+        for s in content.strokes where isEditable(s.layerID) && s.isFillOnlyRegion != true && s.tool != .eraser && s.points.count >= 2 {
+            count += 1
+            if count >= 2 { return true }
+        }
+        return false
+    }
+
     private func armSmartFill(at point: CGPoint, viewLoc: CGPoint, tool: ToolKind, settings: ToolSettings) {
         smartFillTimer?.invalidate()
         smartFillTimer = nil
         didTriggerSmartFill = false
         guard !UserDefaults.standard.bool(forKey: "noFill"),
-              fillableStroke(containing: point) != nil else { return }
+              hasPotentialFillTarget(at: point) else { return }
         smartFillStartPage = point
         smartFillStartView = viewLoc
         let selectedTool = tool
@@ -3258,32 +3649,89 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let timer = Timer(timeInterval: 0.42, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, self.activeTouch != nil, !self.isSmartHighlightingPDF,
-                      self.snapPreview == nil,
-                      let target = self.fillableStroke(containing: self.smartFillStartPage) else { return }
+                      self.snapPreview == nil else { return }
+
+                // 1) If long-pressing inside an existing standalone multi-stroke fill region, toggle it OFF.
+                if let existingRegion = self.existingFillOnlyRegion(containing: self.smartFillStartPage) {
+                    self.smartFillTimer = nil
+                    self.didTriggerSmartFill = true
+                    self.clearLiveStrokeForSmartFill()
+                    self.textModel?.removeFillRegion(page: self.pageIndex, id: existingRegion.id)
+                    self.syncAndPulseAfterSmartFill()
+                    return
+                }
+
+                // 2) Check both single-stroke closed shapes and multi-stroke enclosed regions; prefer the strictly innermost region.
+                let singleTarget = self.fillableStroke(containing: self.smartFillStartPage)
+                if let target = singleTarget, target.shapeFilled == true {
+                    self.smartFillTimer = nil
+                    self.didTriggerSmartFill = true
+                    self.clearLiveStrokeForSmartFill()
+                    self.textModel?.toggleShapeFill(page: self.pageIndex, id: target.id)
+                    self.syncAndPulseAfterSmartFill()
+                    return
+                }
+
+                let multiRegion = self.detectMultiStrokeEnclosedRegion(at: self.smartFillStartPage, settings: settings)
+                let useMulti: Bool = {
+                    guard let multi = multiRegion else { return false }
+                    guard let target = singleTarget else { return true }
+                    // Prefer multi-stroke sub-region when dividing lines split a single closed shape into a smaller chamber.
+                    let singleArea = self.closedPolygonArea(of: target)
+                    return multi.area < singleArea * 0.88
+                }()
+
+                if useMulti, let multi = multiRegion {
+                    self.smartFillTimer = nil
+                    self.didTriggerSmartFill = true
+                    self.clearLiveStrokeForSmartFill()
+                    let fillPoints = multi.polygon.map {
+                        InkPoint(x: Double($0.x), y: Double($0.y), pressure: 0.5, altitude: .pi / 2, azimuth: 0, time: 0)
+                    }
+                    var fillStroke = InkStroke(
+                        tool: multi.dominantTool,
+                        colorHex: multi.dominantColorHex,
+                        baseWidth: 2.4,
+                        pressureSensitivity: 0.5,
+                        nibAngleDegrees: nil,
+                        tipSharpness: 0.5,
+                        velocityThinning: false,
+                        points: fillPoints,
+                        layerID: multi.layerID
+                    )
+                    fillStroke.shapeFilled = true
+                    fillStroke.isFillOnlyRegion = true
+                    fillStroke.shapeFillColorHex = multi.dominantColorHex
+                    fillStroke.shapeFillTool = multi.dominantTool
+                    fillStroke.shapeFillOpacity = multi.dominantOpacity
+                    if multi.dominantTool == .highlighter {
+                        fillStroke.highlighterOpacity = multi.dominantOpacity
+                    } else if multi.dominantTool == .pencil {
+                        fillStroke.pencilOpacity = multi.dominantOpacity
+                        fillStroke.graphiteSeed = UInt32.random(in: 1...UInt32.max)
+                    }
+                    self.textModel?.addMultiStrokeFillRegion(
+                        page: self.pageIndex,
+                        fillStroke: fillStroke,
+                        insertBeforeStrokeID: multi.earliestContourStrokeID
+                    )
+                    self.syncAndPulseAfterSmartFill()
+                    return
+                }
+
+                guard let target = singleTarget else { return }
                 self.smartFillTimer = nil
                 self.didTriggerSmartFill = true
-                // Discard the tiny stationary touchdown dot before applying fill
-                self.livePoints.removeAll()
-                self.predictions.removeAll()
-                self.shapeStart = nil
-                self.shapeCurrent = nil
-                self.renderShapePreviewLayer(stroke: nil)
-                if self.usingGPU {
-                    self.gpuInk?.cancelActiveStroke()
-                    self.usingGPU = false
-                }
-                if self.usesMetalWhiteboard {
-                    self.surface.isHidden = true
-                    self.surface.layer.contents = nil
-                }
-                let effFillTool: ToolKind = (selectedTool == .shape) ? target.tool : selectedTool
-                let effFillHex: String = (selectedTool == .shape) ? target.colorHex : selectedHex
+                self.clearLiveStrokeForSmartFill()
+                // Default fill style follows the contour's tool (highlighter -> highlighter, pencil -> pencil, pen -> pen).
+                let effFillTool: ToolKind = target.tool
+                let effFillHex: String = (selectedTool == .shape || selectedTool != target.tool) ? target.colorHex : selectedHex
                 let effFillOpacity: Double = {
                     switch effFillTool {
                     case .highlighter:
-                        return (selectedTool == .shape) ? (target.highlighterOpacity ?? selectedHlOpacity) : selectedHlOpacity
+                        return target.highlighterOpacity ?? selectedHlOpacity
                     case .pencil:
-                        return (selectedTool == .shape) ? (target.pencilOpacity ?? selectedPencilOpacity) : selectedPencilOpacity
+                        return target.pencilOpacity ?? selectedPencilOpacity
                     default:
                         return 1.0
                     }
@@ -3295,19 +3743,39 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     fillTool: effFillTool,
                     fillOpacity: effFillOpacity
                 )
-                if let model = self.textModel {
-                    self.appliedContentRevision = model.pageRevision(for: self.pageIndex)
-                    self.content = model.ink.content(for: self.pageIndex)
-                }
-                if self.activeTouch?.type == .pencil {
-                    self.pencilPulse(completed: true)
-                } else {
-                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                }
+                self.syncAndPulseAfterSmartFill()
             }
         }
         RunLoop.main.add(timer, forMode: .common)
         smartFillTimer = timer
+    }
+
+    private func clearLiveStrokeForSmartFill() {
+        livePoints.removeAll()
+        predictions.removeAll()
+        shapeStart = nil
+        shapeCurrent = nil
+        renderShapePreviewLayer(stroke: nil)
+        if usingGPU {
+            gpuInk?.cancelActiveStroke()
+            usingGPU = false
+        }
+        if usesMetalWhiteboard {
+            surface.isHidden = true
+            surface.layer.contents = nil
+        }
+    }
+
+    private func syncAndPulseAfterSmartFill() {
+        if let model = textModel {
+            appliedContentRevision = model.pageRevision(for: pageIndex)
+            content = model.ink.content(for: pageIndex)
+        }
+        if activeTouch?.type == .pencil {
+            pencilPulse(completed: true)
+        } else {
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        }
     }
 
     private var activeShapeVertexIndex: Int?
@@ -10734,10 +11202,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                             ? (dx * inDX + dy * inDY) / (stepLen * inLen)
                             : 1.0
                         let isCal = (lockedTool == .calligraphyBrush)
-                        let shortLift = dt > 0.0005 && dt <= 0.048 && stepPt >= 0.25 && stepPt <= (isCal ? 22.0 : 5.5) &&
-                            cosA >= (isCal ? -0.95 : -0.10) && liftSpeedPt <= max(inSpeedPt * (isCal ? 4.2 : 2.4), isCal ? 1900.0 : 850.0)
-                        let flickLift = dt > 0.0005 && dt <= (isCal ? 0.045 : 0.035) && stepPt > (isCal ? 22.0 : 5.5) && stepPt <= (isCal ? 48.0 : 12.0) &&
-                            cosA >= (isCal ? 0.10 : 0.55) && liftSpeedPt <= max(inSpeedPt * (isCal ? 3.2 : 1.9), isCal ? 2600.0 : 1150.0)
+                        let shortLift = dt > 0.0005 && dt <= 0.048 && stepPt >= 0.25 && stepPt <= (isCal ? 22.0 : 8.5) &&
+                            cosA >= (isCal ? -0.95 : 0.10) && liftSpeedPt <= max(inSpeedPt * (isCal ? 4.2 : 2.6), isCal ? 1900.0 : 950.0)
+                        let flickLift = dt > 0.0005 && dt <= (isCal ? 0.045 : 0.042) && stepPt > (isCal ? 22.0 : 8.5) && stepPt <= (isCal ? 48.0 : 16.0) &&
+                            cosA >= (isCal ? 0.10 : 0.40) && liftSpeedPt <= max(inSpeedPt * (isCal ? 3.2 : 2.1), isCal ? 2600.0 : 1250.0)
                         acceptLift = shortLift || flickLift
                     } else {
                         let isCal = (lockedTool == .calligraphyBrush)
@@ -10842,16 +11310,29 @@ final class InkCanvasView: UIView, UITextViewDelegate {
               let predicted = event?.predictedTouches(for: touch), livePoints.count >= minPredCount,
               let tip = lastRawPoint, let filteredTip = livePoints.last else { return }
         let pixelScale = Double(max(0.01, scaleX * zoomRenderScale))
-        // For calligraphy brush, bridge stabilizer lag up to the raw nib first so live ink tracks directly under the tip.
-        if isCal && tip.pressure >= 0.04 {
-            let lagDist = hypot(tip.x - filteredTip.x, tip.y - filteredTip.y) * pixelScale
+        let b = livePoints[livePoints.count - 2]
+        // Use instantaneous raw Pencil force to detect pen lift before the pressure filter lags,
+        // preventing rightward prediction tails from snapping left on lift across all pens (especially at 60Hz).
+        let rawForce = touch.maximumPossibleForce > 0
+            ? BrushMath.clamp(Double(touch.force / touch.maximumPossibleForce), 0.0, 1.0)
+            : tip.pressure
+        let effectiveP = min(tip.pressure, rawForce)
+        let release = BrushMath.clamp((b.pressure - effectiveP) / max(0.05, b.pressure), 0, 1)
+        // For calligraphy brush, bridge small stabilizer lag (<= 3.0pt) up to the raw nib, fading cleanly on lift.
+        if isCal && effectiveP >= 0.05 && release < 0.55 {
+            let lagX = tip.x - filteredTip.x
+            let lagY = tip.y - filteredTip.y
+            let lagDist = hypot(lagX, lagY) * pixelScale
             if lagDist > 0.25 {
+                let cap = min(lagDist, 3.0 * (1.0 - release))
+                let ratio = cap / lagDist
                 var bridge = tip
-                bridge.pressure = max(tip.pressure, filteredTip.pressure * 0.92)
+                bridge.x = filteredTip.x + lagX * ratio
+                bridge.y = filteredTip.y + lagY * ratio
+                bridge.pressure = max(effectiveP, filteredTip.pressure * 0.92)
                 predictions.append(bridge)
             }
         }
-        let b = livePoints[livePoints.count - 2]
         let dx = tip.x - b.x, dy = tip.y - b.y
         let distance = hypot(dx, dy)
         let alignment: Double
@@ -10859,7 +11340,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             let a = livePoints[livePoints.count - 3]
             let prevDist = hypot(b.x - a.x, b.y - a.y)
             let dot = dx * (b.x - a.x) + dy * (b.y - a.y)
-            guard distance > 0.05, dot > 0.68 * distance * prevDist else { return }
+            guard distance > 0.05, dot > 0.72 * distance * prevDist else { return }
             alignment = dot / max(0.000001, distance * prevDist)
         } else {
             guard distance > 0.05 else { return }
@@ -10870,26 +11351,25 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let horizon: Double
         let maxPredPt: Double
         if isCal {
-            horizon = min(0.024, 1.65 / screenHz)
-            maxPredPt = 13.5
+            horizon = min(0.012, 0.85 / screenHz)
+            maxPredPt = 3.2
         } else if lockedTool == .aeroPen || lockedTool == .fountainPen || lockedTool == .ballpoint {
-            horizon = min(0.020, 1.15 / screenHz)
-            maxPredPt = 9.0
+            horizon = min(0.011, 0.75 / screenHz)
+            maxPredPt = 2.8
         } else {
-            horizon = min(0.014, 0.90 / screenHz)
-            maxPredPt = 4.5
+            horizon = min(0.008, 0.55 / screenHz)
+            maxPredPt = 1.8
         }
-        let limit = min(distance * 1.9, BrushMath.clamp(speed * horizon, 1.2, maxPredPt) / pixelScale)
-        // Reduce visible corrections on corners and before lift. Only the
+        let limit = min(distance * 1.15, BrushMath.clamp(speed * horizon, 0.8, maxPredPt) / pixelScale)
+        // Reduce visible corrections on corners and before lift across ALL pens. Only the
         // transient tail uses prediction, never the stored samples.
-        let straight = BrushMath.clamp((alignment - 0.68) / 0.30, 0, 1)
-        let release = BrushMath.clamp((b.pressure - tip.pressure) / max(0.05, b.pressure), 0, 1)
-        let confidence = (lockedTool == .aeroPen || isCal || lockedTool == .fountainPen || lockedTool == .inkFeather) ? straight * (1 - release) : 1.0
-        let lowPThreshold = isCal ? 0.06 : 0.15
-        let reach = (tip.pressure < lowPThreshold ? min(limit, 1.5 / pixelScale) : limit) * confidence
+        let straight = BrushMath.clamp((alignment - 0.72) / 0.26, 0, 1)
+        let confidence = straight * (1.0 - release)
+        let lowPThreshold = isCal ? 0.08 : 0.14
+        let reach = (effectiveP < lowPThreshold ? min(limit, 1.0 / pixelScale) : limit) * confidence
         guard reach * pixelScale > 0.2 else { return }
-        guard tip.pressure >= 0.04 else { return }
-        let anchor = isCal ? tip : filteredTip
+        guard effectiveP >= 0.05 else { return }
+        let anchor = filteredTip
         for sample in predicted.prefix(3) {
             guard var p = inkPoint(from: sample, settings: settings, filtered: false),
                   p.time > tip.time, p.time - tip.time <= horizon else { break }

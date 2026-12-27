@@ -1324,6 +1324,27 @@ final class EditorViewModel: ObservableObject {
         }
     }
 
+    /// Inserts a standalone multi-stroke enclosed fill region right beneath its earliest contour stroke.
+    func addMultiStrokeFillRegion(page: Int, fillStroke: InkStroke, insertBeforeStrokeID: UUID?) {
+        mutateContent(page: page) { content in
+            if let beforeID = insertBeforeStrokeID,
+               let idx = content.strokes.firstIndex(where: { $0.id == beforeID }) {
+                content.strokes.insert(fillStroke, at: idx)
+            } else {
+                content.strokes.insert(fillStroke, at: 0)
+            }
+        }
+    }
+
+    /// Removes a standalone multi-stroke fill region (e.g., when long-pressed a second time to unfill).
+    func removeFillRegion(page: Int, id: UUID) {
+        mutateContent(page: page) { content in
+            guard let i = content.strokes.firstIndex(where: { $0.id == id }),
+                  ink.isEditable(layerID: content.strokes[i].layerID) else { return }
+            content.strokes.remove(at: i)
+        }
+    }
+
     var selectedHasFilledStroke: Bool {
         guard let sel = selection, !sel.strokeIDs.isEmpty else { return false }
         let content = ink.content(for: sel.pageIndex)
@@ -1385,6 +1406,7 @@ final class EditorViewModel: ObservableObject {
                     content.strokes[i].shapeFillOpacity = nil
                 }
             }
+            content.strokes.removeAll { sel.strokeIDs.contains($0.id) && $0.isFillOnlyRegion == true && $0.shapeFilled != true }
         }
     }
 

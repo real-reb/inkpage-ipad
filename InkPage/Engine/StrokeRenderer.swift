@@ -37,6 +37,7 @@ enum StrokeRenderer {
                   source.shapeKind == stroke.shapeKind,
                   source.centeredPressure == stroke.centeredPressure,
                   source.shapeFilled == stroke.shapeFilled,
+                  source.isFillOnlyRegion == stroke.isFillOnlyRegion,
                   source.shapeFillColorHex == stroke.shapeFillColorHex,
                   source.shapeFillTool == stroke.shapeFillTool,
                   source.shapeFillOpacity == stroke.shapeFillOpacity,
@@ -1945,6 +1946,7 @@ enum StrokeRenderer {
         if stroke.shapeFilled == true {
             drawStrokeFill(stroke, context: context, alphaScale: fillAlphaScale)
         }
+        if stroke.isFillOnlyRegion == true { return }
         if stroke.tool == .pencil && (stroke.inkVersion == 7 || stroke.inkVersion == 8 || stroke.inkVersion == 9 || stroke.inkVersion == 11) { drawDust(stroke,context:context,preferSprites:preferSprites); return }
 
         // 1) Crisp geometric rendering for shapes (no Catmull-Rom spline distortion!).
@@ -2187,6 +2189,135 @@ enum StrokeRenderer {
     ///   while heavy-pressure edges gain richer graphite density.
     /// - Stamps zoom-adaptive `DustAtlas` sprites (or vector dust paths for PDF export) on a paper-locked
     ///   jittered grid, eliminating low-res mosaic pixelation and tile seams completely.
+    /// Synthesizes a seamless 256×256 paper-space colored-pencil shading tile with:
+    /// - Diagonal hand-shaded stroke bands (~45°) & broad organic pressure clouds
+    /// - Subtle cross-grain depth & fine paper-tooth micro-pores
+    /// - Rich, dense pigment coverage matching authentic colored-pencil shading
+    private static func pencilShadingTile(hex: String, baseColor: UIColor, seed: UInt32, opacity: Double) -> CGImage? {
+        let opBucket = Int((BrushMath.clamp(opacity, 0.05, 1.0) * 20.0).rounded())
+        let seedBucket = seed & 0x1F
+        let key = "v46_pf_\(hex)_\(seedBucket)_\(opBucket)" as NSString
+        if let cached = graphiteFillImages.object(forKey: key) {
+            return cached
+        }
+
+        var rF: CGFloat = 0, gF: CGFloat = 0, bF: CGFloat = 0, aF: CGFloat = 1
+        if !baseColor.getRed(&rF, green: &gF, blue: &bF, alpha: &aF) {
+            var w: CGFloat = 0
+            if baseColor.getWhite(&w, alpha: &aF) { rF = w; gF = w; bF = w }
+        }
+        let cr = Double(rF), cg = Double(gF), cb = Double(bF)
+
+        let dim = 256
+        let bytesPerRow = dim * 4
+        var pixels = [UInt8](repeating: 0, count: bytesPerRow * dim)
+
+        let s0 = UInt64(seedBucket) &* 0x9E3779B97F4A7C15
+        @inline(__always)
+        func hash2(_ ix: Int, _ iy: Int, _ salt: UInt64) -> Double {
+            var h = (UInt64(bitPattern: Int64(ix)) &* 0x9E3779B97F4A7C15)
+                ^ (UInt64(bitPattern: Int64(iy)) &* 0xBF58476D1CE4E5B9)
+                ^ salt
+            h = (h ^ (h >> 30)) &* 0xBF58476D1CE4E5B9
+            h = (h ^ (h >> 27)) &* 0x94D049BB133111EB
+            h = h ^ (h >> 31)
+            return Double(h & 0xFFFF) / 65535.0
+        }
+
+        @inline(__always)
+        func periodicNoise(_ x: Double, _ y: Double, _ px: Int, _ py: Int, _ salt: UInt64) -> Double {
+            let fx = floor(x)
+            let fy = floor(y)
+            let tx = x - fx
+            let ty = y - fy
+            let sx = tx * tx * (3.0 - 2.0 * tx)
+            let sy = ty * ty * (3.0 - 2.0 * ty)
+            let ix0 = ((Int(fx) % px) + px) % px
+            let iy0 = ((Int(fy) % py) + py) % py
+            let ix1 = (ix0 + 1) % px
+            let iy1 = (iy0 + 1) % py
+            let n00 = hash2(ix0, iy0, salt)
+            let n10 = hash2(ix1, iy0, salt)
+            let n01 = hash2(ix0, iy1, salt)
+            let n11 = hash2(ix1, iy1, salt)
+            let nx0 = n00 + (n10 - n00) * sx
+            let nx1 = n01 + (n11 - n01) * sx
+            return nx0 + (nx1 - nx0) * sy
+        }
+
+        let opCurve = pow(BrushMath.clamp(opacity, 0.08, 1.0), 0.48)
+        let invDim = 1.0 / Double(dim)
+
+        for py in 0..<dim {
+            let v = Double(py) * invDim
+            let rowOff = py * bytesPerRow
+            for px in 0..<dim {
+                let u = Double(px) * invDim
+                // Seamless diagonal coordinates: s runs along bottom-left->top-right strokes,
+                // t runs perpendicular across parallel pencil strokes.
+                let s = u + v
+                let t = u - v
+
+                // 1) Broad organic hand-shading pressure clouds
+                let c1 = periodicNoise(s * 2.0, t * 3.0, 2, 3, s0 ^ 0x1111)
+                let c2 = periodicNoise(s * 4.0, t * 7.0, 4, 7, s0 ^ 0x2222)
+                let cloud = 0.62 * c1 + 0.38 * c2
+
+                // 2) Directional diagonal pencil-stroke bands + subtle cross-hatch depth
+                let b1 = periodicNoise(s * 3.0, t * 20.0, 3, 20, s0 ^ 0x3333)
+                let b2 = periodicNoise(s * 6.0, t * 44.0, 6, 44, s0 ^ 0x4444)
+                let cross = periodicNoise(t * 4.0, s * 16.0, 4, 16, s0 ^ 0x5555)
+                let strokes = 0.50 * b1 + 0.34 * b2 + 0.16 * cross
+
+                // 3) Fine paper-tooth micro-grain
+                let toothCoarse = periodicNoise(u * 64.0, v * 64.0, 64, 64, s0 ^ 0x6666)
+                let toothFine = hash2(px, py, s0 ^ 0x7777)
+                let tooth = 0.55 * toothCoarse + 0.45 * toothFine
+
+                // Combine pressure + diagonal stroke ribs + paper tooth deposition
+                let pressure = 0.50 * cloud + 0.50 * strokes
+                let raw = BrushMath.clamp((pressure * 1.24 + (tooth - 0.48) * 0.58 - 0.10) / 0.78, 0.0, 1.0)
+                let cov = raw * raw * (3.0 - 2.0 * raw)
+                // Crisp microscopic paper-tooth pores shine through lighter strokes
+                let poreMask = (tooth < 0.15 && pressure < 0.46) ? (0.42 + 0.58 * (tooth / 0.15)) : (0.78 + 0.22 * tooth)
+                let density = BrushMath.clamp(cov * poreMask, 0.0, 1.0)
+
+                let alpha = BrushMath.clamp((0.30 + 0.68 * density) * opCurve, 0.0, 0.96)
+                // Subtle deeper tone in heavy-pressure diagonal ridges (realistic layered colored pencil)
+                let shade = 0.88 + 0.12 * (1.0 - density)
+                let pr = UInt8(BrushMath.clamp((cr * shade * alpha * 255.0).rounded(), 0, 255))
+                let pg = UInt8(BrushMath.clamp((cg * shade * alpha * 255.0).rounded(), 0, 255))
+                let pb = UInt8(BrushMath.clamp((cb * shade * alpha * 255.0).rounded(), 0, 255))
+                let pa = UInt8(BrushMath.clamp((alpha * 255.0).rounded(), 0, 255))
+
+                let idx = rowOff + px * 4
+                pixels[idx] = pr
+                pixels[idx + 1] = pg
+                pixels[idx + 2] = pb
+                pixels[idx + 3] = pa
+            }
+        }
+
+        let data = Data(pixels)
+        guard let provider = CGDataProvider(data: data as CFData),
+              let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let cgImage = CGImage(
+                width: dim,
+                height: dim,
+                bitsPerComponent: 8,
+                bitsPerPixel: 32,
+                bytesPerRow: bytesPerRow,
+                space: space,
+                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                provider: provider,
+                decode: nil,
+                shouldInterpolate: true,
+                intent: .defaultIntent
+              ) else { return nil }
+        graphiteFillImages.setObject(cgImage, forKey: key, cost: bytesPerRow * dim)
+        return cgImage
+    }
+
     private static func drawAdaptivePencilFill(
         stroke: InkStroke,
         path: CGPath,
@@ -2196,181 +2327,40 @@ enum StrokeRenderer {
         fillOpacity: Double,
         context: CGContext
     ) {
-        let isPencilOutline = (stroke.tool == .pencil)
-        let hasPressure = isPencilOutline && BrushMath.pencilHasPressure(stroke)
-        let isGoodNotesPencil = !isPencilOutline || stroke.inkVersion == 11
-        let soft = !isPencilOutline || stroke.inkVersion == 9 || stroke.inkVersion == 11
-        let level = isPencilOutline ? (stroke.inkVersion == 11 ? 3 : (stroke.inkVersion == 8 ? tier(stroke.baseWidth) : 0)) : 3
-        let tiltEnabled = stroke.tiltShading ?? true
-        let defaultPressureFactor = BrushMath.clamp(0.45 + 0.40 * fillOpacity, 0.25, 0.88)
-        let defaultWidth = max(3.2, stroke.baseWidth * (isPencilOutline ? 1.0 : 1.25))
-
-        struct ContourAnchor {
-            let x: Double
-            let y: Double
-            let pressureFactor: Double
-            let width: Double
-            let tilt: Double
+        let seed = stroke.graphiteSeed ?? 0x5EED_91A3
+        guard let tile = pencilShadingTile(hex: fillHex, baseColor: baseColor, seed: seed, opacity: fillOpacity) else {
+            context.saveGState()
+            context.addPath(path)
+            context.setFillColor(baseColor.withAlphaComponent(CGFloat(fillOpacity * 0.72)).cgColor)
+            context.fillPath(using: .winding)
+            context.restoreGState()
+            return
         }
 
-        // Downsample contour points to up to 48 evenly spaced anchors for fast, smooth IDW interpolation.
-        var anchors: [ContourAnchor] = []
-        let pts = stroke.points
-        if !pts.isEmpty {
-            let maxAnchors = 48
-            let strideStep = max(1, pts.count / maxAnchors)
-            anchors.reserveCapacity(min(pts.count, maxAnchors + 1))
-            var idx = 0
-            while idx < pts.count {
-                let p = pts[idx]
-                let f = isPencilOutline
-                    ? BrushMath.pencilPressureFactor(for: stroke, pressure: p.pressure)
-                    : defaultPressureFactor
-                let w = isPencilOutline
-                    ? max(1.6, BrushMath.width(for: stroke, point: p, direction: 0, velocity: 0))
-                    : defaultWidth
-                let t = (isPencilOutline && tiltEnabled)
-                    ? BrushMath.clamp(1.0 - p.altitude / (Double.pi / 2), 0, 1)
-                    : 0.0
-                anchors.append(ContourAnchor(x: p.x, y: p.y, pressureFactor: f, width: w, tilt: t))
-                idx += strideStep
-            }
-        }
-        if anchors.isEmpty {
-            anchors.append(ContourAnchor(
-                x: Double(box.midX), y: Double(box.midY),
-                pressureFactor: defaultPressureFactor, width: defaultWidth, tilt: 0
-            ))
-        }
-
-        var sumWidth = 0.0
-        var maxWidth = 0.0
-        for a in anchors {
-            sumWidth += a.width
-            if a.width > maxWidth { maxWidth = a.width }
-        }
-        let avgWidth = max(2.0, sumWidth / Double(anchors.count))
-
-        // Paper-locked jittered grid spacing matched tightly to contour graphite granule scale
-        // so interior fill density blends seamlessly into the pencil outline without pale gaps.
-        let baseStep = max(1.75, avgWidth * 0.44)
-        let boxArea = max(1.0, Double(box.width * box.height))
-        let cellStep = max(baseStep, sqrt(boxArea / 2200.0))
-        let scaleBoost = min(1.90, sqrt(max(1.0, cellStep / max(baseStep, 0.001))))
-
-        let pixelScale = max(1.0, Double(hypot(context.ctm.a, context.ctm.b)))
-        let footprint = maxWidth * scaleBoost * pixelScale * 2.88
-        let side = footprint <= 64 ? 64 : (footprint <= 128 ? 128 : (footprint <= 256 ? 256 : 512))
-        let dust = particles(level)
-        let sprites = (context.width > 0) ? atlas(fillHex, ink: baseColor.cgColor, level: level, side: side) : nil
-
-        let visibleRect = context.boundingBoxOfClipPath
-        let drawBounds = visibleRect.isNull ? box : box.intersection(visibleRect.insetBy(dx: -CGFloat(maxWidth * scaleBoost), dy: -CGFloat(maxWidth * scaleBoost)))
-        guard !drawBounds.isNull, !drawBounds.isEmpty else { return }
-
-        let minCol = Int(floor(Double(drawBounds.minX) / cellStep))
-        let maxCol = Int(ceil(Double(drawBounds.maxX) / cellStep))
-        let minRow = Int(floor(Double(drawBounds.minY) / cellStep))
-        let maxRow = Int(ceil(Double(drawBounds.maxY) / cellStep))
-
-        let seedBase = UInt64(stroke.graphiteSeed ?? 0x5EED_91A3)
-        let idwEps = max(16.0, avgWidth * avgWidth * 0.65)
-        let contourDensity = isPencilOutline
-            ? BrushMath.clamp(stroke.pencilOpacity ?? fillOpacity, 0.2, 1.0)
-            : BrushMath.clamp(fillOpacity, 0.2, 1.0)
-
+        let tileRect = CGRect(x: 0, y: 0, width: 128, height: 128)
+        // 1) Main dense diagonal colored-pencil shading clipped to the closed interior
         context.saveGState()
-        defer { context.restoreGState() }
         context.addPath(path)
         context.clip(using: .winding)
-        context.setFillColor(baseColor.cgColor)
-        if sprites != nil { context.interpolationQuality = .medium }
+        context.interpolationQuality = .high
+        context.draw(tile, in: tileRect, byTiling: true)
+        context.restoreGState()
 
-        for row in minRow...maxRow {
-            let baseY = (Double(row) + 0.5) * cellStep
-            // Hex-like half-column offset on odd rows eliminates rectilinear banding
-            let hexShift = (row & 1) == 0 ? 0.0 : cellStep * 0.5
-            for col in minCol...maxCol {
-                var h = (UInt64(bitPattern: Int64(col)) &* 0x9E3779B97F4A7C15)
-                    ^ (UInt64(bitPattern: Int64(row)) &* 0xBF58476D1CE4E5B9)
-                    ^ seedBase
-                h = (h ^ (h >> 30)) &* 0xBF58476D1CE4E5B9
-                h = (h ^ (h >> 27)) &* 0x94D049BB133111EB
-                h = h ^ (h >> 31)
-
-                let u1 = Double(h & 0xFFFF) / 65535.0
-                let u2 = Double((h >> 16) & 0xFFFF) / 65535.0
-                let u3 = Double((h >> 32) & 0xFFFF) / 65535.0
-                let variant = Int((h >> 48) & 0x7)
-
-                let px = (Double(col) + 0.5) * cellStep + hexShift + (u1 - 0.5) * cellStep * 0.78
-                let py = baseY + (u2 - 0.5) * cellStep * 0.78
-                let pt = CGPoint(x: px, y: py)
-                guard path.contains(pt, using: .winding) else { continue }
-
-                // Inverse-distance-weighted interpolation from outer contour anchors
-                var wSum = 0.0
-                var fAcc = 0.0
-                var widthAcc = 0.0
-                var tiltAcc = 0.0
-                var minD2 = Double.greatestFiniteMagnitude
-                for a in anchors {
-                    let dx = px - a.x
-                    let dy = py - a.y
-                    let d2 = dx * dx + dy * dy
-                    if d2 < minD2 { minD2 = d2 }
-                    let w = 1.0 / (d2 + idwEps)
-                    wSum += w
-                    fAcc += a.pressureFactor * w
-                    widthAcc += a.width * w
-                    tiltAcc += a.tilt * w
-                }
-                let localF = wSum > 0 ? fAcc / wSum : defaultPressureFactor
-                let localWidth = wSum > 0 ? widthAcc / wSum : avgWidth
-                let localTilt = wSum > 0 ? tiltAcc / wSum : 0.0
-
-                // Natural paper-tooth micro-skip tuned so graphite fills match the contour's real pigment density
-                let keepProb = BrushMath.clamp(0.70 + 0.28 * localF, 0.68, 0.98)
-                if u3 > keepProb { continue }
-
-                // Tight inward feathering right up to the pencil contour eliminates the pale halo gap
-                // while still preventing an artificial double-dark ring along the boundary.
-                var edgeFade = 1.0
-                if isPencilOutline {
-                    let dist = sqrt(minD2)
-                    let edgeT = BrushMath.clamp((dist - localWidth * 0.015) / max(localWidth * 0.24, 0.30), 0.0, 1.0)
-                    edgeFade = 0.25 + 0.75 * (edgeT * edgeT * (3.0 - 2.0 * edgeT))
-                }
-
-                let band = soft ? min(4, Int(localF * 5)) : min(7, Int(localF * 8))
-                let key = band * 8 + variant
-                let tiltAir = 1.0 - 0.20 * localTilt
-                let rawAlpha: Double
-                if !hasPressure {
-                    rawAlpha = (isGoodNotesPencil ? 0.54 : (soft ? 0.60 : 0.68)) * contourDensity * tiltAir
-                } else if isGoodNotesPencil {
-                    rawAlpha = (0.18 + 0.50 * pow(localF, 1.15)) * contourDensity * tiltAir
-                } else {
-                    rawAlpha = (soft ? (0.16 + 0.54 * localF) : (0.18 + 0.74 * localF)) * contourDensity
-                }
-                let grainJitter = 0.86 + 0.26 * Double((h >> 51) & 0xFF) / 255.0
-                let finalAlpha = BrushMath.clamp(rawAlpha * 0.94 * edgeFade * grainJitter * (fillOpacity / max(contourDensity, 0.2)), 0.02, 0.96)
-                context.setAlpha(CGFloat(finalAlpha))
-
-                let stampWidth = localWidth * scaleBoost * (0.96 + 0.24 * u1)
-                if let image = sprites?.image(key) {
-                    let r = stampWidth * 0.64
-                    context.draw(image, in: CGRect(x: px - r, y: py - r, width: r * 2, height: r * 2))
-                } else {
-                    context.saveGState()
-                    context.translateBy(x: px, y: py)
-                    context.scaleBy(x: stampWidth, y: stampWidth)
-                    context.addPath(dust[key])
-                    context.fillPath()
-                    context.restoreGState()
-                }
-            }
-        }
+        // 2) Soft powdery graphite fringe along the contour so edges look hand-shaded rather than laser-cut
+        let fringeWidth = max(1.8, min(4.2, CGFloat(stroke.baseWidth) * 0.95))
+        let fringePath = path.copy(
+            strokingWithWidth: fringeWidth,
+            lineCap: .round,
+            lineJoin: .round,
+            miterLimit: 4.0
+        )
+        context.saveGState()
+        context.addPath(fringePath)
+        context.clip(using: .winding)
+        context.setAlpha(0.42)
+        context.interpolationQuality = .high
+        context.draw(tile, in: tileRect, byTiling: true)
+        context.restoreGState()
     }
 
     private static func drawStrokeFill(_ stroke: InkStroke, context: CGContext, alphaScale: CGFloat = 1.0) {
@@ -2383,7 +2373,7 @@ enum StrokeRenderer {
         let fillOp = CGFloat(stroke.effectiveFillOpacity) * alphaScale
         // Pencil-on-pencil uses contour-adaptive discrete graphite particles with smooth edge feathering
         // instead of a hard polygon cutout, preserving organic paper-tooth pores right into the contour.
-        let punchOutline = (stroke.tool == .highlighter || fillTool == .highlighter || (stroke.tool == .pencil && fillTool != .pencil))
+        let punchOutline = (stroke.isFillOnlyRegion != true) && (stroke.tool == .highlighter || fillTool == .highlighter || (stroke.tool == .pencil && fillTool != .pencil))
 
         context.saveGState()
         defer { context.restoreGState() }

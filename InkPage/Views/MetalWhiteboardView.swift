@@ -118,6 +118,7 @@ final class MetalWhiteboardView: UIView {
         let pencilPipeline: MTLRenderPipelineState
         let pencilUnionPipeline: MTLRenderPipelineState
         let quadPipeline: MTLRenderPipelineState
+        let unionQuadPipeline: MTLRenderPipelineState
         let rectPipeline: MTLRenderPipelineState
         let sampler: MTLSamplerState
     }
@@ -139,6 +140,7 @@ final class MetalWhiteboardView: UIView {
               let pencilF = library.makeFunction(name: "wbPencilFragment"),
               let quadV = library.makeFunction(name: "wbQuadVertex"),
               let quadF = library.makeFunction(name: "wbQuadFragment"),
+              let unionQuadF = library.makeFunction(name: "wbUnionQuadFragment"),
               let rectV = library.makeFunction(name: "wbRectVertex"),
               let rectF = library.makeFunction(name: "wbRectFragment") else { return nil }
 
@@ -203,6 +205,18 @@ final class MetalWhiteboardView: UIView {
               let rectPipeline = makeAlphaPipeline(v: rectV, f: rectF, samples: msaaCount),
               let sampler = device.makeSamplerState(descriptor: samplerDesc) else { return nil }
 
+        // Linear-light sRGB compositing pipeline for union-blended highlighters/translucent strokes
+        // so committed strokes on opaque MetalWhiteboardView match CoreAnimation's linear-light
+        // blending of transparent MetalLiveInkView 1:1 (eliminating darkening on pen lift).
+        let unionQuadDesc = MTLRenderPipelineDescriptor()
+        unionQuadDesc.vertexFunction = quadV
+        unionQuadDesc.fragmentFunction = unionQuadF
+        unionQuadDesc.rasterSampleCount = msaaCount
+        let uqAtt = unionQuadDesc.colorAttachments[0]!
+        uqAtt.pixelFormat = .bgra8Unorm
+        uqAtt.isBlendingEnabled = false
+        let unionQuadPipeline = (try? device.makeRenderPipelineState(descriptor: unionQuadDesc)) ?? quadPipeline
+
         return PipelineResources(
             device: device,
             queue: queue,
@@ -213,6 +227,7 @@ final class MetalWhiteboardView: UIView {
             pencilPipeline: pencilPipeline,
             pencilUnionPipeline: pencilUnionPipeline,
             quadPipeline: quadPipeline,
+            unionQuadPipeline: unionQuadPipeline,
             rectPipeline: rectPipeline,
             sampler: sampler
         )
@@ -570,7 +585,7 @@ final class MetalWhiteboardView: UIView {
             switch self {
             case .stroke(let s):
                 h.combine(1); h.combine(s.colorHex); h.combine(s.baseWidth); h.combine(s.points.count)
-                h.combine(s.shapeKind); h.combine(s.shapeFilled); h.combine(s.shapeFillColorHex)
+                h.combine(s.shapeKind); h.combine(s.shapeFilled); h.combine(s.isFillOnlyRegion); h.combine(s.shapeFillColorHex)
                 h.combine(s.shapeFillTool); h.combine(s.shapeFillOpacity); h.combine(s.shapeRoundedCorners)
                 h.combine(s.shapeRotation); h.combine(s.lineStyle); h.combine(s.highlighterOpacity); h.combine(s.graphiteSeed)
                 if let f = s.points.first {
@@ -870,10 +885,12 @@ final class MetalWhiteboardView: UIView {
         let zoom = max(scene.zoom, 0.05)
         let ox = scene.cameraOffset.x
         let oy = scene.cameraOffset.y
-        let tx = Float(2 * zoom / bounds.width)
-        let ty = Float(-2 * zoom / bounds.height)
-        let tz = Float(2 * ox / bounds.width - 1)
-        let tw = Float(1 - 2 * oy / bounds.height)
+        let mapW = max(0.5, targetW / screenScale)
+        let mapH = max(0.5, targetH / screenScale)
+        let tx = Float(2 * zoom / mapW)
+        let ty = Float(-2 * zoom / mapH)
+        let tz = Float(2 * ox / mapW - 1)
+        let tw = Float(1 - 2 * oy / mapH)
         let worldTransform = SIMD4<Float>(tx, ty, tz, tw)
 
         let tlX = -ox / zoom
@@ -1214,10 +1231,10 @@ final class MetalWhiteboardView: UIView {
                 }
                 let localSlot = jobIndex - loadedUnionBatchStart
                 guard localSlot >= 0, localSlot < scratchTextures.count else { continue }
-                if activePipelineTag != 2 {
-                    encoder.setRenderPipelineState(res.quadPipeline)
+                if activePipelineTag != 4 {
+                    encoder.setRenderPipelineState(res.unionQuadPipeline)
                     encoder.setFragmentSamplerState(res.sampler, index: 0)
-                    activePipelineTag = 2
+                    activePipelineTag = 4
                 }
                 var qu = QuadUniforms(transform: identityTransform, tint: SIMD4<Float>(1, 1, 1, alpha))
                 encoder.setVertexBytes(fullNDCQuad, length: MemoryLayout<QuadVertex>.stride * 4, index: 0)
@@ -1496,6 +1513,32 @@ fragment float4 wbQuadFragment(QuadOut in [[stage_in]],
     float4 c = tex.sample(s, in.uv);
     // Texture is already premultiplied; scale both rgb & a by tint.a.
     return c * u.tint.a;
+}
+
+static inline float3 wbSRGBToLinear(float3 c) {
+    float3 lo = c / 12.92f;
+    float3 hi = pow((c + 0.055f) / 1.055f, float3(2.4f));
+    return select(hi, lo, c <= 0.04045f);
+}
+
+static inline float3 wbLinearToSRGB(float3 c) {
+    c = saturate(c);
+    float3 lo = c * 12.92f;
+    float3 hi = 1.055f * pow(c, float3(1.0f / 2.4f)) - 0.055f;
+    return select(hi, lo, c <= 0.0031308f);
+}
+
+fragment float4 wbUnionQuadFragment(QuadOut in [[stage_in]],
+                                    constant QuadUniforms &u [[buffer(1)]],
+                                    texture2d<float> tex [[texture(0)]],
+                                    sampler s [[sampler(0)]],
+                                    float4 dst [[color(0)]]) {
+    float4 c = tex.sample(s, in.uv);
+    float a = saturate(c.a * u.tint.a);
+    if (a <= 0.0005f) { return dst; }
+    float3 srcSRGB = saturate(c.rgb / max(c.a, 0.0001f));
+    float3 outLin = wbSRGBToLinear(srcSRGB) * a + wbSRGBToLinear(saturate(dst.rgb)) * (1.0f - a);
+    return float4(wbLinearToSRGB(outLin), 1.0f);
 }
 
 struct RectOut {
