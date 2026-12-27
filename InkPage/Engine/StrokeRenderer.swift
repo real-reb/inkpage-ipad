@@ -256,12 +256,14 @@ enum StrokeRenderer {
                     || (id != nil && !effectiveLayers.contains { $0.id == id }
                         && layer.id == effectiveLayers.first?.id)
             }
-            // Group same-color/opacity non-dimmed PDF highlights into ONE transparency layer per style
-            // so adjacent/touching highlights NEVER double-blend into a dark overlap strip!
+            // Group same-color/opacity PDF highlights into ONE transparency layer per style pass
+            // so adjacent/touching lines NEVER double-blend into a dark seam, while explicitly duplicated
+            // in-place highlights (overlapping >= 65%) stack on a fresh pass as distinct layers.
             struct HighlightBatchKey: Hashable {
                 let colorHex: String
                 let opacityQ: Int
                 let dimmed: Bool
+                let pass: Int
             }
             var highlightBatches: [HighlightBatchKey: (colorHex: String, opacity: Double, dimmed: Bool, rects: [CGRect])] = [:]
             var highlightBatchOrder: [HighlightBatchKey] = []
@@ -270,15 +272,37 @@ enum StrokeRenderer {
                 let box = markup.unionBounds
                 if let visibleRect, !box.isNull, !box.intersects(visibleRect) { continue }
                 let dimmed = dimmedMarkupIDs.contains(markup.id)
-                if markup.kind == .highlight {
+                if markup.hasHighlight {
                     let op = BrushMath.clamp(markup.opacity, 0.05, 1.0)
-                    let key = HighlightBatchKey(colorHex: markup.colorHex.uppercased(), opacityQ: Int((op * 1000).rounded()), dimmed: dimmed)
+                    let hexUpper = markup.colorHex.uppercased()
+                    let opQ = Int((op * 1000).rounded())
+                    var pass = 0
+                    while true {
+                        let candidateKey = HighlightBatchKey(colorHex: hexUpper, opacityQ: opQ, dimmed: dimmed, pass: pass)
+                        guard let existing = highlightBatches[candidateKey] else { break }
+                        let heavilyOverlaps = markup.rects.contains { r in
+                            let rArea = max(1e-3, r.width * r.height)
+                            return existing.rects.contains { e in
+                                let inter = r.intersection(e)
+                                guard !inter.isNull && !inter.isEmpty else { return false }
+                                let minArea = min(rArea, max(1e-3, e.width * e.height))
+                                return (inter.width * inter.height) >= minArea * 0.65
+                            }
+                        }
+                        if heavilyOverlaps {
+                            pass += 1
+                        } else {
+                            break
+                        }
+                    }
+                    let key = HighlightBatchKey(colorHex: hexUpper, opacityQ: opQ, dimmed: dimmed, pass: pass)
                     if highlightBatches[key] == nil {
                         highlightBatchOrder.append(key)
                         highlightBatches[key] = (markup.colorHex, op, dimmed, [])
                     }
                     highlightBatches[key]?.rects.append(contentsOf: markup.rects)
-                } else {
+                }
+                if markup.hasUnderline || markup.hasStrikethrough {
                     nonHighlightMarkups.append((markup, dimmed))
                 }
             }
@@ -290,8 +314,9 @@ enum StrokeRenderer {
                 context.beginTransparencyLayer(auxiliaryInfo: nil)
                 context.setFillColor(UIColor(hex: batch.colorHex).withAlphaComponent(1.0).cgColor)
                 for rect in batch.rects where !rect.isEmpty {
-                    let padY = min(0.45, rect.height * 0.045)
-                    let band = rect.insetBy(dx: -0.9, dy: -padY)
+                    let padY = min(1.0, max(0.5, rect.height * 0.06))
+                    let padX = min(1.8, max(1.0, rect.height * 0.09))
+                    let band = rect.insetBy(dx: -padX, dy: -padY)
                     let cr = min(2.2, band.height * 0.14)
                     context.addPath(UIBezierPath(roundedRect: band, cornerRadius: cr).cgPath)
                 }
@@ -305,7 +330,7 @@ enum StrokeRenderer {
                     context.setAlpha(CGFloat(layer.opacity) * 0.20)
                     context.beginTransparencyLayer(auxiliaryInfo: nil)
                 }
-                drawPDFMarkup(entry.markup, context: context)
+                drawPDFMarkup(entry.markup, context: context, includeHighlight: false)
                 if entry.dimmed {
                     context.endTransparencyLayer()
                     context.restoreGState()
@@ -685,38 +710,43 @@ enum StrokeRenderer {
         UIGraphicsPopContext()
     }
 
-    static func drawPDFMarkup(_ markup: PDFTextMarkup, context: CGContext) {
+    static func drawPDFMarkup(_ markup: PDFTextMarkup, context: CGContext, includeHighlight: Bool = true) {
         guard !markup.rects.isEmpty else { return }
         let baseColor = UIColor(hex: markup.colorHex)
+        let styles = markup.effectiveStyles
         context.saveGState()
         defer { context.restoreGState() }
-        switch markup.kind {
-        case .highlight:
+        if includeHighlight && styles.contains(.highlight) {
+            context.saveGState()
             context.setAlpha(CGFloat(BrushMath.clamp(markup.opacity, 0.05, 1.0)))
             context.beginTransparencyLayer(auxiliaryInfo: nil)
             context.setFillColor(baseColor.withAlphaComponent(1.0).cgColor)
             for rect in markup.rects where !rect.isEmpty {
-                // Tight glyph coverage without bleeding into adjacent lines so inter-line gaps stay clean.
-                let padY = min(0.45, rect.height * 0.045)
-                let band = rect.insetBy(dx: -0.9, dy: -padY)
+                // Crisp, uniform glyph coverage without bloating into adjacent lines.
+                let padY = min(1.0, max(0.5, rect.height * 0.06))
+                let padX = min(1.8, max(1.0, rect.height * 0.09))
+                let band = rect.insetBy(dx: -padX, dy: -padY)
                 let cr = min(2.2, band.height * 0.14)
                 context.addPath(UIBezierPath(roundedRect: band, cornerRadius: cr).cgPath)
             }
             context.fillPath(using: .winding)
             context.endTransparencyLayer()
-        case .underline:
+            context.restoreGState()
+        }
+        if styles.contains(.underline) {
             context.setStrokeColor(baseColor.withAlphaComponent(0.92).cgColor)
             context.setLineCap(.round)
             for rect in markup.rects where !rect.isEmpty {
                 let lw = max(1.4, rect.height * 0.085)
                 context.setLineWidth(lw)
-                let y = rect.maxY - 0.3
+                let y = rect.maxY + 0.4
                 context.beginPath()
                 context.move(to: CGPoint(x: rect.minX, y: y))
                 context.addLine(to: CGPoint(x: rect.maxX, y: y))
                 context.strokePath()
             }
-        case .strikethrough:
+        }
+        if styles.contains(.strikethrough) {
             context.setStrokeColor(baseColor.withAlphaComponent(0.92).cgColor)
             context.setLineCap(.round)
             for rect in markup.rects where !rect.isEmpty {

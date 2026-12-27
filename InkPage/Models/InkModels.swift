@@ -741,11 +741,22 @@ enum PDFMarkupKind: String, Codable, CaseIterable, Identifiable {
 struct PDFTextMarkup: Codable, Identifiable, Equatable {
     var id: UUID = UUID()
     var kind: PDFMarkupKind
+    var styles: Set<PDFMarkupKind>? = nil
     var rects: [CGRect]
     var colorHex: String
     var opacity: Double
     var text: String = ""
     var layerID: UUID? = nil
+
+    /// Active style set (supports simultaneous highlight + underline + strikethrough while remaining backward-compatible with legacy single-`kind` JSON).
+    var effectiveStyles: Set<PDFMarkupKind> {
+        if let styles, !styles.isEmpty { return styles }
+        return [kind]
+    }
+
+    var hasHighlight: Bool { effectiveStyles.contains(.highlight) }
+    var hasUnderline: Bool { effectiveStyles.contains(.underline) }
+    var hasStrikethrough: Bool { effectiveStyles.contains(.strikethrough) }
 
     var unionBounds: CGRect {
         rects.reduce(CGRect.null) { $0.union($1) }

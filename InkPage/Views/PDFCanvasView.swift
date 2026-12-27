@@ -1175,7 +1175,19 @@ struct PDFCanvasView: UIViewRepresentable {
                     guard let entry = resolvedByPage[p], !entry.rects.isEmpty else { return nil }
                     return (p, .highlight, entry.rects, entry.text)
                 }
-                clearCrossPageSmartHighlightPreviews()
+                let committedPages = Set(entriesToCommit.map { $0.0 })
+                // Keep final preview on committed pages until their async staticInkLayer swap finishes atomically (zero flicker!).
+                for (p, _, rects, _) in entriesToCommit {
+                    canvases[p]?.setExternalSmartHighlightPreview(rects: rects, colorHex: colorHex, opacity: opacity)
+                    canvases[p]?.deferSmartHighlightPreviewClearUntilStaticRender()
+                }
+                for old in activeSmartHighlightPages where !committedPages.contains(old) {
+                    canvases[old]?.setExternalSmartHighlightPreview(rects: [], colorHex: colorHex, opacity: opacity)
+                }
+                activeSmartHighlightPages.removeAll()
+                lastSmartHighlightPreviewByPage.removeAll()
+                lastSmartHighlightSegmentCount = 0
+                lastSmartHighlightCharCount = 0
                 if !entriesToCommit.isEmpty {
                     viewModel.addPDFMarkupsAcrossPages(entriesToCommit)
                 }

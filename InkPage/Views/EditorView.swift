@@ -1232,26 +1232,28 @@ private struct EditorWorkspaceView: View {
     }
 
     private func pdfMarkupEditBar(_ markup: PDFTextMarkup) -> some View {
-        HStack(spacing: 1) {
-            // Leftmost circular color swatch button matching Screenshot 1
+        let swatchTool: ToolKind = settings.selectedTool.isDrawingTool ? settings.selectedTool : .aeroPen
+        let swatches = Array(settings.swatches(for: swatchTool).prefix(6))
+        return HStack(spacing: 1) {
+            // Leftmost circular color swatch button
             Button {
                 showingPDFMarkupColors.toggle()
             } label: {
                 Circle()
-                    .fill(Color(hex: markup.colorHex).opacity(markup.kind == .highlight ? max(0.45, markup.opacity) : 0.92))
+                    .fill(Color(hex: markup.colorHex).opacity(markup.hasHighlight ? max(0.45, markup.opacity) : 0.92))
                     .frame(width: 21, height: 21)
                     .overlay(Circle().strokeBorder(Color.primary.opacity(0.22), lineWidth: 1))
                     .frame(width: 40, height: 38)
             }
             .popover(isPresented: $showingPDFMarkupColors, arrowEdge: .bottom) {
                 HStack(spacing: 11) {
-                    ForEach(["#FFD60A", "#FF9F0A", "#FF6B6B", "#FF99C8", "#34C759", "#32ADE6", "#AF52DE", "#0A5CFF"], id: \.self) { hex in
+                    ForEach(swatches, id: \.self) { hex in
                         Button {
                             activeViewModel.recolorSelectedPDFMarkup(colorHex: hex)
                             showingPDFMarkupColors = false
                         } label: {
                             Circle()
-                                .fill(Color(hex: hex))
+                                .fill(Color.markSample(hex))
                                 .frame(width: 28, height: 28)
                                 .overlay(
                                     Circle().strokeBorder(
@@ -1259,9 +1261,24 @@ private struct EditorWorkspaceView: View {
                                         lineWidth: markup.colorHex.uppercased() == hex.uppercased() ? 2 : 1
                                     )
                                 )
+                                .shadow(color: .black.opacity(0.10), radius: 2, y: 1)
                         }
                         .buttonStyle(.plain)
                     }
+
+                    Divider().frame(height: 22)
+
+                    ColorPicker(
+                        "",
+                        selection: Binding(
+                            get: { Color(hex: markup.colorHex) },
+                            set: { activeViewModel.recolorSelectedPDFMarkup(colorHex: $0.hexString) }
+                        ),
+                        supportsOpacity: false
+                    )
+                    .labelsHidden()
+                    .frame(width: 28, height: 28)
+                    .accessibilityLabel("自定义颜色")
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
@@ -1273,22 +1290,19 @@ private struct EditorWorkspaceView: View {
                     activeViewModel.restyleSelectedPDFMarkup(kind: kind)
                 } label: {
                     Image(systemName: kind.systemImage)
-                        .foregroundStyle(markup.kind == kind ? Color.markAccent : Color.primary)
+                        .foregroundStyle(markup.effectiveStyles.contains(kind) ? Color.markAccent : Color.primary)
                         .frame(width: 40, height: 38)
                 }
                 .accessibilityLabel(kind.title)
             }
 
-            if !markup.text.isEmpty {
-                Button {
-                    UIPasteboard.general.string = markup.text
-                    activeViewModel.selectedPDFMarkup = nil
-                } label: {
-                    MarkActionIcon(kind: .copy, size: 17)
-                        .frame(width: 40, height: 38)
-                }
-                .accessibilityLabel("拷贝文字")
+            Button {
+                activeViewModel.duplicateSelectedPDFMarkup()
+            } label: {
+                MarkActionIcon(kind: .copy, size: 17)
+                    .frame(width: 40, height: 38)
             }
+            .accessibilityLabel("原位复制标记")
 
             Button {
                 activeViewModel.deleteSelectedPDFMarkup()
@@ -6999,7 +7013,9 @@ struct EditorSettingsSheet: View {
                     case .toolbar:
                         toolbarRows
                     }
-                }.environment(\.defaultMinListRowHeight, 48)
+                }
+                .environment(\.editMode, .constant(pane == .toolbar ? .active : .inactive))
+                .environment(\.defaultMinListRowHeight, 48)
                 .scrollContentBackground(.hidden)
                 .background(Color(uiColor: .systemGroupedBackground))
             .navigationTitle(pane.rawValue)
@@ -7098,12 +7114,13 @@ struct EditorSettingsSheet: View {
                         settings.toolbarOrder = ToolKind.allCases
                         settings.hiddenTools = []
                     }
+                    .deleteDisabled(true)
+                    .moveDisabled(true)
                 } header: {
                     Text("工具栏工具排序与隐藏")
                 } footer: {
                     Text("按住右侧拖拽手柄 ≡ 即可快速调整工具顺序，或通过开关隐藏不常用工具（至少保留 1 个显示工具）。")
                 }
-        .environment(\.editMode, .constant(.active))
     }
 
 

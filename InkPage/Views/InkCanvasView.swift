@@ -960,7 +960,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         if !settings.eraserHighlighterOnly && content.tapes.contains(where: { isEditable($0.layerID) }) {
             return true
         }
-        if content.pdfMarkups.contains(where: { isEditable($0.layerID) && (!settings.eraserHighlighterOnly || $0.kind == .highlight) }) {
+        if content.pdfMarkups.contains(where: { isEditable($0.layerID) && (!settings.eraserHighlighterOnly || $0.hasHighlight) }) {
             return true
         }
         for slice in crossPageOverflow {
@@ -2124,6 +2124,12 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     self.spilloverStrokes.removeAll()
                     self.spilloverTape = nil
                 }
+                if self.clearSmartHighlightPreviewOnNextStaticRender && gen >= self.smartHighlightClearMinGen {
+                    self.clearSmartHighlightPreviewOnNextStaticRender = false
+                    self.smartHighlightClearFallback?.cancel()
+                    self.smartHighlightClearFallback = nil
+                    self.pdfSmartHighlightPreviewLayer.path = nil
+                }
                 let hasSurfaceOverlay = !self.pendingInk.isEmpty || !self.livePoints.isEmpty
                     || self.snapPreview != nil || self.handoffCPUStroke != nil
                     || !self.tapePoints.isEmpty || self.tapeSnapPreview != nil
@@ -2456,6 +2462,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private var smartHighlightStartPoint: CGPoint = .zero
     private var smartHighlightStartView: CGPoint = .zero
     private var isSmartHighlightingPDF = false
+    private var clearSmartHighlightPreviewOnNextStaticRender = false
+    private var smartHighlightClearMinGen: Int = 0
+    private var smartHighlightClearFallback: DispatchWorkItem?
     private var smartHighlightRects: [CGRect] = []
     private var smartHighlightText: String = ""
     private var smartFillTimer: Timer?
@@ -2537,17 +2546,28 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             cachedVisualLineEnvelopes = []
             return []
         }
-        var lines: [VisualLineEnvelope] = []
+        struct LineAccum {
+            var top: CGFloat
+            var bottom: CGFloat
+            var maxGlyphH: CGFloat
+            var coreTops: [CGFloat]
+            var coreBots: [CGFloat]
+            var coreHeights: [CGFloat]
+            var glyphCount: Int
+            var midY: CGFloat { (top + bottom) * 0.5 }
+        }
+        var accums: [LineAccum] = []
         let limit = min(count, string.length)
         for idx in 0..<limit {
             let ch = string.substring(with: NSRange(location: idx, length: 1))
             if ch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
             guard let glyph = pdfCharacterRect(at: idx, on: pdfPage),
                   glyph.height > 0.5, glyph.height < 72 else { continue }
+            let isPunct = ch.trimmingCharacters(in: .punctuationCharacters.union(.whitespacesAndNewlines)).isEmpty
             var matchedIndex: Int?
             var bestScore: CGFloat = -CGFloat.greatestFiniteMagnitude
-            for li in lines.indices {
-                let line = lines[li]
+            for li in accums.indices {
+                let line = accums[li]
                 let minH = max(2.0, min(line.maxGlyphH, glyph.height))
                 let vOverlap = min(line.bottom, glyph.maxY) - max(line.top, glyph.minY)
                 let midDiff = abs(line.midY - glyph.midY)
@@ -2560,22 +2580,108 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 }
             }
             if let li = matchedIndex {
-                lines[li].top = min(lines[li].top, glyph.minY)
-                lines[li].bottom = max(lines[li].bottom, glyph.maxY)
-                lines[li].maxGlyphH = max(lines[li].maxGlyphH, glyph.height)
+                accums[li].top = min(accums[li].top, glyph.minY)
+                accums[li].bottom = max(accums[li].bottom, glyph.maxY)
+                accums[li].maxGlyphH = max(accums[li].maxGlyphH, glyph.height)
+                accums[li].glyphCount += 1
+                if !isPunct {
+                    accums[li].coreTops.append(glyph.minY)
+                    accums[li].coreBots.append(glyph.maxY)
+                    accums[li].coreHeights.append(glyph.height)
+                }
             } else {
-                lines.append(VisualLineEnvelope(top: glyph.minY, bottom: glyph.maxY, maxGlyphH: glyph.height))
+                accums.append(LineAccum(
+                    top: glyph.minY,
+                    bottom: glyph.maxY,
+                    maxGlyphH: glyph.height,
+                    coreTops: isPunct ? [] : [glyph.minY],
+                    coreBots: isPunct ? [] : [glyph.maxY],
+                    coreHeights: isPunct ? [] : [glyph.height],
+                    glyphCount: 1
+                ))
             }
         }
-        lines.sort { $0.midY < $1.midY }
+        // Build robust per-line envelopes using trimmed percentiles so one noisy OCR/Live Text glyph
+        // never bloats an entire line's highlight thickness.
+        func percentile(_ sorted: [CGFloat], _ p: CGFloat) -> CGFloat {
+            guard !sorted.isEmpty else { return 0 }
+            let idx = min(sorted.count - 1, max(0, Int((CGFloat(sorted.count - 1) * p).rounded())))
+            return sorted[idx]
+        }
+        var lines: [VisualLineEnvelope] = []
+        var counts: [Int] = []
+        for acc in accums {
+            if acc.coreHeights.count >= 3 {
+                let sh = acc.coreHeights.sorted()
+                let medH = percentile(sh, 0.50)
+                // Filter out tiny subscripts (< 0.60 * medH) and giant OCR outliers (> 1.45 * medH)
+                var filtTops: [CGFloat] = []
+                var filtBots: [CGFloat] = []
+                for k in acc.coreHeights.indices {
+                    let h = acc.coreHeights[k]
+                    if h >= medH * 0.60 && h <= medH * 1.45 {
+                        filtTops.append(acc.coreTops[k])
+                        filtBots.append(acc.coreBots[k])
+                    }
+                }
+                if filtTops.isEmpty {
+                    filtTops = acc.coreTops
+                    filtBots = acc.coreBots
+                }
+                let st = filtTops.sorted()
+                let sb = filtBots.sorted()
+                var rTop = percentile(st, 0.15)
+                var rBot = percentile(sb, 0.85)
+                if rBot - rTop < medH {
+                    let mid = (rTop + rBot) * 0.5
+                    rTop = mid - medH * 0.5
+                    rBot = mid + medH * 0.5
+                }
+                lines.append(VisualLineEnvelope(top: rTop, bottom: rBot, maxGlyphH: medH))
+                counts.append(acc.glyphCount)
+            } else {
+                lines.append(VisualLineEnvelope(top: acc.top, bottom: acc.bottom, maxGlyphH: acc.maxGlyphH))
+                counts.append(acc.glyphCount)
+            }
+        }
+        let zipped = zip(lines, counts).sorted { $0.0.midY < $1.0.midY }
+        lines = zipped.map { $0.0 }
+        counts = zipped.map { $0.1 }
+
+        // Unify body-text line heights across the page:
+        // - Clamps OCR-bloated lines (too tall/wide) down to consistent body line height.
+        // - Expands OCR-crushed short lines (like "C_s 作用。") upward from baseline so tops are fully covered.
+        let bodyCandidates = lines.indices.compactMap { counts[$0] >= 4 ? lines[$0].height : nil }.sorted()
+        let fallbackCandidates = lines.map { $0.height }.sorted()
+        let refPool = bodyCandidates.count >= 2 ? bodyCandidates : fallbackCandidates
+        if refPool.count >= 2 {
+            let bodyH = percentile(refPool, 0.50)
+            for i in lines.indices {
+                let h = lines[i].height
+                // Only normalize lines in the same body-font range (preserve large headings & tiny footnotes).
+                guard h >= bodyH * 0.50 && h <= bodyH * 1.65 else { continue }
+                if h > bodyH * 1.12 {
+                    let targetH = bodyH * 1.05
+                    let mid = lines[i].midY
+                    lines[i].top = mid - targetH * 0.5
+                    lines[i].bottom = mid + targetH * 0.5
+                } else if h < bodyH * 0.94 {
+                    // Short/low OCR line boxes typically hug the baseline and clip character tops: expand upward.
+                    let bot = lines[i].bottom
+                    lines[i].top = bot - bodyH
+                }
+            }
+        }
+
         if lines.count > 1 {
             for i in 1..<lines.count {
-                let minGap = max(1.4, min(lines[i - 1].height, lines[i].height) * 0.16)
+                // Only trim actual vertical overlap (never slice off tight textbook/OCR ascenders or subscripts).
+                let minGap: CGFloat = 0.6
                 let actualGap = lines[i].top - lines[i - 1].bottom
                 if actualGap < minGap {
                     let trim = (minGap - actualGap) * 0.5
-                    let tPrev = min(trim, max(0, (lines[i - 1].height - 4.0) * 0.45))
-                    let tCur = min(trim, max(0, (lines[i].height - 4.0) * 0.45))
+                    let tPrev = min(trim, max(0, (lines[i - 1].height - 4.0) * 0.15))
+                    let tCur = min(trim, max(0, (lines[i].height - 4.0) * 0.15))
                     lines[i - 1].bottom = max(lines[i - 1].top + 4.0, lines[i - 1].bottom - tPrev)
                     lines[i].top = min(lines[i].bottom - 4.0, lines[i].top + tCur)
                 }
@@ -2603,6 +2709,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             }
         }
         guard let matched = best else { return rect }
+        // Adopt the robust, body-unified visual line envelope directly so bloated OCR lines shrink
+        // cleanly and crushed short lines expand cleanly to match surrounding text.
         return CGRect(x: rect.minX, y: matched.top, width: rect.width, height: matched.height)
     }
 
@@ -2751,6 +2859,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 forceNewLine = true
                 continue
             }
+            if ch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
             guard let glyph = highlightGlyphs[index] ?? pdfCharacterRect(at: index, on: pdfPage),
                   glyph.width > 0, glyph.height > 0, glyph.width.isFinite, glyph.height.isFinite else { continue }
             if isSmartHighlightingPDF { highlightGlyphs[index] = glyph }
@@ -2799,8 +2908,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         var bands: [CGRect] = groups.map { g in
             let rawBand: CGRect
             if g.hasFullGlyph {
-                let top = g.typicalTop
-                let bottom = g.typicalBottom
+                // Keep subscripts/descenders from `g.rect` while unifying with full glyph bounds.
+                let top = min(g.rect.minY, g.typicalTop)
+                let bottom = max(g.rect.maxY, g.typicalBottom)
                 rawBand = CGRect(x: g.rect.minX, y: top, width: g.rect.width, height: max(bottom - top, g.maxGlyphH))
             } else if let h = fallbackH, h > g.rect.height {
                 let bottom = g.rect.maxY
@@ -2835,7 +2945,52 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             }
             bands = merged
         }
-        // Guarantee a crisp visible whitespace gap between distinct lines so multi-line highlights NEVER glue together!
+        // Unify line heights across multi-line selections so no line is noticeably fatter or thinner than its neighbors.
+        if bands.count >= 2 {
+            let sortedH = bands.map { $0.height }.sorted()
+            let bodyH = sortedH[sortedH.count / 2]
+            for bi in bands.indices {
+                var b = bands[bi]
+                guard b.height >= bodyH * 0.50 && b.height <= bodyH * 1.65 else { continue }
+                if b.height > bodyH * 1.12 {
+                    let targetH = bodyH * 1.05
+                    let mid = b.midY
+                    b.origin.y = mid - targetH * 0.5
+                    b.size.height = targetH
+                } else if b.height < bodyH * 0.94 {
+                    let bot = b.maxY
+                    b.origin.y = bot - bodyH
+                    b.size.height = bodyH
+                }
+                bands[bi] = b
+            }
+        }
+        // Gently cover trailing punctuation (e.g. "、", "。") from PDFKit's line selection without bloating height or left margin.
+        if let sel = pdfPage.selection(for: range) {
+            let selLines = sel.selectionsByLine().compactMap { line -> CGRect? in
+                guard let pr = pageCoordRect(fromPDF: line.bounds(for: pdfPage)),
+                      pr.width > 0.5, pr.height > 0.5, pr.height < 72 else { return nil }
+                return pr
+            }
+            if !selLines.isEmpty {
+                for bi in bands.indices {
+                    var b = bands[bi]
+                    for sr in selLines {
+                        let minH = max(2.0, min(b.height, sr.height))
+                        let vOverlap = min(b.maxY, sr.maxY) - max(b.minY, sr.minY)
+                        let hOverlap = min(b.maxX, sr.maxX) - max(b.minX, sr.minX)
+                        if vOverlap > minH * 0.40 && hOverlap > 0 && sr.height <= b.height * 1.35 {
+                            let maxRightExpand = max(b.height * 0.85, 10.0)
+                            if sr.maxX > b.maxX && (sr.maxX - b.maxX) <= maxRightExpand {
+                                b.size.width = sr.maxX - b.minX
+                            }
+                        }
+                    }
+                    bands[bi] = b
+                }
+            }
+        }
+        // Resolve only actual vertical overlap between adjacent lines (never chop off character tops/subscripts).
         if bands.count > 1 {
             let order = bands.indices.sorted { bands[$0].midY < bands[$1].midY }
             for idx in 1..<order.count {
@@ -2845,12 +3000,12 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 var b = bands[curI]
                 let horizOverlap = min(a.maxX, b.maxX) - max(a.minX, b.minX)
                 guard horizOverlap > -4 else { continue }
-                let minGap = max(1.4, min(a.height, b.height) * 0.16)
+                let minGap: CGFloat = 0.4
                 let actualGap = b.minY - a.maxY
                 if actualGap < minGap {
                     let trim = (minGap - actualGap) * 0.5
-                    let maxTrimA = max(0, (a.height - 4.0) * 0.45)
-                    let maxTrimB = max(0, (b.height - 4.0) * 0.45)
+                    let maxTrimA = max(0, (a.height - 4.0) * 0.12)
+                    let maxTrimB = max(0, (b.height - 4.0) * 0.12)
                     let tA = min(trim, maxTrimA)
                     let tB = min(trim, maxTrimB)
                     a.size.height = max(4.0, a.height - tA)
@@ -2864,7 +3019,28 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         return bands
     }
 
+    func deferSmartHighlightPreviewClearUntilStaticRender() {
+        guard pdfSmartHighlightPreviewLayer.path != nil else { return }
+        clearSmartHighlightPreviewOnNextStaticRender = true
+        smartHighlightClearMinGen = pdfInkRenderGeneration + 1
+        smartHighlightClearFallback?.cancel()
+        let fallback = DispatchWorkItem { [weak self] in
+            guard let self, self.clearSmartHighlightPreviewOnNextStaticRender else { return }
+            self.clearSmartHighlightPreviewOnNextStaticRender = false
+            self.smartHighlightClearFallback = nil
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            self.pdfSmartHighlightPreviewLayer.path = nil
+            CATransaction.commit()
+        }
+        smartHighlightClearFallback = fallback
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: fallback)
+    }
+
     func setExternalSmartHighlightPreview(rects: [CGRect], colorHex: String, opacity: Double) {
+        clearSmartHighlightPreviewOnNextStaticRender = false
+        smartHighlightClearFallback?.cancel()
+        smartHighlightClearFallback = nil
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
@@ -2873,9 +3049,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             return
         }
         let path = CGMutablePath()
-        for r in rects {
-            let padY = min(0.45, r.height * 0.045)
-            let vr = viewRect(fromPage: r.insetBy(dx: -0.9, dy: -padY))
+        for r in rects where !r.isEmpty {
+            let padY = min(1.0, max(0.5, r.height * 0.06))
+            let padX = min(1.8, max(1.0, r.height * 0.09))
+            let vr = viewRect(fromPage: r.insetBy(dx: -padX, dy: -padY))
             path.addPath(UIBezierPath(roundedRect: vr, cornerRadius: min(2.2, vr.height * 0.14)).cgPath)
         }
         pdfSmartHighlightPreviewLayer.zPosition = 149
@@ -2885,6 +3062,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
 
     private func renderSmartHighlightPreview() {
+        clearSmartHighlightPreviewOnNextStaticRender = false
+        smartHighlightClearFallback?.cancel()
+        smartHighlightClearFallback = nil
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
@@ -2894,9 +3074,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }
         let settings = settingsProvider()
         let path = CGMutablePath()
-        for r in smartHighlightRects {
-            let padY = min(0.45, r.height * 0.045)
-            let vr = viewRect(fromPage: r.insetBy(dx: -0.9, dy: -padY))
+        for r in smartHighlightRects where !r.isEmpty {
+            let padY = min(1.0, max(0.5, r.height * 0.06))
+            let padX = min(1.8, max(1.0, r.height * 0.09))
+            let vr = viewRect(fromPage: r.insetBy(dx: -padX, dy: -padY))
             path.addPath(UIBezierPath(roundedRect: vr, cornerRadius: min(2.2, vr.height * 0.14)).cgPath)
         }
         pdfSmartHighlightPreviewLayer.zPosition = 149
@@ -5962,7 +6143,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         var nextMarkups = Set<UUID>()
         if !content.pdfMarkups.isEmpty {
             for markup in content.pdfMarkups where isEditable(markup.layerID) {
-                if settings.eraserHighlighterOnly && markup.kind != .highlight { continue }
+                if settings.eraserHighlighterOnly && !markup.hasHighlight { continue }
                 if markup.rects.contains(where: { $0.insetBy(dx: -radius, dy: -radius).contains(center) }) {
                     nextMarkups.insert(markup.id)
                 }
@@ -6067,7 +6248,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 if altD > 0.01 && altD < 1.34 {
                     let tiltBlend = BrushMath.smoothstep(1.34, 1.08, altD)
                     calHoverTilt = tiltBlend
-                    let liveAngle = Double(azimuth) + 10.5 * Double.pi / 180.0
+                    var rollOffset = 0.0
+                    if #available(iOS 17.5, *) {
+                        rollOffset = Double(gesture.rollAngle)
+                    }
+                    let liveAngle = Double(azimuth) + rollOffset + 10.5 * Double.pi / 180.0
                     let diff = atan2(sin(liveAngle - baseAngle), cos(liveAngle - baseAngle))
                     calHoverNib = baseAngle + diff * tiltBlend
                 } else {
@@ -6437,7 +6622,6 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
     func clearSelection(notify:Bool = true) {
         stopSelectionAutoScroll()
-        clearPDFSelectionOverlay()
         invalidateSelectionDragCaches()
         forceClearShapePreviewLayer()
         guard selection != nil || !lassoPolygon.isEmpty || dragLayer.contents != nil else { return }
@@ -6677,10 +6861,12 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }) {
             clearPDFSelectionOverlay()
             model.activePDFTextSelection = nil
+            let tappedRect = hitMarkup.rects.first(where: { $0.insetBy(dx: -3, dy: -3).contains(point) }) ?? hitMarkup.unionBounds
+            let tapAnchorRect = CGRect(x: point.x, y: tappedRect.minY, width: 0, height: tappedRect.height)
             model.selectedPDFMarkup = SelectedPDFMarkupState(
                 pageIndex: pageIndex,
                 markupID: hitMarkup.id,
-                screenBounds: globalScreenRect(forPageRect: hitMarkup.unionBounds)
+                screenBounds: globalScreenRect(forPageRect: tapAnchorRect)
             )
             return
         }
@@ -10037,9 +10223,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             if didTriggerSmartFill { break }
             if isSmartHighlightingPDF {
                 let viewLoc = active.location(in: self)
-                isSmartHighlightingPDF = false
-                renderSmartHighlightPreview()
                 if !isInfiniteWhiteboard, let onCrossPageSmartHighlightEnded {
+                    // Keep preview visible until the async static page render commits the new PDFTextMarkup atomically!
+                    isSmartHighlightingPDF = false
                     onCrossPageSmartHighlightEnded(pageIndex, smartHighlightStartPoint, viewLoc, self)
                 } else {
                     if let res = pdfRange(from: smartHighlightStartPoint, to: point) {
@@ -10047,12 +10233,18 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                         smartHighlightRects = res.rects
                     }
                     if !smartHighlightRects.isEmpty {
+                        renderSmartHighlightPreview()
+                        isSmartHighlightingPDF = false
+                        deferSmartHighlightPreviewClearUntilStaticRender()
                         textModel?.addPDFMarkup(
                             page: pageIndex,
                             kind: .highlight,
                             rects: smartHighlightRects,
                             text: smartHighlightText
                         )
+                    } else {
+                        isSmartHighlightingPDF = false
+                        renderSmartHighlightPreview()
                     }
                 }
                 smartHighlightRects = []
@@ -10795,11 +10987,17 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             pressure = filterPressure.filter(pressure, timestamp: touch.timestamp,
                                              minCutoff: 16, beta: 0.45)
         }
+        var effectiveAzimuth = Double(touch.azimuthAngle(in: self))
+        if (lockedTool ?? settings.selectedTool) == .calligraphyBrush {
+            if #available(iOS 17.5, *) {
+                effectiveAzimuth += Double(touch.rollAngle)
+            }
+        }
         return InkPoint(
             x: x, y: y,
             pressure: BrushMath.clamp(pressure, 0, 1),
             altitude: Double(touch.altitudeAngle),
-            azimuth: Double(touch.azimuthAngle(in: self)),
+            azimuth: effectiveAzimuth,
             time: touch.timestamp - strokeStartTime
         )
     }
@@ -11042,7 +11240,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             // all other lines drawn in the same multi-line highlight gesture!
             for idx in next.pdfMarkups.indices {
                 guard isEditable(next.pdfMarkups[idx].layerID) else { continue }
-                if settings.eraserHighlighterOnly && next.pdfMarkups[idx].kind != .highlight { continue }
+                if settings.eraserHighlighterOnly && !next.pdfMarkups[idx].hasHighlight { continue }
                 let beforeRects = next.pdfMarkups[idx].rects.count
                 next.pdfMarkups[idx].rects.removeAll { rectHitsEraser($0) }
                 if next.pdfMarkups[idx].rects.count != beforeRects {

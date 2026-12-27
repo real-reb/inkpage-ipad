@@ -3636,7 +3636,7 @@ final class EditorViewModel: ObservableObject {
                     var band = adjustedRects[bandIdx]
                     for index in content.pdfMarkups.indices {
                         let previous = content.pdfMarkups[index]
-                        guard previous.kind == .highlight, previous.layerID == activeLayerID else { continue }
+                        guard previous.hasHighlight, previous.layerID == activeLayerID else { continue }
                         var pieces: [CGRect] = []
                         for var old in previous.rects {
                             let sameLine = abs(old.midY - band.midY) < min(old.height, band.height) * 0.42
@@ -3645,16 +3645,16 @@ final class EditorViewModel: ObservableObject {
                                 if old.maxX > band.maxX { pieces.append(CGRect(x: band.maxX, y: old.minY, width: old.maxX - band.maxX, height: old.height)) }
                                 continue
                             }
-                            // Adjacent lines with horizontal overlap: trim touching edges to preserve a clean gap
+                            // Adjacent lines with horizontal overlap: resolve only actual overlap without clipping text height
                             let horizOverlap = min(old.maxX, band.maxX) - max(old.minX, band.minX)
                             if !sameLine && horizOverlap > -2 {
-                                let minGap = max(1.4, min(old.height, band.height) * 0.16)
+                                let minGap: CGFloat = 0.4
                                 if old.midY < band.midY {
                                     let gap = band.minY - old.maxY
                                     if gap < minGap {
                                         let trim = (minGap - gap) * 0.5
-                                        let tOld = min(trim, max(0, (old.height - 4.0) * 0.45))
-                                        let tNew = min(trim, max(0, (band.height - 4.0) * 0.45))
+                                        let tOld = min(trim, max(0, (old.height - 4.0) * 0.12))
+                                        let tNew = min(trim, max(0, (band.height - 4.0) * 0.12))
                                         old.size.height = max(4.0, old.height - tOld)
                                         band.origin.y += tNew
                                         band.size.height = max(4.0, band.height - tNew)
@@ -3663,8 +3663,8 @@ final class EditorViewModel: ObservableObject {
                                     let gap = old.minY - band.maxY
                                     if gap < minGap {
                                         let trim = (minGap - gap) * 0.5
-                                        let tNew = min(trim, max(0, (band.height - 4.0) * 0.45))
-                                        let tOld = min(trim, max(0, (old.height - 4.0) * 0.45))
+                                        let tNew = min(trim, max(0, (band.height - 4.0) * 0.12))
+                                        let tOld = min(trim, max(0, (old.height - 4.0) * 0.12))
                                         band.size.height = max(4.0, band.height - tNew)
                                         old.origin.y += tOld
                                         old.size.height = max(4.0, old.height - tOld)
@@ -3720,13 +3720,12 @@ final class EditorViewModel: ObservableObject {
         guard let sel = selectedPDFMarkup else { return }
         let finishTrace = traceMutation()
         defer { finishTrace() }
-        settings.setColorHex(colorHex, for: .highlighter)
         let opacity = settings.highlighterOpacity
         mutateContent(page: sel.pageIndex) { content in
             guard let idx = content.pdfMarkups.firstIndex(where: { $0.id == sel.markupID }),
                   ink.isEditable(layerID: content.pdfMarkups[idx].layerID) else { return }
             content.pdfMarkups[idx].colorHex = colorHex
-            if content.pdfMarkups[idx].kind == .highlight {
+            if content.pdfMarkups[idx].hasHighlight {
                 content.pdfMarkups[idx].opacity = opacity
             }
         }
@@ -3736,12 +3735,52 @@ final class EditorViewModel: ObservableObject {
         guard let sel = selectedPDFMarkup else { return }
         let finishTrace = traceMutation()
         defer { finishTrace() }
-        let opacity = kind == .highlight ? settings.highlighterOpacity : 0.92
+        let highlightOpacity = settings.highlighterOpacity
         mutateContent(page: sel.pageIndex) { content in
             guard let idx = content.pdfMarkups.firstIndex(where: { $0.id == sel.markupID }),
                   ink.isEditable(layerID: content.pdfMarkups[idx].layerID) else { return }
-            content.pdfMarkups[idx].kind = kind
-            content.pdfMarkups[idx].opacity = opacity
+            var nextStyles = content.pdfMarkups[idx].effectiveStyles
+            if nextStyles.contains(kind) {
+                // Keep at least one active style so the markup doesn't become invisible; delete uses the trash button.
+                if nextStyles.count > 1 {
+                    nextStyles.remove(kind)
+                }
+            } else {
+                nextStyles.insert(kind)
+            }
+            content.pdfMarkups[idx].styles = nextStyles
+            content.pdfMarkups[idx].kind = nextStyles.contains(.highlight)
+                ? .highlight
+                : (nextStyles.contains(.underline) ? .underline : .strikethrough)
+            if nextStyles.contains(.highlight) {
+                if content.pdfMarkups[idx].opacity > 0.85 {
+                    content.pdfMarkups[idx].opacity = highlightOpacity
+                }
+            } else {
+                content.pdfMarkups[idx].opacity = 0.92
+            }
+        }
+    }
+
+    func duplicateSelectedPDFMarkup() {
+        guard let sel = selectedPDFMarkup else { return }
+        let finishTrace = traceMutation()
+        defer { finishTrace() }
+        var createdID: UUID?
+        mutateContent(page: sel.pageIndex) { content in
+            guard let idx = content.pdfMarkups.firstIndex(where: { $0.id == sel.markupID }),
+                  ink.isEditable(layerID: content.pdfMarkups[idx].layerID) else { return }
+            var copy = content.pdfMarkups[idx]
+            copy.id = UUID()
+            content.pdfMarkups.insert(copy, at: idx + 1)
+            createdID = copy.id
+        }
+        if let newID = createdID {
+            selectedPDFMarkup = SelectedPDFMarkupState(
+                pageIndex: sel.pageIndex,
+                markupID: newID,
+                screenBounds: sel.screenBounds
+            )
         }
     }
 

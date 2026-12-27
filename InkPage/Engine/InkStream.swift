@@ -558,21 +558,26 @@ final class InkStream {
                     // - Deliberate/slow start & especially downward 竖 strokes (sin(dir) > 0.40) immediately form
                     //   a crisp oblique 切锋顿笔 head at t=0 and tighten into a lean bony waist.
                     // - Fast light sweeps (撇/连笔/牵丝) enter razor-sharp as 露锋入纸.
-                    let entrySpan = max(1.2, stroke.baseWidth * 1.45)
+                    let entrySpan = max(1.6, stroke.baseWidth * 1.90)
                     if lengths[i] < entrySpan {
                         let tEntry = BrushMath.clamp(lengths[i] / entrySpan, 0, 1)
                         let scaledEntryV = rawV * (2.4 / max(0.5, stroke.baseWidth))
                         let slowStart = 1.0 - BrushMath.smoothstep(140, 620, scaledEntryV)
                         let downBias = BrushMath.smoothstep(0.32, 0.85, sin(direction))
-                        // Look at current pressure OR deliberate slow/vertical landing so p[0]=0.08 never starves 竖起笔!
-                        let pressWeight = BrushMath.smoothstep(0.10, 0.36, p.pressure)
-                        let deliberate = max(pressWeight, slowStart * (0.68 + 0.32 * downBias))
-                        let instantDun = cos(tEntry * .pi * 0.5)
-                        let vertHeadGain = 1.0 + 0.42 * downBias
-                        let dunBoost = 0.34 * calligraphyEntryParam * deliberate * slowStart * vertHeadGain * instantDun
+                        let chiselCross = abs(sin(direction - calNib))
+                        let pressWeight = BrushMath.smoothstep(0.08, 0.34, p.pressure)
+                        let deliberate = max(pressWeight, slowStart * (0.65 + 0.35 * downBias))
+                        // Directional oblique chisel-wedge entry (matching real brush 「東」 竖/横起笔):
+                        // enters from a crisp angled point (never a symmetric round ball!), flares cleanly
+                        // into a chiseled diagonal shoulder around t=0.38..0.50, then tightens into the lean waist.
+                        let tipFloor = BrushMath.lerp(0.32, 0.62, chiselCross * (0.55 + 0.45 * downBias))
+                        let bladeRamp = BrushMath.lerp(tipFloor, 1.0, BrushMath.smoothstep(0.0, 0.42, tEntry))
+                        let shoulderPhase = BrushMath.clamp(tEntry / 0.85, 0, 1)
+                        let shoulderBell = sin(shoulderPhase * .pi)
+                        let shoulderBoost = (0.20 + 0.24 * downBias) * calligraphyEntryParam * deliberate * slowStart * (0.35 + 0.65 * chiselCross) * shoulderBell
                         let fastSweep = BrushMath.smoothstep(240, 720, scaledEntryV) * (1.0 - pressWeight)
-                        let luFengCut = 0.42 * calligraphyEntryParam * fastSweep * (1.0 - BrushMath.smoothstep(0.0, 0.72, tEntry))
-                        w *= max(0.38, 1.0 + dunBoost - luFengCut)
+                        let luFengCut = 0.42 * calligraphyEntryParam * fastSweep * (1.0 - BrushMath.smoothstep(0.0, 0.70, tEntry))
+                        w *= max(0.28, bladeRamp * (1.0 + shoulderBoost) - luFengCut)
                     }
                     // 转折顿笔 & 竖勾顿笔 (calibrated to real diag3 turn telemetry p_turn=0.13-0.38, v=21-191;
                     // tight local probe ~1.15*bw so earlier segments never retroactively swell):

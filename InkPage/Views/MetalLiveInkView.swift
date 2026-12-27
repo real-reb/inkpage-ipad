@@ -77,6 +77,8 @@ final class MetalLiveInkView: UIView {
     private var committedBuffer: MTLBuffer?
     private var count = 0
     private var tail = [InkGPUVertex]()
+    private var lastCommittedPoint: InkPoint?
+    private var lastCommittedWidth: Double?
     private var availableTails = [MTLBuffer]()
     private var scratchTextures = [MTLTexture]()
     private var scratchTextureSize: CGSize = .zero
@@ -122,6 +124,8 @@ final class MetalLiveInkView: UIView {
         stream = InkStream()
         pencilCursor = PencilDustLiveCursor()
         tail.removeAll(keepingCapacity: true)
+        lastCommittedPoint = nil
+        lastCommittedWidth = nil
     }
 
     func cancelActiveStroke() {
@@ -582,10 +586,24 @@ final class MetalLiveInkView: UIView {
         } else {
             let bw = stroke.baseWidth
             stream.mesh(stroke, predictions: predictions, append: { points, widths in
-                let (sp, sw) = Self.simplifyLiveCapsules(points, widths, baseWidth: bw)
+                var (sp, sw) = Self.simplifyLiveCapsules(points, widths, baseWidth: bw)
+                if let prevPt = self.lastCommittedPoint, let prevW = self.lastCommittedWidth,
+                   let firstPt = sp.first, hypot(firstPt.x - prevPt.x, firstPt.y - prevPt.y) > 1e-4 {
+                    sp.insert(prevPt, at: 0)
+                    sw.insert(prevW, at: 0)
+                }
+                if let lastPt = sp.last, let lastW = sw.last {
+                    self.lastCommittedPoint = lastPt
+                    self.lastCommittedWidth = lastW
+                }
                 Self.appendCapsules(sp, sw, padding: padding, strokeForPencilWeight: nil, into: &added)
             }, tail: { points, widths in
-                let (sp, sw) = Self.simplifyLiveCapsules(points, widths, baseWidth: bw)
+                var (sp, sw) = Self.simplifyLiveCapsules(points, widths, baseWidth: bw)
+                if let prevPt = self.lastCommittedPoint, let prevW = self.lastCommittedWidth,
+                   let firstPt = sp.first, hypot(firstPt.x - prevPt.x, firstPt.y - prevPt.y) > 1e-4 {
+                    sp.insert(prevPt, at: 0)
+                    sw.insert(prevW, at: 0)
+                }
                 Self.appendCapsules(sp, sw, padding: padding, strokeForPencilWeight: nil, into: &self.tail)
             })
         }
@@ -619,7 +637,7 @@ final class MetalLiveInkView: UIView {
         let minInterval = 0.55 / hz
         let now = CACurrentMediaTime()
         if !hasPresented || isHidden || (now - lastPresentTime) >= minInterval {
-            presentFrame(allowEmptyClear: false)
+            presentFrame(allowEmptyClear: false, syncWithTransaction: isHidden)
         } else {
             scheduleDisplayLink()
         }
@@ -692,7 +710,7 @@ final class MetalLiveInkView: UIView {
         guard changed || onPresented != nil else { return }
         if hasQueuedOrActiveStrokes {
             needsEmptyClearPass = false
-            presentFrame(allowEmptyClear: false)
+            presentFrame(allowEmptyClear: false, syncWithTransaction: true)
         } else {
             // Synchronously hide inside the caller's CATransaction (zero 1-2 frame double-alpha flash
             // against staticInkLayer / MetalWhiteboardView, and release private scratch textures immediately).
@@ -747,7 +765,7 @@ final class MetalLiveInkView: UIView {
         presentFrame(allowEmptyClear: needsEmptyClearPass)
     }
 
-    private func presentFrame(allowEmptyClear: Bool = false) {
+    private func presentFrame(allowEmptyClear: Bool = false, syncWithTransaction: Bool = false) {
         link?.invalidate()
         link = nil
         let hasActive = (count > 0 || !tail.isEmpty)
@@ -771,11 +789,16 @@ final class MetalLiveInkView: UIView {
             fallback?()
             return
         }
-        // Non-blocking triple-buffer check: NEVER stall main thread waiting on GPU!
-        guard frameSemaphore.wait(timeout: .now()) == .success else {
+        // For CATransaction-bound handoff/unhide frames, wait briefly so the atomic swap never drops;
+        // for continuous 120Hz writing frames, remain strictly non-blocking!
+        let waitDeadline: DispatchTime = syncWithTransaction ? (.now() + .milliseconds(16)) : .now()
+        guard frameSemaphore.wait(timeout: waitDeadline) == .success else {
             if doEmptyClear { needsEmptyClearPass = true }
             scheduleDisplayLink()
             return
+        }
+        if metal.presentsWithTransaction != syncWithTransaction {
+            metal.presentsWithTransaction = syncWithTransaction
         }
         guard let drawable = metal.nextDrawable() else {
             frameSemaphore.signal()
@@ -1022,8 +1045,14 @@ final class MetalLiveInkView: UIView {
                 }
             }
         }
-        command.present(drawable)
-        command.commit()
+        if syncWithTransaction {
+            command.commit()
+            command.waitUntilScheduled()
+            drawable.present()
+        } else {
+            command.present(drawable)
+            command.commit()
+        }
         lastPresentTime = CACurrentMediaTime()
         hasPresented = true
         if hasContent && isHidden {

@@ -370,10 +370,10 @@ final class MetalWhiteboardView: UIView {
         isPencil: Bool
     ) -> ([InkPoint], [Double]) {
         guard points.count > 2, points.count == widths.count else { return (points, widths) }
-        let posTol = max(0.04, min(0.20, baseWidth * 0.03))
-        let widthTol = max(0.03, baseWidth * 0.025)
+        let posTol = max(0.018, min(0.055, baseWidth * 0.009))
+        let widthTol = max(0.02, baseWidth * 0.018)
         let pressTol = 0.045
-        let maxLen = max(3.5, baseWidth * 2.8)
+        let maxLen = max(2.0, baseWidth * 1.15)
         var outPts = [InkPoint]()
         var outW = [Double]()
         outPts.reserveCapacity(points.count / 3 + 2)
@@ -894,7 +894,7 @@ final class MetalWhiteboardView: UIView {
 
         var commands: [DrawCommand] = []
         var unionJobs: [UnionPassJob] = []
-        let maxScratchSlots = 12
+        let maxBatchSlots = 8
         let excluded = scene.excludedSelection
 
         // Prune stroke cache occasionally so deleted strokes don't linger in RAM.
@@ -927,7 +927,7 @@ final class MetalWhiteboardView: UIView {
                 let pencilLayerAlpha = Float(effOpacity)
                 let drawAlpha = isPencil ? pencilLayerAlpha : Float(rgba.a)
                 let wantsUnion = isPencil ? (pencilLayerAlpha < 0.995) : (mesh.isTranslucent || rgba.a < 0.995)
-                if wantsUnion && unionJobs.count < maxScratchSlots {
+                if wantsUnion {
                     let allowMerge = !isPencil && !(rawStroke.tool == .highlighter && scene.highlighterStacking)
                     if allowMerge,
                        let lastCmd = commands.last,
@@ -1067,37 +1067,46 @@ final class MetalWhiteboardView: UIView {
             return
         }
 
-        // Pre-pass: render union-blended highlighter & dimmed pencil groups into private scratch textures!
+        // Helper: renders a batch of up to `maxBatchSlots` union-blended highlighter/pencil groups into
+        // reusable private scratch textures, supporting unlimited highlighters with ZERO direct-alpha circles!
         let pencilAtlas = MetalLiveInkView.sharedPencilDustAtlas
-        for job in unionJobs {
-            guard let tex = scratchTexture(at: job.slot, size: targetSize, device: res.device) else { continue }
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = tex
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0)
-            pass.colorAttachments[0].storeAction = .store
-            guard let enc = command.makeRenderCommandEncoder(descriptor: pass) else { continue }
-            enc.setRenderPipelineState(job.isPencil ? res.pencilUnionPipeline : res.strokeUnionPipeline)
-            if job.isPencil, let pencilAtlas {
-                enc.setFragmentTexture(pencilAtlas.texture, index: 0)
-                enc.setFragmentSamplerState(pencilAtlas.sampler, index: 0)
+        func renderUnionBatch(startingAt batchStart: Int) {
+            let batchEnd = min(batchStart + maxBatchSlots, unionJobs.count)
+            guard batchStart < batchEnd else { return }
+            for idx in batchStart..<batchEnd {
+                let job = unionJobs[idx]
+                let localSlot = idx - batchStart
+                guard let tex = scratchTexture(at: localSlot, size: targetSize, device: res.device) else { continue }
+                let pass = MTLRenderPassDescriptor()
+                pass.colorAttachments[0].texture = tex
+                pass.colorAttachments[0].loadAction = .clear
+                pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0)
+                pass.colorAttachments[0].storeAction = .store
+                guard let enc = command.makeRenderCommandEncoder(descriptor: pass) else { continue }
+                enc.setRenderPipelineState(job.isPencil ? res.pencilUnionPipeline : res.strokeUnionPipeline)
+                if job.isPencil, let pencilAtlas {
+                    enc.setFragmentTexture(pencilAtlas.texture, index: 0)
+                    enc.setFragmentSamplerState(pencilAtlas.sampler, index: 0)
+                }
+                for item in job.items {
+                    let styleVec = job.isPencil
+                        ? SIMD4<Float>(0, 0, 1.0, 0)
+                        : SIMD4<Float>(item.mesh.grain, 1.0, 0, 0)
+                    var u = StrokeUniforms(
+                        transform: worldTransform,
+                        color: SIMD4<Float>(item.r, item.g, item.b, 1.0),
+                        style: styleVec
+                    )
+                    enc.setVertexBuffer(item.mesh.buffer, offset: 0, index: 0)
+                    enc.setVertexBytes(&u, length: MemoryLayout<StrokeUniforms>.stride, index: 1)
+                    enc.setFragmentBytes(&u, length: MemoryLayout<StrokeUniforms>.stride, index: 1)
+                    enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: item.mesh.vertexCount)
+                }
+                enc.endEncoding()
             }
-            for item in job.items {
-                let styleVec = job.isPencil
-                    ? SIMD4<Float>(0, 0, 1.0, 0)
-                    : SIMD4<Float>(item.mesh.grain, 1.0, 0, 0)
-                var u = StrokeUniforms(
-                    transform: worldTransform,
-                    color: SIMD4<Float>(item.r, item.g, item.b, 1.0),
-                    style: styleVec
-                )
-                enc.setVertexBuffer(item.mesh.buffer, offset: 0, index: 0)
-                enc.setVertexBytes(&u, length: MemoryLayout<StrokeUniforms>.stride, index: 1)
-                enc.setFragmentBytes(&u, length: MemoryLayout<StrokeUniforms>.stride, index: 1)
-                enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: item.mesh.vertexCount)
-            }
-            enc.endEncoding()
         }
+        var loadedUnionBatchStart = 0
+        renderUnionBatch(startingAt: 0)
 
         // Single 4x MSAA Main Render Pass (memoryless MSAA on Apple Silicon -> 0 MB extra RAM!)
         let mainPass = MTLRenderPassDescriptor()
@@ -1121,7 +1130,7 @@ final class MetalWhiteboardView: UIView {
             mainPass.colorAttachments[0].storeAction = .store
         }
 
-        guard let encoder = command.makeRenderCommandEncoder(descriptor: mainPass) else {
+        guard var encoder = command.makeRenderCommandEncoder(descriptor: mainPass) else {
             frameSemaphore.signal()
             return
         }
@@ -1187,8 +1196,24 @@ final class MetalWhiteboardView: UIView {
                 encoder.setFragmentBytes(&u, length: MemoryLayout<StrokeUniforms>.stride, index: 1)
                 encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: count)
 
-            case .unionScratch(let slot, let alpha):
-                guard slot < scratchTextures.count else { continue }
+            case .unionScratch(let jobIndex, let alpha):
+                if jobIndex >= loadedUnionBatchStart + maxBatchSlots {
+                    encoder.endEncoding()
+                    loadedUnionBatchStart = jobIndex
+                    renderUnionBatch(startingAt: loadedUnionBatchStart)
+                    let resumePass = MTLRenderPassDescriptor()
+                    resumePass.colorAttachments[0].texture = drawable.texture
+                    resumePass.colorAttachments[0].loadAction = .load
+                    resumePass.colorAttachments[0].storeAction = .store
+                    guard let nextEnc = command.makeRenderCommandEncoder(descriptor: resumePass) else {
+                        frameSemaphore.signal()
+                        return
+                    }
+                    encoder = nextEnc
+                    activePipelineTag = 0
+                }
+                let localSlot = jobIndex - loadedUnionBatchStart
+                guard localSlot >= 0, localSlot < scratchTextures.count else { continue }
                 if activePipelineTag != 2 {
                     encoder.setRenderPipelineState(res.quadPipeline)
                     encoder.setFragmentSamplerState(res.sampler, index: 0)
@@ -1198,7 +1223,7 @@ final class MetalWhiteboardView: UIView {
                 encoder.setVertexBytes(fullNDCQuad, length: MemoryLayout<QuadVertex>.stride * 4, index: 0)
                 encoder.setVertexBytes(&qu, length: MemoryLayout<QuadUniforms>.stride, index: 1)
                 encoder.setFragmentBytes(&qu, length: MemoryLayout<QuadUniforms>.stride, index: 1)
-                encoder.setFragmentTexture(scratchTextures[slot], index: 0)
+                encoder.setFragmentTexture(scratchTextures[localSlot], index: 0)
                 encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
 
             case .objectQuad(let texture, let rect, let alpha):

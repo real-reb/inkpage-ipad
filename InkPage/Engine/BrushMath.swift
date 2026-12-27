@@ -114,9 +114,9 @@ enum BrushMath {
         // - Everyday press (0.25..0.50) stays lean & bony (0.40x..0.92x) like Xiaokai / running script
         // - Deliberate press (0.62..0.95) swells cleanly up to ~1.98x for 顿笔, 点画, and 捺脚
         let u = clamp((pressure - 0.025) / 0.86, 0, 1)
-        let shaped = 0.20 * pow(u, 0.92) + 0.80 * pow(u, 1.68)
-        let minMult = lerp(0.66, 0.10, flex)
-        let maxMult = lerp(1.18, 1.98, flex)
+        let shaped = 0.34 * pow(u, 0.88) + 0.66 * pow(u, 1.48)
+        let minMult = lerp(0.62, 0.14, flex)
+        let maxMult = lerp(1.18, 1.96, flex)
         let gain = lerp(minMult, maxMult, shaped)
 
         // Strong causal velocity thinning so fast sweeps (撇/悬针/提/钩/牵丝) taper naturally
@@ -125,13 +125,15 @@ enum BrushMath {
         let motion = smoothstep(80, 1180, scaledSpeed)
         let thinning = (0.12 + 0.36 * flex) * motion
 
-        // Oblique wolf-hair cut angle (切锋) driven by Apple Pencil azimuth or ~45° calligraphy default:
-        // horizontal strokes stay crisp and taut while downward 竖 / diagonal 捺 strokes carry richer bone.
-        let flat = FlowBezier.chiselFactor(direction: direction, nibAngle: nib, chisel: chisel)
-
-        // Subtle side-belly expansion when tilting Apple Pencil (侧锋).
+        // Couple Apple Pencil tilt (altitude) + azimuth/roll directly into directional chisel flatness
+        // (Freeform-style angled nib contrast: razor-thin along the nib edge, broad oblique blade across it).
         let tilt = clamp(1.0 - altitude / (Double.pi / 2), 0, 1)
-        let tiltBoost = 1.0 + 0.20 * tilt * flex
+        let effectiveChisel = clamp(chisel + 0.28 * tilt * (0.45 + 0.55 * flex), 0, 0.84)
+        let flat = FlowBezier.chiselFactor(direction: direction, nibAngle: nib, chisel: effectiveChisel)
+
+        // Side-belly expansion when tilting Apple Pencil (侧锋) weighted by cross-nib engagement.
+        let crossNib = abs(sin(direction - nib))
+        let tiltBoost = 1.0 + 0.24 * tilt * flex * (0.35 + 0.65 * crossNib)
 
         let raw = stroke.baseWidth * gain * (1.0 - thinning) * flat * tiltBoost
         let floorMult = lerp(0.50, 0.08, flex)
@@ -409,13 +411,27 @@ enum BrushMath {
     /// while 100% locking sharp intentional bends (>= 46°) and stroke endpoints.
     static func fairLocalSlice(real: [InkPoint], start: Int, end: Int, baseWidth: Double) -> (offset: Int, points: [InkPoint]) {
         guard real.count >= 4 else { return (0, real) }
-        let pad = 12
-        let lo = max(0, start - pad)
-        let hi = min(real.count - 1, end + pad)
+        let radius = max(0.95, 1.9 * max(0.85, baseWidth))
+        // Arc-length-based padding (>= radius + corner probe, capped at 128 samples) guarantees
+        // identical faired coordinates across InkStream chunk boundaries even during very slow drawing.
+        let needArc = radius * 1.95
+        let maxPad = 128
+        var lo = max(0, start)
+        var accLo = 0.0
+        while lo > 0 && (start - lo) < maxPad && accLo < needArc {
+            let prev = real[lo - 1], curr = real[lo]
+            accLo += hypot(curr.x - prev.x, curr.y - prev.y)
+            lo -= 1
+        }
+        var hi = min(real.count - 1, end)
+        var accHi = 0.0
+        while hi < real.count - 1 && (hi - end) < maxPad && accHi < needArc {
+            let curr = real[hi], next = real[hi + 1]
+            accHi += hypot(next.x - curr.x, next.y - curr.y)
+            hi += 1
+        }
         let sliceCount = hi - lo + 1
         guard sliceCount >= 4 else { return (lo, Array(real[lo...hi])) }
-
-        let radius = max(0.95, 1.9 * max(0.85, baseWidth))
         let strength = 0.40
         let fullRad = 22.0 * .pi / 180.0
         let lockRad = 48.0 * .pi / 180.0
