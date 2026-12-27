@@ -991,91 +991,481 @@ struct MarkTool: View {
     @AppStorage(NightPaper.grayKey) private var nightPaperGray = NightPaper.defaultGray
     var body: some View {
         let _ = nightPaperGray
-        if tool == .calligraphyBrush {
-            let bodyColor = Color(hex: scheme == .dark ? "#DFEBFE" : "#163558")
-            let inkColor: Color = {
-                if let hex {
-                    return Color(hex: (scheme == .dark && nightPaper) ? NightPaper.hex(hex) : hex)
-                }
-                return bodyColor
-            }()
-            CalligraphyBrushIcon(bodyColor: bodyColor, inkColor: inkColor)
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel(tool.title)
-        } else {
-            let name = tool == .fountainPen || tool == .inkFeather ? "aeroPen" : tool.rawValue
-            if let hex, ["aeroPen","ballpoint","pencil","highlighter","laserPointer"].contains(name) {
-            ZStack {
-                Image("Tool"+name+"Body").renderingMode(.template).resizable().scaledToFit()
-                    .foregroundStyle(Color(hex:scheme == .dark ? "#DFEBFE" : "#163558"))
-                Image("Tool"+name+"Detail").renderingMode(.template).resizable().scaledToFit()
-                    .foregroundStyle(Color(hex:(scheme == .dark && nightPaper) ? NightPaper.hex(hex) : hex))
-            }.accessibilityElement(children:.ignore).accessibilityLabel(tool.title)
-            } else {
-                Image("Tool" + name + (scheme == .dark ? "Night" : ""))
-                    .renderingMode(.original).resizable().scaledToFit().accessibilityLabel(tool.title)
+        let isDark = scheme == .dark
+        let bodyColor = Color(hex: isDark ? "#DFEBFE" : "#163558")
+        let name = (tool == .fountainPen || tool == .inkFeather) ? "aeroPen" : tool.rawValue
+
+        if ["aeroPen", "ballpoint", "highlighter", "calligraphyBrush", "laserPointer"].contains(name) {
+            let defaultHex: String = switch name {
+            case "highlighter": "#FFBC25"
+            case "laserPointer": "#FF4455"
+            default: "#328EFA"
             }
+            let rawHex = hex ?? defaultHex
+            let effectiveHex = (isDark && nightPaper) ? NightPaper.hex(rawHex) : rawHex
+            let metrics = InkIconMetrics(bodyColor: bodyColor, inkHex: effectiveHex, isDark: isDark)
+            Group {
+                switch name {
+                case "aeroPen":
+                    AeroPenIcon(metrics: metrics)
+                case "ballpoint":
+                    BallpointPenIcon(metrics: metrics)
+                case "highlighter":
+                    HighlighterIcon(metrics: metrics)
+                case "calligraphyBrush":
+                    CalligraphyBrushIcon(metrics: metrics)
+                default:
+                    LaserPointerIcon(metrics: metrics)
+                }
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(tool.title)
+        } else if let hex, name == "pencil" {
+            ZStack {
+                Image("Tool" + name + "Body").renderingMode(.template).resizable().scaledToFit()
+                    .foregroundStyle(bodyColor)
+                Image("Tool" + name + "Detail").renderingMode(.template).resizable().scaledToFit()
+                    .foregroundStyle(Color(hex: (isDark && nightPaper) ? NightPaper.hex(hex) : hex))
+            }.accessibilityElement(children:.ignore).accessibilityLabel(tool.title)
+        } else {
+            Image("Tool" + name + (isDark ? "Night" : ""))
+                .renderingMode(.original).resizable().scaledToFit().accessibilityLabel(tool.title)
         }
     }
 }
 
-/// Unified pointed calligraphy brush icon matching SF Symbol `paintbrush.pointed.fill`
-/// silhouette, with the handle in `bodyColor` and the pointed brush tip in active `inkColor`.
-private struct CalligraphyBrushIcon: View {
+/// Shared color & contrast metrics for pen toolbar icons so light, dark, and pure-white inks remain sharp.
+private struct InkIconMetrics {
     let bodyColor: Color
     let inkColor: Color
+    let inkLuminance: Double
+    let isNearWhite: Bool
+    let isDark: Bool
+
+    init(bodyColor: Color, inkHex: String, isDark: Bool) {
+        self.bodyColor = bodyColor
+        self.inkColor = Color(hex: inkHex)
+        self.isDark = isDark
+        let ui = UIColor(hex: inkHex)
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 1
+        if !ui.getRed(&r, green: &g, blue: &b, alpha: &a) {
+            var w: CGFloat = 0
+            if ui.getWhite(&w, alpha: &a) { r = w; g = w; b = w }
+        }
+        func linear(_ c: CGFloat) -> Double {
+            let v = Double(c)
+            return v <= 0.03928 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4)
+        }
+        let lum = 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+        self.inkLuminance = lum
+        self.isNearWhite = min(r, g, b) > 0.78 && lum > 0.80
+    }
+
+    var bevelColor: Color { Color(hex: "#163558").opacity(isDark ? 0.14 : 0.09) }
+    var collarFillColor: Color { (inkLuminance > 0.72 ? bodyColor : inkColor).opacity(inkLuminance > 0.72 ? 0.08 : 0.18) }
+    var detailColor: Color { inkLuminance > 0.62 ? Color(hex: "#163558").opacity(0.92) : Color.white.opacity(0.95) }
+}
+
+/// Unified pointed calligraphy brush icon in the AeroPen style: full ink-filled S-curved tuft,
+/// subtle bevel on near-white ink, unbroken outer wireframe ON TOP, and luminance-adaptive ink sheen.
+private struct CalligraphyBrushIcon: View {
+    let metrics: InkIconMetrics
 
     var body: some View {
         Canvas { ctx, size in
             let s = min(size.width, size.height) / 32.0
             let ox = (size.width - 32.0 * s) * 0.5
             let oy = (size.height - 32.0 * s) * 0.5
-            func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
-                CGPoint(x: ox + x * s, y: oy + y * s)
-            }
+            func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: ox + x * s, y: oy + y * s) }
 
-            let bodyStroke = StrokeStyle(lineWidth: 2.1 * s, lineCap: .round, lineJoin: .round)
-            let tipStroke = StrokeStyle(lineWidth: 2.15 * s, lineCap: .round, lineJoin: .round)
-            let accentStroke = StrokeStyle(lineWidth: 2.0 * s, lineCap: .round, lineJoin: .round)
-
-            // Hollow S-curved brush head / tuft (笔头) tinted in active brush ink color
             var tip = Path()
-            tip.move(to: pt(12.2, 15.6))
-            tip.addCurve(to: pt(3.6, 27.6),
-                         control1: pt(7.6, 17.5),
-                         control2: pt(7.4, 24.4))
-            tip.addCurve(to: pt(16.4, 19.8),
-                         control1: pt(9.4, 28.4),
-                         control2: pt(15.2, 24.8))
+            tip.move(to: pt(11.6, 14.4))
+            tip.addCurve(to: pt(3.4, 27.8), control1: pt(6.2, 16.8), control2: pt(6.6, 24.0))
+            tip.addCurve(to: pt(17.6, 20.4), control1: pt(9.8, 29.2), control2: pt(16.6, 25.4))
             tip.closeSubpath()
-            ctx.fill(tip, with: .color(inkColor.opacity(0.15)))
-            ctx.stroke(tip, with: .color(inkColor), style: tipStroke)
 
-            // Inner bristle accent line (matching ToolaeroPenDetail / ToolpencilDetail wireframe language)
-            var innerInk = Path()
-            innerInk.move(to: pt(6.0, 25.8))
-            innerInk.addCurve(to: pt(12.2, 20.4),
-                              control1: pt(8.4, 24.4),
-                              control2: pt(10.4, 22.6))
-            ctx.stroke(innerInk, with: .color(inkColor), style: accentStroke)
-
-            // Hollow tapered brush handle + ferrule collar (matching 2.1pt wireframe toolbar icons)
             var handle = Path()
-            handle.move(to: pt(12.2, 15.6))
-            handle.addCurve(to: pt(26.4, 3.8),
-                            control1: pt(16.5, 11.0),
-                            control2: pt(22.0, 6.4))
-            handle.addQuadCurve(to: pt(28.2, 5.6), control: pt(28.1, 3.9))
-            handle.addCurve(to: pt(16.4, 19.8),
-                            control1: pt(25.6, 10.0),
-                            control2: pt(21.0, 15.5))
+            handle.move(to: pt(11.6, 14.4))
+            handle.addCurve(to: pt(26.5, 3.6), control1: pt(16.0, 10.0), control2: pt(21.8, 5.6))
+            handle.addQuadCurve(to: pt(28.4, 5.5), control: pt(28.3, 3.7))
+            handle.addCurve(to: pt(17.6, 20.4), control1: pt(26.2, 10.2), control2: pt(21.8, 16.0))
             handle.closeSubpath()
-            ctx.stroke(handle, with: .color(bodyColor), style: bodyStroke)
+
+            var ferrule = Path()
+            ferrule.move(to: pt(11.6, 14.4))
+            ferrule.addLine(to: pt(14.4, 11.8))
+            ferrule.addLine(to: pt(20.2, 17.6))
+            ferrule.addLine(to: pt(17.6, 20.4))
+            ferrule.closeSubpath()
+
+            ctx.fill(tip, with: .color(metrics.inkColor))
+            if metrics.inkLuminance > 0.72 {
+                var bevel = Path()
+                bevel.move(to: pt(3.4, 27.8))
+                bevel.addLine(to: pt(14.6, 17.4))
+                bevel.addLine(to: pt(17.6, 20.4))
+                bevel.addCurve(to: pt(3.4, 27.8), control1: pt(16.6, 25.4), control2: pt(9.8, 29.2))
+                bevel.closeSubpath()
+                ctx.fill(bevel, with: .color(metrics.bevelColor))
+            }
+            ctx.fill(handle, with: .color(metrics.collarFillColor))
+            ctx.fill(ferrule, with: .color(metrics.inkColor.opacity(metrics.inkLuminance <= 0.72 ? 0.25 : 0.14)))
+
+            let stroke = StrokeStyle(lineWidth: 1.98 * s, lineCap: .round, lineJoin: .round)
+            ctx.stroke(tip, with: .color(metrics.bodyColor), style: stroke)
+            ctx.stroke(handle, with: .color(metrics.bodyColor), style: stroke)
+
+            var collarLine = Path()
+            collarLine.move(to: pt(14.4, 11.8))
+            collarLine.addLine(to: pt(20.2, 17.6))
+            ctx.stroke(collarLine, with: .color(metrics.bodyColor), style: stroke)
+
+            var inner = Path()
+            inner.move(to: pt(8.2, 22.8))
+            inner.addCurve(to: pt(12.2, 17.8), control1: pt(9.8, 21.3), control2: pt(11.2, 19.6))
+            ctx.stroke(inner, with: .color(metrics.detailColor),
+                       style: StrokeStyle(lineWidth: 1.30 * s, lineCap: .round, lineJoin: .round))
+        }
+        .aspectRatio(1, contentMode: .fit)
+    }
+}
+
+/// Fountain / AeroPen icon with solid ink-filled nib chamber, intact outer wireframe tip,
+/// and luminance-adaptive slit & breather hole so pure white (`#FFFFFF`) ink stays razor-crisp on any glass surface.
+private struct AeroPenIcon: View {
+    let metrics: InkIconMetrics
+
+    var body: some View {
+        Canvas { ctx, size in
+            let s = min(size.width, size.height) / 32.0
+            let ox = (size.width - 32.0 * s) * 0.5
+            let oy = (size.height - 32.0 * s) * 0.5
+            func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: ox + x * s, y: oy + y * s) }
+
+            var nib = Path()
+            nib.move(to: pt(5, 27))
+            nib.addLine(to: pt(9, 14))
+            nib.addLine(to: pt(18, 8))
+            nib.addLine(to: pt(24, 14))
+            nib.addLine(to: pt(18, 23))
+            nib.closeSubpath()
 
             var collar = Path()
-            collar.move(to: pt(14.3, 13.6))
-            collar.addLine(to: pt(18.4, 17.7))
-            ctx.stroke(collar, with: .color(bodyColor), style: bodyStroke)
+            collar.move(to: pt(17, 7))
+            collar.addLine(to: pt(21, 3))
+            collar.addLine(to: pt(29, 11))
+            collar.addLine(to: pt(25, 15))
+            collar.closeSubpath()
+
+            ctx.fill(nib, with: .color(metrics.inkColor))
+            if metrics.inkLuminance > 0.72 {
+                var bevel = Path()
+                bevel.move(to: pt(5, 27))
+                bevel.addLine(to: pt(16, 16))
+                bevel.addLine(to: pt(24, 14))
+                bevel.addLine(to: pt(18, 23))
+                bevel.closeSubpath()
+                ctx.fill(bevel, with: .color(metrics.bevelColor))
+            }
+            ctx.fill(collar, with: .color(metrics.collarFillColor))
+
+            let bodyStroke = StrokeStyle(lineWidth: 2.05 * s, lineCap: .round, lineJoin: .round)
+            ctx.stroke(nib, with: .color(metrics.bodyColor), style: bodyStroke)
+            ctx.stroke(collar, with: .color(metrics.bodyColor), style: bodyStroke)
+
+            var slit = Path()
+            slit.move(to: pt(6.2, 25.8))
+            slit.addLine(to: pt(14.5, 17.5))
+            ctx.stroke(slit, with: .color(metrics.detailColor),
+                       style: StrokeStyle(lineWidth: 1.75 * s, lineCap: .round, lineJoin: .round))
+
+            let hole = Path(ellipseIn: CGRect(
+                x: ox + (16.0 - 1.8) * s,
+                y: oy + (16.0 - 1.8) * s,
+                width: 3.6 * s,
+                height: 3.6 * s
+            ))
+            ctx.fill(hole, with: .color(metrics.detailColor))
+        }
+        .aspectRatio(1, contentMode: .fit)
+    }
+}
+
+/// Ballpoint pen icon in the AeroPen style: ink-filled cylindrical barrel, tapered cone,
+/// pocket clip, clicker ring, and framed ball nib visible on white and dark glass.
+private struct BallpointPenIcon: View {
+    let metrics: InkIconMetrics
+
+    var body: some View {
+        Canvas { ctx, size in
+            let s = min(size.width, size.height) / 32.0
+            let ox = (size.width - 32.0 * s) * 0.5
+            let oy = (size.height - 32.0 * s) * 0.5
+            func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: ox + x * s, y: oy + y * s) }
+
+            var barrel = Path()
+            barrel.move(to: pt(9.0, 17.0))
+            barrel.addLine(to: pt(20.6, 5.4))
+            barrel.addQuadCurve(to: pt(24.6, 5.4), control: pt(22.6, 3.4))
+            barrel.addLine(to: pt(26.6, 7.4))
+            barrel.addQuadCurve(to: pt(26.6, 11.4), control: pt(28.6, 9.4))
+            barrel.addLine(to: pt(15.0, 23.0))
+            barrel.closeSubpath()
+
+            var cone = Path()
+            cone.move(to: pt(9.0, 17.0))
+            cone.addLine(to: pt(15.0, 23.0))
+            cone.addLine(to: pt(7.2, 26.2))
+            cone.addLine(to: pt(5.8, 24.8))
+            cone.closeSubpath()
+
+            ctx.fill(barrel, with: .color(metrics.inkColor))
+            if metrics.inkLuminance > 0.72 {
+                var bevel = Path()
+                bevel.move(to: pt(12.0, 20.0))
+                bevel.addLine(to: pt(23.6, 8.4))
+                bevel.addLine(to: pt(26.6, 11.4))
+                bevel.addLine(to: pt(15.0, 23.0))
+                bevel.closeSubpath()
+                ctx.fill(bevel, with: .color(metrics.bevelColor))
+            }
+            ctx.fill(cone, with: .color(metrics.collarFillColor))
+
+            let bodyStroke = StrokeStyle(lineWidth: 2.05 * s, lineCap: .round, lineJoin: .round)
+            ctx.stroke(barrel, with: .color(metrics.bodyColor), style: bodyStroke)
+            ctx.stroke(cone, with: .color(metrics.bodyColor), style: bodyStroke)
+
+            var clip = Path()
+            clip.move(to: pt(26.4, 11.6))
+            clip.addLine(to: pt(27.9, 13.1))
+            clip.addQuadCurve(to: pt(27.9, 15.3), control: pt(29.0, 14.2))
+            clip.addLine(to: pt(22.6, 20.6))
+            ctx.stroke(clip, with: .color(metrics.bodyColor),
+                       style: StrokeStyle(lineWidth: 1.95 * s, lineCap: .round, lineJoin: .round))
+
+            var clickerRing = Path()
+            clickerRing.move(to: pt(19.2, 7.0))
+            clickerRing.addLine(to: pt(25.0, 12.8))
+            ctx.stroke(clickerRing, with: .color(metrics.detailColor),
+                       style: StrokeStyle(lineWidth: 1.55 * s, lineCap: .round, lineJoin: .round))
+
+            var glint = Path()
+            glint.move(to: pt(12.8, 17.0))
+            glint.addLine(to: pt(17.8, 12.0))
+            ctx.stroke(glint, with: .color(metrics.detailColor),
+                       style: StrokeStyle(lineWidth: 1.50 * s, lineCap: .round, lineJoin: .round))
+
+            var tip = Path()
+            tip.move(to: pt(6.2, 25.8))
+            tip.addLine(to: pt(3.9, 28.1))
+            if metrics.isNearWhite && !metrics.isDark {
+                ctx.stroke(tip, with: .color(Color(hex: "#163558").opacity(0.90)),
+                           style: StrokeStyle(lineWidth: 2.55 * s, lineCap: .round))
+                ctx.stroke(tip, with: .color(metrics.inkColor),
+                           style: StrokeStyle(lineWidth: 1.20 * s, lineCap: .round))
+            } else {
+                ctx.stroke(tip, with: .color(metrics.bodyColor),
+                           style: StrokeStyle(lineWidth: 2.25 * s, lineCap: .round))
+                let ball = Path(ellipseIn: CGRect(x: ox + (3.9 - 1.2) * s, y: oy + (28.1 - 1.2) * s, width: 2.4 * s, height: 2.4 * s))
+                ctx.fill(ball, with: .color(metrics.inkColor))
+            }
+        }
+        .aspectRatio(1, contentMode: .fit)
+    }
+}
+
+/// Chunky chisel-tip highlighter icon in the AeroPen style: ink-filled barrel and chisel nib
+/// with unbroken body wireframe and adaptive highlight underline.
+private struct HighlighterIcon: View {
+    let metrics: InkIconMetrics
+
+    var body: some View {
+        Canvas { ctx, size in
+            let s = min(size.width, size.height) / 32.0
+            let ox = (size.width - 32.0 * s) * 0.5
+            let oy = (size.height - 32.0 * s) * 0.5
+            func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: ox + x * s, y: oy + y * s) }
+
+            var barrel = Path()
+            barrel.move(to: pt(10.0, 14.8))
+            barrel.addLine(to: pt(20.6, 4.2))
+            barrel.addQuadCurve(to: pt(25.0, 4.4), control: pt(22.8, 2.2))
+            barrel.addLine(to: pt(27.6, 7.0))
+            barrel.addQuadCurve(to: pt(27.8, 11.4), control: pt(29.8, 9.2))
+            barrel.addLine(to: pt(17.2, 22.0))
+            barrel.closeSubpath()
+
+            var collar = Path()
+            collar.move(to: pt(10.0, 14.8))
+            collar.addLine(to: pt(17.2, 22.0))
+            collar.addLine(to: pt(14.0, 25.2))
+            collar.addLine(to: pt(6.8, 18.0))
+            collar.closeSubpath()
+
+            var chisel = Path()
+            chisel.move(to: pt(7.2, 18.8))
+            chisel.addLine(to: pt(12.8, 24.4))
+            chisel.addLine(to: pt(9.0, 26.9))
+            chisel.addLine(to: pt(4.0, 26.9))
+            chisel.addLine(to: pt(4.0, 25.0))
+            chisel.closeSubpath()
+
+            ctx.fill(barrel, with: .color(metrics.inkColor))
+            ctx.fill(chisel, with: .color(metrics.inkColor))
+            if metrics.inkLuminance > 0.72 {
+                var bevelBarrel = Path()
+                bevelBarrel.move(to: pt(13.6, 18.4))
+                bevelBarrel.addLine(to: pt(24.8, 7.2))
+                bevelBarrel.addLine(to: pt(27.8, 11.4))
+                bevelBarrel.addLine(to: pt(17.2, 22.0))
+                bevelBarrel.closeSubpath()
+                ctx.fill(bevelBarrel, with: .color(metrics.bevelColor))
+
+                var bevelChisel = Path()
+                bevelChisel.move(to: pt(10.0, 21.6))
+                bevelChisel.addLine(to: pt(12.8, 24.4))
+                bevelChisel.addLine(to: pt(9.0, 26.9))
+                bevelChisel.addLine(to: pt(5.5, 26.9))
+                bevelChisel.closeSubpath()
+                ctx.fill(bevelChisel, with: .color(metrics.bevelColor))
+            }
+            ctx.fill(collar, with: .color(metrics.collarFillColor))
+
+            let bodyStroke = StrokeStyle(lineWidth: 2.05 * s, lineCap: .round, lineJoin: .round)
+            ctx.stroke(barrel, with: .color(metrics.bodyColor), style: bodyStroke)
+            ctx.stroke(collar, with: .color(metrics.bodyColor), style: bodyStroke)
+            ctx.stroke(chisel, with: .color(metrics.bodyColor),
+                       style: StrokeStyle(lineWidth: 1.95 * s, lineCap: .round, lineJoin: .round))
+
+            var glint = Path()
+            glint.move(to: pt(14.6, 14.8))
+            glint.addLine(to: pt(21.2, 8.2))
+            ctx.stroke(glint, with: .color(metrics.detailColor),
+                       style: StrokeStyle(lineWidth: 1.45 * s, lineCap: .round))
+
+            var swipe = Path()
+            swipe.move(to: pt(14.2, 27.6))
+            swipe.addLine(to: pt(27.6, 27.6))
+            if metrics.isNearWhite && !metrics.isDark {
+                ctx.stroke(swipe, with: .color(Color(hex: "#163558").opacity(0.65)),
+                           style: StrokeStyle(lineWidth: 3.6 * s, lineCap: .round))
+                ctx.stroke(swipe, with: .color(metrics.inkColor),
+                           style: StrokeStyle(lineWidth: 2.0 * s, lineCap: .round))
+            } else if metrics.inkLuminance < 0.14 && metrics.isDark {
+                ctx.stroke(swipe, with: .color(metrics.bodyColor.opacity(0.45)),
+                           style: StrokeStyle(lineWidth: 3.6 * s, lineCap: .round))
+                ctx.stroke(swipe, with: .color(metrics.inkColor),
+                           style: StrokeStyle(lineWidth: 2.4 * s, lineCap: .round))
+            } else {
+                ctx.stroke(swipe, with: .color(metrics.inkColor.opacity(0.90)),
+                           style: StrokeStyle(lineWidth: 3.0 * s, lineCap: .round))
+            }
+        }
+        .aspectRatio(1, contentMode: .fit)
+    }
+}
+
+/// Presenter laser pointer icon in the AeroPen style: ink-lit emitter head, indicator dot,
+/// and three crisp radial burst rays readable on light, dark, white, and bright yellow palettes.
+private struct LaserPointerIcon: View {
+    let metrics: InkIconMetrics
+
+    var body: some View {
+        Canvas { ctx, size in
+            let s = min(size.width, size.height) / 32.0
+            let ox = (size.width - 32.0 * s) * 0.5
+            let oy = (size.height - 32.0 * s) * 0.5
+            func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: ox + x * s, y: oy + y * s) }
+
+            var wand = Path()
+            wand.move(to: pt(3.6, 24.8))
+            wand.addLine(to: pt(16.2, 12.2))
+            wand.addLine(to: pt(19.8, 15.8))
+            wand.addLine(to: pt(7.2, 28.4))
+            wand.addQuadCurve(to: pt(3.8, 28.0), control: pt(5.1, 29.6))
+            wand.addQuadCurve(to: pt(3.6, 24.8), control: pt(2.4, 26.5))
+            wand.closeSubpath()
+
+            var lowerGrip = Path()
+            lowerGrip.move(to: pt(3.6, 24.8))
+            lowerGrip.addLine(to: pt(12.8, 15.6))
+            lowerGrip.addLine(to: pt(16.4, 19.2))
+            lowerGrip.addLine(to: pt(7.2, 28.4))
+            lowerGrip.closeSubpath()
+
+            var emitterHead = Path()
+            emitterHead.move(to: pt(12.8, 15.6))
+            emitterHead.addLine(to: pt(16.2, 12.2))
+            emitterHead.addLine(to: pt(19.8, 15.8))
+            emitterHead.addLine(to: pt(16.4, 19.2))
+            emitterHead.closeSubpath()
+
+            ctx.fill(lowerGrip, with: .color(metrics.collarFillColor))
+            ctx.fill(emitterHead, with: .color(metrics.inkColor))
+            if metrics.inkLuminance > 0.72 {
+                var bevel = Path()
+                bevel.move(to: pt(14.6, 17.4))
+                bevel.addLine(to: pt(18.0, 14.0))
+                bevel.addLine(to: pt(19.8, 15.8))
+                bevel.addLine(to: pt(16.4, 19.2))
+                bevel.closeSubpath()
+                ctx.fill(bevel, with: .color(metrics.bevelColor))
+            }
+
+            let bodyStroke = StrokeStyle(lineWidth: 2.05 * s, lineCap: .round, lineJoin: .round)
+            ctx.stroke(wand, with: .color(metrics.bodyColor), style: bodyStroke)
+
+            var collar = Path()
+            collar.move(to: pt(12.8, 15.6))
+            collar.addLine(to: pt(16.4, 19.2))
+            ctx.stroke(collar, with: .color(metrics.bodyColor), style: bodyStroke)
+
+            let rDot = 1.4 * s
+            let dotCenter = pt(9.8, 22.0)
+            if metrics.isNearWhite && !metrics.isDark {
+                let outer = Path(ellipseIn: CGRect(x: dotCenter.x - rDot * 1.25, y: dotCenter.y - rDot * 1.25, width: rDot * 2.5, height: rDot * 2.5))
+                let inner = Path(ellipseIn: CGRect(x: dotCenter.x - rDot * 0.65, y: dotCenter.y - rDot * 0.65, width: rDot * 1.3, height: rDot * 1.3))
+                ctx.fill(outer, with: .color(Color(hex: "#163558").opacity(0.85)))
+                ctx.fill(inner, with: .color(metrics.inkColor))
+            } else {
+                let dot = Path(ellipseIn: CGRect(x: dotCenter.x - rDot, y: dotCenter.y - rDot, width: rDot * 2.0, height: rDot * 2.0))
+                ctx.fill(dot, with: .color(metrics.inkColor))
+            }
+
+            var rays = Path()
+            rays.move(to: pt(22.1, 9.9)); rays.addLine(to: pt(27.0, 5.0))
+            rays.move(to: pt(18.0, 7.6)); rays.addLine(to: pt(18.0, 3.5))
+            rays.move(to: pt(24.4, 14.0)); rays.addLine(to: pt(28.5, 14.0))
+
+            let orbCenter = pt(19.8, 12.2)
+            if metrics.isNearWhite && !metrics.isDark {
+                let frameColor = Color(hex: "#163558").opacity(0.78)
+                let orbOuter = Path(ellipseIn: CGRect(x: orbCenter.x - 2.05 * s, y: orbCenter.y - 2.05 * s, width: 4.1 * s, height: 4.1 * s))
+                let orbInner = Path(ellipseIn: CGRect(x: orbCenter.x - 1.15 * s, y: orbCenter.y - 1.15 * s, width: 2.3 * s, height: 2.3 * s))
+                ctx.stroke(rays, with: .color(frameColor), style: StrokeStyle(lineWidth: 2.95 * s, lineCap: .round))
+                ctx.fill(orbOuter, with: .color(frameColor))
+                ctx.stroke(rays, with: .color(metrics.inkColor), style: StrokeStyle(lineWidth: 1.45 * s, lineCap: .round))
+                ctx.fill(orbInner, with: .color(metrics.inkColor))
+            } else if metrics.inkLuminance < 0.14 && metrics.isDark {
+                let rimColor = metrics.bodyColor.opacity(0.55)
+                let orbOuter = Path(ellipseIn: CGRect(x: orbCenter.x - 2.1 * s, y: orbCenter.y - 2.1 * s, width: 4.2 * s, height: 4.2 * s))
+                let orbInner = Path(ellipseIn: CGRect(x: orbCenter.x - 1.3 * s, y: orbCenter.y - 1.3 * s, width: 2.6 * s, height: 2.6 * s))
+                ctx.stroke(rays, with: .color(rimColor), style: StrokeStyle(lineWidth: 3.2 * s, lineCap: .round))
+                ctx.fill(orbOuter, with: .color(rimColor))
+                ctx.stroke(rays, with: .color(metrics.inkColor), style: StrokeStyle(lineWidth: 1.8 * s, lineCap: .round))
+                ctx.fill(orbInner, with: .color(metrics.inkColor))
+            } else {
+                let auraColor: Color = (!metrics.isDark && metrics.inkLuminance > 0.70)
+                    ? Color(hex: "#163558").opacity(0.18)
+                    : metrics.inkColor.opacity(0.28)
+                ctx.stroke(rays, with: .color(auraColor), style: StrokeStyle(lineWidth: 3.5 * s, lineCap: .round))
+                ctx.stroke(rays, with: .color(metrics.inkColor), style: StrokeStyle(lineWidth: 2.05 * s, lineCap: .round))
+                let orb = Path(ellipseIn: CGRect(x: orbCenter.x - 2.0 * s, y: orbCenter.y - 2.0 * s, width: 4.0 * s, height: 4.0 * s))
+                ctx.fill(orb, with: .color(metrics.inkColor))
+                let coreColor = metrics.inkLuminance < 0.15 ? Color(hex: "#DFEBFE").opacity(0.90) : Color.white.opacity(0.95)
+                let core = Path(ellipseIn: CGRect(x: orbCenter.x - 0.85 * s, y: orbCenter.y - 0.85 * s, width: 1.7 * s, height: 1.7 * s))
+                ctx.fill(core, with: .color(coreColor))
+            }
         }
         .aspectRatio(1, contentMode: .fit)
     }

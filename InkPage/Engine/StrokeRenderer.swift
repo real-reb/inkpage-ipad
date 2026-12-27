@@ -2315,6 +2315,64 @@ enum StrokeRenderer {
         return cgImage
     }
 
+    private static func flattenCGPath(_ path: CGPath) -> [CGPoint] {
+        var poly: [CGPoint] = []
+        var cur = CGPoint.zero
+        var firstPt = CGPoint.zero
+        path.applyWithBlock { elemPtr in
+            let el = elemPtr.pointee
+            switch el.type {
+            case .moveToPoint:
+                cur = el.points[0]
+                firstPt = cur
+                poly.append(cur)
+            case .addLineToPoint:
+                cur = el.points[0]
+                poly.append(cur)
+            case .addQuadCurveToPoint:
+                let p0 = cur
+                let p1 = el.points[0]
+                let p2 = el.points[1]
+                for s in 1...4 {
+                    let t = CGFloat(s) * 0.25
+                    let mt = 1.0 - t
+                    let w0 = mt * mt
+                    let w1 = 2.0 * mt * t
+                    let w2 = t * t
+                    let x = w0 * p0.x + w1 * p1.x + w2 * p2.x
+                    let y = w0 * p0.y + w1 * p1.y + w2 * p2.y
+                    poly.append(CGPoint(x: x, y: y))
+                }
+                cur = p2
+            case .addCurveToPoint:
+                let p0 = cur
+                let p1 = el.points[0]
+                let p2 = el.points[1]
+                let p3 = el.points[2]
+                for s in 1...5 {
+                    let t = CGFloat(s) * 0.20
+                    let mt = 1.0 - t
+                    let mt2 = mt * mt
+                    let t2 = t * t
+                    let w0 = mt2 * mt
+                    let w1 = 3.0 * mt2 * t
+                    let w2 = 3.0 * mt * t2
+                    let w3 = t2 * t
+                    let x = w0 * p0.x + w1 * p1.x + w2 * p2.x + w3 * p3.x
+                    let y = w0 * p0.y + w1 * p1.y + w2 * p2.y + w3 * p3.y
+                    poly.append(CGPoint(x: x, y: y))
+                }
+                cur = p3
+            case .closeSubpath:
+                poly.append(firstPt)
+                cur = firstPt
+            @unknown default:
+                break
+            }
+        }
+        return poly
+    }
+
     private static func drawAdaptivePencilFill(
         stroke: InkStroke,
         path: CGPath,
@@ -2345,40 +2403,7 @@ enum StrokeRenderer {
 
         // Seamless edge transition: scatter contour-scale bitten graphite dust granules right across
         // the outline boundary so interior shading blends organically into the pencil contour with ZERO hard seam.
-        var poly: [CGPoint] = []
-        var cur = CGPoint.zero
-        var firstPt = CGPoint.zero
-        path.applyWithBlock { elemPtr in
-            let el = elemPtr.pointee
-            switch el.type {
-            case .moveToPoint:
-                cur = el.points[0]; firstPt = cur; poly.append(cur)
-            case .addLineToPoint:
-                cur = el.points[0]; poly.append(cur)
-            case .addQuadCurveToPoint:
-                let p0 = cur, p1 = el.points[0], p2 = el.points[1]
-                for s in 1...4 {
-                    let t = CGFloat(s) * 0.25, mt = 1 - t
-                    poly.append(CGPoint(x: mt*mt*p0.x + 2*mt*t*p1.x + t*t*p2.x, y: mt*mt*p0.y + 2*mt*t*p1.y + t*t*p2.y))
-                }
-                cur = p2
-            case .addCurveToPoint:
-                let p0 = cur, p1 = el.points[0], p2 = el.points[1], p3 = el.points[2]
-                for s in 1...5 {
-                    let t = CGFloat(s) * 0.20, mt = 1 - t
-                    let mt2 = mt * mt, t2 = t * t
-                    poly.append(CGPoint(
-                        x: mt2*mt*p0.x + 3*mt2*t*p1.x + 3*mt*t2*p2.x + t2*t*p3.x,
-                        y: mt2*mt*p0.y + 3*mt2*t*p1.y + 3*mt*t2*p2.y + t2*t*p3.y
-                    ))
-                }
-                cur = p3
-            case .closeSubpath:
-                poly.append(firstPt); cur = firstPt
-            @unknown default:
-                break
-            }
-        }
+        let poly = flattenCGPath(path)
         guard poly.count >= 2 else { return }
         let dusts = dustPaths(level: 3)
         let bridgeW = max(1.6, contourWidth)
@@ -3546,7 +3571,7 @@ enum EraserEngine {
             if stroke.isFillOnlyRegion == true {
                 // Fill-only region is atomic even in partial-erase mode: never slice its perimeter polygon into open strips.
                 let hitBorder = BrushMath.strokeHit(stroke, center: center, radius: radius)
-                let hitInside = closedFillPath(for: stroke).contains(center, using: .winding)
+                let hitInside = StrokeRenderer.closedFillPath(for: stroke).contains(center, using: .winding)
                 if !(hitBorder || hitInside) {
                     result.append(stroke)
                 }

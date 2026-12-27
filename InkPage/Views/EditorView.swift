@@ -1175,9 +1175,8 @@ private struct EditorWorkspaceView: View {
             Button {
                 activeViewModel.addPDFMarkup(page: pdfSel.pageIndex, kind: .highlight, rects: pdfSel.lineRects, text: pdfSel.text)
             } label: {
-                Image(systemName: "highlighter")
-                    .font(.system(size: 19, weight: .regular))
-                    .foregroundStyle(Color(hex: settings.colorHex(for: .highlighter)))
+                MarkTool(tool: .highlighter, hex: settings.colorHex(for: .highlighter))
+                    .frame(width: 21, height: 21)
                     .frame(width: 40, height: 38)
             }
             .accessibilityLabel("添加高亮")
@@ -2674,8 +2673,8 @@ private struct EditorWorkspaceView: View {
                 Button {
                     activeViewModel.settings.eraserHighlighterOnly.toggle()
                 } label: {
-                    Image(systemName: "highlighter")
-                        .font(.system(size: 14, weight: .semibold))
+                    MarkTool(tool: .highlighter, hex: settings.colorHex(for: .highlighter))
+                        .frame(width: 18, height: 18)
                         .frame(width: 30, height: 28)
                         .background(
                             RoundedRectangle(cornerRadius: 8, style: .continuous)
