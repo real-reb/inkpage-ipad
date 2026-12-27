@@ -430,6 +430,7 @@ private struct EditorWorkspaceView: View {
     private var settings: ToolSettings { activeViewModel.settings }
     private var tool: ToolKind { settings.selectedTool }
     private var isSplit: Bool { secondarySession != nil }
+    private var rightSidebarShadowColor: Color { Color.black.opacity(colorScheme == .dark ? 0.30 : 0.08) }
 
     private var windowStatusBarTopInset: CGFloat {
         guard !hideStatusBar else { return 0 }
@@ -624,46 +625,30 @@ private struct EditorWorkspaceView: View {
 
             if !narrowRightOverlay {
                 if showingTranscriptSidebar {
-                    HStack(spacing: 0) {
-                        Divider()
-                        TranscriptSidebarView(audio: activeAudio) {
-                            withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
-                                showingTranscriptSidebar = false
-                            }
+                    TranscriptSidebarView(audio: activeAudio, topInset: windowStatusBarTopInset) {
+                        withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                            showingTranscriptSidebar = false
                         }
-                        .frame(width: 320)
                     }
+                    .frame(width: 320)
+                    .shadow(color: rightSidebarShadowColor, radius: 14, x: -4, y: 0)
                     .zIndex(20)
                     .transition(.move(edge: .trailing))
                 } else if showingThumbnails {
-                    HStack(spacing: 0) {
-                        Divider()
-                        thumbnailSidebar(width: 268)
-                    }
-                    .zIndex(20)
-                    .transition(.move(edge: .trailing))
+                    thumbnailSidebar(width: 268)
+                        .shadow(color: rightSidebarShadowColor, radius: 14, x: -4, y: 0)
+                        .zIndex(20)
+                        .transition(.move(edge: .trailing))
                 }
             }
         }
         .frame(width: rootGeo.size.width, height: rootGeo.size.height)
 
         // In narrow Slide Over / Split View (< 700pt), present right sidebars (Page Manager, Search, Transcript)
-        // as full-height slide-over drawers with direct non-nested transitions so closing ALWAYS slides out smoothly!
-        if narrowRightOverlay && hasRightSidebar {
-            Color.black.opacity(0.26)
-                .ignoresSafeArea()
-                .onTapGesture {
-                    withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
-                        showingThumbnails = false
-                        showingSearch = false
-                        showingTranscriptSidebar = false
-                    }
-                }
-                .zIndex(20)
-                .transition(.opacity)
-        }
+        // as non-blocking slide-over drawers with soft edge shadows and NO dimming scrim so the note canvas
+        // stays full-brightness and supports simultaneous writing, scrolling, and toolbar actions.
         if narrowRightOverlay && showingTranscriptSidebar {
-            TranscriptSidebarView(audio: activeAudio) {
+            TranscriptSidebarView(audio: activeAudio, topInset: windowStatusBarTopInset) {
                 withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
                     showingTranscriptSidebar = false
                 }
@@ -671,24 +656,14 @@ private struct EditorWorkspaceView: View {
             .frame(width: rightDrawerWidth)
             .frame(maxHeight: .infinity)
             .background(Color(uiColor: .secondarySystemGroupedBackground))
-            .overlay(alignment: .leading) {
-                Rectangle()
-                    .fill(Color.primary.opacity(0.10))
-                    .frame(width: 0.5)
-            }
-            .shadow(color: .black.opacity(0.22), radius: 22, x: -6, y: 0)
+            .shadow(color: rightSidebarShadowColor, radius: 14, x: -4, y: 0)
             .zIndex(21)
             .transition(.move(edge: .trailing))
         } else if narrowRightOverlay && showingThumbnails {
             thumbnailSidebar(width: rightDrawerWidth)
                 .frame(maxHeight: .infinity)
                 .background(Color(uiColor: .secondarySystemGroupedBackground))
-                .overlay(alignment: .leading) {
-                    Rectangle()
-                        .fill(Color.primary.opacity(0.10))
-                        .frame(width: 0.5)
-                }
-                .shadow(color: .black.opacity(0.22), radius: 22, x: -6, y: 0)
+                .shadow(color: rightSidebarShadowColor, radius: 14, x: -4, y: 0)
                 .zIndex(21)
                 .transition(.move(edge: .trailing))
         }
@@ -3678,56 +3653,9 @@ private struct EditorWorkspaceView: View {
         let swatches = Array(activeViewModel.settings.swatches(for: swatchTool).prefix(6))
         let curFillTool = activeViewModel.selectedFillTool
         let isFilled = activeViewModel.selectedFillColorHex != nil
-        VStack(spacing: 12) {
+        VStack(spacing: 14) {
+            // Top: 3 fill style options
             HStack(spacing: 10) {
-                Button {
-                    activeViewModel.setSelectionFillColor(hex: nil)
-                    showingLassoFillColorPopover = false
-                } label: {
-                    Circle()
-                        .fill(Color.clear)
-                        .frame(width: 28, height: 28)
-                        .overlay(
-                            Image(systemName: "nosign")
-                                .font(.system(size: 16, weight: .medium))
-                                .foregroundStyle(.secondary)
-                        )
-                        .overlay(
-                            Circle()
-                                .strokeBorder(
-                                    !isFilled ? Color.markAccent : Color.primary.opacity(0.18),
-                                    lineWidth: !isFilled ? 2 : 1
-                                )
-                        )
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("无填充")
-
-                ForEach(swatches, id: \.self) { hex in
-                    let isSelected = activeViewModel.selectedFillColorHex?.caseInsensitiveCompare(hex) == .orderedSame
-                    Button {
-                        activeViewModel.setSelectionFillColor(hex: hex)
-                        showingLassoFillColorPopover = false
-                    } label: {
-                        Circle()
-                            .fill(Color.markSample(hex))
-                            .frame(width: 28, height: 28)
-                            .overlay(
-                                Circle()
-                                    .strokeBorder(
-                                        isSelected ? Color.markAccent : Color.primary.opacity(0.14),
-                                        lineWidth: isSelected ? 2.2 : 1
-                                    )
-                            )
-                            .shadow(color: .black.opacity(0.10), radius: 2, y: 1)
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-
-            Divider()
-
-            HStack(spacing: 8) {
                 let styles: [(title: String, tool: ToolKind)] = [
                     ("纯色", .aeroPen),
                     ("荧光", .highlighter),
@@ -3745,10 +3673,10 @@ private struct EditorWorkspaceView: View {
                         activeViewModel.setSelectionFillStyle(tool: entry.tool)
                     } label: {
                         Text(entry.title)
-                            .font(.caption.weight(.semibold))
+                            .font(.subheadline.weight(.semibold))
                             .foregroundStyle(activeStyle ? Color.markAccent : .primary)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
                             .background(
                                 Capsule().fill(activeStyle ? Color.markAccent.opacity(0.16) : Color.secondary.opacity(0.11))
                             )
@@ -3757,29 +3685,81 @@ private struct EditorWorkspaceView: View {
                 }
             }
 
-            if isFilled {
-                HStack(spacing: 8) {
-                    Text("不透明度")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Slider(
-                        value: Binding(
-                            get: { activeViewModel.selectedFillOpacity },
-                            set: { activeViewModel.setSelectionFillOpacity($0) }
-                        ),
-                        in: 0.08...1.0,
-                        step: 0.02
-                    )
-                    .tint(Color.markAccent)
-                    Text("\(Int((activeViewModel.selectedFillOpacity * 100).rounded()))%")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .frame(width: 36, alignment: .trailing)
+            Divider()
+
+            // Middle: fill color swatches (+ opacity slider when filled)
+            VStack(spacing: 12) {
+                HStack(spacing: 11) {
+                    Button {
+                        activeViewModel.setSelectionFillColor(hex: nil)
+                        showingLassoFillColorPopover = false
+                    } label: {
+                        Circle()
+                            .fill(Color.clear)
+                            .frame(width: 30, height: 30)
+                            .overlay(
+                                Image(systemName: "nosign")
+                                    .font(.system(size: 16, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                            )
+                            .overlay(
+                                Circle()
+                                    .strokeBorder(
+                                        !isFilled ? Color.markAccent : Color.primary.opacity(0.18),
+                                        lineWidth: !isFilled ? 2 : 1
+                                    )
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("无填充")
+
+                    ForEach(swatches, id: \.self) { hex in
+                        let isSelected = activeViewModel.selectedFillColorHex?.caseInsensitiveCompare(hex) == .orderedSame
+                        Button {
+                            activeViewModel.setSelectionFillColor(hex: hex)
+                            showingLassoFillColorPopover = false
+                        } label: {
+                            Circle()
+                                .fill(Color.markSample(hex))
+                                .frame(width: 30, height: 30)
+                                .overlay(
+                                    Circle()
+                                        .strokeBorder(
+                                            isSelected ? Color.markAccent : Color.primary.opacity(0.14),
+                                            lineWidth: isSelected ? 2.2 : 1
+                                        )
+                                )
+                                .shadow(color: .black.opacity(0.10), radius: 2, y: 1)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                if isFilled {
+                    HStack(spacing: 10) {
+                        Text("不透明度")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                        Slider(
+                            value: Binding(
+                                get: { activeViewModel.selectedFillOpacity },
+                                set: { activeViewModel.setSelectionFillOpacity($0) }
+                            ),
+                            in: 0.08...1.0,
+                            step: 0.02
+                        )
+                        .tint(Color.markAccent)
+                        Text("\(Int((activeViewModel.selectedFillOpacity * 100).rounded()))%")
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .frame(width: 42, alignment: .trailing)
+                    }
                 }
             }
 
             Divider()
 
+            // Bottom: custom fill color picker
             ColorPicker(
                 "自定义填充颜色",
                 selection: Binding(
@@ -3790,9 +3770,9 @@ private struct EditorWorkspaceView: View {
             )
             .font(.subheadline)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
-        .frame(width: 268)
+        .padding(.horizontal, 20)
+        .padding(.vertical, 16)
+        .frame(width: 316)
     }
 
     @ViewBuilder private var selectionBar: some View {
@@ -6269,25 +6249,31 @@ struct NotabilityBrushPopover: View {
                         spineNodes.reserveCapacity(count)
                         for i in 0..<count {
                             let tAll = Double(i) / Double(count - 1)
-                            let u = BrushMath.clamp((sampled[i].1 - 0.025) / 0.86, 0, 1)
-                            let shaped = 0.20 * pow(u, 0.92) + 0.80 * pow(u, 1.68)
-                            let gain = BrushMath.lerp(BrushMath.lerp(0.66, 0.10, flex), BrushMath.lerp(1.18, 1.98, flex), shaped)
+                            let rawP = sampled[i].1
+                            let effP = (tAll < 0.22 && gs.hasDunEntry)
+                                ? BrushMath.lerp(rawP, max(rawP, 0.36), (1.0 - BrushMath.smoothstep(0.0, 0.78, tAll / 0.22)) * (0.35 + 0.65 * entry))
+                                : rawP
+                            let u = BrushMath.clamp((effP - 0.025) / 0.84, 0, 1)
+                            let shaped = 0.36 * pow(u, 0.78) + 0.64 * pow(u, 1.48)
+                            let gain = BrushMath.lerp(BrushMath.lerp(0.72, 0.22, flex), BrushMath.lerp(1.16, 1.88, flex), shaped)
                             let segPrev = sampled[max(0, i - 1)].0
                             let segNext = sampled[min(count - 1, i + 1)].0
                             let segDir = atan2(Double(segNext.y - segPrev.y), Double(segNext.x - segPrev.x))
-                            let flat = FlowBezier.chiselFactor(direction: segDir, nibAngle: nibAngle, chisel: chisel)
+                            let clampedChisel = min(chisel, 0.60)
+                            let flat = FlowBezier.chiselFactor(direction: segDir, nibAngle: nibAngle, chisel: clampedChisel)
                             var w = previewBase * gain * flat
-                            if tAll < 0.20 {
-                                let te = tAll / 0.20
+                            if tAll < 0.22 {
+                                let te = tAll / 0.22
                                 if gs.hasDunEntry {
-                                    w *= 1.0 + 0.34 * entry * cos(te * Double.pi * 0.5)
+                                    let crown = sin(min(1.0, te * 2.5) * Double.pi * 0.5) * (1.0 - BrushMath.smoothstep(0.28, 1.0, te))
+                                    w *= 1.0 + 0.36 * entry * crown
                                 } else {
-                                    w *= max(0.38, 1.0 - 0.42 * entry * (1.0 - BrushMath.smoothstep(0.0, 0.72, te)))
+                                    w *= max(0.45, 1.0 - 0.36 * entry * (1.0 - BrushMath.smoothstep(0.0, 0.70, te)))
                                 }
                             }
-                            if gs.hasSharpExit && tAll > 0.68 {
-                                let tip = (tAll - 0.68) / 0.32
-                                w *= max(0.04, 1.0 - 0.96 * taper * pow(tip, 1.22))
+                            if gs.hasSharpExit && tAll > 0.66 {
+                                let tip = (tAll - 0.66) / 0.34
+                                w *= max(0.035, 1.0 - 0.965 * taper * pow(tip, 0.95))
                             }
                             let pt = sampled[i].0
                             spineNodes.append(BakedInkNode(x: Double(pt.x), y: Double(pt.y), w: max(0.35, w)))

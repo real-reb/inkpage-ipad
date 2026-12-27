@@ -83,6 +83,20 @@ final class MetalWhiteboardView: UIView {
         }
     }
 
+    private final class CachedBatchChunk {
+        let fingerprint: Int
+        let buffer: MTLBuffer
+        let vertexCount: Int
+        let worldBounds: CGRect
+
+        init(fingerprint: Int, buffer: MTLBuffer, vertexCount: Int, worldBounds: CGRect) {
+            self.fingerprint = fingerprint
+            self.buffer = buffer
+            self.vertexCount = vertexCount
+            self.worldBounds = worldBounds
+        }
+    }
+
     private final class CachedObjectTexture {
         let fingerprint: Int
         let night: Bool
@@ -244,6 +258,7 @@ final class MetalWhiteboardView: UIView {
     private var lastDrawableSize: CGSize = .zero
 
     private var strokeCache: [UUID: CachedStrokeMesh] = [:]
+    private var batchChunkCache: [UUID: CachedBatchChunk] = [:]
     private var colorRGBCache: [String: (r: Float, g: Float, b: Float, a: CGFloat)] = [:]
     private var colorRGBCacheNightKey: Int = -999
     private var objectCache: [UUID: CachedObjectTexture] = [:]
@@ -870,6 +885,7 @@ final class MetalWhiteboardView: UIView {
 
     private enum DrawCommand {
         case directStroke(mesh: CachedStrokeMesh, count: Int, r: Float, g: Float, b: Float, alpha: Float, isPencil: Bool)
+        case directChunk(buffer: MTLBuffer, count: Int, r: Float, g: Float, b: Float, alpha: Float)
         case unionScratch(slot: Int, alpha: Float)
         case objectQuad(texture: MTLTexture, rect: CGRect, alpha: Float)
     }
@@ -949,10 +965,11 @@ final class MetalWhiteboardView: UIView {
         let maxBatchSlots = 8
         let excluded = scene.excludedSelection
 
-        // Prune stroke cache occasionally so deleted strokes don't linger in RAM.
-        if strokeCache.count > activeStrokes.count + 256 && scene.erasingStrokes == nil {
+        // Prune stroke & chunk caches occasionally so deleted strokes don't linger in RAM.
+        if (strokeCache.count > activeStrokes.count + 256 || batchChunkCache.count > 256) && scene.erasingStrokes == nil {
             let liveSet = Set(activeStrokes.map(\.id))
             strokeCache = strokeCache.filter { liveSet.contains($0.key) }
+            batchChunkCache = batchChunkCache.filter { liveSet.contains($0.key) }
         }
 
         func appendStroke(_ rawStroke: InkStroke, layerOpacity: CGFloat) {
@@ -978,7 +995,11 @@ final class MetalWhiteboardView: UIView {
                 // and only dimmed/reduced-layer pencil strokes composite through a transparency scratch slot.
                 let pencilLayerAlpha = Float(effOpacity)
                 let drawAlpha = isPencil ? pencilLayerAlpha : Float(rgba.a)
-                let wantsUnion = isPencil ? (pencilLayerAlpha < 0.995) : (mesh.isTranslucent || rgba.a < 0.995)
+                // Ballpoint has 0.96 opacity; drawing it directly in the single 4x MSAA mainPass avoids
+                // hundreds of offscreen union render passes when converted images contain many strokes.
+                let wantsUnion = isPencil
+                    ? (pencilLayerAlpha < 0.995)
+                    : (mesh.isTranslucent || effOpacity < 0.995 || (rawStroke.tool != .ballpoint && rgba.a < 0.995))
                 if wantsUnion {
                     let allowMerge = !isPencil && !(rawStroke.tool == .highlighter && scene.highlighterStacking)
                     if allowMerge,
@@ -1061,6 +1082,93 @@ final class MetalWhiteboardView: UIView {
             commands.append(.objectQuad(texture: tex.texture, rect: tex.isCropped ? tex.worldRect : rect, alpha: Float(effOpacity)))
         }
 
+        func canBatchVectorStroke(_ s: InkStroke, layerOpacity: CGFloat) -> Bool {
+            guard layerOpacity >= 0.995, scene.replay == nil else { return false }
+            if let excluded, excluded.strokeIDs.contains(s.id) { return false }
+            if scene.dimmedStrokeIDs.contains(s.id) { return false }
+            guard Self.isDirectVectorStroke(s), s.tool != .pencil, s.tool != .highlighter, s.tool != .inkFeather else { return false }
+            return BrushMath.calligraphyAspect(for: s) >= 0.99
+        }
+
+        func appendBatchableSlice(_ slice: ArraySlice<InkStroke>, layerOpacity: CGFloat) {
+            var i = slice.startIndex
+            let chunkLimit = 64
+            while i < slice.endIndex {
+                let first = slice[i]
+                guard canBatchVectorStroke(first, layerOpacity: layerOpacity) else {
+                    appendStroke(first, layerOpacity: layerOpacity)
+                    i = slice.index(after: i)
+                    continue
+                }
+                var runEnd = slice.index(after: i)
+                var count = 1
+                while runEnd < slice.endIndex && count < chunkLimit {
+                    let next = slice[runEnd]
+                    guard next.tool == first.tool,
+                          next.colorHex == first.colorHex,
+                          canBatchVectorStroke(next, layerOpacity: layerOpacity) else { break }
+                    runEnd = slice.index(after: runEnd)
+                    count += 1
+                }
+                if count >= 4 {
+                    let chunk = slice[i..<runEnd]
+                    var h = Hasher()
+                    h.combine(count)
+                    for s in chunk {
+                        h.combine(s.id)
+                        h.combine(Self.strokeFingerprint(s))
+                    }
+                    let fp = h.finalize()
+                    let rgba = fastRGBA(for: first, night: scene.night, layerOpacity: layerOpacity)
+                    if let cached = batchChunkCache[first.id], cached.fingerprint == fp {
+                        if cached.worldBounds.intersects(visibleWorld) {
+                            commands.append(.directChunk(buffer: cached.buffer, count: cached.vertexCount,
+                                                         r: rgba.r, g: rgba.g, b: rgba.b, alpha: Float(rgba.a)))
+                        }
+                    } else {
+                        var meshes: [CachedStrokeMesh] = []
+                        meshes.reserveCapacity(count)
+                        var totalVerts = 0
+                        var unionRect = CGRect.null
+                        var validChunk = true
+                        for s in chunk {
+                            guard let m = cachedStrokeMesh(for: s, fastNavigate: false, device: res.device),
+                                  !m.isTranslucent, m.grain == 0,
+                                  m.vertexCount >= 6, m.vertexCount % 6 == 0 else {
+                                validChunk = false
+                                break
+                            }
+                            meshes.append(m)
+                            totalVerts += m.vertexCount
+                            unionRect = unionRect.union(m.worldBounds)
+                        }
+                        let stride = MemoryLayout<InkGPUVertex>.stride
+                        if validChunk, totalVerts > 0,
+                           let merged = res.device.makeBuffer(length: totalVerts * stride, options: .storageModeShared) {
+                            var dst = merged.contents()
+                            for m in meshes {
+                                let bytes = m.vertexCount * stride
+                                memcpy(dst, m.buffer.contents(), bytes)
+                                dst = dst.advanced(by: bytes)
+                            }
+                            let chunkEntry = CachedBatchChunk(fingerprint: fp, buffer: merged,
+                                                              vertexCount: totalVerts, worldBounds: unionRect)
+                            batchChunkCache[first.id] = chunkEntry
+                            if unionRect.intersects(visibleWorld) {
+                                commands.append(.directChunk(buffer: merged, count: totalVerts,
+                                                             r: rgba.r, g: rgba.g, b: rgba.b, alpha: Float(rgba.a)))
+                            }
+                        } else {
+                            for s in chunk { appendStroke(s, layerOpacity: layerOpacity) }
+                        }
+                    }
+                } else {
+                    for s in slice[i..<runEnd] { appendStroke(s, layerOpacity: layerOpacity) }
+                }
+                i = runEnd
+            }
+        }
+
         for layer in effectiveLayers where layer.visible {
             let opacity = CGFloat(layer.opacity)
             let layerStrokes = groupedStrokes[layer.id] ?? []
@@ -1075,14 +1183,26 @@ final class MetalWhiteboardView: UIView {
                 for v in scene.content.images where inLayer(v.layerID) { entries.append((order[v.id] ?? 0, .photo(v))) }
                 for v in scene.content.texts where inLayer(v.layerID) { entries.append((order[v.id] ?? 0, .box(v))) }
                 for v in scene.content.tapes where inLayer(v.layerID) { entries.append((order[v.id] ?? 0, .tape(v))) }
-                for (_, entry) in entries.sorted(by: { $0.0 < $1.0 }) {
+                let sorted = entries.sorted(by: { $0.0 < $1.0 })
+                var inkRun: [InkStroke] = []
+                func flushInkRun() {
+                    guard !inkRun.isEmpty else { return }
+                    appendBatchableSlice(inkRun[...], layerOpacity: opacity)
+                    inkRun.removeAll(keepingCapacity: true)
+                }
+                for (_, entry) in sorted {
                     switch entry {
-                    case .ink(let v): appendStroke(v, layerOpacity: opacity)
-                    case .photo(let v): appendImage(v, layerOpacity: opacity)
-                    case .box(let v): appendText(v, layerOpacity: opacity)
-                    case .tape(let v): appendTape(v, layerOpacity: opacity)
+                    case .ink(let v):
+                        inkRun.append(v)
+                    case .photo(let v):
+                        flushInkRun(); appendImage(v, layerOpacity: opacity)
+                    case .box(let v):
+                        flushInkRun(); appendText(v, layerOpacity: opacity)
+                    case .tape(let v):
+                        flushInkRun(); appendTape(v, layerOpacity: opacity)
                     }
                 }
+                flushInkRun()
             } else {
                 for img in scene.content.images where img.aboveContent != true && inLayer(img.layerID) {
                     appendImage(img, layerOpacity: opacity)
@@ -1090,9 +1210,8 @@ final class MetalWhiteboardView: UIView {
                 for s in layerStrokes where s.tool == .highlighter {
                     appendStroke(s, layerOpacity: opacity)
                 }
-                for s in layerStrokes where s.tool != .highlighter {
-                    appendStroke(s, layerOpacity: opacity)
-                }
+                let nonHighlighter = layerStrokes.filter { $0.tool != .highlighter }
+                appendBatchableSlice(nonHighlighter[...], layerOpacity: opacity)
                 for txt in scene.content.texts where inLayer(txt.layerID) {
                     appendText(txt, layerOpacity: opacity)
                 }
@@ -1225,6 +1344,10 @@ final class MetalWhiteboardView: UIView {
             QuadVertex(pos: SIMD2<Float>( 1,  1), uv: SIMD2<Float>(1, 0))
         ]
 
+        struct StrokeUniformKey: Equatable {
+            let r: Float, g: Float, b: Float, alpha: Float, grain: Float, isPencil: Bool
+        }
+        var lastUniformKey: StrokeUniformKey? = nil
         for cmd in commands {
             switch cmd {
             case .directStroke(let mesh, let count, let r, let g, let b, let alpha, let isPencil):
@@ -1236,20 +1359,47 @@ final class MetalWhiteboardView: UIView {
                         encoder.setFragmentSamplerState(pencilAtlas.sampler, index: 0)
                     }
                     activePipelineTag = targetTag
+                    lastUniformKey = nil
                 }
-                var u = StrokeUniforms(
-                    transform: worldTransform,
-                    color: SIMD4<Float>(r, g, b, 1.0),
-                    style: isPencil
-                        ? SIMD4<Float>(0, 0, alpha, 0)
-                        : SIMD4<Float>(mesh.grain, alpha, Float(zoom), 0)
-                )
+                let grainVal: Float = isPencil ? 0 : mesh.grain
+                let key = StrokeUniformKey(r: r, g: g, b: b, alpha: alpha, grain: grainVal, isPencil: isPencil)
+                if lastUniformKey != key {
+                    var u = StrokeUniforms(
+                        transform: worldTransform,
+                        color: SIMD4<Float>(r, g, b, 1.0),
+                        style: isPencil
+                            ? SIMD4<Float>(0, 0, alpha, 0)
+                            : SIMD4<Float>(grainVal, alpha, Float(zoom), 0)
+                    )
+                    encoder.setVertexBytes(&u, length: MemoryLayout<StrokeUniforms>.stride, index: 1)
+                    encoder.setFragmentBytes(&u, length: MemoryLayout<StrokeUniforms>.stride, index: 1)
+                    lastUniformKey = key
+                }
                 encoder.setVertexBuffer(mesh.buffer, offset: 0, index: 0)
-                encoder.setVertexBytes(&u, length: MemoryLayout<StrokeUniforms>.stride, index: 1)
-                encoder.setFragmentBytes(&u, length: MemoryLayout<StrokeUniforms>.stride, index: 1)
+                encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: count)
+
+            case .directChunk(let buffer, let count, let r, let g, let b, let alpha):
+                if activePipelineTag != 1 {
+                    encoder.setRenderPipelineState(res.strokeAlphaPipeline)
+                    activePipelineTag = 1
+                    lastUniformKey = nil
+                }
+                let key = StrokeUniformKey(r: r, g: g, b: b, alpha: alpha, grain: 0, isPencil: false)
+                if lastUniformKey != key {
+                    var u = StrokeUniforms(
+                        transform: worldTransform,
+                        color: SIMD4<Float>(r, g, b, 1.0),
+                        style: SIMD4<Float>(0, alpha, Float(zoom), 0)
+                    )
+                    encoder.setVertexBytes(&u, length: MemoryLayout<StrokeUniforms>.stride, index: 1)
+                    encoder.setFragmentBytes(&u, length: MemoryLayout<StrokeUniforms>.stride, index: 1)
+                    lastUniformKey = key
+                }
+                encoder.setVertexBuffer(buffer, offset: 0, index: 0)
                 encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: count)
 
             case .unionScratch(let jobIndex, let alpha):
+                lastUniformKey = nil
                 if jobIndex >= loadedUnionBatchStart + maxBatchSlots {
                     encoder.endEncoding()
                     loadedUnionBatchStart = jobIndex
@@ -1268,7 +1418,7 @@ final class MetalWhiteboardView: UIView {
                 let localSlot = jobIndex - loadedUnionBatchStart
                 guard localSlot >= 0, localSlot < scratchTextures.count else { continue }
                 if activePipelineTag != 4 {
-                    encoder.setRenderPipelineState(res.unionQuadPipeline)
+                    encoder.setRenderPipelineState(res.quadPipeline)
                     encoder.setFragmentSamplerState(res.sampler, index: 0)
                     activePipelineTag = 4
                 }
@@ -1280,8 +1430,9 @@ final class MetalWhiteboardView: UIView {
                 encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
 
             case .objectQuad(let texture, let rect, let alpha):
+                lastUniformKey = nil
                 if activePipelineTag != 4 {
-                    encoder.setRenderPipelineState(res.unionQuadPipeline)
+                    encoder.setRenderPipelineState(res.quadPipeline)
                     encoder.setFragmentSamplerState(res.sampler, index: 0)
                     activePipelineTag = 4
                 }

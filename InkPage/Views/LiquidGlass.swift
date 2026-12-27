@@ -995,10 +995,11 @@ struct MarkTool: View {
         let bodyColor = Color(hex: isDark ? "#DFEBFE" : "#163558")
         let name = (tool == .fountainPen || tool == .inkFeather) ? "aeroPen" : tool.rawValue
 
-        if ["aeroPen", "ballpoint", "highlighter", "calligraphyBrush", "laserPointer"].contains(name) {
+        if ["aeroPen", "ballpoint", "highlighter", "calligraphyBrush", "laserPointer", "pencil"].contains(name) {
             let defaultHex: String = switch name {
             case "highlighter": "#FFBC25"
             case "laserPointer": "#FF4455"
+            case "pencil": "#D59B55"
             default: "#328EFA"
             }
             let rawHex = hex ?? defaultHex
@@ -1014,19 +1015,14 @@ struct MarkTool: View {
                     HighlighterIcon(metrics: metrics)
                 case "calligraphyBrush":
                     CalligraphyBrushIcon(metrics: metrics)
+                case "pencil":
+                    PencilIcon(metrics: metrics)
                 default:
                     LaserPointerIcon(metrics: metrics)
                 }
             }
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(tool.title)
-        } else if let hex, name == "pencil" {
-            ZStack {
-                Image("Tool" + name + "Body").renderingMode(.template).resizable().scaledToFit()
-                    .foregroundStyle(bodyColor)
-                Image("Tool" + name + "Detail").renderingMode(.template).resizable().scaledToFit()
-                    .foregroundStyle(Color(hex: (isDark && nightPaper) ? NightPaper.hex(hex) : hex))
-            }.accessibilityElement(children:.ignore).accessibilityLabel(tool.title)
         } else {
             Image("Tool" + name + (isDark ? "Night" : ""))
                 .renderingMode(.original).resizable().scaledToFit().accessibilityLabel(tool.title)
@@ -1465,6 +1461,95 @@ private struct LaserPointerIcon: View {
                 let coreColor = metrics.inkLuminance < 0.15 ? Color(hex: "#DFEBFE").opacity(0.90) : Color.white.opacity(0.95)
                 let core = Path(ellipseIn: CGRect(x: orbCenter.x - 0.85 * s, y: orbCenter.y - 0.85 * s, width: 1.7 * s, height: 1.7 * s))
                 ctx.fill(core, with: .color(coreColor))
+            }
+        }
+        .aspectRatio(1, contentMode: .fit)
+    }
+}
+
+/// Wooden graphite pencil icon in the AeroPen style: ink-filled barrel and sharpened lead tip,
+/// unbroken body wireframe ON TOP, subtle bevel on white ink, and adaptive hexagonal center ridge.
+private struct PencilIcon: View {
+    let metrics: InkIconMetrics
+
+    var body: some View {
+        Canvas { ctx, size in
+            let s = min(size.width, size.height) / 32.0
+            let ox = (size.width - 32.0 * s) * 0.5
+            let oy = (size.height - 32.0 * s) * 0.5
+            func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: ox + x * s, y: oy + y * s) }
+
+            var cone = Path()
+            cone.move(to: pt(4.0, 28.0))
+            cone.addLine(to: pt(7.5, 18.0))
+            cone.addLine(to: pt(14.0, 24.5))
+            cone.closeSubpath()
+
+            var lead = Path()
+            lead.move(to: pt(4.0, 28.0))
+            lead.addLine(to: pt(5.6, 23.4))
+            lead.addLine(to: pt(8.6, 26.4))
+            lead.closeSubpath()
+
+            var barrel = Path()
+            barrel.move(to: pt(7.5, 18.0))
+            barrel.addLine(to: pt(18.8, 6.7))
+            barrel.addLine(to: pt(25.3, 13.2))
+            barrel.addLine(to: pt(14.0, 24.5))
+            barrel.closeSubpath()
+
+            var eraser = Path()
+            eraser.move(to: pt(18.8, 6.7))
+            eraser.addLine(to: pt(21.4, 4.1))
+            eraser.addQuadCurve(to: pt(24.9, 4.2), control: pt(23.1, 2.4))
+            eraser.addLine(to: pt(27.8, 7.1))
+            eraser.addQuadCurve(to: pt(27.9, 10.6), control: pt(29.6, 8.9))
+            eraser.addLine(to: pt(25.3, 13.2))
+            eraser.closeSubpath()
+
+            ctx.fill(barrel, with: .color(metrics.inkColor))
+            ctx.fill(cone, with: .color(metrics.collarFillColor))
+            ctx.fill(lead, with: .color(metrics.inkColor))
+            if metrics.inkLuminance > 0.72 {
+                var bevel = Path()
+                bevel.move(to: pt(10.8, 21.2))
+                bevel.addLine(to: pt(22.0, 10.0))
+                bevel.addLine(to: pt(25.3, 13.2))
+                bevel.addLine(to: pt(14.0, 24.5))
+                bevel.closeSubpath()
+                ctx.fill(bevel, with: .color(metrics.bevelColor))
+            }
+            ctx.fill(eraser, with: .color(metrics.collarFillColor))
+
+            let bodyStroke = StrokeStyle(lineWidth: 2.05 * s, lineCap: .round, lineJoin: .round)
+            ctx.stroke(barrel, with: .color(metrics.bodyColor), style: bodyStroke)
+            ctx.stroke(cone, with: .color(metrics.bodyColor), style: bodyStroke)
+            ctx.stroke(eraser, with: .color(metrics.bodyColor), style: bodyStroke)
+
+            var ferrule = Path()
+            ferrule.move(to: pt(20.6, 4.9))
+            ferrule.addLine(to: pt(27.1, 11.4))
+            ctx.stroke(ferrule, with: .color(metrics.bodyColor),
+                       style: StrokeStyle(lineWidth: 1.85 * s, lineCap: .round))
+
+            var ridge = Path()
+            ridge.move(to: pt(11.6, 19.8))
+            ridge.addLine(to: pt(18.8, 12.6))
+            ctx.stroke(ridge, with: .color(metrics.detailColor),
+                       style: StrokeStyle(lineWidth: 1.45 * s, lineCap: .round))
+
+            if metrics.isNearWhite && !metrics.isDark {
+                var leadEdge = Path()
+                leadEdge.move(to: pt(5.6, 23.4))
+                leadEdge.addLine(to: pt(8.6, 26.4))
+                ctx.stroke(leadEdge, with: .color(Color(hex: "#163558").opacity(0.75)),
+                           style: StrokeStyle(lineWidth: 1.35 * s, lineCap: .round))
+            } else if metrics.inkLuminance < 0.14 && metrics.isDark {
+                var leadEdge = Path()
+                leadEdge.move(to: pt(5.6, 23.4))
+                leadEdge.addLine(to: pt(8.6, 26.4))
+                ctx.stroke(leadEdge, with: .color(metrics.bodyColor.opacity(0.55)),
+                           style: StrokeStyle(lineWidth: 1.35 * s, lineCap: .round))
             }
         }
         .aspectRatio(1, contentMode: .fit)

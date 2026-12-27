@@ -223,6 +223,11 @@ enum ImageToInkConverter {
         }
         guard !isCancelled() else { return .cancelled }
 
+        // 6b. Perceptual palette clustering & width quantization so JPEG noise never creates
+        // hundreds of 1-LSB-apart colors that defeat CoreGraphics & Metal stroke batching.
+        clusterAndOrderInkPieces(&mergedPieces, avgWorldScale: (annotation.width / Double(workW) + annotation.height / Double(workH)) * 0.5)
+        guard !isCancelled() else { return .cancelled }
+
         // 7. Convert merged global working-pixel strokes to exact world-space InkStrokes.
         let worldScaleX = annotation.width / Double(workW)
         let worldScaleY = annotation.height / Double(workH)
@@ -244,7 +249,8 @@ enum ImageToInkConverter {
 
         for piece in mergedPieces {
             guard piece.points.count >= 2 else { continue }
-            let worldWidth = BrushMath.clamp(piece.widthPx * avgWorldScale, 0.45, 24.0)
+            let rawWidth = BrushMath.clamp(piece.widthPx * avgWorldScale, 0.45, 24.0)
+            let worldWidth = max(0.45, min(24.0, (rawWidth * 4.0).rounded() / 4.0))
             var inkPoints = [InkPoint]()
             inkPoints.reserveCapacity(piece.points.count)
             for (i, pt) in piece.points.enumerated() {
@@ -298,6 +304,107 @@ enum ImageToInkConverter {
         let g: Int
         let b: Int
         var hex: String { String(format: "#%02X%02X%02X", r, g, b) }
+        var luma: Double { 0.299 * Double(r) + 0.587 * Double(g) + 0.114 * Double(b) }
+        var isNeutral: Bool {
+            let maxC = max(r, max(g, b))
+            let minC = min(r, min(g, b))
+            return maxC == 0 || Double(maxC - minC) / Double(maxC) < 0.22
+        }
+    }
+
+    private static func clusterAndOrderInkPieces(_ pieces: inout [GlobalStrokePiece], avgWorldScale: Double) {
+        guard !pieces.isEmpty else { return }
+
+        struct Cluster {
+            var sumR: Double
+            var sumG: Double
+            var sumB: Double
+            var weight: Double
+            var anchor: RGBSample
+            var snapped: RGBSample
+        }
+
+        // Seed clusters with highest-score (longest/thickest) strokes first so dominant ink colors win.
+        let rankedIndices = pieces.indices.sorted { pieces[$0].score > pieces[$1].score }
+        var clusters = [Cluster]()
+        clusters.reserveCapacity(24)
+        var assignedCluster = [Int](repeating: 0, count: pieces.count)
+
+        let maxDistSq = 22.0 * 22.0
+        for idx in rankedIndices {
+            let rgb = pieces[idx].rgb
+            let w = max(1.0, pieces[idx].score)
+            let neutral = rgb.isNeutral
+            var bestC = -1
+            var bestD2 = maxDistSq
+            for cIdx in clusters.indices {
+                let c = clusters[cIdx].anchor
+                if c.isNeutral != neutral && clusters.count < 32 { continue }
+                let dr = Double(rgb.r - c.r)
+                let dg = Double(rgb.g - c.g)
+                let db = Double(rgb.b - c.b)
+                let d2 = dr * dr + dg * dg + db * db
+                if d2 <= bestD2 {
+                    bestD2 = d2
+                    bestC = cIdx
+                }
+            }
+            if bestC >= 0 {
+                clusters[bestC].sumR += Double(rgb.r) * w
+                clusters[bestC].sumG += Double(rgb.g) * w
+                clusters[bestC].sumB += Double(rgb.b) * w
+                clusters[bestC].weight += w
+                assignedCluster[idx] = bestC
+            } else if clusters.count < 48 {
+                let cIdx = clusters.count
+                clusters.append(Cluster(
+                    sumR: Double(rgb.r) * w,
+                    sumG: Double(rgb.g) * w,
+                    sumB: Double(rgb.b) * w,
+                    weight: w,
+                    anchor: rgb,
+                    snapped: rgb
+                ))
+                assignedCluster[idx] = cIdx
+            } else {
+                // Fallback: snap to closest existing cluster if >48 distinct palettes appear.
+                var nearest = 0
+                var minD2 = Double.greatestFiniteMagnitude
+                for cIdx in clusters.indices {
+                    let c = clusters[cIdx].anchor
+                    let dr = Double(rgb.r - c.r), dg = Double(rgb.g - c.g), db = Double(rgb.b - c.b)
+                    let d2 = dr * dr + dg * dg + db * db
+                    if d2 < minD2 { minD2 = d2; nearest = cIdx }
+                }
+                assignedCluster[idx] = nearest
+            }
+        }
+
+        for cIdx in clusters.indices {
+            let w = max(1.0, clusters[cIdx].weight)
+            let r = max(0, min(255, Int((clusters[cIdx].sumR / w).rounded())))
+            let g = max(0, min(255, Int((clusters[cIdx].sumG / w).rounded())))
+            let b = max(0, min(255, Int((clusters[cIdx].sumB / w).rounded())))
+            clusters[cIdx].snapped = RGBSample(r: r, g: g, b: b)
+        }
+
+        for idx in pieces.indices {
+            pieces[idx].rgb = clusters[assignedCluster[idx]].snapped
+        }
+
+        // Order strokes cleanly by (descending luma -> colorHex -> quantized world width)
+        // so dark text renders on top of lighter colors and CoreGraphics/Metal batch strokes contiguously.
+        let scale = max(0.01, avgWorldScale)
+        pieces.sort { a, b in
+            if a.rgb.r != b.rgb.r || a.rgb.g != b.rgb.g || a.rgb.b != b.rgb.b {
+                let la = a.rgb.luma, lb = b.rgb.luma
+                if abs(la - lb) > 0.5 { return la > lb }
+                return a.colorHex < b.colorHex
+            }
+            let wa = (BrushMath.clamp(a.widthPx * scale, 0.45, 24.0) * 4.0).rounded()
+            let wb = (BrushMath.clamp(b.widthPx * scale, 0.45, 24.0) * 4.0).rounded()
+            return wa < wb
+        }
     }
 
     private struct GlobalStrokePiece {

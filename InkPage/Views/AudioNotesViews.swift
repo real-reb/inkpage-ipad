@@ -373,6 +373,7 @@ struct AudioTuningView: View {
 
 struct TranscriptSidebarView: View {
     @ObservedObject var audio: AudioService
+    var topInset: CGFloat = 0
     let onClose: () -> Void
 
     @State private var selectedRecordingID: String?
@@ -440,7 +441,7 @@ struct TranscriptSidebarView: View {
                 .accessibilityLabel("关闭转录侧栏")
             }
             .padding(.horizontal, 14)
-            .padding(.top, 14)
+            .padding(.top, max(14, topInset + 8))
             .padding(.bottom, 10)
 
             // Search bar matching Screenshot 2

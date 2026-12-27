@@ -1228,11 +1228,11 @@ struct ToolSettings: Codable, Equatable {
     var aeroAutoSmooth = PenDefaults.smoothing
     // 书法笔 (Wolf-hair Chinese calligraphy brush defaults tuned for Xiaokai / running script)
     enum CalligraphyDefaults {
-        static let stability = 0.08
-        static let flex = 0.88
-        static let taper = 0.86
-        static let chisel = 0.44
-        static let entry = 0.68
+        static let stability = 0.14
+        static let flex = 0.78
+        static let taper = 0.90
+        static let chisel = 0.40
+        static let entry = 0.76
     }
     var calligraphyStability = CalligraphyDefaults.stability
     var calligraphyFlex = CalligraphyDefaults.flex
