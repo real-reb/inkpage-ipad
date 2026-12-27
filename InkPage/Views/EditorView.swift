@@ -1232,8 +1232,9 @@ private struct EditorWorkspaceView: View {
     }
 
     private func pdfMarkupEditBar(_ markup: PDFTextMarkup) -> some View {
-        let swatchTool: ToolKind = settings.selectedTool.isDrawingTool ? settings.selectedTool : .aeroPen
-        let swatches = Array(settings.swatches(for: swatchTool).prefix(6))
+        // PDF text markup palette syncs with the highlighter's own swatches:
+        // show exactly as many colors as the highlighter has (no padding to six).
+        let swatches = settings.swatches(for: .highlighter)
         return HStack(spacing: 1) {
             // Leftmost circular color swatch button
             Button {
