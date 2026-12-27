@@ -3022,7 +3022,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     func deferSmartHighlightPreviewClearUntilStaticRender() {
         guard pdfSmartHighlightPreviewLayer.path != nil else { return }
         clearSmartHighlightPreviewOnNextStaticRender = true
-        smartHighlightClearMinGen = pdfInkRenderGeneration + 1
+        smartHighlightClearMinGen = pdfRenderGeneration + 1
         smartHighlightClearFallback?.cancel()
         let fallback = DispatchWorkItem { [weak self] in
             guard let self, self.clearSmartHighlightPreviewOnNextStaticRender else { return }
