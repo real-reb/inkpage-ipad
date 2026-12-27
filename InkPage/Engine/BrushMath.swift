@@ -100,6 +100,42 @@ enum BrushMath {
         return stroke.baseWidth * max(lerp(1.0, floorMult, sensitivity), width)
     }
 
+    /// Virtual Chinese wolf-hair calligraphy brush width model (inspired by Chu & Tai 2004,
+    /// Xu et al. Droplet 2004, and Wong & Ip 2000 oblique cone-tuft cross-section).
+    /// Delivers 6:1-9:1 dynamic contrast between hairline 牵丝 and pressed 顿笔/按笔 bellies,
+    /// ~44° oblique 切锋 directional contrast, and speed-responsive thinning.
+    static func calligraphyWidth(_ stroke: InkStroke, pressure: Double, speed: Double,
+                                 direction: Double, nib: Double,
+                                 altitude: Double = .pi / 2) -> Double {
+        let flex = clamp(stroke.flowFlex ?? ToolSettings.CalligraphyDefaults.flex, 0, 1)
+        let chisel = clamp(stroke.flowChisel ?? ToolSettings.CalligraphyDefaults.chisel, 0, 0.65)
+        // High-dynamic nonlinear pressure mapping calibrated for real Apple Pencil force:
+        // - Light touch (0.03..0.16) stays razor-thin (0.14x..0.34x) for effortless 牵丝/游丝
+        // - Medium press (0.28..0.48) builds lively Xiaokai / running-script backbone
+        // - Firm press (0.65..1.00) swells smoothly up to ~2.08x for 顿笔, 点, and 捺脚
+        let u = clamp((pressure - 0.025) / 0.80, 0, 1)
+        let shaped = 0.28 * pow(u, 0.92) + 0.72 * pow(u, 1.55)
+        let minMult = lerp(0.70, 0.14, flex)
+        let maxMult = lerp(1.22, 2.08, flex)
+        let gain = lerp(minMult, maxMult, shaped)
+
+        // Normalize velocity to baseWidth so fast sweeps (撇/提/牵丝) thin consistently at any zoom.
+        let scaledSpeed = speed * (2.6 / max(0.5, stroke.baseWidth))
+        let motion = smoothstep(95, 1350, scaledSpeed)
+        let thinning = (0.10 + 0.30 * flex) * motion
+
+        // Oblique ~44° wolf-hair cut angle (切锋) adds crisp directional character without feeling flat-italic.
+        let flat = FlowBezier.chiselFactor(direction: direction, nibAngle: nib, chisel: chisel)
+
+        // Subtle side-belly expansion when tilting Apple Pencil (侧锋).
+        let tilt = clamp(1.0 - altitude / (Double.pi / 2), 0, 1)
+        let tiltBoost = 1.0 + 0.20 * tilt * flex
+
+        let raw = stroke.baseWidth * gain * (1.0 - thinning) * flat * tiltBoost
+        let floorMult = lerp(0.55, 0.12, flex)
+        return max(stroke.baseWidth * floorMult, raw)
+    }
+
     static func entryWidth(_ stroke: InkStroke, _ point: InkPoint) -> Double {
         if stroke.inkVersion == 10 {
             return width(for: stroke, point: point, direction: 0, velocity: 0)
@@ -161,6 +197,10 @@ enum BrushMath {
                 lambdaV: 0.14, centered:stroke.centeredPressure == true
             )
             return base * FlowBezier.chiselFactor(direction: direction, nibAngle: nibAngle, chisel: chisel)
+        case .calligraphyBrush:
+            let nibAngle = (stroke.nibAngleDegrees ?? 44.0) * .pi / 180.0
+            return calligraphyWidth(stroke, pressure: point.pressure, speed: velocity,
+                                    direction: direction, nib: nibAngle, altitude: point.altitude)
         case .inkFeather:
             let flex = stroke.flowFlex ?? 0.78
             let tiltShade = stroke.flowTiltShade ?? 0.68
@@ -208,6 +248,8 @@ enum BrushMath {
         switch stroke.tool {
         case .fountainPen, .aeroPen:
             return stroke.baseWidth * 0.55
+        case .calligraphyBrush:
+            return stroke.baseWidth * 0.72
         case .pencil, .inkFeather:
             return stroke.baseWidth * 0.65
         default:
@@ -1056,9 +1098,15 @@ enum InkGeometry {
 
     static func strokeBounds(_ stroke: InkStroke) -> CGRect {
         // Bound the pressure envelope for tile culling without widening eraser hit tests.
-        let half = stroke.inkVersion == 10 && (stroke.tool == .aeroPen || (stroke.tool == .highlighter && stroke.lineStyle == .variable))
-            ? stroke.baseWidth * 0.5 * (1 + 2.322 * BrushMath.clamp(stroke.flowFlex ?? 0.85, 0, 1) / 0.85)
-            : BrushMath.effectiveHalfWidth(for: stroke)
+        let half: Double
+        if stroke.tool == .calligraphyBrush {
+            let flex = BrushMath.clamp(stroke.flowFlex ?? ToolSettings.CalligraphyDefaults.flex, 0, 1)
+            half = stroke.baseWidth * 0.5 * (1.25 + 1.45 * flex)
+        } else if stroke.inkVersion == 10 && (stroke.tool == .aeroPen || (stroke.tool == .highlighter && stroke.lineStyle == .variable)) {
+            half = stroke.baseWidth * 0.5 * (1 + 2.322 * BrushMath.clamp(stroke.flowFlex ?? 0.85, 0, 1) / 0.85)
+        } else {
+            half = BrushMath.effectiveHalfWidth(for: stroke)
+        }
         guard let first = stroke.points.first else { return .null }
         var x0 = first.x, x1 = first.x, y0 = first.y, y1 = first.y
         for point in stroke.points.dropFirst() {

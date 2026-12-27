@@ -52,6 +52,7 @@ enum StrokeRenderer {
                   source.flowFlex == stroke.flowFlex,
                   source.flowTaper == stroke.flowTaper,
                   source.flowChisel == stroke.flowChisel,
+                  source.flowEntry == stroke.flowEntry,
                   source.flowInkDensity == stroke.flowInkDensity,
                   source.flowTiltShade == stroke.flowTiltShade,
                   source.flowFeatherGrain == stroke.flowFeatherGrain,
@@ -1948,7 +1949,7 @@ enum StrokeRenderer {
             context.fillEllipse(in: CGRect(x: center.x-radius, y: center.y-radius, width: radius*2, height: radius*2))
             return
         }
-        if (stroke.inkVersion == 2 || stroke.inkVersion == 3 || stroke.inkVersion == 4 || stroke.inkVersion == 5 || stroke.inkVersion == 10 || stroke.tool == .aeroPen || stroke.tool == .inkFeather || stroke.bakedSpine != nil), stroke.points.count > 1 {
+        if (stroke.inkVersion == 2 || stroke.inkVersion == 3 || stroke.inkVersion == 4 || stroke.inkVersion == 5 || stroke.inkVersion == 10 || stroke.tool == .aeroPen || stroke.tool == .calligraphyBrush || stroke.tool == .inkFeather || stroke.bakedSpine != nil), stroke.points.count > 1 {
             if cacheGeometry, let cached = ribbons.object(forKey: stroke.id as NSUUID),
                let offset = cached.translationOffset(for: stroke) {
                 cached.fill(in: context, offset: offset)

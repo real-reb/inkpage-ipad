@@ -6001,6 +6001,8 @@ struct NotabilityBrushPopover: View {
                         set: { viewModel.settings.aeroAutoSmooth = $0 }
                     ))
                 }
+            } else if tool == .calligraphyBrush {
+                calligraphySettingsCard
             } else if tool == .pencil {
                 pencilSettingsCard
             } else {
@@ -6082,6 +6084,143 @@ struct NotabilityBrushPopover: View {
         }
         .padding(16)
         .frame(width: 320)
+    }
+
+    private var calligraphySettingsCard: some View {
+        let inkColor = Color.markSample(viewModel.settings.colorHex(for: .calligraphyBrush))
+        let baseW = viewModel.settings.width(for: .calligraphyBrush)
+        let flex = viewModel.settings.calligraphyFlex
+        let taper = viewModel.settings.calligraphyTaper
+        let chisel = viewModel.settings.calligraphyChisel
+        let entry = viewModel.settings.calligraphyEntry
+        return VStack(alignment: .leading, spacing: 11) {
+            HStack {
+                Label("书法笔手感", systemImage: "paintbrush.pointed.fill")
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                Text(String(format: "%.2f mm", baseW / 2.83465))
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+
+            // Live calligraphy stroke preview (起笔顿锋 -> 提按牵丝 -> 重按行笔 -> 出锋收笔)
+            ZStack {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(Color.secondary.opacity(0.10))
+                Canvas { ctx, size in
+                    let n = 64
+                    let padX: CGFloat = 18
+                    let spanW = max(20, size.width - padX * 2)
+                    let midY = size.height * 0.44
+                    let amp = size.height * 0.17
+                    let previewBase = min(6.2, max(2.2, baseW * 1.15))
+                    let nibAngle = 44.0 * Double.pi / 180.0
+
+                    var pts: [CGPoint] = []
+                    var radii: [CGFloat] = []
+                    pts.reserveCapacity(n)
+                    radii.reserveCapacity(n)
+
+                    for i in 0..<n {
+                        let t = Double(i) / Double(n - 1)
+                        let x = padX + CGFloat(t) * spanW
+                        let y = midY - CGFloat(sin(t * Double.pi * 2.0 - 0.35)) * amp
+                        pts.append(CGPoint(x: x, y: y))
+
+                        // Synthetic calligraphic pressure profile:
+                        // 顿笔起笔 -> 轻提牵丝 -> 重按行笔 -> 提锋出尖
+                        let pEntry = 0.56 * exp(-pow((t - 0.08) / 0.09, 2))
+                        let pLift = -0.34 * exp(-pow((t - 0.36) / 0.13, 2))
+                        let pPress = 0.68 * exp(-pow((t - 0.66) / 0.16, 2))
+                        let pressure = BrushMath.clamp(0.32 + pEntry + pLift + pPress - 0.30 * pow(t, 2.2), 0.04, 0.92)
+
+                        let dx = spanW / CGFloat(n - 1)
+                        let dy = -CGFloat(cos(t * Double.pi * 2.0 - 0.35) * Double.pi * 2.0) * amp / CGFloat(n - 1)
+                        let dir = atan2(Double(dy), Double(dx))
+
+                        let u = BrushMath.clamp((pressure - 0.025) / 0.80, 0, 1)
+                        let shaped = 0.28 * pow(u, 0.92) + 0.72 * pow(u, 1.55)
+                        let gain = BrushMath.lerp(BrushMath.lerp(0.70, 0.14, flex), BrushMath.lerp(1.22, 2.08, flex), shaped)
+                        let flat = FlowBezier.chiselFactor(direction: dir, nibAngle: nibAngle, chisel: chisel)
+                        var w = previewBase * gain * flat
+
+                        // Entry 顿笔 boost
+                        if t < 0.16 {
+                            let te = t / 0.16
+                            w *= 1.0 + 0.26 * entry * sin(te * .pi)
+                        }
+                        // Exit 出锋 blade taper
+                        if t > 0.72 {
+                            let tip = (t - 0.72) / 0.28
+                            w *= max(0.07, 1.0 - 0.90 * taper * pow(tip, 1.45))
+                        }
+                        radii.append(CGFloat(max(0.35, w * 0.5)))
+                    }
+
+                    var leftPts: [CGPoint] = []
+                    var rightPts: [CGPoint] = []
+                    for i in 0..<n {
+                        let a = pts[max(0, i - 1)]
+                        let b = pts[min(n - 1, i + 1)]
+                        let dx = b.x - a.x, dy = b.y - a.y
+                        let len = max(0.001, hypot(dx, dy))
+                        let nx = -dy / len, ny = dx / len
+                        let r = radii[i]
+                        leftPts.append(CGPoint(x: pts[i].x + nx * r, y: pts[i].y + ny * r))
+                        rightPts.append(CGPoint(x: pts[i].x - nx * r, y: pts[i].y - ny * r))
+                    }
+                    var ribbon = Path()
+                    if let first = leftPts.first {
+                        ribbon.move(to: first)
+                        for p in leftPts.dropFirst() { ribbon.addLine(to: p) }
+                        for p in rightPts.reversed() { ribbon.addLine(to: p) }
+                        ribbon.closeSubpath()
+                    }
+                    ctx.fill(ribbon, with: .color(inkColor))
+                    if let p0 = pts.first, let r0 = radii.first {
+                        ctx.fill(Path(ellipseIn: CGRect(x: p0.x - r0, y: p0.y - r0, width: r0 * 2, height: r0 * 2)), with: .color(inkColor))
+                    }
+                }
+                VStack {
+                    Spacer()
+                    HStack {
+                        Text("起笔顿锋")
+                        Spacer()
+                        Text("提按牵丝")
+                        Spacer()
+                        Text("出锋收笔")
+                    }
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 4)
+                }
+            }
+            .frame(height: 60)
+
+            VStack(alignment: .leading, spacing: 10) {
+                compactSlider(title: "提按弹性", value: Binding(
+                    get: { viewModel.settings.calligraphyFlex },
+                    set: { viewModel.settings.calligraphyFlex = $0 }
+                ))
+                compactSlider(title: "出锋锋利度", value: Binding(
+                    get: { viewModel.settings.calligraphyTaper },
+                    set: { viewModel.settings.calligraphyTaper = $0 }
+                ))
+                compactSlider(title: "切锋角度感", value: Binding(
+                    get: { viewModel.settings.calligraphyChisel },
+                    set: { viewModel.settings.calligraphyChisel = $0 }
+                ), range: 0...0.65)
+                compactSlider(title: "起笔顿锋", value: Binding(
+                    get: { viewModel.settings.calligraphyEntry },
+                    set: { viewModel.settings.calligraphyEntry = $0 }
+                ))
+                compactSlider(title: "运笔稳锋", value: Binding(
+                    get: { viewModel.settings.calligraphyStability },
+                    set: { viewModel.settings.calligraphyStability = $0 }
+                ))
+            }
+        }
     }
 
     private var pencilSettingsCard: some View {

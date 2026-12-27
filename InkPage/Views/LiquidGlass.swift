@@ -900,18 +900,82 @@ struct MarkTool: View {
     @AppStorage(NightPaper.grayKey) private var nightPaperGray = NightPaper.defaultGray
     var body: some View {
         let _ = nightPaperGray
-        let name = tool == .fountainPen || tool == .inkFeather ? "aeroPen" : tool.rawValue
-        if let hex, ["aeroPen","ballpoint","pencil","highlighter","laserPointer"].contains(name) {
+        if tool == .calligraphyBrush {
+            let bodyColor = Color(hex: scheme == .dark ? "#DFEBFE" : "#163558")
+            let inkColor: Color = {
+                if let hex {
+                    return Color(hex: (scheme == .dark && nightPaper) ? NightPaper.hex(hex) : hex)
+                }
+                return bodyColor
+            }()
+            CalligraphyBrushIcon(bodyColor: bodyColor, inkColor: inkColor)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(tool.title)
+        } else {
+            let name = tool == .fountainPen || tool == .inkFeather ? "aeroPen" : tool.rawValue
+            if let hex, ["aeroPen","ballpoint","pencil","highlighter","laserPointer"].contains(name) {
             ZStack {
                 Image("Tool"+name+"Body").renderingMode(.template).resizable().scaledToFit()
                     .foregroundStyle(Color(hex:scheme == .dark ? "#DFEBFE" : "#163558"))
                 Image("Tool"+name+"Detail").renderingMode(.template).resizable().scaledToFit()
                     .foregroundStyle(Color(hex:(scheme == .dark && nightPaper) ? NightPaper.hex(hex) : hex))
             }.accessibilityElement(children:.ignore).accessibilityLabel(tool.title)
-        } else {
-            Image("Tool" + name + (scheme == .dark ? "Night" : ""))
-                .renderingMode(.original).resizable().scaledToFit().accessibilityLabel(tool.title)
+            } else {
+                Image("Tool" + name + (scheme == .dark ? "Night" : ""))
+                    .renderingMode(.original).resizable().scaledToFit().accessibilityLabel(tool.title)
+            }
         }
+    }
+}
+
+/// Minimalist 32x32-proportioned Chinese calligraphy brush icon (slender bamboo shaft +
+/// ferrule + pointed wolf-hair ink tip) matching ToolaeroPenBody/Detail geometry.
+private struct CalligraphyBrushIcon: View {
+    let bodyColor: Color
+    let inkColor: Color
+
+    var body: some View {
+        Canvas { ctx, size in
+            let s = min(size.width, size.height) / 32.0
+            let ox = (size.width - 32.0 * s) * 0.5
+            let oy = (size.height - 32.0 * s) * 0.5
+            func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+                CGPoint(x: ox + x * s, y: oy + y * s)
+            }
+            let strokeStyle = StrokeStyle(lineWidth: 2.1 * s, lineCap: .round, lineJoin: .round)
+
+            // Slender bamboo/wood brush handle (upper-right diagonal)
+            var shaft = Path()
+            shaft.move(to: pt(15.2, 13.0))
+            shaft.addLine(to: pt(24.6, 3.6))
+            shaft.addQuadCurve(to: pt(28.4, 7.4), control: pt(27.8, 4.2))
+            shaft.addLine(to: pt(19.0, 16.8))
+            shaft.closeSubpath()
+            ctx.stroke(shaft, with: .color(bodyColor), style: strokeStyle)
+
+            // Ferrule / brush collar (笔斗)
+            var collar = Path()
+            collar.move(to: pt(12.8, 15.4))
+            collar.addLine(to: pt(15.2, 13.0))
+            collar.addLine(to: pt(19.0, 16.8))
+            collar.addLine(to: pt(16.6, 19.2))
+            collar.closeSubpath()
+            ctx.stroke(collar, with: .color(bodyColor), style: strokeStyle)
+
+            // Pointed wolf-hair calligraphy tuft (笔毫/笔锋) tinted with active ink color
+            var tuft = Path()
+            tuft.move(to: pt(12.8, 15.4))
+            tuft.addCurve(to: pt(4.4, 27.6),
+                          control1: pt(8.6, 17.6),
+                          control2: pt(6.6, 23.6))
+            tuft.addCurve(to: pt(16.6, 19.2),
+                          control1: pt(8.4, 25.4),
+                          control2: pt(14.4, 23.4))
+            tuft.closeSubpath()
+            ctx.fill(tuft, with: .color(inkColor))
+            ctx.stroke(tuft, with: .color(inkColor), style: StrokeStyle(lineWidth: 1.0 * s, lineCap: .round, lineJoin: .round))
+        }
+        .aspectRatio(1, contentMode: .fit)
     }
 }
 

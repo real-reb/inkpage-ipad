@@ -343,6 +343,7 @@ final class MetalWhiteboardView: UIView {
         h.combine(s.flowFlex)
         h.combine(s.flowTaper)
         h.combine(s.flowChisel)
+        h.combine(s.flowEntry)
         h.combine(s.flowTiltShade)
         h.combine(s.flowFeatherGrain)
         h.combine(s.landingWidthRatio)

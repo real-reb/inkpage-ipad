@@ -492,7 +492,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         spilloverCompletedCount = completed.count
         if let active, !active.points.isEmpty,
            !cpuOnly, window != nil,
-           [.aeroPen, .fountainPen, .ballpoint, .highlighter, .inkFeather].contains(active.tool),
+           [.aeroPen, .calligraphyBrush, .fountainPen, .ballpoint, .highlighter, .inkFeather].contains(active.tool),
            (active.lineStyle == nil || active.lineStyle == .uniform || active.lineStyle == .variable) {
             if gpuInk == nil {
                 let view = MetalLiveInkView()
@@ -2184,8 +2184,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         // PLUS graphite pencil on Metal Whiteboard (matching MetalWhiteboardView's wbPencilFragment 1:1
         // so lifting the pencil NEVER shifts grain texture in Dark or Light mode, and avoids CPU surface RAM spikes!).
         let gpuTools: [ToolKind] = usesMetalWhiteboard
-            ? [.aeroPen, .fountainPen, .ballpoint, .highlighter, .inkFeather, .pencil]
-            : [.aeroPen, .fountainPen, .ballpoint, .highlighter, .inkFeather]
+            ? [.aeroPen, .calligraphyBrush, .fountainPen, .ballpoint, .highlighter, .inkFeather, .pencil]
+            : [.aeroPen, .calligraphyBrush, .fountainPen, .ballpoint, .highlighter, .inkFeather]
         guard !cpuOnly, window != nil, !livePoints.isEmpty, gpuTools.contains(tool) else { return false }
         let style = settings.lineStyle(for: tool)
         guard style == .uniform || style == .variable else { return false }
@@ -6000,12 +6000,21 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             stroke.flowFlex = tool == .aeroPen ? settings.aeroFlex : settings.pressureSensitivity
             stroke.flowChisel = tool == .aeroPen ? settings.aeroChisel : (settings.followsPencil ? 0.28 : 0.12)
             if tool == .aeroPen { stroke.flowTaper = settings.aeroTaper }
+            if tool == .calligraphyBrush {
+                stroke.inkVersion = 10
+                stroke.calibratedPressure = true
+                stroke.nibAngleDegrees = 44.0
+                stroke.flowFlex = settings.calligraphyFlex
+                stroke.flowTaper = settings.calligraphyTaper
+                stroke.flowChisel = settings.calligraphyChisel
+                stroke.flowEntry = settings.calligraphyEntry
+            }
             if tool == .inkFeather {
                 stroke.flowFlex = settings.featherFlex
                 stroke.flowTiltShade = settings.featherTiltShade
             }
             if tool == .fountainPen { stroke.inkVersion = 5 }
-            let sample = InkPoint(x: 0, y: 0, pressure: (tool == .fountainPen || tool == .aeroPen) ? 0.08 : 0.28,
+            let sample = InkPoint(x: 0, y: 0, pressure: (tool == .fountainPen || tool == .aeroPen) ? 0.08 : (tool == .calligraphyBrush ? 0.24 : 0.28),
                                   altitude: altitude, azimuth: 0, time: 0)
             width = tool == .fountainPen ? BrushMath.entryWidth(stroke,sample) : BrushMath.width(for: stroke, point: sample, direction: 0, velocity: 0)
             alpha = 1
@@ -9492,7 +9501,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             append(touch: active, event: event, settings: settings)
             // Stabilization-scaled behind-tip smoothing: 0% is 100% raw; higher stabilization scales
             // window, passes & corner-preserving blend so 0% vs 100% is unmistakably distinct with zero tip lag.
-            let stabLevel = BrushMath.clamp(currentTool == .aeroPen ? settings.aeroStability : settings.stabilization, 0, 1)
+            let stabLevel = BrushMath.clamp(currentTool == .aeroPen ? settings.aeroStability : (currentTool == .calligraphyBrush ? settings.calligraphyStability : settings.stabilization), 0, 1)
             if stabLevel >= 0.02 && livePoints.count >= 4 {
                 let passes = stabLevel < 0.32 ? 1 : (stabLevel < 0.65 ? 2 : (stabLevel < 0.88 ? 3 : 4))
                 let window = min(livePoints.count - 2, 4 + Int(round(stabLevel * 12.0)))
@@ -10524,17 +10533,17 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let pixelScale = Double(max(0.01, scaleX * zoomRenderScale))
         let speed = distance * pixelScale / max(0.001,tip.time-b.time)
         let screenHz = Double(max(60, window?.screen.maximumFramesPerSecond ?? 60))
-        let horizon = (lockedTool == .aeroPen || lockedTool == .fountainPen || lockedTool == .ballpoint)
+        let horizon = (lockedTool == .aeroPen || lockedTool == .calligraphyBrush || lockedTool == .fountainPen || lockedTool == .ballpoint)
             ? min(0.020, 1.15 / screenHz)
             : min(0.014, 0.90 / screenHz)
-        let maxPredPt: Double = (lockedTool == .aeroPen || lockedTool == .fountainPen || lockedTool == .ballpoint) ? 9.0 : 4.5
+        let maxPredPt: Double = (lockedTool == .aeroPen || lockedTool == .calligraphyBrush || lockedTool == .fountainPen || lockedTool == .ballpoint) ? 9.0 : 4.5
         let limit = min(distance * 1.9, BrushMath.clamp(speed * horizon, 1.2, maxPredPt) / pixelScale)
         // Reduce visible corrections on corners and before lift. Only the
         // transient tail uses prediction, never the stored samples.
         let alignment = dot / max(0.000001,distance * hypot(b.x-a.x,b.y-a.y))
         let straight = BrushMath.clamp((alignment - 0.68) / 0.30,0,1)
         let release = BrushMath.clamp((b.pressure-tip.pressure)/max(0.05,b.pressure),0,1)
-        let confidence = (lockedTool == .aeroPen || lockedTool == .fountainPen || lockedTool == .inkFeather) ? straight * (1-release) : 1.0
+        let confidence = (lockedTool == .aeroPen || lockedTool == .calligraphyBrush || lockedTool == .fountainPen || lockedTool == .inkFeather) ? straight * (1-release) : 1.0
         let reach = (tip.pressure < 0.15 ? min(limit,1.5/pixelScale) : limit) * confidence
         guard reach * pixelScale > 0.2 else { return }
         guard tip.pressure >= 0.04 else { return }
@@ -10565,20 +10574,24 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         if touch.type == .pencil, touch.maximumPossibleForce > 0 {
             pressure = BrushMath.clamp(Double(touch.force / touch.maximumPossibleForce), 0.03, 1)
         } else {
-            pressure = (lockedTool ?? settings.selectedTool) == .aeroPen ? 0.12 : 0.5
+            let activeFallbackTool = lockedTool ?? settings.selectedTool
+            pressure = activeFallbackTool == .aeroPen ? 0.12 : (activeFallbackTool == .calligraphyBrush ? 0.34 : 0.5)
         }
         var x = Double(location.x)
         var y = Double(location.y)
         if filtered {
             let activeTool = lockedTool ?? settings.selectedTool
             let strongLevel: Double
-            if activeTool == .laserPointer || activeTool == .aeroPen || activeTool == .inkFeather || activeTool == .fountainPen {
+            if activeTool == .laserPointer || activeTool == .aeroPen || activeTool == .calligraphyBrush || activeTool == .inkFeather || activeTool == .fountainPen {
                 let smoothStrength: Double
                 let stability: Double
                 switch activeTool {
                 case .aeroPen:
                     smoothStrength = settings.aeroAutoSmooth
                     stability = settings.aeroStability
+                case .calligraphyBrush:
+                    smoothStrength = 0.22
+                    stability = settings.calligraphyStability
                 case .laserPointer:
                     smoothStrength = settings.aeroAutoSmooth
                     stability = settings.stabilization
@@ -10616,7 +10629,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     y = location.y + dy * allowance / distance
                     stabilizerX = x
                     stabilizerY = y
-                    if activeTool == .laserPointer || activeTool == .aeroPen || activeTool == .inkFeather || activeTool == .fountainPen {
+                    if activeTool == .laserPointer || activeTool == .aeroPen || activeTool == .calligraphyBrush || activeTool == .inkFeather || activeTool == .fountainPen {
                         flowFilter.clampTo(x: x, y: y)
                     } else {
                         filterX.clampValue(x)
@@ -10690,6 +10703,19 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             } else if let first = points.first {
                 let actual = BrushMath.entryWidth(stroke, first) / stroke.baseWidth
                 stroke.landingWidthRatio = min(landingRatio ?? actual, actual)
+            }
+        } else if tool == .calligraphyBrush {
+            stroke.inkVersion = 10
+            stroke.calibratedPressure = true
+            stroke.nibAngleDegrees = 44.0
+            stroke.flowFlex = settings.calligraphyFlex
+            stroke.flowTaper = settings.calligraphyTaper
+            stroke.flowChisel = settings.calligraphyChisel
+            stroke.flowEntry = settings.calligraphyEntry
+            stroke.landingWidthRatio = nil
+            if let first = points.first {
+                let ratio = BrushMath.entryWidth(stroke, first) / stroke.baseWidth
+                stroke.landingWidthRatio = ratio
             }
         } else if tool == .inkFeather {
             stroke.inkVersion = 6
