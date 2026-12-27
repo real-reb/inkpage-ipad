@@ -3297,21 +3297,32 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 case .addQuadCurveToPoint:
                     let p0 = cur, p1 = elem.points[0], p2 = elem.points[1]
                     for s in 1...8 {
-                        let t = CGFloat(s) / 8.0, mt = 1.0 - t
-                        pts.append(CGPoint(
-                            x: mt * mt * p0.x + 2 * mt * t * p1.x + t * t * p2.x,
-                            y: mt * mt * p0.y + 2 * mt * t * p1.y + t * t * p2.y
-                        ))
+                        let t: CGFloat = CGFloat(s) / 8.0
+                        let mt: CGFloat = 1.0 - t
+                        let w0: CGFloat = mt * mt
+                        let w1: CGFloat = 2.0 * mt * t
+                        let w2: CGFloat = t * t
+                        let bx: CGFloat = w0 * p0.x + w1 * p1.x + w2 * p2.x
+                        let by: CGFloat = w0 * p0.y + w1 * p1.y + w2 * p2.y
+                        pts.append(CGPoint(x: bx, y: by))
                     }
                     cur = p2
                 case .addCurveToPoint:
                     let p0 = cur, p1 = elem.points[0], p2 = elem.points[1], p3 = elem.points[2]
                     for s in 1...10 {
-                        let t = CGFloat(s) / 10.0, mt = 1.0 - t
-                        pts.append(CGPoint(
-                            x: mt*mt*mt*p0.x + 3*mt*mt*t*p1.x + 3*mt*t*t*p2.x + t*t*t*p3.x,
-                            y: mt*mt*mt*p0.y + 3*mt*mt*t*p1.y + 3*mt*t*t*p2.y + t*t*t*p3.y
-                        ))
+                        let t: CGFloat = CGFloat(s) / 10.0
+                        let mt: CGFloat = 1.0 - t
+                        let mt2: CGFloat = mt * mt
+                        let t2: CGFloat = t * t
+                        let w0: CGFloat = mt2 * mt
+                        let w1: CGFloat = 3.0 * mt2 * t
+                        let w2: CGFloat = 3.0 * mt * t2
+                        let w3: CGFloat = t2 * t
+                        let bx0: CGFloat = w0 * p0.x + w1 * p1.x
+                        let bx1: CGFloat = w2 * p2.x + w3 * p3.x
+                        let by0: CGFloat = w0 * p0.y + w1 * p1.y
+                        let by1: CGFloat = w2 * p2.y + w3 * p3.y
+                        pts.append(CGPoint(x: bx0 + bx1, y: by0 + by1))
                     }
                     cur = p3
                 case .closeSubpath:
@@ -3597,8 +3608,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 let a = smoothed[(i + n - 1) % n]
                 let b = smoothed[i]
                 let c = smoothed[(i + 1) % n]
-                next[i] = CGPoint(x: a.x * 0.25 + b.x * 0.5 + c.x * 0.25,
-                                  y: a.y * 0.25 + b.y * 0.5 + c.y * 0.25)
+                let nx: CGFloat = a.x * 0.25 + b.x * 0.5 + c.x * 0.25
+                let ny: CGFloat = a.y * 0.25 + b.y * 0.5 + c.y * 0.25
+                next[i] = CGPoint(x: nx, y: ny)
             }
             smoothed = next
         }

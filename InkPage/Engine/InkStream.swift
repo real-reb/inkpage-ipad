@@ -5,6 +5,7 @@ import UIKit
 final class InkStream {
     private struct State {
         var width: Double?
+        var direction: Double?
         var widthIntegral = 0.0
         var length = 0.0
         var nibDamper = FlowBezierNibDamper(defaultDegrees: 35.0)
@@ -491,21 +492,52 @@ final class InkStream {
         let calligraphyFlexParam = BrushMath.clamp(stroke.flowFlex ?? ToolSettings.CalligraphyDefaults.flex, 0, 1)
         let tangentSpan = profiled ? max(0.8, stroke.baseWidth * 1.15) : max(1.2, stroke.baseWidth * 1.15)
         let cornerProbe = max(1.0, stroke.baseWidth * 2.0)
+        let calDirTau = max(0.9, stroke.baseWidth * 0.55)
         for (i, p) in points.enumerated() {
             // Physical arc-length window for tangent & velocity kills sub-point micro-jitter sawteeth!
             var lo = i
             while lo > 0 && (lengths[i] - lengths[lo]) < tangentSpan { lo -= 1 }
-            var hi = i
-            while hi < points.count - 1 && (lengths[hi] - lengths[i]) < tangentSpan { hi += 1 }
             let a = points[lo]
-            let b = (hi == points.count - 1 && hi == i) ? sample(end + 1) : points[hi]
-            let dt = max(0.002, b.time - a.time)
-            let rawV = hypot(b.x - a.x, b.y - a.y) / dt
+            let segDist = i == 0 ? 0.0 : max(0.0, lengths[i] - lengths[i - 1])
+            let rawV: Double
+            let direction: Double
+            if isCalligraphy {
+                // Strictly causal backward arc-length velocity & arc-smoothed tangent for calligraphy:
+                // 1) Eliminates fake chord-velocity collapse at sharp hairpin turns (arcV stays true even on 150° reversals).
+                // 2) Eliminates retroactive 1-frame chisel jump when future samples cross a corner.
+                let rawDir: Double
+                if lo < i {
+                    let dt = max(0.002, p.time - a.time)
+                    rawV = max(0.0, lengths[i] - lengths[lo]) / dt
+                    rawDir = atan2(p.y - a.y, p.x - a.x)
+                } else {
+                    let b = (i + 1 < points.count) ? points[i + 1] : sample(end + 1)
+                    let dt = max(0.002, b.time - p.time)
+                    rawV = hypot(b.x - p.x, b.y - p.y) / dt
+                    rawDir = atan2(b.y - p.y, b.x - p.x)
+                }
+                if let prevDir = state.direction, segDist > 0 {
+                    let alpha = 1.0 - exp(-segDist / calDirTau)
+                    let diff = atan2(sin(rawDir - prevDir), cos(rawDir - prevDir))
+                    let nextDir = prevDir + diff * alpha
+                    state.direction = nextDir
+                    direction = nextDir
+                } else {
+                    state.direction = rawDir
+                    direction = rawDir
+                }
+            } else {
+                var hi = i
+                while hi < points.count - 1 && (lengths[hi] - lengths[i]) < tangentSpan { hi += 1 }
+                let b = (hi == points.count - 1 && hi == i) ? sample(end + 1) : points[hi]
+                let dt = max(0.002, b.time - a.time)
+                rawV = hypot(b.x - a.x, b.y - a.y) / dt
+                direction = atan2(b.y - a.y, b.x - a.x)
+            }
             // Ramp velocity thinning in smoothly from touchdown (lengths == 0 has v = 0 at live dot)
             // so a fast launch stroke never retroactively thins points[0] after lift.
             let startSpeedRamp = BrushMath.smoothstep(0, max(0.8, stroke.baseWidth * 1.2), lengths[i])
             let v = rawV * startSpeedRamp
-            let direction = atan2(b.y - a.y, b.x - a.x)
             var w: Double
             if isFlowBezier {
                 let dampedNib = state.nibDamper.update(
@@ -574,35 +606,11 @@ final class InkStream {
                         let bladeRamp = BrushMath.lerp(tipFloor, 1.0, BrushMath.smoothstep(0.0, 0.42, tEntry))
                         let shoulderPhase = BrushMath.clamp(tEntry / 0.85, 0, 1)
                         let shoulderBell = sin(shoulderPhase * .pi)
-                        let shoulderBoost = (0.20 + 0.24 * downBias) * calligraphyEntryParam * deliberate * slowStart * (0.35 + 0.65 * chiselCross) * shoulderBell
+                        let shoulderGain = (0.20 + 0.24 * downBias) * (0.35 + 0.65 * chiselCross)
+                        let shoulderBoost = shoulderGain * calligraphyEntryParam * deliberate * slowStart * shoulderBell
                         let fastSweep = BrushMath.smoothstep(240, 720, scaledEntryV) * (1.0 - pressWeight)
                         let luFengCut = 0.42 * calligraphyEntryParam * fastSweep * (1.0 - BrushMath.smoothstep(0.0, 0.70, tEntry))
                         w *= max(0.28, bladeRamp * (1.0 + shoulderBoost) - luFengCut)
-                    }
-                    // 转折顿笔 & 竖勾顿笔 (calibrated to real diag3 turn telemetry p_turn=0.13-0.38, v=21-191;
-                    // tight local probe ~1.15*bw so earlier segments never retroactively swell):
-                    let calCornerProbe = max(1.0, stroke.baseWidth * 1.15)
-                    var cLo = i
-                    while cLo > 0 && (lengths[i] - lengths[cLo]) < calCornerProbe { cLo -= 1 }
-                    var cHi = i
-                    while cHi < points.count - 1 && (lengths[cHi] - lengths[i]) < calCornerProbe { cHi += 1 }
-                    if cLo < i && i < cHi {
-                        let u1x = p.x - points[cLo].x, u1y = p.y - points[cLo].y
-                        let u2x = points[cHi].x - p.x, u2y = points[cHi].y - p.y
-                        let m1 = hypot(u1x, u1y), m2 = hypot(u2x, u2y)
-                        if m1 > 0.14 && m2 > 0.14 {
-                            let ang = acos(BrushMath.clamp((u1x * u2x + u1y * u2y) / (m1 * m2), -1, 1))
-                            let bend = BrushMath.smoothstep(38.0 * .pi / 180.0, 102.0 * .pi / 180.0, ang)
-                            let slowCorner = 1.0 - BrushMath.smoothstep(130, 580, v * (2.4 / max(0.5, stroke.baseWidth)))
-                            let pressCorner = BrushMath.smoothstep(0.08, 0.36, p.pressure)
-                            // 横折 shoulder (rightward -> downward) gets crisp 折顿; 竖-勾 rebound (upward-left flick) gets decisive 钩顿
-                            let isHengZhe = (u1x > 0.35 * m1 && u2y > 0.35 * m2) ? 1.0 : 0.0
-                            let isHookHeel = (ang > 75.0 * .pi / 180.0 && u2y < -0.15 * m2) ? 1.0 : 0.0
-                            let cornerGain = 0.10 + 0.14 * calligraphyEntryParam
-                                + isHengZhe * (0.08 + 0.12 * calligraphyEntryParam)
-                                + isHookHeel * (0.10 + 0.14 * calligraphyEntryParam)
-                            w *= 1.0 + cornerGain * bend * slowCorner * pressCorner
-                        }
                     }
                 case .aeroPen:
                     let flex = stroke.flowFlex ?? 0.78
@@ -638,12 +646,11 @@ final class InkStream {
                 // and lets width swell naturally just *after* the turn rather than bloating at the vertex.
                 let tau: Double
                 if isCalligraphy {
-                    // Near-instant width lock right under the Pencil nib (ZERO delayed outward spreading!):
-                    // tauUp is tight (0.18..0.28*bw) so pressing down locks full thickness immediately;
-                    // tauDown is razor-fast (0.14..0.24*bw) so lifting snaps cleanly into 牵丝/出锋.
-                    let tauUp = BrushMath.lerp(0.28, 0.18, calligraphyFlexParam)
-                    let tauDown = BrushMath.lerp(0.24, 0.14, calligraphyFlexParam)
-                    tau = max(0.14, stroke.baseWidth * (w > old ? tauUp : tauDown))
+                    // Smooth arc-length damping prevents sudden round corner balls during slow writing
+                    // while keeping intentional pressed 顿笔 and fast lifted 牵丝 responsive.
+                    let tauUp = BrushMath.lerp(0.68, 0.46, calligraphyFlexParam)
+                    let tauDown = BrushMath.lerp(0.38, 0.24, calligraphyFlexParam)
+                    tau = max(0.32, stroke.baseWidth * (w > old ? tauUp : tauDown))
                 } else if profiled && !calibrated {
                     tau = max(0.20, stroke.baseWidth * (0.50 - 0.20 * edge))
                 } else if calibrated {
@@ -655,7 +662,17 @@ final class InkStream {
                 }
                 let factor = 1 - exp(-dist / tau)
                 var nextW = old + (w - old) * factor
-                if calibrated && nextW > old {
+                if isCalligraphy && dist > 0 {
+                    // Geometric non-bulbous envelope slope guard (|dw/ds| < 1.0 => |dr/ds| < 0.5):
+                    // guarantees consecutive circles NEVER swallow each other into a protruding ball at slow corners.
+                    let maxGrowRate = BrushMath.lerp(0.55, 0.78, calligraphyFlexParam)
+                    let maxShrinkRate = BrushMath.lerp(0.80, 1.05, calligraphyFlexParam)
+                    if nextW > old {
+                        nextW = min(nextW, old + max(0.015, maxGrowRate * dist))
+                    } else {
+                        nextW = max(nextW, old - max(0.015, maxShrinkRate * dist))
+                    }
+                } else if calibrated && nextW > old {
                     let maxGrowRate = BrushMath.lerp(0.28, 0.55, edge)
                     nextW = min(nextW, old + max(0.015, maxGrowRate * dist))
                 }
