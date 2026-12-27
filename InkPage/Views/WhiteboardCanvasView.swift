@@ -132,10 +132,12 @@ struct WhiteboardCanvasView: UIViewRepresentable {
             let limit = min(1,6000/magnitude)
             speed = CGPoint(x: velocity.x*limit,y: velocity.y*limit)
             drag = InkCanvasView.scrollDrag(magnitude)
-            lastTick = CACurrentMediaTime()
+            // Sentinel 0 so the very first CADisplayLink tick uses one true frame interval
+            // instead of `link.timestamp - CACurrentMediaTime()` (which can be <= 0 and stall frame 1).
+            lastTick = 0
             let link = CADisplayLink(target: self, selector: #selector(advanceGlide(_:)))
             let hz = Float(canvas.window?.screen.maximumFramesPerSecond ?? 60)
-            link.preferredFrameRateRange = CAFrameRateRange(minimum: min(60,hz),maximum: hz,preferred: hz)
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: hz, maximum: hz, preferred: hz)
             coast = link
             link.add(to: .main,forMode: .common)
         }
@@ -144,12 +146,16 @@ struct WhiteboardCanvasView: UIViewRepresentable {
             guard link === coast else { return }
             guard let canvas, canvas.window != nil, !canvas.hasActiveTouch,
                   hypot(speed.x,speed.y) > 12 else { stopGlide(); return }
-            let dt = CGFloat(min(0.05,max(0,link.timestamp-lastTick)))
-            lastTick = max(link.timestamp,lastTick)
+            let rawDT = (lastTick > 0)
+                ? (link.timestamp - lastTick)
+                : max(1.0 / 120.0, link.targetTimestamp - link.timestamp)
+            let dt = CGFloat(min(0.05, max(0.001, rawDT)))
+            lastTick = link.timestamp
             let decay = exp(-drag*dt)
             let step = (1-decay)/drag
-            canvas.cameraOffset = CGPoint(x: canvas.cameraOffset.x + speed.x*step,
-                                          y: canvas.cameraOffset.y + speed.y*step)
+            // Render directly inside this VSync tick (no second CADisplayLink hop that halves FPS).
+            canvas.stepWhiteboardGlide(to: CGPoint(x: canvas.cameraOffset.x + speed.x*step,
+                                                   y: canvas.cameraOffset.y + speed.y*step))
             speed = CGPoint(x: speed.x*decay,y: speed.y*decay)
         }
         // A pan recognized in the same touch sequence can end after the pinch.

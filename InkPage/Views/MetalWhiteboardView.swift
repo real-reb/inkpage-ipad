@@ -298,12 +298,20 @@ final class MetalWhiteboardView: UIView {
         drawIfPossible(fromDisplayLink: true)
     }
 
-    func render(scene: SceneState, onPresented: (() -> Void)? = nil) {
+    func render(scene: SceneState, fromDisplayLink: Bool = false, onPresented: (() -> Void)? = nil) {
         latestScene = scene
         if let onPresented {
             pendingPresentedCallbacks.append(onPresented)
         }
         needsRedraw = true
+        if fromDisplayLink {
+            // Caller is already executing on a CADisplayLink VSync (e.g., whiteboard inertial glide).
+            // Draw immediately on this VSync instead of bouncing to a second CADisplayLink (which halves FPS!).
+            link?.invalidate()
+            link = nil
+            drawIfPossible(fromDisplayLink: true)
+            return
+        }
         // Coalesce high-frequency pan/zoom/replay updates to CADisplayLink (screen Hz) so
         // 120-240Hz touch events never exhaust all 3 CAMetalLayer drawables and stall nextDrawable() for 16-33ms.
         if (scene.isNavigating || scene.replay != nil) && onPresented == nil {
@@ -317,16 +325,20 @@ final class MetalWhiteboardView: UIView {
         guard link == nil else { return }
         let tick = CADisplayLink(target: self, selector: #selector(handleDisplayTick))
         let hz = Float(window?.screen.maximumFramesPerSecond ?? 60)
-        tick.preferredFrameRateRange = CAFrameRateRange(minimum: min(60, hz), maximum: hz, preferred: hz)
+        tick.preferredFrameRateRange = CAFrameRateRange(minimum: hz, maximum: hz, preferred: hz)
         tick.add(to: .main, forMode: .common)
         link = tick
     }
 
     @objc private func handleDisplayTick() {
-        link?.invalidate()
-        link = nil
         if needsRedraw {
             drawIfPossible(fromDisplayLink: true)
+        }
+        // Keep the display link continuously alive while navigating or replaying so ProMotion
+        // stays locked at full native Hz instead of dropping refresh rate on repeated recreate/teardown.
+        if !needsRedraw && latestScene?.isNavigating != true && latestScene?.replay == nil {
+            link?.invalidate()
+            link = nil
         }
     }
 

@@ -100,6 +100,15 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         changingCamera = false
         cameraChanged()
     }
+    /// Advances whiteboard inertial glide inside the caller's CADisplayLink tick,
+    /// rendering immediately on the current VSync without bouncing through a second CADisplayLink.
+    func stepWhiteboardGlide(to offset: CGPoint) {
+        guard offset != cameraOffset else { return }
+        changingCamera = true
+        cameraOffset = offset
+        changingCamera = false
+        cameraChanged(fromDisplayLink: true)
+    }
     // Only pan an image at its original pixel density and world scale.
     private var lastBoardPreview: (UIImage,CGRect,CGFloat)?
     private var navigationImage: UIImage?
@@ -141,7 +150,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         return true
     }
 
-    private func cameraChanged() {
+    private func cameraChanged(fromDisplayLink: Bool = false) {
         syncTrails()
         updateCenterButton()
         dismissPaste()
@@ -153,7 +162,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 let density = window?.screen.scale ?? UIScreen.main.scale
                 gpu.updateViewport(area: bounds, density: density, origin: CGPoint(x: offsetX, y: offsetY), sx: scaleX, sy: scaleY)
             }
-            renderMetalWhiteboard()
+            renderMetalWhiteboard(fromDisplayLink: fromDisplayLink)
             if isNavigatingWhiteboard {
                 if let editor = inlineText {
                     repositionTextChromeDuringNavigation(editor)
@@ -1753,7 +1762,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         return metalBoard
     }
 
-    private func renderMetalWhiteboard(onPresented: (() -> Void)? = nil) {
+    private func renderMetalWhiteboard(fromDisplayLink: Bool = false, onPresented: (() -> Void)? = nil) {
         guard let mb = ensureMetalBoardIfNeeded() else {
             onPresented?()
             return
@@ -1791,7 +1800,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             dimmedTapeIDs: hoveredWholeEraseTapeIDs,
             replay: replayFrame,
             highlighterStacking: settingsProvider().highlighterStacking
-        ), onPresented: onPresented)
+        ), fromDisplayLink: fromDisplayLink, onPresented: onPresented)
     }
 
     private func updateEraserCursorLayer(center: CGPoint?, settings: ToolSettings?) {
