@@ -5981,6 +5981,7 @@ struct NotabilityWaveShapeView: View {
 
 struct NotabilityBrushPopover: View {
     @ObservedObject var viewModel: EditorViewModel
+    @State private var calligraphyPreviewRollAngle: Double = 0
 
 
     private let tealAccent = Color.markAccent
