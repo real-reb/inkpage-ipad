@@ -93,7 +93,40 @@ final class MetalLiveInkView: UIView {
     private var pendingPresentCallbacks: [() -> Void] = []
     private var isPencilStroke = false
     private var lastPresentTime: CFTimeInterval = 0
+    private var diagLastGeoKey: String = ""
+    private var diagLoggedFirstPresent = false
     private let frameSemaphore = DispatchSemaphore(value: 3)
+
+    private static func diagFmt(_ v: CGFloat) -> String { String(format: "%.3f", Double(v)) }
+    private static func diagFmt(_ v: Float) -> String { String(format: "%.6f", Double(v)) }
+    private static func diagFmtRect(_ r: CGRect) -> String {
+        "(\(diagFmt(r.origin.x)),\(diagFmt(r.origin.y)),\(diagFmt(r.size.width)),\(diagFmt(r.size.height)))"
+    }
+    private static func diagVertexRange(buffer: MTLBuffer?, count: Int, transform: SIMD4<Float>, texW: CGFloat, texH: CGFloat) -> String {
+        guard let buffer, count > 0 else { return "verts=0" }
+        let ptr = buffer.contents().bindMemory(to: InkGPUVertex.self, capacity: count)
+        var minX = Float.greatestFiniteMagnitude, maxX = -Float.greatestFiniteMagnitude
+        var minY = Float.greatestFiniteMagnitude, maxY = -Float.greatestFiniteMagnitude
+        for i in 0..<count {
+            let xy = ptr[i].xyuv
+            if xy.x < minX { minX = xy.x }
+            if xy.x > maxX { maxX = xy.x }
+            if xy.y < minY { minY = xy.y }
+            if xy.y > maxY { maxY = xy.y }
+        }
+        let midX = (minX + maxX) * 0.5
+        let midY = (minY + maxY) * 0.5
+        let ndcMinX = minX * transform.x + transform.z
+        let ndcMidX = midX * transform.x + transform.z
+        let ndcMaxX = maxX * transform.x + transform.z
+        let ndcMidY = midY * transform.y + transform.w
+        let pxMinX = (Double(ndcMinX) * 0.5 + 0.5) * Double(texW)
+        let pxMidX = (Double(ndcMidX) * 0.5 + 0.5) * Double(texW)
+        let pxMaxX = (Double(ndcMaxX) * 0.5 + 0.5) * Double(texW)
+        let pxMidY = (0.5 - Double(ndcMidY) * 0.5) * Double(texH)
+        return String(format: "verts=%d worldX=[%.3f..%.3f] worldY=[%.3f..%.3f] pxX=[%.2f,mid=%.2f,%.2f] pxMidY=%.2f",
+                      count, minX, maxX, minY, maxY, pxMinX, pxMidX, pxMaxX, pxMidY)
+    }
     var fallback: (() -> Void)?
 
     var activeStream: InkStream { stream }
@@ -126,6 +159,7 @@ final class MetalLiveInkView: UIView {
         tail.removeAll(keepingCapacity: true)
         lastCommittedPoint = nil
         lastCommittedWidth = nil
+        diagLoggedFirstPresent = false
     }
 
     func cancelActiveStroke() {
@@ -495,6 +529,13 @@ final class MetalLiveInkView: UIView {
             Float(2 * (origin.x - area.minX) / mapW - 1),
             Float(1 - 2 * (origin.y - area.minY) / mapH)
         )
+        let geoKey = "\(Self.diagFmtRect(area))|\(Self.diagFmt(density))|\(Self.diagFmt(origin.x)),\(Self.diagFmt(origin.y))|\(Self.diagFmt(sx))|\(Self.diagFmt(size.width))x\(Self.diagFmt(size.height))|\(Self.diagFmt(layer.contentsScale))"
+        if geoKey != diagLastGeoKey {
+            diagLastGeoKey = geoKey
+            InkDiagnostics.shared.record(
+                "[WB_DIAG][LIVE_GEO] area=\(Self.diagFmtRect(area)) frame=\(Self.diagFmtRect(frame)) bounds=\(Self.diagFmtRect(bounds)) pos=(\(Self.diagFmt(layer.position.x)),\(Self.diagFmt(layer.position.y))) anchor=(\(Self.diagFmt(layer.anchorPoint.x)),\(Self.diagFmt(layer.anchorPoint.y))) dens=\(Self.diagFmt(density)) clamp=\(Self.diagFmt(clampedDensity)) cScale=\(Self.diagFmt(layer.contentsScale)) grav=\(layer.contentsGravity.rawValue) drawSz=(\(Self.diagFmt(metal.drawableSize.width)),\(Self.diagFmt(metal.drawableSize.height))) map=(\(Self.diagFmt(mapW)),\(Self.diagFmt(mapH))) origin=(\(Self.diagFmt(origin.x)),\(Self.diagFmt(origin.y))) s=(\(Self.diagFmt(sx)),\(Self.diagFmt(sy))) t=(\(Self.diagFmt(transformVec.x)),\(Self.diagFmt(transformVec.y)),\(Self.diagFmt(transformVec.z)),\(Self.diagFmt(transformVec.w)))"
+            )
+        }
         return true
     }
 
@@ -692,6 +733,16 @@ final class MetalLiveInkView: UIView {
             grain: activeGrain
         )
         queuedStrokes.append(entry)
+        let sealStats = Self.diagVertexRange(
+            buffer: sealedBuffer,
+            count: totalVertices,
+            transform: transformVec,
+            texW: metal.drawableSize.width,
+            texH: metal.drawableSize.height
+        )
+        InkDiagnostics.shared.record(
+            "[WB_DIAG][LIVE_SEAL] id=\(id.uuidString.prefix(8)) pencil=\(isPencilStroke) translucent=\(entry.isTranslucent) committed=\(count) tail=\(tail.count) \(sealStats) t=(\(Self.diagFmt(transformVec.x)),\(Self.diagFmt(transformVec.y)),\(Self.diagFmt(transformVec.z)),\(Self.diagFmt(transformVec.w))) drawSz=(\(Self.diagFmt(metal.drawableSize.width)),\(Self.diagFmt(metal.drawableSize.height))) frame=\(Self.diagFmtRect(frame))"
+        )
         resetUnsealedActiveStroke()
         needsEmptyClearPass = false
         presentFrame(allowEmptyClear: false)
@@ -708,6 +759,9 @@ final class MetalLiveInkView: UIView {
         }
         let changed = queuedStrokes.count != before
         guard changed || onPresented != nil else { return }
+        InkDiagnostics.shared.record(
+            "[WB_DIAG][LIVE_RETIRE] ids=\(ids.map { String($0.uuidString.prefix(8)) }.joined(separator: ",")) remQ=\(queuedStrokes.count) hasActive=\(count > 0 || !tail.isEmpty) willHide=\(!hasQueuedOrActiveStrokes)"
+        )
         if hasQueuedOrActiveStrokes {
             needsEmptyClearPass = false
             presentFrame(allowEmptyClear: false, syncWithTransaction: true)
@@ -819,6 +873,13 @@ final class MetalLiveInkView: UIView {
         var activeScratchSlot: Int?
         var nextScratchSlot = 0
         let targetSize = CGSize(width: drawable.texture.width, height: drawable.texture.height)
+        if hasContent && (!diagLoggedFirstPresent || syncWithTransaction) {
+            diagLoggedFirstPresent = true
+            let presFrame = layer.presentation().map { Self.diagFmtRect($0.frame) } ?? "nil"
+            InkDiagnostics.shared.record(
+                "[WB_DIAG][LIVE_PRESENT] syncTx=\(syncWithTransaction) tex=(\(drawable.texture.width),\(drawable.texture.height)) drawSz=(\(Self.diagFmt(metal.drawableSize.width)),\(Self.diagFmt(metal.drawableSize.height))) frame=\(Self.diagFmtRect(frame)) presFrame=\(presFrame) cScale=\(Self.diagFmt(layer.contentsScale)) pencil=\(isPencilStroke) q=\(queuedStrokes.count) act=\(count)+\(tail.count)"
+            )
+        }
 
         if hasContent, Self.quadPipeline != nil {
             for (idx, q) in queuedStrokes.enumerated() where !q.isPencil && (q.isTranslucent || nextScratchSlot < 4) {

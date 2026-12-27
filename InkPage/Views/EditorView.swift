@@ -1171,6 +1171,7 @@ private struct EditorWorkspaceView: View {
                 activeViewModel.addPDFMarkup(page: pdfSel.pageIndex, kind: .highlight, rects: pdfSel.lineRects, text: pdfSel.text)
             } label: {
                 Image(systemName: "highlighter")
+                    .font(.system(size: 19, weight: .regular))
                     .foregroundStyle(Color(hex: settings.colorHex(for: .highlighter)))
                     .frame(width: 40, height: 38)
             }
@@ -1180,6 +1181,7 @@ private struct EditorWorkspaceView: View {
                 activeViewModel.addPDFMarkup(page: pdfSel.pageIndex, kind: .underline, rects: pdfSel.lineRects, text: pdfSel.text)
             } label: {
                 Image(systemName: "underline")
+                    .font(.system(size: 20, weight: .regular))
                     .frame(width: 40, height: 38)
             }
             .accessibilityLabel("下划线")
@@ -1188,6 +1190,7 @@ private struct EditorWorkspaceView: View {
                 activeViewModel.addPDFMarkup(page: pdfSel.pageIndex, kind: .strikethrough, rects: pdfSel.lineRects, text: pdfSel.text)
             } label: {
                 Image(systemName: "strikethrough")
+                    .font(.system(size: 21, weight: .regular))
                     .frame(width: 40, height: 38)
             }
             .accessibilityLabel("删除线")
@@ -1198,7 +1201,7 @@ private struct EditorWorkspaceView: View {
                 UIPasteboard.general.string = pdfSel.text
                 activeViewModel.clearPDFTextOverlays()
             } label: {
-                MarkActionIcon(kind: .copy, size: 17)
+                MarkActionIcon(kind: .copy, size: 27)
                     .frame(width: 40, height: 38)
             }
             .accessibilityLabel("拷贝")
@@ -1209,6 +1212,7 @@ private struct EditorWorkspaceView: View {
                 lookupTerm = term
             } label: {
                 Image(systemName: "magnifyingglass")
+                    .font(.system(size: 19, weight: .regular))
                     .frame(width: 40, height: 38)
             }
             .accessibilityLabel("查询")
@@ -1219,6 +1223,7 @@ private struct EditorWorkspaceView: View {
                 translateShareText = txt
             } label: {
                 Image(systemName: "character.book.closed")
+                    .font(.system(size: 19, weight: .regular))
                     .frame(width: 40, height: 38)
             }
             .accessibilityLabel("翻译")
@@ -1242,7 +1247,7 @@ private struct EditorWorkspaceView: View {
             } label: {
                 Circle()
                     .fill(Color(hex: markup.colorHex).opacity(markup.hasHighlight ? max(0.45, markup.opacity) : 0.92))
-                    .frame(width: 21, height: 21)
+                    .frame(width: 22, height: 22)
                     .overlay(Circle().strokeBorder(Color.primary.opacity(0.22), lineWidth: 1))
                     .frame(width: 40, height: 38)
             }
@@ -1287,10 +1292,12 @@ private struct EditorWorkspaceView: View {
             .accessibilityLabel("修改标记颜色")
 
             ForEach(PDFMarkupKind.allCases) { kind in
+                let symbolPt: CGFloat = kind == .strikethrough ? 21 : (kind == .underline ? 20 : 19)
                 Button {
                     activeViewModel.restyleSelectedPDFMarkup(kind: kind)
                 } label: {
                     Image(systemName: kind.systemImage)
+                        .font(.system(size: symbolPt, weight: .regular))
                         .foregroundStyle(markup.effectiveStyles.contains(kind) ? Color.markAccent : Color.primary)
                         .frame(width: 40, height: 38)
                 }
@@ -1300,7 +1307,7 @@ private struct EditorWorkspaceView: View {
             Button {
                 activeViewModel.duplicateSelectedPDFMarkup()
             } label: {
-                MarkActionIcon(kind: .copy, size: 17)
+                MarkActionIcon(kind: .copy, size: 27)
                     .frame(width: 40, height: 38)
             }
             .accessibilityLabel("原位复制标记")
@@ -3454,16 +3461,16 @@ private struct EditorWorkspaceView: View {
 
     @ViewBuilder private var editButtons: some View {
         Button { activeViewModel.duplicateSelection() } label: {
-            MarkActionIcon(kind: .duplicate, size: 22).frame(width: 40, height: 38)
+            MarkActionIcon(kind: .duplicate, size: 27).frame(width: 40, height: 38)
         }.accessibilityLabel("复制")
         Button { activeViewModel.copyInk(cut: true) } label: {
-            MarkActionIcon(kind: .cut, size: 22).frame(width: 40, height: 38)
+            MarkActionIcon(kind: .cut, size: 27).frame(width: 40, height: 38)
         }.accessibilityLabel("剪切")
         Button { activeViewModel.copyInk() } label: {
-            MarkActionIcon(kind: .copy, size: 22).frame(width: 40, height: 38)
+            MarkActionIcon(kind: .copy, size: 27).frame(width: 40, height: 38)
         }.accessibilityLabel("拷贝")
         Button { activeViewModel.pasteInk() } label: {
-            MarkActionIcon(kind: .paste, size: 22).frame(width: 40, height: 38)
+            MarkActionIcon(kind: .paste, size: 27).frame(width: 40, height: 38)
         }.accessibilityLabel("粘贴")
         Button { activeViewModel.deleteSelection() } label: {
             Image(systemName: "trash").foregroundStyle(.red).frame(width: 40, height: 38)
@@ -3491,10 +3498,10 @@ private struct EditorWorkspaceView: View {
 
     @ViewBuilder private var stepButtons: some View {
         Button { activeViewModel.reorderSelection(.up) } label: {
-            MarkActionIcon(kind: .moveUp, size: 22).frame(width: 40, height: 38).contentShape(Rectangle())
+            MarkActionIcon(kind: .moveUp, size: 27).frame(width: 40, height: 38).contentShape(Rectangle())
         }.accessibilityLabel("上移一层")
         Button { activeViewModel.reorderSelection(.down) } label: {
-            MarkActionIcon(kind: .moveDown, size: 22).frame(width: 40, height: 38).contentShape(Rectangle())
+            MarkActionIcon(kind: .moveDown, size: 27).frame(width: 40, height: 38).contentShape(Rectangle())
         }.accessibilityLabel("下移一层")
     }
 
@@ -3758,7 +3765,7 @@ private struct EditorWorkspaceView: View {
         } else if singleText {
             HStack(spacing: 1) {
                 Button { activeViewModel.selectionCanvas?.editSelectedText() } label: {
-                    Image(systemName: "pencil").frame(width: 40, height: 38)
+                    Image(systemName: "pencil").font(.system(size: 21, weight: .regular)).frame(width: 40, height: 38)
                 }.accessibilityLabel("编辑文本")
                 Button { showingLassoColorPopover.toggle() } label: {
                     Image(systemName: "paintpalette").frame(width: 40, height: 38)
@@ -3772,12 +3779,12 @@ private struct EditorWorkspaceView: View {
                         }
                     }.padding()
                 }.accessibilityLabel("文字颜色")
-                Button { activeViewModel.duplicateSelection() } label: { MarkActionIcon(kind: .duplicate, size: 22).frame(width: 40, height: 38) }.accessibilityLabel("复制")
-                Button { activeViewModel.copyInk(cut: true) } label: { MarkActionIcon(kind: .cut, size: 22).frame(width: 40, height: 38) }.accessibilityLabel("剪切")
-                Button { activeViewModel.copyInk() } label: { MarkActionIcon(kind: .copy, size: 22).frame(width: 40, height: 38) }.accessibilityLabel("拷贝")
-                Button { activeViewModel.screenshotSelection() } label: { MarkActionIcon(kind: .screenshot, size: 22).frame(width: 40, height: 38) }.accessibilityLabel("截图")
-                Button { activeViewModel.reorderSelection(.up) } label: { MarkActionIcon(kind: .moveUp, size: 22).frame(width: 40, height: 38) }.accessibilityLabel("上移一层")
-                Button { activeViewModel.reorderSelection(.down) } label: { MarkActionIcon(kind: .moveDown, size: 22).frame(width: 40, height: 38) }.accessibilityLabel("下移一层")
+                Button { activeViewModel.duplicateSelection() } label: { MarkActionIcon(kind: .duplicate, size: 27).frame(width: 40, height: 38) }.accessibilityLabel("复制")
+                Button { activeViewModel.copyInk(cut: true) } label: { MarkActionIcon(kind: .cut, size: 27).frame(width: 40, height: 38) }.accessibilityLabel("剪切")
+                Button { activeViewModel.copyInk() } label: { MarkActionIcon(kind: .copy, size: 27).frame(width: 40, height: 38) }.accessibilityLabel("拷贝")
+                Button { activeViewModel.screenshotSelection() } label: { MarkActionIcon(kind: .screenshot, size: 27).frame(width: 40, height: 38) }.accessibilityLabel("截图")
+                Button { activeViewModel.reorderSelection(.up) } label: { MarkActionIcon(kind: .moveUp, size: 27).frame(width: 40, height: 38) }.accessibilityLabel("上移一层")
+                Button { activeViewModel.reorderSelection(.down) } label: { MarkActionIcon(kind: .moveDown, size: 27).frame(width: 40, height: 38) }.accessibilityLabel("下移一层")
                 Button { activeViewModel.deleteSelection() } label: {
                     Image(systemName: "trash").font(.system(size: 18, weight: .regular)).foregroundStyle(.red).frame(width: 40, height: 38)
                 }.accessibilityLabel("删除")
@@ -3850,12 +3857,12 @@ private struct EditorWorkspaceView: View {
                         .foregroundStyle(isCropped ? Color.markAccent : .primary)
                         .frame(width: 40, height: 38)
                 }.accessibilityLabel("裁剪")
-                Button { activeViewModel.duplicateSelection() } label: { MarkActionIcon(kind: .duplicate, size: 22).frame(width: 40, height: 38) }.accessibilityLabel("复制")
-                Button { activeViewModel.copyInk(cut: true) } label: { MarkActionIcon(kind: .cut, size: 22).frame(width: 40, height: 38) }.accessibilityLabel("剪切")
-                Button { activeViewModel.copyInk() } label: { MarkActionIcon(kind: .copy, size: 22).frame(width: 40, height: 38) }.accessibilityLabel("拷贝")
-                Button { activeViewModel.screenshotSelection() } label: { MarkActionIcon(kind: .screenshot, size: 22).frame(width: 40, height: 38) }.accessibilityLabel("截图")
-                Button { activeViewModel.reorderSelection(.up) } label: { MarkActionIcon(kind: .moveUp, size: 22).frame(width: 40, height: 38) }.accessibilityLabel("上移一层")
-                Button { activeViewModel.reorderSelection(.down) } label: { MarkActionIcon(kind: .moveDown, size: 22).frame(width: 40, height: 38) }.accessibilityLabel("下移一层")
+                Button { activeViewModel.duplicateSelection() } label: { MarkActionIcon(kind: .duplicate, size: 27).frame(width: 40, height: 38) }.accessibilityLabel("复制")
+                Button { activeViewModel.copyInk(cut: true) } label: { MarkActionIcon(kind: .cut, size: 27).frame(width: 40, height: 38) }.accessibilityLabel("剪切")
+                Button { activeViewModel.copyInk() } label: { MarkActionIcon(kind: .copy, size: 27).frame(width: 40, height: 38) }.accessibilityLabel("拷贝")
+                Button { activeViewModel.screenshotSelection() } label: { MarkActionIcon(kind: .screenshot, size: 27).frame(width: 40, height: 38) }.accessibilityLabel("截图")
+                Button { activeViewModel.reorderSelection(.up) } label: { MarkActionIcon(kind: .moveUp, size: 27).frame(width: 40, height: 38) }.accessibilityLabel("上移一层")
+                Button { activeViewModel.reorderSelection(.down) } label: { MarkActionIcon(kind: .moveDown, size: 27).frame(width: 40, height: 38) }.accessibilityLabel("下移一层")
                 Button { activeViewModel.deleteSelection() } label: {
                     Image(systemName: "trash").font(.system(size: 18, weight: .regular)).foregroundStyle(.red).frame(width: 40, height: 38)
                 }.accessibilityLabel("删除")
@@ -3954,12 +3961,12 @@ private struct EditorWorkspaceView: View {
                         lassoFillColorPopoverContent
                     }
                 }
-                Button { activeViewModel.duplicateSelection() } label: { MarkActionIcon(kind: .duplicate, size: 22).frame(width: 40, height: 38) }.accessibilityLabel("复制")
-                Button { activeViewModel.copyInk(cut: true) } label: { MarkActionIcon(kind: .cut, size: 22).frame(width: 40, height: 38) }.accessibilityLabel("剪切")
-                Button { activeViewModel.copyInk() } label: { MarkActionIcon(kind: .copy, size: 22).frame(width: 40, height: 38) }.accessibilityLabel("拷贝")
-                Button { activeViewModel.screenshotSelection() } label: { MarkActionIcon(kind: .screenshot, size: 22).frame(width: 40, height: 38) }.accessibilityLabel("截图")
-                Button { activeViewModel.reorderSelection(.up) } label: { MarkActionIcon(kind: .moveUp, size: 22).frame(width: 40, height: 38) }.accessibilityLabel("上移一层")
-                Button { activeViewModel.reorderSelection(.down) } label: { MarkActionIcon(kind: .moveDown, size: 22).frame(width: 40, height: 38) }.accessibilityLabel("下移一层")
+                Button { activeViewModel.duplicateSelection() } label: { MarkActionIcon(kind: .duplicate, size: 27).frame(width: 40, height: 38) }.accessibilityLabel("复制")
+                Button { activeViewModel.copyInk(cut: true) } label: { MarkActionIcon(kind: .cut, size: 27).frame(width: 40, height: 38) }.accessibilityLabel("剪切")
+                Button { activeViewModel.copyInk() } label: { MarkActionIcon(kind: .copy, size: 27).frame(width: 40, height: 38) }.accessibilityLabel("拷贝")
+                Button { activeViewModel.screenshotSelection() } label: { MarkActionIcon(kind: .screenshot, size: 27).frame(width: 40, height: 38) }.accessibilityLabel("截图")
+                Button { activeViewModel.reorderSelection(.up) } label: { MarkActionIcon(kind: .moveUp, size: 27).frame(width: 40, height: 38) }.accessibilityLabel("上移一层")
+                Button { activeViewModel.reorderSelection(.down) } label: { MarkActionIcon(kind: .moveDown, size: 27).frame(width: 40, height: 38) }.accessibilityLabel("下移一层")
                 Button { activeViewModel.deleteSelection() } label: {
                     Image(systemName: "trash").font(.system(size: 18, weight: .regular)).foregroundStyle(.red).frame(width: 40, height: 38)
                 }.accessibilityLabel("删除")
@@ -4048,16 +4055,16 @@ private struct EditorWorkspaceView: View {
                 }
             }
             Button { activeViewModel.duplicateSelection() } label: {
-                MarkActionIcon(kind: .duplicate, size: 22).frame(width: 40, height: 38)
+                MarkActionIcon(kind: .duplicate, size: 27).frame(width: 40, height: 38)
             }.accessibilityLabel("复制")
             Button { activeViewModel.copyInk(cut: true) } label: {
-                MarkActionIcon(kind: .cut, size: 22).frame(width: 40, height: 38)
+                MarkActionIcon(kind: .cut, size: 27).frame(width: 40, height: 38)
             }.accessibilityLabel("剪切")
             Button { activeViewModel.copyInk() } label: {
-                MarkActionIcon(kind: .copy, size: 22).frame(width: 40, height: 38)
+                MarkActionIcon(kind: .copy, size: 27).frame(width: 40, height: 38)
             }.accessibilityLabel("拷贝")
             Button { activeViewModel.screenshotSelection() } label: {
-                MarkActionIcon(kind: .screenshot, size: 22).frame(width: 40, height: 38)
+                MarkActionIcon(kind: .screenshot, size: 27).frame(width: 40, height: 38)
             }.accessibilityLabel("截图")
             if activeViewModel.selection?.strokeIDs.isEmpty == false {
                 Button { activeViewModel.isSelectionToolbarVisible = false; convertWriting() } label: {
@@ -5988,8 +5995,12 @@ struct NotabilityBrushPopover: View {
             if tool == .aeroPen {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
-                        Label("钢笔手感", systemImage: "scribble.variable")
-                            .font(.subheadline.weight(.semibold))
+                        HStack(spacing: 6) {
+                            MarkTool(tool: .aeroPen, hex: viewModel.settings.colorHex(for: .aeroPen))
+                                .frame(width: 18, height: 18)
+                            Text("钢笔手感")
+                                .font(.subheadline.weight(.semibold))
+                        }
                         Spacer()
                         Text(String(format: "%.2f mm", viewModel.settings.width(for: .aeroPen) / 2.83465))
                             .font(.caption.monospacedDigit())
@@ -6212,21 +6223,25 @@ struct NotabilityBrushPopover: View {
                             let len = max(0.001, hypot(dx, dy))
                             let dir = atan2(dy, dx)
                             let u = BrushMath.clamp((sampled[i].1 - 0.025) / 0.86, 0, 1)
-                            let shaped = 0.20 * pow(u, 0.92) + 0.80 * pow(u, 1.68)
-                            let gain = BrushMath.lerp(BrushMath.lerp(0.66, 0.10, flex), BrushMath.lerp(1.18, 1.98, flex), shaped)
-                            let flat = FlowBezier.chiselFactor(direction: dir, nibAngle: nibAngle, chisel: chisel)
+                            let shaped = 0.34 * pow(u, 0.88) + 0.66 * pow(u, 1.48)
+                            let gain = BrushMath.lerp(BrushMath.lerp(0.58, 0.10, flex), BrushMath.lerp(1.18, 1.98, flex), shaped)
+                            let effChisel = BrushMath.clamp(chisel * 0.62, 0, 0.54)
+                            let flat = FlowBezier.chiselFactor(direction: dir, nibAngle: nibAngle, chisel: effChisel)
                             var w = previewBase * gain * flat
-                            if gs.hasDunEntry && tAll < 0.22 {
-                                let te = tAll / 0.22
-                                let instantDun = cos(te * .pi * 0.5)
+                            if tAll < 0.28 {
+                                let te = tAll / 0.28
                                 let downBias = BrushMath.smoothstep(0.32, 0.85, sin(dir))
-                                w *= 1.0 + (0.36 + 0.18 * downBias) * entry * instantDun
+                                let tipFloor = gs.hasDunEntry ? BrushMath.lerp(0.24, 0.10, entry) : 0.08
+                                let bladeRamp = BrushMath.lerp(tipFloor, 1.0, BrushMath.smoothstep(0.0, 0.36, te))
+                                let shPhase = BrushMath.clamp((te - 0.08) / 0.82, 0, 1)
+                                let shBoost = gs.hasDunEntry ? (0.28 + 0.24 * downBias) * entry * sin(shPhase * .pi) : 0.0
+                                w *= max(0.08, bladeRamp * (1.0 + shBoost))
                             }
-                            if gs.hasSharpExit && tAll > 0.70 {
-                                let tip = (tAll - 0.70) / 0.30
+                            if gs.hasSharpExit && tAll > 0.68 {
+                                let tip = (tAll - 0.68) / 0.32
                                 w *= max(0.04, 1.0 - 0.96 * taper * pow(tip, 1.18))
                             }
-                            let r = CGFloat(max(0.24, w * 0.5))
+                            let r = CGFloat(max(0.18, w * 0.5))
                             if i == 0 { rFirst = r }
                             let nx = CGFloat(-dy / len), ny = CGFloat(dx / len)
                             let pt = sampled[i].0
@@ -6239,8 +6254,10 @@ struct NotabilityBrushPopover: View {
                         for pt in rightPts.reversed() { ribbon.addLine(to: pt) }
                         ribbon.closeSubpath()
                         ctx.fill(ribbon, with: .color(inkColor))
-                        let p0 = sampled[0].0
-                        ctx.fill(Path(ellipseIn: CGRect(x: p0.x - rFirst, y: p0.y - rFirst, width: rFirst * 2, height: rFirst * 2)), with: .color(inkColor))
+                        if rFirst > 0.35 {
+                            let p0 = sampled[0].0
+                            ctx.fill(Path(ellipseIn: CGRect(x: p0.x - rFirst, y: p0.y - rFirst, width: rFirst * 2, height: rFirst * 2)), with: .color(inkColor))
+                        }
                     }
                 }
             }
@@ -6275,8 +6292,12 @@ struct NotabilityBrushPopover: View {
         let hasPressure = viewModel.settings.lineStyle(for: .pencil) == .variable
         return VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Label("铅笔手感", systemImage: "pencil")
-                    .font(.subheadline.weight(.semibold))
+                HStack(spacing: 6) {
+                    MarkTool(tool: .pencil, hex: viewModel.settings.colorHex(for: .pencil))
+                        .frame(width: 18, height: 18)
+                    Text("铅笔手感")
+                        .font(.subheadline.weight(.semibold))
+                }
                 Spacer()
                 Text("\(viewModel.settings.activePencilPreset?.rawValue ?? "自定义") · \(String(format: "%.2f pt", viewModel.settings.width(for: .pencil)))")
                     .font(.caption.monospacedDigit())
@@ -7611,7 +7632,7 @@ struct LayersPanel: View {
                                 )
                             }
                         )
-                        .listRowInsets(EdgeInsets(top: 4, leading: 12, bottom: 4, trailing: 12))
+                        .listRowInsets(EdgeInsets(top: 5, leading: 12, bottom: 5, trailing: 12))
                         .listRowSeparator(.hidden)
                         .listRowBackground(Color.clear)
                 }
@@ -7838,101 +7859,8 @@ struct LayersPanel: View {
 
     @ViewBuilder
     private func layerThumbnail(for layer: InkLayer) -> some View {
-        let pageIdx = viewModel.currentPage
-        let pageContent = viewModel.ink.content(for: pageIdx)
-        let firstLayerID = viewModel.ink.layers.first?.id
-        let isFirst = (layer.id == firstLayerID)
-        let isBoard = viewModel.item.isWhiteboard
-        let ownedStrokes = pageContent.strokes.filter { ($0.layerID ?? firstLayerID) == layer.id || (isFirst && $0.layerID == nil) }
-        let ownedImages = pageContent.images.filter { ($0.layerID ?? firstLayerID) == layer.id || (isFirst && $0.layerID == nil) }
-        let ownedTexts = pageContent.texts.filter { ($0.layerID ?? firstLayerID) == layer.id || (isFirst && $0.layerID == nil) }
-        let ownedTapes = pageContent.tapes.filter { ($0.layerID ?? firstLayerID) == layer.id || (isFirst && $0.layerID == nil) }
-
-        Canvas { ctx, size in
-            // Clean paper backdrop
-            ctx.fill(Path(CGRect(origin: .zero, size: size)), with: .color(.white))
-            guard !ownedStrokes.isEmpty || !ownedImages.isEmpty || !ownedTexts.isEmpty || !ownedTapes.isEmpty else { return }
-
-            let sourceRect: CGRect
-            if isBoard {
-                var union = CGRect.null
-                for s in pageContent.strokes { union = union.union(InkGeometry.strokeBounds(s)) }
-                for im in pageContent.images {
-                    union = union.union(CGRect(x: im.x, y: im.y, width: im.width, height: im.height))
-                }
-                for tx in pageContent.texts {
-                    union = union.union(CGRect(x: tx.x, y: tx.y, width: max(20, tx.width), height: max(18, tx.fontSize * 1.4)))
-                }
-                for tp in pageContent.tapes {
-                    union = union.union(InkGeometry.bounds(of: tp.points.map(\.cgPoint)))
-                }
-                if union.isNull || union.width < 10 || union.height < 10 {
-                    sourceRect = CGRect(x: 0, y: 0, width: 600, height: 600)
-                } else {
-                    let pad = max(24, max(union.width, union.height) * 0.08)
-                    sourceRect = union.insetBy(dx: -pad, dy: -pad)
-                }
-            } else {
-                let pageSz = viewModel.pageSize(pageIdx)
-                sourceRect = CGRect(origin: .zero, size: CGSize(width: max(1, pageSz.width), height: max(1, pageSz.height)))
-            }
-
-            let padPx: CGFloat = 2.5
-            let availW = max(1, size.width - padPx * 2)
-            let availH = max(1, size.height - padPx * 2)
-            let scale = min(availW / max(1, sourceRect.width), availH / max(1, sourceRect.height))
-            let ox = padPx + (availW - sourceRect.width * scale) * 0.5 - sourceRect.minX * scale
-            let oy = padPx + (availH - sourceRect.height * scale) * 0.5 - sourceRect.minY * scale
-
-            for im in ownedImages {
-                let r = CGRect(x: ox + CGFloat(im.x) * scale, y: oy + CGFloat(im.y) * scale,
-                               width: max(2, CGFloat(im.width) * scale), height: max(2, CGFloat(im.height) * scale))
-                ctx.fill(Path(roundedRect: r, cornerRadius: 1), with: .color(Color.blue.opacity(0.22)))
-            }
-            for tx in ownedTexts {
-                let r = CGRect(x: ox + CGFloat(tx.x) * scale, y: oy + CGFloat(tx.y) * scale,
-                               width: max(3, CGFloat(max(20, tx.width)) * scale), height: max(1.5, CGFloat(max(18, tx.fontSize * 1.4)) * scale))
-                ctx.fill(Path(roundedRect: r, cornerRadius: 0.8), with: .color(Color.primary.opacity(0.25)))
-            }
-            for tp in ownedTapes where tp.points.count >= 2 {
-                var p = Path()
-                let pts = tp.points
-                p.move(to: CGPoint(x: ox + CGFloat(pts[0].x) * scale, y: oy + CGFloat(pts[0].y) * scale))
-                for pt in pts.dropFirst() {
-                    p.addLine(to: CGPoint(x: ox + CGFloat(pt.x) * scale, y: oy + CGFloat(pt.y) * scale))
-                }
-                ctx.stroke(p, with: .color(Color(uiColor: UIColor(hex: tp.colorHex)).opacity(0.65)),
-                           style: StrokeStyle(lineWidth: max(1.5, CGFloat(tp.width) * scale), lineCap: .round, lineJoin: .round))
-            }
-            for s in ownedStrokes where !s.points.isEmpty {
-                let step = max(1, s.points.count / 24)
-                var p = Path()
-                let first = s.points[0]
-                p.move(to: CGPoint(x: ox + CGFloat(first.x) * scale, y: oy + CGFloat(first.y) * scale))
-                if s.points.count == 1 {
-                    p.addLine(to: CGPoint(x: ox + CGFloat(first.x) * scale + 0.5, y: oy + CGFloat(first.y) * scale))
-                } else {
-                    var idx = step
-                    while idx < s.points.count {
-                        let pt = s.points[idx]
-                        p.addLine(to: CGPoint(x: ox + CGFloat(pt.x) * scale, y: oy + CGFloat(pt.y) * scale))
-                        idx += step
-                    }
-                    if let last = s.points.last {
-                        p.addLine(to: CGPoint(x: ox + CGFloat(last.x) * scale, y: oy + CGFloat(last.y) * scale))
-                    }
-                }
-                let col = Color(uiColor: UIColor(hex: s.colorHex)).opacity(s.tool == .highlighter ? 0.42 : 0.92)
-                if s.shapeFilled == true {
-                    var fp = p
-                    fp.closeSubpath()
-                    ctx.fill(fp, with: .color(Color(uiColor: UIColor(hex: s.effectiveFillColorHex)).opacity(0.35)))
-                }
-                ctx.stroke(p, with: .color(col),
-                           style: StrokeStyle(lineWidth: max(0.85, min(3.2, CGFloat(s.baseWidth) * scale * 1.15)), lineCap: .round, lineJoin: .round))
-            }
-        }
-        .opacity(layer.visible ? max(0.25, layer.opacity) : 0.30)
+        LayerThumbnailView(viewModel: viewModel, page: viewModel.currentPage, layer: layer)
+            .opacity(layer.visible ? max(0.25, layer.opacity) : 0.30)
     }
 
     private func layerRow(_ layer: InkLayer) -> some View {
@@ -7951,13 +7879,13 @@ struct LayersPanel: View {
                 }
 
                 layerThumbnail(for: layer)
-                    .frame(width: 40, height: 36)
+                    .frame(width: 54, height: 42)
                     .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder(Color.black.opacity(0.10), lineWidth: 0.7)
+                            .strokeBorder(active ? Color.white.opacity(0.35) : Color.black.opacity(0.12), lineWidth: 0.8)
                     )
-                    .shadow(color: .black.opacity(0.06), radius: 2, y: 1)
+                    .shadow(color: .black.opacity(0.07), radius: 2, y: 1)
 
                 Text(layer.name)
                     .font(.body.weight(active ? .medium : .regular))
@@ -7966,34 +7894,35 @@ struct LayersPanel: View {
 
                 Spacer(minLength: 4)
 
-                if !isSelecting {
+                HStack(spacing: 2) {
+                    if !isSelecting {
+                        Button {
+                            var copy = layer
+                            copy.locked.toggle()
+                            viewModel.updateLayer(copy)
+                        } label: {
+                            Image(systemName: layer.locked ? "lock.fill" : "lock.open")
+                                .font(.system(size: 14, weight: .regular))
+                                .foregroundStyle(active ? (layer.locked ? Color.yellow : Color.white.opacity(0.85)) : (layer.locked ? Color.orange : Color.secondary))
+                                .frame(width: 26, height: 28)
+                        }
+                        .buttonStyle(.plain)
+                    }
+
                     Button {
                         var copy = layer
-                        copy.locked.toggle()
+                        copy.visible.toggle()
                         viewModel.updateLayer(copy)
                     } label: {
-                        Image(systemName: layer.locked ? "lock.fill" : "lock.open")
-                            .font(.system(size: 14, weight: .regular))
-                            .foregroundStyle(active ? (layer.locked ? Color.yellow : Color.white.opacity(0.85)) : (layer.locked ? Color.orange : Color.secondary))
-                            .frame(width: 28, height: 28)
+                        Image(systemName: layer.visible ? "eye" : "eye.slash")
+                            .font(.system(size: 15, weight: .regular))
+                            .foregroundStyle(layer.visible ? primaryFG : secondaryFG)
+                            .frame(width: 26, height: 28)
                     }
                     .buttonStyle(.plain)
-                }
 
-                Button {
-                    var copy = layer
-                    copy.visible.toggle()
-                    viewModel.updateLayer(copy)
-                } label: {
-                    Image(systemName: layer.visible ? "eye" : "eye.slash")
-                        .font(.system(size: 15, weight: .regular))
-                        .foregroundStyle(layer.visible ? primaryFG : secondaryFG)
-                        .frame(width: 28, height: 28)
-                }
-                .buttonStyle(.plain)
-
-                if !isSelecting {
-                    Menu {
+                    if !isSelecting {
+                        Menu {
                         Button {
                             renamingLayer = layer
                             renameText = layer.name
@@ -8031,13 +7960,14 @@ struct LayersPanel: View {
                                 Label("删除图层", systemImage: "trash")
                             }
                         }
-                    } label: {
-                        Image(systemName: "ellipsis")
-                            .font(.system(size: 15, weight: .regular))
-                            .foregroundStyle(primaryFG)
-                            .frame(width: 28, height: 28)
+                        } label: {
+                            Image(systemName: "ellipsis")
+                                .font(.system(size: 15, weight: .regular))
+                                .foregroundStyle(primaryFG)
+                                .frame(width: 26, height: 28)
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
                 }
             }
             if active {
@@ -8078,6 +8008,42 @@ struct LayersPanel: View {
             } else {
                 viewModel.selectLayer(layer)
             }
+        }
+    }
+}
+
+private struct LayerThumbnailView: View {
+    @ObservedObject var viewModel: EditorViewModel
+    let page: Int
+    let layer: InkLayer
+    @State private var rendered: (key: String, image: UIImage)?
+
+    var body: some View {
+        let key = "\(viewModel.pageID(for: page).uuidString)-\(layer.id.uuidString)-\(viewModel.previewRevision(for: page))"
+        let exact = (rendered?.key == key ? rendered?.image : nil)
+            ?? viewModel.cachedLayerThumbnail(page: page, layerID: layer.id)
+        let displayImage = exact
+            ?? rendered?.image
+            ?? viewModel.latestLayerThumbnail(page: page, layerID: layer.id)
+        return ZStack {
+            Color.white
+            if let displayImage {
+                Image(uiImage: displayImage)
+                    .resizable()
+                    .interpolation(.high)
+                    .scaledToFill()
+            }
+        }
+        .task(id: key) {
+            if let exact {
+                if rendered?.key != key { rendered = (key, exact) }
+                return
+            }
+            await Task.yield()
+            guard !Task.isCancelled,
+                  let next = await viewModel.renderLayerThumbnail(page: page, layerID: layer.id),
+                  !Task.isCancelled else { return }
+            rendered = (key, next)
         }
     }
 }
@@ -8604,15 +8570,19 @@ private struct PagePreview: View {
     var body: some View {
         let size = model.previewArea(page).size
         let key = "\(model.pageID(for: page).uuidString)-\(model.previewRevision(for: page))-\(Int(maxDimension.rounded()))"
-        let image = rendered?.key == key ? rendered?.image : model.cachedPreview(page, maxDimension: maxDimension)
+        let exact = (rendered?.key == key ? rendered?.image : nil)
+            ?? model.cachedPreview(page, maxDimension: maxDimension)
+        let displayImage = exact
+            ?? rendered?.image
+            ?? model.latestAvailablePreview(page, maxDimension: maxDimension)
         return Color.secondary.opacity(0.08)
             .aspectRatio(max(1, size.width) / max(1, size.height), contentMode: .fit)
             .overlay {
-                if let image { PaperPreview(source: image).scaledToFit() }
+                if let displayImage { PaperPreview(source: displayImage).scaledToFit() }
             }
             .task(id: key) {
-                if let image {
-                    if rendered?.key != key { rendered = (key, image) }
+                if let exact {
+                    if rendered?.key != key { rendered = (key, exact) }
                     return
                 }
                 await Task.yield()

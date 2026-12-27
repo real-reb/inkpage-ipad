@@ -115,8 +115,8 @@ enum BrushMath {
         // - Deliberate press (0.62..0.95) swells cleanly up to ~1.98x for 顿笔, 点画, and 捺脚
         let u = clamp((pressure - 0.025) / 0.86, 0, 1)
         let shaped = 0.34 * pow(u, 0.88) + 0.66 * pow(u, 1.48)
-        let minMult = lerp(0.62, 0.14, flex)
-        let maxMult = lerp(1.18, 1.96, flex)
+        let minMult = lerp(0.58, 0.10, flex)
+        let maxMult = lerp(1.18, 1.98, flex)
         let gain = lerp(minMult, maxMult, shaped)
 
         // Strong causal velocity thinning so fast sweeps (撇/悬针/提/钩/牵丝) taper naturally
@@ -125,10 +125,10 @@ enum BrushMath {
         let motion = smoothstep(80, 1180, scaledSpeed)
         let thinning = (0.12 + 0.36 * flex) * motion
 
-        // Couple Apple Pencil tilt (altitude) + azimuth/roll directly into directional chisel flatness
-        // (Freeform-style angled nib contrast: razor-thin along the nib edge, broad oblique blade across it).
+        // Map chisel slider + tilt into authentic Chinese wolf-hair oblique contrast (<= 0.54)
+        // so curved strokes stay supple without flat-marker ribbon kinks while clearly responding to barrel roll.
         let tilt = clamp(1.0 - altitude / (Double.pi / 2), 0, 1)
-        let effectiveChisel = clamp(chisel + 0.28 * tilt * (0.45 + 0.55 * flex), 0, 0.84)
+        let effectiveChisel = clamp(chisel * 0.62 + 0.14 * tilt * (0.45 + 0.55 * flex), 0, 0.54)
         let flat = FlowBezier.chiselFactor(direction: direction, nibAngle: nib, chisel: effectiveChisel)
 
         // Side-belly expansion when tilting Apple Pencil (侧锋) weighted by cross-nib engagement.

@@ -77,11 +77,31 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     var isInfiniteWhiteboard: Bool = false {
         didSet { if isInfiniteWhiteboard != oldValue { invalidateCache() } }
     }
+    var wbDiagLastLiftTime: CFTimeInterval = 0
+    var isWithinPostLiftDiagWindow: Bool {
+        isInfiniteWhiteboard && (CACurrentMediaTime() - wbDiagLastLiftTime) < 1.5
+    }
     var cameraOffset: CGPoint = .zero {
-        didSet { if !changingCamera && cameraOffset != oldValue { cameraChanged() } }
+        didSet {
+            if !changingCamera && cameraOffset != oldValue {
+                if isWithinPostLiftDiagWindow {
+                    let dt = Int((CACurrentMediaTime() - wbDiagLastLiftTime) * 1000)
+                    InkDiagnostics.shared.record(String(format: "[WB_DIAG][CAM_POST_LIFT] src=offsetDidSet dt=%dms old=(%.3f,%.3f) new=(%.3f,%.3f) dx=%.3f dy=%.3f zoom=%.4f", dt, oldValue.x, oldValue.y, cameraOffset.x, cameraOffset.y, cameraOffset.x - oldValue.x, cameraOffset.y - oldValue.y, whiteboardZoom))
+                }
+                cameraChanged()
+            }
+        }
     }
     var whiteboardZoom: CGFloat = 1.0 {
-        didSet { if !changingCamera && whiteboardZoom != oldValue { cameraChanged() } }
+        didSet {
+            if !changingCamera && whiteboardZoom != oldValue {
+                if isWithinPostLiftDiagWindow {
+                    let dt = Int((CACurrentMediaTime() - wbDiagLastLiftTime) * 1000)
+                    InkDiagnostics.shared.record(String(format: "[WB_DIAG][CAM_POST_LIFT] src=zoomDidSet dt=%dms oldZ=%.4f newZ=%.4f cam=(%.3f,%.3f)", dt, oldValue, whiteboardZoom, cameraOffset.x, cameraOffset.y))
+                }
+                cameraChanged()
+            }
+        }
     }
     private var changingCamera = false
     var isBoardPinching = false
@@ -94,6 +114,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
     func setCamera(zoom: CGFloat, offset: CGPoint) {
         guard zoom != whiteboardZoom || offset != cameraOffset else { return }
+        if isWithinPostLiftDiagWindow {
+            let dt = Int((CACurrentMediaTime() - wbDiagLastLiftTime) * 1000)
+            InkDiagnostics.shared.record(String(format: "[WB_DIAG][CAM_POST_LIFT] src=setCamera dt=%dms old=(%.3f,%.3f,z=%.4f) new=(%.3f,%.3f,z=%.4f)", dt, cameraOffset.x, cameraOffset.y, whiteboardZoom, offset.x, offset.y, zoom))
+        }
         changingCamera = true
         whiteboardZoom = zoom
         cameraOffset = offset
@@ -5586,15 +5610,15 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             button.tintColor = tint
             return button
         }
-        func makeNotabilityButton(systemName: String, label: String, tint: UIColor = .label) -> UIButton {
+        func makeNotabilityButton(systemName: String, label: String, tint: UIColor = .label, pointSize: CGFloat = 18) -> UIButton {
             makeNotabilityButton(
-                image: UIImage(systemName: systemName, withConfiguration: UIImage.SymbolConfiguration(pointSize: 18, weight: .regular)),
+                image: UIImage(systemName: systemName, withConfiguration: UIImage.SymbolConfiguration(pointSize: pointSize, weight: .regular)),
                 label: label,
                 tint: tint
             )
         }
 
-        let styleBtn = makeNotabilityButton(systemName: "pencil", label: "边框样式")
+        let styleBtn = makeNotabilityButton(systemName: "pencil", label: "边框样式", pointSize: 21)
         styleBtn.showsMenuAsPrimaryAction = true
         textStyleButton = styleBtn
 
@@ -5602,23 +5626,23 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         paperBtn.addTarget(self, action: #selector(toggleTextPalettePopover), for: .touchUpInside)
         textPaperButton = paperBtn
 
-        let dupBtn = makeNotabilityButton(image: MarkActionIcon.templateUIImage(.duplicate, size: 22), label: "复制一份")
+        let dupBtn = makeNotabilityButton(image: MarkActionIcon.templateUIImage(.duplicate, size: 27), label: "复制一份")
         dupBtn.addAction(UIAction { [weak self] _ in self?.commitTextAction(0) }, for: .touchUpInside)
 
-        let cutBtn = makeNotabilityButton(image: MarkActionIcon.templateUIImage(.cut, size: 22), label: "剪切")
+        let cutBtn = makeNotabilityButton(image: MarkActionIcon.templateUIImage(.cut, size: 27), label: "剪切")
         cutBtn.addAction(UIAction { [weak self] _ in self?.commitTextAction(1) }, for: .touchUpInside)
 
-        let copyBtn = makeNotabilityButton(image: MarkActionIcon.templateUIImage(.copy, size: 22), label: "拷贝")
+        let copyBtn = makeNotabilityButton(image: MarkActionIcon.templateUIImage(.copy, size: 27), label: "拷贝")
         copyBtn.addAction(UIAction { [weak self] _ in self?.commitTextAction(2) }, for: .touchUpInside)
 
         let lockBtn = makeNotabilityButton(systemName: textLocked ? "lock.fill" : "lock.open", label: "锁定文本框")
         lockBtn.addAction(UIAction { [weak self] _ in self?.toggleTextLock() }, for: .touchUpInside)
         textLockButton = lockBtn
 
-        let upBtn = makeNotabilityButton(image: MarkActionIcon.templateUIImage(.moveUp, size: 22), label: "上移一层")
+        let upBtn = makeNotabilityButton(image: MarkActionIcon.templateUIImage(.moveUp, size: 27), label: "上移一层")
         upBtn.addAction(UIAction { [weak self] _ in self?.commitTextAction(3) }, for: .touchUpInside)
 
-        let downBtn = makeNotabilityButton(image: MarkActionIcon.templateUIImage(.moveDown, size: 22), label: "下移一层")
+        let downBtn = makeNotabilityButton(image: MarkActionIcon.templateUIImage(.moveDown, size: 27), label: "下移一层")
         downBtn.addAction(UIAction { [weak self] _ in self?.commitTextAction(4) }, for: .touchUpInside)
 
         let delBtn = makeNotabilityButton(systemName: "trash", label: "删除文本框", tint: .systemRed)
@@ -6731,23 +6755,19 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 stroke.flowTaper = settings.calligraphyTaper
                 stroke.flowChisel = settings.calligraphyChisel
                 stroke.flowEntry = settings.calligraphyEntry
-                // Match InkStream's live Apple Pencil azimuth/altitude nib coupling 1-to-1
+                // Match InkStream's live Apple Pencil azimuth/altitude + barrel roll nib coupling 1-to-1.
+                // Barrel roll (Apple Pencil Pro) rotates nib direction at ALL tilt angles (upright or tilted).
                 let altD = Double(altitude)
                 let baseAngle = 45.0 * Double.pi / 180.0
-                if altD > 0.01 && altD < 1.34 {
-                    let tiltBlend = BrushMath.smoothstep(1.34, 1.08, altD)
-                    calHoverTilt = tiltBlend
-                    var rollOffset = 0.0
-                    if #available(iOS 17.5, *) {
-                        rollOffset = Double(gesture.rollAngle)
-                    }
-                    let liveAngle = Double(azimuth) + rollOffset + 10.5 * Double.pi / 180.0
-                    let diff = atan2(sin(liveAngle - baseAngle), cos(liveAngle - baseAngle))
-                    calHoverNib = baseAngle + diff * tiltBlend
-                } else {
-                    calHoverNib = baseAngle
-                    calHoverTilt = 0.0
+                let tiltBlend = (altD > 0.01 && altD < 1.34) ? BrushMath.smoothstep(1.34, 1.08, altD) : 0.0
+                calHoverTilt = tiltBlend
+                var rollOffset = 0.0
+                if #available(iOS 17.5, *) {
+                    rollOffset = Double(gesture.rollAngle)
                 }
+                let tiltAz = Double(azimuth) + 10.5 * Double.pi / 180.0
+                let azDiff = atan2(sin(tiltAz - baseAngle), cos(tiltAz - baseAngle))
+                calHoverNib = baseAngle + azDiff * tiltBlend - rollOffset
             }
             if tool == .inkFeather {
                 stroke.flowFlex = settings.featherFlex
@@ -6945,7 +6965,15 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         updateCenterButton()
         updateBackingScaleIfNeeded()
         if usesMetalWhiteboard {
+            let mbChanged = metalBoard != nil && metalBoard?.frame != bounds
             if metalBoard?.frame != bounds { metalBoard?.frame = bounds }
+            if sizeChanged || mbChanged || isWithinPostLiftDiagWindow {
+                let fR: (CGRect?) -> String = { r in
+                    guard let r else { return "nil" }
+                    return String(format: "(%.2f,%.2f,%.2f,%.2f)", r.origin.x, r.origin.y, r.size.width, r.size.height)
+                }
+                InkDiagnostics.shared.record("[WB_DIAG][LAYOUT] sizeChg=\(sizeChanged) mbChg=\(mbChanged) bounds=\(fR(bounds)) frame=\(fR(frame)) mb=\(fR(metalBoard?.frame)) gpu=\(fR(gpuInk?.frame)) surf=\(fR(surface.frame)) cam=(\(String(format: "%.2f,%.2f", cameraOffset.x, cameraOffset.y))) zoom=\(String(format: "%.4f", whiteboardZoom))")
+            }
             if sizeChanged { renderMetalWhiteboard() }
             return
         }
@@ -9909,6 +9937,17 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             armSmartFill(at: point, viewLoc: viewLoc, tool: currentTool, settings: settings)
             let start = max(0, livePoints.count - (currentTool == .pencil ? 1 : 20))
             append(touch: touch, event: event, settings: settings)
+            if isInfiniteWhiteboard {
+                let fR: (CGRect?) -> String = { r in
+                    guard let r else { return "nil" }
+                    return String(format: "(%.2f,%.2f,%.2f,%.2f)", r.origin.x, r.origin.y, r.size.width, r.size.height)
+                }
+                let sa = safeAreaInsets
+                let p0 = livePoints.first.map { String(format: "(%.3f,%.3f)", $0.x, $0.y) } ?? "nil"
+                InkDiagnostics.shared.record(
+                    "[WB_DIAG][BEGAN] tool=\(currentTool.rawValue) usesMetalWB=\(usesMetalWhiteboard) cpuOnly=\(cpuOnly) bounds=\(fR(bounds)) frame=\(fR(frame)) safe=(\(String(format: "%.1f,%.1f,%.1f,%.1f", sa.left, sa.top, sa.right, sa.bottom))) scrScale=\(String(format: "%.2f", window?.screen.scale ?? UIScreen.main.scale)) cam=(\(String(format: "%.3f,%.3f", offsetX, offsetY))) zoom=\(String(format: "%.4f", scaleX)) zrs=\(String(format: "%.3f", zoomRenderScale)) viewPt=(\(String(format: "%.3f,%.3f", viewLoc.x, viewLoc.y))) pagePt=\(p0) mb=\(fR(metalBoard?.frame)) gpu=\(fR(gpuInk?.frame)) surf=\(fR(surface.frame)) surfHid=\(surface.isHidden) surfScale=\(String(format: "%.2f", surface.contentScaleFactor))"
+                )
+            }
             let previous = previewDamage
             let width = settings.width(for: currentTool)
             previewDamage = damage(predictions[...], width: width)
@@ -10757,6 +10796,25 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     let avgF = forces.reduce(0, +) / Double(max(1, forces.count))
                     InkDiagnostics.shared.record("lift samples=\(livePoints.count) preview_delta_pt=\(String(format: "%.2f", shift)) held=\(stroke.restedAtLift == true) force=\(String(format: "%.2f/%.2f/%.2f", minF, avgF, maxF))")
                 }
+                var diagLiveMinX = Double.greatestFiniteMagnitude
+                var diagLiveMaxX = -Double.greatestFiniteMagnitude
+                var diagLiveMinY = Double.greatestFiniteMagnitude
+                var diagLiveMaxY = -Double.greatestFiniteMagnitude
+                if isInfiniteWhiteboard {
+                    for p in livePoints {
+                        if p.x < diagLiveMinX { diagLiveMinX = p.x }
+                        if p.x > diagLiveMaxX { diagLiveMaxX = p.x }
+                        if p.y < diagLiveMinY { diagLiveMinY = p.y }
+                        if p.y > diagLiveMaxY { diagLiveMaxY = p.y }
+                    }
+                    let f0 = livePoints.first.map { String(format: "(%.3f,%.3f)", $0.x, $0.y) } ?? "nil"
+                    let fL = livePoints.last.map { String(format: "(%.3f,%.3f)", $0.x, $0.y) } ?? "nil"
+                    InkDiagnostics.shared.record(
+                        String(format: "[WB_DIAG][LIFT_PRE] id=%@ tool=%@ usingGPU=%@ snapped=%@ pts=%d liveX=[%.3f..%.3f] liveY=[%.3f..%.3f] first=%@ last=%@ cam=(%.3f,%.3f) zoom=%.4f bounds=(%.2f,%.2f)",
+                               String(stroke.id.uuidString.prefix(8)), currentTool.rawValue, usingGPU ? "true" : "false", snapPreview != nil ? "true" : "false",
+                               livePoints.count, diagLiveMinX, diagLiveMaxX, diagLiveMinY, diagLiveMaxY, f0, fL, offsetX, offsetY, scaleX, bounds.width, bounds.height)
+                    )
+                }
                 if stroke.points.count > 1 && stroke.shapeKind == nil && stroke.tool != .shape {
                     if stroke.tool == .pencil {
                         // Grain positions depend on the original sample distances.
@@ -10769,6 +10827,27 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                         let liveStream = usingGPU ? InkStream() : inkStream
                         StrokeRenderer.freeze(&stroke, stream: liveStream)
                     }
+                }
+                if isInfiniteWhiteboard {
+                    wbDiagLastLiftTime = CACurrentMediaTime()
+                    let spineInfo: String
+                    if let sp = stroke.bakedSpine, !sp.isEmpty {
+                        let sMinX = sp.map(\.x).min() ?? 0
+                        let sMaxX = sp.map(\.x).max() ?? 0
+                        let sMinY = sp.map(\.y).min() ?? 0
+                        let sMaxY = sp.map(\.y).max() ?? 0
+                        spineInfo = String(format: "spine=%d spineX=[%.3f..%.3f] spineY=[%.3f..%.3f] dMinX=%.4f dMaxX=%.4f",
+                                           sp.count, sMinX, sMaxX, sMinY, sMaxY, sMinX - diagLiveMinX, sMaxX - diagLiveMaxX)
+                    } else {
+                        spineInfo = "spine=none"
+                    }
+                    let pMinX = stroke.points.map(\.x).min() ?? 0
+                    let pMaxX = stroke.points.map(\.x).max() ?? 0
+                    InkDiagnostics.shared.record(
+                        String(format: "[WB_DIAG][LIFT_POST] id=%@ tool=%@ rested=%@ %@ ptsX=[%.3f..%.3f]",
+                               String(stroke.id.uuidString.prefix(8)), stroke.tool.rawValue, stroke.restedAtLift == true ? "true" : "false",
+                               spineInfo, pMinX, pMaxX)
+                    )
                 }
                 // Always commit ONE unified InkStroke on the starting page; adjacent pages render its
                 // seamless overflow slice with 0.000px alignment, zero severing, and zero false connectors!
@@ -11490,9 +11569,16 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }
         var effectiveAzimuth = Double(touch.azimuthAngle(in: self))
         if (lockedTool ?? settings.selectedTool) == .calligraphyBrush {
+            let baseAngle = 45.0 * Double.pi / 180.0
+            let altD = Double(touch.altitudeAngle)
+            let tiltBlend = (altD > 0.01 && altD < 1.34) ? BrushMath.smoothstep(1.34, 1.08, altD) : 0.0
+            var rollOffset = 0.0
             if #available(iOS 17.5, *) {
-                effectiveAzimuth += Double(touch.rollAngle)
+                rollOffset = Double(touch.rollAngle)
             }
+            let tiltAz = effectiveAzimuth + 10.5 * Double.pi / 180.0
+            let azDiff = atan2(sin(tiltAz - baseAngle), cos(tiltAz - baseAngle))
+            effectiveAzimuth = baseAngle + azDiff * tiltBlend - rollOffset
         }
         return InkPoint(
             x: x, y: y,

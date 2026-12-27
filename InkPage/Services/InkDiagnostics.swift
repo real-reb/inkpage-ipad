@@ -792,7 +792,7 @@ final class InkDiagnostics: NSObject, MXMetricManagerSubscriber {
     }
 
     func record(_ message: String) {
-        if rows.count >= 400 { rows.removeFirst(80) }
+        if rows.count >= 1200 { rows.removeFirst(200) }
         rows.append("\(Int(ProcessInfo.processInfo.systemUptime * 1000)) \(message)")
     }
 

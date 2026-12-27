@@ -118,9 +118,35 @@ final class EditorViewModel: ObservableObject {
             self.revision = revision
         }
     }
+    private final class WhiteboardDiskEntry {
+        let image: UIImage
+        let signature: String
+        init(_ image: UIImage, signature: String) {
+            self.image = image
+            self.signature = signature
+        }
+    }
+    private static let sharedWhiteboardPreviews: NSCache<NSString, WhiteboardDiskEntry> = {
+        let cache = NSCache<NSString, WhiteboardDiskEntry>()
+        cache.totalCostLimit = 24 * 1024 * 1024
+        cache.countLimit = 40
+        return cache
+    }()
+    private static let sharedLayerThumbnails: NSCache<NSString, PreviewEntry> = {
+        let cache = NSCache<NSString, PreviewEntry>()
+        cache.totalCostLimit = 16 * 1024 * 1024
+        cache.countLimit = 160
+        return cache
+    }()
     private let pagePreviews: NSCache<NSString, PreviewEntry> = {
         let cache = NSCache<NSString, PreviewEntry>()
         cache.totalCostLimit = 36 * 1024 * 1024
+        cache.countLimit = 120
+        return cache
+    }()
+    private let layerThumbnails: NSCache<NSString, PreviewEntry> = {
+        let cache = NSCache<NSString, PreviewEntry>()
+        cache.totalCostLimit = 12 * 1024 * 1024
         cache.countLimit = 120
         return cache
     }()
@@ -3381,17 +3407,101 @@ final class EditorViewModel: ObservableObject {
         "\(pageID.uuidString)-\(Int(maxDimension.rounded()))" as NSString
     }
 
+    private static func whiteboardPreviewCacheDirectory() -> URL {
+        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let dir = base.appendingPathComponent("WhiteboardPagePreviews", isDirectory: true)
+        if !FileManager.default.fileExists(atPath: dir.path) {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        return dir
+    }
+
+    private func whiteboardPreviewSignature() -> String {
+        let c = ink.content(for: 0)
+        let ps = ink.effectivePaperStyle(for: 0)
+        let layerSig = ink.layers.map { "\($0.id.uuidString.prefix(6)):\($0.visible ? 1 : 0):\(Int(($0.opacity * 100).rounded()))" }.joined(separator: ",")
+        let lastStroke = c.strokes.last?.id.uuidString.prefix(8) ?? "0"
+        let lastImg = c.images.last?.id.uuidString.prefix(8) ?? "0"
+        let lastTxt = c.texts.last?.id.uuidString.prefix(8) ?? "0"
+        return "v1_\(c.strokes.count)_\(c.images.count)_\(c.texts.count)_\(c.tapes.count)_\(lastStroke)_\(lastImg)_\(lastTxt)_\(ps.template.rawValue)_\(ps.backgroundHex)_\(layerSig)"
+    }
+
+    private func whiteboardSharedKey(maxDimension: CGFloat) -> NSString {
+        "\(item.id.uuidString)-\(Int(maxDimension.rounded()))" as NSString
+    }
+
+    private func loadWhiteboardDiskPreview(expectedSignature: String?) -> (image: UIImage, matched: Bool)? {
+        let dir = Self.whiteboardPreviewCacheDirectory()
+        let imgURL = dir.appendingPathComponent("\(item.id.uuidString).png")
+        let sigURL = dir.appendingPathComponent("\(item.id.uuidString).sig")
+        guard let data = try? Data(contentsOf: imgURL), let img = UIImage(data: data) else { return nil }
+        let savedSig = (try? String(contentsOf: sigURL, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let matched = (expectedSignature != nil && savedSig == expectedSignature)
+        return (img, matched)
+    }
+
+    private static func saveWhiteboardDiskPreview(_ image: UIImage, itemID: UUID, signature: String) {
+        DispatchQueue.global(qos: .utility).async {
+            let dir = Self.whiteboardPreviewCacheDirectory()
+            let imgURL = dir.appendingPathComponent("\(itemID.uuidString).png")
+            let sigURL = dir.appendingPathComponent("\(itemID.uuidString).sig")
+            if let data = image.pngData() {
+                try? data.write(to: imgURL, options: .atomic)
+                try? signature.write(to: sigURL, atomically: true, encoding: .utf8)
+            }
+        }
+    }
+
     func cachedPreview(_ page: Int, maxDimension: CGFloat = 280) -> UIImage? {
         let id = pageID(for: page)
+        let rev = previewRevision(for: page)
         let key = previewCacheKey(pageID: id, maxDimension: maxDimension)
-        if let entry = pagePreviews.object(forKey: key), entry.revision == previewRevision(for: page) {
+        if let entry = pagePreviews.object(forKey: key), entry.revision == rev {
             return entry.image
         }
         // Fallback to any alternate resolution bucket cached for this pageID to avoid blank flashes.
         let altBucket: CGFloat = maxDimension <= 300 ? 360 : 260
         if let alt = pagePreviews.object(forKey: previewCacheKey(pageID: id, maxDimension: altBucket)),
-           alt.revision == previewRevision(for: page) {
+           alt.revision == rev {
             return alt.image
+        }
+        if item.isWhiteboard && page == 0 {
+            let sig = whiteboardPreviewSignature()
+            let sharedKey = whiteboardSharedKey(maxDimension: maxDimension)
+            if let shared = Self.sharedWhiteboardPreviews.object(forKey: sharedKey), shared.signature == sig {
+                pagePreviews.setObject(PreviewEntry(shared.image, revision: rev), forKey: key,
+                                       cost: Int(shared.image.size.width * shared.image.size.height * 4))
+                return shared.image
+            }
+            if let disk = loadWhiteboardDiskPreview(expectedSignature: sig), disk.matched {
+                let cost = Int(disk.image.size.width * disk.image.size.height * 4)
+                Self.sharedWhiteboardPreviews.setObject(WhiteboardDiskEntry(disk.image, signature: sig), forKey: sharedKey, cost: cost)
+                pagePreviews.setObject(PreviewEntry(disk.image, revision: rev), forKey: key, cost: cost)
+                return disk.image
+            }
+        }
+        return nil
+    }
+
+    /// Returns the most recently cached preview for this page (even if a stroke was just added)
+    /// so Page Manager never flashes a blank gray placeholder while the updated preview renders in the background.
+    func latestAvailablePreview(_ page: Int, maxDimension: CGFloat = 280) -> UIImage? {
+        let id = pageID(for: page)
+        if let entry = pagePreviews.object(forKey: previewCacheKey(pageID: id, maxDimension: maxDimension)) {
+            return entry.image
+        }
+        let altBucket: CGFloat = maxDimension <= 300 ? 360 : 260
+        if let alt = pagePreviews.object(forKey: previewCacheKey(pageID: id, maxDimension: altBucket)) {
+            return alt.image
+        }
+        if item.isWhiteboard && page == 0 {
+            if let shared = Self.sharedWhiteboardPreviews.object(forKey: whiteboardSharedKey(maxDimension: maxDimension)) {
+                return shared.image
+            }
+            if let disk = loadWhiteboardDiskPreview(expectedSignature: nil) {
+                return disk.image
+            }
         }
         return nil
     }
@@ -3402,6 +3512,8 @@ final class EditorViewModel: ObservableObject {
         let rev = previewRevision(for: page)
         let region = previewArea(page)
         let source = ink, board = item.isWhiteboard, url = store.pdfURL(for: item)
+        let wbSignature = (board && page == 0) ? whiteboardPreviewSignature() : nil
+        let wbItemID = item.id
         let scale = maxDimension / max(1, region.width, region.height)
         let op = BlockOperation()
         let image: UIImage? = await withTaskCancellationHandler {
@@ -3435,9 +3547,237 @@ final class EditorViewModel: ObservableObject {
         }
         guard !Task.isCancelled, let image else { return nil }
         let key = previewCacheKey(pageID: targetID, maxDimension: maxDimension)
-        pagePreviews.setObject(PreviewEntry(image, revision: rev), forKey: key,
-                               cost: Int(image.size.width * image.size.height * 4))
+        let cost = Int(image.size.width * image.size.height * 4)
+        pagePreviews.setObject(PreviewEntry(image, revision: rev), forKey: key, cost: cost)
+        if board && page == 0, let sig = wbSignature {
+            Self.sharedWhiteboardPreviews.setObject(WhiteboardDiskEntry(image, signature: sig),
+                                                    forKey: whiteboardSharedKey(maxDimension: maxDimension),
+                                                    cost: cost)
+            Self.saveWhiteboardDiskPreview(image, itemID: wbItemID, signature: sig)
+        }
         return image
+    }
+
+    // MARK: - Cached Layer Thumbnails (off-main-thread rendering, zero UI stalls)
+
+    private func layerThumbCacheKey(pageID: UUID, layerID: UUID) -> NSString {
+        "\(item.id.uuidString)-\(pageID.uuidString)-\(layerID.uuidString)" as NSString
+    }
+
+    func cachedLayerThumbnail(page: Int, layerID: UUID) -> UIImage? {
+        let key = layerThumbCacheKey(pageID: pageID(for: page), layerID: layerID)
+        let rev = previewRevision(for: page)
+        if let entry = layerThumbnails.object(forKey: key), entry.revision == rev {
+            return entry.image
+        }
+        if let shared = Self.sharedLayerThumbnails.object(forKey: key), shared.revision == rev {
+            layerThumbnails.setObject(shared, forKey: key, cost: Int(shared.image.size.width * shared.image.size.height * 4))
+            return shared.image
+        }
+        return nil
+    }
+
+    func latestLayerThumbnail(page: Int, layerID: UUID) -> UIImage? {
+        let key = layerThumbCacheKey(pageID: pageID(for: page), layerID: layerID)
+        if let entry = layerThumbnails.object(forKey: key) { return entry.image }
+        if let shared = Self.sharedLayerThumbnails.object(forKey: key) { return shared.image }
+        return nil
+    }
+
+    @MainActor func renderLayerThumbnail(page: Int, layerID: UUID) async -> UIImage? {
+        if let cached = cachedLayerThumbnail(page: page, layerID: layerID) { return cached }
+        let targetPageID = pageID(for: page)
+        let rev = previewRevision(for: page)
+        let isBoard = item.isWhiteboard
+        let pageContent = ink.content(for: page)
+        let firstLayerID = ink.layers.first?.id
+        let isFirst = (layerID == firstLayerID)
+        let pageSz = isBoard ? CGSize(width: 600, height: 460) : pageSize(page)
+
+        let ownedStrokes = pageContent.strokes.filter { ($0.layerID ?? firstLayerID) == layerID || (isFirst && $0.layerID == nil) }
+        let ownedImages = pageContent.images.filter { ($0.layerID ?? firstLayerID) == layerID || (isFirst && $0.layerID == nil) }
+        let ownedTexts = pageContent.texts.filter { ($0.layerID ?? firstLayerID) == layerID || (isFirst && $0.layerID == nil) }
+        let ownedTapes = pageContent.tapes.filter { ($0.layerID ?? firstLayerID) == layerID || (isFirst && $0.layerID == nil) }
+
+        let op = BlockOperation()
+        let image: UIImage? = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                var resumed = false
+                let resumeLock = NSLock()
+                func finish(_ img: UIImage?) {
+                    resumeLock.lock()
+                    defer { resumeLock.unlock() }
+                    guard !resumed else { return }
+                    resumed = true
+                    continuation.resume(returning: img)
+                }
+                op.addExecutionBlock { [weak op] in
+                    if op?.isCancelled == true {
+                        finish(nil)
+                        return
+                    }
+                    let rendered = autoreleasepool {
+                        Self.drawLayerThumbnailImage(
+                            strokes: ownedStrokes,
+                            images: ownedImages,
+                            texts: ownedTexts,
+                            tapes: ownedTapes,
+                            isBoard: isBoard,
+                            pageSize: pageSz
+                        )
+                    }
+                    finish(rendered)
+                }
+                op.completionBlock = { finish(nil) }
+                thumbnailQueue.addOperation(op)
+            }
+        } onCancel: {
+            op.cancel()
+        }
+        guard !Task.isCancelled, let image else { return nil }
+        let key = layerThumbCacheKey(pageID: targetPageID, layerID: layerID)
+        let entry = PreviewEntry(image, revision: rev)
+        let cost = Int(image.size.width * image.size.height * image.scale * image.scale * 4)
+        layerThumbnails.setObject(entry, forKey: key, cost: cost)
+        Self.sharedLayerThumbnails.setObject(entry, forKey: key, cost: cost)
+        return image
+    }
+
+    private static func drawLayerThumbnailImage(
+        strokes: [InkStroke],
+        images: [ImageAnnotation],
+        texts: [TextAnnotation],
+        tapes: [TapeAnnotation],
+        isBoard: Bool,
+        pageSize: CGSize
+    ) -> UIImage {
+        let thumbSize = CGSize(width: 54, height: 42)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 2
+        format.opaque = true
+        return UIGraphicsImageRenderer(size: thumbSize, format: format).image { rc in
+            let cg = rc.cgContext
+            // Clean bright paper background with subtle micro-grid feel for empty/sparse layers
+            UIColor.white.setFill()
+            cg.fill(CGRect(origin: .zero, size: thumbSize))
+
+            guard !strokes.isEmpty || !images.isEmpty || !texts.isEmpty || !tapes.isEmpty else {
+                // Subtle empty-layer diagonal hairline cue
+                cg.setStrokeColor(UIColor.systemGray5.cgColor)
+                cg.setLineWidth(0.75)
+                cg.move(to: CGPoint(x: 10, y: thumbSize.height - 10))
+                cg.addLine(to: CGPoint(x: thumbSize.width - 10, y: 10))
+                cg.strokePath()
+                return
+            }
+
+            let sourceRect: CGRect
+            if isBoard {
+                // Compute bounds from THIS layer's own content so distant layers never crush this layer into a dot
+                var union = CGRect.null
+                for s in strokes { union = union.union(InkGeometry.strokeBounds(s)) }
+                for im in images {
+                    union = union.union(CGRect(x: im.x, y: im.y, width: im.width, height: im.height))
+                }
+                for tx in texts {
+                    union = union.union(CGRect(x: tx.x, y: tx.y, width: max(20, tx.width), height: max(18, tx.fontSize * 1.4)))
+                }
+                for tp in tapes {
+                    union = union.union(InkGeometry.bounds(of: tp.points.map(\.cgPoint)))
+                }
+                if union.isNull || (union.width < 1 && union.height < 1) {
+                    sourceRect = CGRect(x: 0, y: 0, width: 320, height: 240)
+                } else {
+                    let minSpanW: CGFloat = 180
+                    let minSpanH: CGFloat = 140
+                    let w = max(union.width, minSpanW)
+                    let h = max(union.height, minSpanH)
+                    let centered = CGRect(x: union.midX - w * 0.5, y: union.midY - h * 0.5, width: w, height: h)
+                    let pad = max(20, max(w, h) * 0.14)
+                    sourceRect = centered.insetBy(dx: -pad, dy: -pad)
+                }
+            } else {
+                sourceRect = CGRect(origin: .zero, size: CGSize(width: max(1, pageSize.width), height: max(1, pageSize.height)))
+            }
+
+            let padPx: CGFloat = 5.0
+            let availW = max(1, thumbSize.width - padPx * 2)
+            let availH = max(1, thumbSize.height - padPx * 2)
+            let scale = min(availW / max(1, sourceRect.width), availH / max(1, sourceRect.height))
+            let ox = padPx + (availW - sourceRect.width * scale) * 0.5 - sourceRect.minX * scale
+            let oy = padPx + (availH - sourceRect.height * scale) * 0.5 - sourceRect.minY * scale
+
+            cg.setLineCap(.round)
+            cg.setLineJoin(.round)
+
+            for im in images {
+                let r = CGRect(x: ox + CGFloat(im.x) * scale, y: oy + CGFloat(im.y) * scale,
+                               width: max(3, CGFloat(im.width) * scale), height: max(3, CGFloat(im.height) * scale))
+                if let raw = Data(base64Encoded: im.imageBase64), let uiImg = UIImage(data: raw) {
+                    cg.saveGState()
+                    let clip = UIBezierPath(roundedRect: r, cornerRadius: 1.5).cgPath
+                    cg.addPath(clip)
+                    cg.clip()
+                    uiImg.draw(in: r)
+                    cg.restoreGState()
+                } else {
+                    cg.setFillColor(UIColor.systemBlue.withAlphaComponent(0.24).cgColor)
+                    let path = UIBezierPath(roundedRect: r, cornerRadius: 1.5).cgPath
+                    cg.addPath(path)
+                    cg.fillPath()
+                }
+            }
+            for tx in texts {
+                let r = CGRect(x: ox + CGFloat(tx.x) * scale, y: oy + CGFloat(tx.y) * scale,
+                               width: max(4, CGFloat(max(20, tx.width)) * scale),
+                               height: max(2, CGFloat(max(18, tx.fontSize * 1.4)) * scale))
+                cg.setFillColor(UIColor.label.withAlphaComponent(0.28).cgColor)
+                cg.addPath(UIBezierPath(roundedRect: r, cornerRadius: 1).cgPath)
+                cg.fillPath()
+            }
+            for tp in tapes where tp.points.count >= 2 {
+                cg.beginPath()
+                cg.move(to: CGPoint(x: ox + CGFloat(tp.points[0].x) * scale, y: oy + CGFloat(tp.points[0].y) * scale))
+                for pt in tp.points.dropFirst() {
+                    cg.addLine(to: CGPoint(x: ox + CGFloat(pt.x) * scale, y: oy + CGFloat(pt.y) * scale))
+                }
+                cg.setStrokeColor(UIColor(hex: tp.colorHex).withAlphaComponent(0.65).cgColor)
+                cg.setLineWidth(max(1.0, min(3.0, CGFloat(tp.width) * scale)))
+                cg.strokePath()
+            }
+            for s in strokes where !s.points.isEmpty {
+                let step = max(1, s.points.count / 28)
+                let path = CGMutablePath()
+                let first = s.points[0]
+                path.move(to: CGPoint(x: ox + CGFloat(first.x) * scale, y: oy + CGFloat(first.y) * scale))
+                if s.points.count == 1 {
+                    path.addLine(to: CGPoint(x: ox + CGFloat(first.x) * scale + 0.4, y: oy + CGFloat(first.y) * scale))
+                } else {
+                    var idx = step
+                    while idx < s.points.count {
+                        let pt = s.points[idx]
+                        path.addLine(to: CGPoint(x: ox + CGFloat(pt.x) * scale, y: oy + CGFloat(pt.y) * scale))
+                        idx += step
+                    }
+                    if let last = s.points.last {
+                        path.addLine(to: CGPoint(x: ox + CGFloat(last.x) * scale, y: oy + CGFloat(last.y) * scale))
+                    }
+                }
+                if s.shapeFilled == true {
+                    cg.saveGState()
+                    cg.addPath(path)
+                    cg.closePath()
+                    cg.setFillColor(UIColor(hex: s.effectiveFillColorHex).withAlphaComponent(0.32).cgColor)
+                    cg.fillPath()
+                    cg.restoreGState()
+                }
+                let col = UIColor(hex: s.colorHex).withAlphaComponent(s.tool == .highlighter ? 0.38 : 0.90)
+                cg.setStrokeColor(col.cgColor)
+                cg.setLineWidth(max(0.45, min(2.2, CGFloat(s.baseWidth) * scale * 1.15)))
+                cg.addPath(path)
+                cg.strokePath()
+            }
+        }
     }
 
     @MainActor func searchPreview(page: Int, region: CGRect) async -> UIImage? {
