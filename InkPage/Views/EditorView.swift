@@ -3799,10 +3799,10 @@ private struct EditorWorkspaceView: View {
                     layerTargets
                     Divider()
                     Button { activeViewModel.groupSelection(true) } label: {
-                        Label("组合", systemImage: "rectangle.3.group")
+                        Label { Text("组合") } icon: { Image(uiImage: MarkActionIcon.templateUIImage(.group, size: 17)) }
                     }
                     Button { activeViewModel.groupSelection(false) } label: {
-                        Label("取消组合", systemImage: "square.dashed")
+                        Label { Text("取消组合") } icon: { Image(uiImage: MarkActionIcon.templateUIImage(.ungroup, size: 17)) }
                     }
                     Divider()
                     Button(role: .destructive) { activeViewModel.deleteSelection() } label: {
@@ -3897,10 +3897,10 @@ private struct EditorWorkspaceView: View {
                     layerTargets
                     Divider()
                     Button { activeViewModel.groupSelection(true) } label: {
-                        Label("组合", systemImage: "rectangle.3.group")
+                        Label { Text("组合") } icon: { Image(uiImage: MarkActionIcon.templateUIImage(.group, size: 17)) }
                     }
                     Button { activeViewModel.groupSelection(false) } label: {
-                        Label("取消组合", systemImage: "square.dashed")
+                        Label { Text("取消组合") } icon: { Image(uiImage: MarkActionIcon.templateUIImage(.ungroup, size: 17)) }
                     }
                     Divider()
                     Button(role: .destructive) { activeViewModel.deleteSelection() } label: {
@@ -4140,10 +4140,10 @@ private struct EditorWorkspaceView: View {
                 }
                 Divider()
                 Button { activeViewModel.groupSelection(true) } label: {
-                    Label("组合", systemImage: "rectangle.3.group")
+                    Label { Text("组合") } icon: { Image(uiImage: MarkActionIcon.templateUIImage(.group, size: 17)) }
                 }
                 Button { activeViewModel.groupSelection(false) } label: {
-                    Label("取消组合", systemImage: "square.dashed")
+                    Label { Text("取消组合") } icon: { Image(uiImage: MarkActionIcon.templateUIImage(.ungroup, size: 17)) }
                 }
                 Divider()
                 Button(role: .destructive) { activeViewModel.deleteSelection() } label: {

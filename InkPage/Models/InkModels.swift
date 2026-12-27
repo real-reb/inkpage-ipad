@@ -45,7 +45,7 @@ enum ToolKind: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .fountainPen: return "scribble.variable"
         case .aeroPen: return "scribble.variable"
-        case .calligraphyBrush: return "paintbrush.pointed.fill"
+        case .calligraphyBrush: return "paintbrush.pointed"
         case .inkFeather: return "paintbrush.pointed"
         case .ballpoint: return "pencil.tip"
         case .pencil: return "pencil"

@@ -312,6 +312,8 @@ enum MarkActionIconKind: String {
     case cut
     case moveUp
     case moveDown
+    case group
+    case ungroup
     case bringToFront
     case sendToBack
     case exportPage
@@ -379,8 +381,17 @@ struct MarkActionIcon: View {
             ctx.fill(Path(ellipseIn: CGRect(x: s * 0.455, y: s * 0.295, width: s * 0.09, height: s * 0.09)), with: stroke)
 
         case .duplicate:
-            // Back dashed clone frame + front solid card with crisp '+' emblem
-            let back = Path(roundedRect: CGRect(x: s * 0.14, y: s * 0.14, width: s * 0.52, height: s * 0.52), cornerRadius: s * 0.11)
+            // Open L-shaped dashed back frame stopping cleanly at front card border (no dashed lines inside solid box)
+            let back = Path { p in
+                p.move(to: CGPoint(x: s * 0.30, y: s * 0.66))
+                p.addLine(to: CGPoint(x: s * 0.25, y: s * 0.66))
+                p.addQuadCurve(to: CGPoint(x: s * 0.14, y: s * 0.55), control: CGPoint(x: s * 0.14, y: s * 0.66))
+                p.addLine(to: CGPoint(x: s * 0.14, y: s * 0.25))
+                p.addQuadCurve(to: CGPoint(x: s * 0.25, y: s * 0.14), control: CGPoint(x: s * 0.14, y: s * 0.14))
+                p.addLine(to: CGPoint(x: s * 0.55, y: s * 0.14))
+                p.addQuadCurve(to: CGPoint(x: s * 0.66, y: s * 0.25), control: CGPoint(x: s * 0.66, y: s * 0.14))
+                p.addLine(to: CGPoint(x: s * 0.66, y: s * 0.30))
+            }
             ctx.stroke(back, with: stroke, style: dashStyle)
             let front = Path(roundedRect: CGRect(x: s * 0.34, y: s * 0.34, width: s * 0.52, height: s * 0.52), cornerRadius: s * 0.11)
             ctx.stroke(front, with: stroke, style: style)
@@ -431,21 +442,16 @@ struct MarkActionIcon: View {
             ctx.stroke(arrow, with: stroke, style: style)
 
         case .cut:
-            // Minimalist geometric shears + dashed trim line
-            ctx.stroke(Path(ellipseIn: CGRect(x: s * 0.13, y: s * 0.56, width: s * 0.24, height: s * 0.24)), with: stroke, style: style)
-            ctx.stroke(Path(ellipseIn: CGRect(x: s * 0.63, y: s * 0.56, width: s * 0.24, height: s * 0.24)), with: stroke, style: style)
+            // Clean horizontal minimalist shears matching SF Symbols scissors proportions
+            ctx.stroke(Path(ellipseIn: CGRect(x: s * 0.12, y: s * 0.17, width: s * 0.26, height: s * 0.26)), with: stroke, style: style)
+            ctx.stroke(Path(ellipseIn: CGRect(x: s * 0.12, y: s * 0.57, width: s * 0.26, height: s * 0.26)), with: stroke, style: style)
             let blades = Path { p in
-                p.move(to: CGPoint(x: s * 0.32, y: s * 0.59))
-                p.addLine(to: CGPoint(x: s * 0.66, y: s * 0.16))
-                p.move(to: CGPoint(x: s * 0.68, y: s * 0.59))
-                p.addLine(to: CGPoint(x: s * 0.34, y: s * 0.16))
+                p.move(to: CGPoint(x: s * 0.34, y: s * 0.61))
+                p.addLine(to: CGPoint(x: s * 0.86, y: s * 0.23))
+                p.move(to: CGPoint(x: s * 0.34, y: s * 0.39))
+                p.addLine(to: CGPoint(x: s * 0.86, y: s * 0.77))
             }
             ctx.stroke(blades, with: stroke, style: style)
-            let guide = Path { p in
-                p.move(to: CGPoint(x: s * 0.16, y: s * 0.88))
-                p.addLine(to: CGPoint(x: s * 0.84, y: s * 0.88))
-            }
-            ctx.stroke(guide, with: stroke, style: dashStyle)
 
         case .moveUp:
             // Rising solid tile over receding dashed base + crisp upward arrow
@@ -461,6 +467,49 @@ struct MarkActionIcon: View {
                 p.addLine(to: CGPoint(x: s * 0.89, y: s * 0.34))
             }
             ctx.stroke(upArrow, with: stroke, style: style)
+
+        case .group:
+            // Solid bounding box with 4 corner handles enclosing two overlapping rounded elements
+            let m = s * 0.14
+            let hs = s * 0.11
+            let corners = [CGPoint(x: m, y: m), CGPoint(x: s - m, y: m), CGPoint(x: m, y: s - m), CGPoint(x: s - m, y: s - m)]
+            for c in corners {
+                let rect = CGRect(x: c.x - hs * 0.5, y: c.y - hs * 0.5, width: hs, height: hs)
+                ctx.fill(Path(roundedRect: rect, cornerRadius: s * 0.022), with: stroke)
+            }
+            let frameEdges = Path { p in
+                p.move(to: CGPoint(x: m + hs * 0.5, y: m))
+                p.addLine(to: CGPoint(x: s - m - hs * 0.5, y: m))
+                p.move(to: CGPoint(x: m + hs * 0.5, y: s - m))
+                p.addLine(to: CGPoint(x: s - m - hs * 0.5, y: s - m))
+                p.move(to: CGPoint(x: m, y: m + hs * 0.5))
+                p.addLine(to: CGPoint(x: m, y: s - m - hs * 0.5))
+                p.move(to: CGPoint(x: s - m, y: m + hs * 0.5))
+                p.addLine(to: CGPoint(x: s - m, y: s - m - hs * 0.5))
+            }
+            ctx.stroke(frameEdges, with: stroke, style: style)
+            let objA = Path(roundedRect: CGRect(x: s * 0.27, y: s * 0.27, width: s * 0.28, height: s * 0.28), cornerRadius: s * 0.06)
+            ctx.stroke(objA, with: stroke, style: style)
+            let objB = Path { p in
+                p.move(to: CGPoint(x: s * 0.55, y: s * 0.45))
+                p.addLine(to: CGPoint(x: s * 0.67, y: s * 0.45))
+                p.addQuadCurve(to: CGPoint(x: s * 0.73, y: s * 0.51), control: CGPoint(x: s * 0.73, y: s * 0.45))
+                p.addLine(to: CGPoint(x: s * 0.73, y: s * 0.67))
+                p.addQuadCurve(to: CGPoint(x: s * 0.67, y: s * 0.73), control: CGPoint(x: s * 0.73, y: s * 0.73))
+                p.addLine(to: CGPoint(x: s * 0.51, y: s * 0.73))
+                p.addQuadCurve(to: CGPoint(x: s * 0.45, y: s * 0.67), control: CGPoint(x: s * 0.45, y: s * 0.73))
+                p.addLine(to: CGPoint(x: s * 0.45, y: s * 0.55))
+            }
+            ctx.stroke(objB, with: stroke, style: style)
+
+        case .ungroup:
+            // Dissolved dashed outer frame (no handles) + same two elements clearly separated
+            let outer = Path(roundedRect: CGRect(x: s * 0.12, y: s * 0.12, width: s * 0.76, height: s * 0.76), cornerRadius: s * 0.11)
+            ctx.stroke(outer, with: stroke, style: dashStyle)
+            let objA = Path(roundedRect: CGRect(x: s * 0.23, y: s * 0.23, width: s * 0.24, height: s * 0.24), cornerRadius: s * 0.055)
+            ctx.stroke(objA, with: stroke, style: style)
+            let objB = Path(roundedRect: CGRect(x: s * 0.53, y: s * 0.53, width: s * 0.24, height: s * 0.24), cornerRadius: s * 0.055)
+            ctx.stroke(objB, with: stroke, style: style)
 
         case .moveDown:
             // Sinking solid tile under receding dashed top + crisp downward arrow
@@ -681,7 +730,16 @@ struct MarkActionIcon: View {
             cg.fillEllipse(in: CGRect(x: s * 0.455, y: s * 0.295, width: s * 0.09, height: s * 0.09))
 
         case .duplicate:
-            strokeDashed(UIBezierPath(roundedRect: CGRect(x: s * 0.14, y: s * 0.14, width: s * 0.52, height: s * 0.52), cornerRadius: s * 0.11).cgPath)
+            let back = CGMutablePath()
+            back.move(to: CGPoint(x: s * 0.30, y: s * 0.66))
+            back.addLine(to: CGPoint(x: s * 0.25, y: s * 0.66))
+            back.addQuadCurve(to: CGPoint(x: s * 0.14, y: s * 0.55), control: CGPoint(x: s * 0.14, y: s * 0.66))
+            back.addLine(to: CGPoint(x: s * 0.14, y: s * 0.25))
+            back.addQuadCurve(to: CGPoint(x: s * 0.25, y: s * 0.14), control: CGPoint(x: s * 0.14, y: s * 0.14))
+            back.addLine(to: CGPoint(x: s * 0.55, y: s * 0.14))
+            back.addQuadCurve(to: CGPoint(x: s * 0.66, y: s * 0.25), control: CGPoint(x: s * 0.66, y: s * 0.14))
+            back.addLine(to: CGPoint(x: s * 0.66, y: s * 0.30))
+            strokeDashed(back)
             strokeSolid(UIBezierPath(roundedRect: CGRect(x: s * 0.34, y: s * 0.34, width: s * 0.52, height: s * 0.52), cornerRadius: s * 0.11).cgPath)
             let plus = CGMutablePath()
             plus.move(to: CGPoint(x: s * 0.60, y: s * 0.48))
@@ -721,18 +779,14 @@ struct MarkActionIcon: View {
             strokeSolid(arrow)
 
         case .cut:
-            strokeSolid(CGPath(ellipseIn: CGRect(x: s * 0.13, y: s * 0.56, width: s * 0.24, height: s * 0.24), transform: nil))
-            strokeSolid(CGPath(ellipseIn: CGRect(x: s * 0.63, y: s * 0.56, width: s * 0.24, height: s * 0.24), transform: nil))
+            strokeSolid(CGPath(ellipseIn: CGRect(x: s * 0.12, y: s * 0.17, width: s * 0.26, height: s * 0.26), transform: nil))
+            strokeSolid(CGPath(ellipseIn: CGRect(x: s * 0.12, y: s * 0.57, width: s * 0.26, height: s * 0.26), transform: nil))
             let blades = CGMutablePath()
-            blades.move(to: CGPoint(x: s * 0.32, y: s * 0.59))
-            blades.addLine(to: CGPoint(x: s * 0.66, y: s * 0.16))
-            blades.move(to: CGPoint(x: s * 0.68, y: s * 0.59))
-            blades.addLine(to: CGPoint(x: s * 0.34, y: s * 0.16))
+            blades.move(to: CGPoint(x: s * 0.34, y: s * 0.61))
+            blades.addLine(to: CGPoint(x: s * 0.86, y: s * 0.23))
+            blades.move(to: CGPoint(x: s * 0.34, y: s * 0.39))
+            blades.addLine(to: CGPoint(x: s * 0.86, y: s * 0.77))
             strokeSolid(blades)
-            let guide = CGMutablePath()
-            guide.move(to: CGPoint(x: s * 0.16, y: s * 0.88))
-            guide.addLine(to: CGPoint(x: s * 0.84, y: s * 0.88))
-            strokeDashed(guide)
 
         case .moveUp:
             strokeDashed(UIBezierPath(roundedRect: CGRect(x: s * 0.16, y: s * 0.58, width: s * 0.44, height: s * 0.28), cornerRadius: s * 0.08).cgPath)
@@ -744,6 +798,43 @@ struct MarkActionIcon: View {
             up.addLine(to: CGPoint(x: s * 0.78, y: s * 0.21))
             up.addLine(to: CGPoint(x: s * 0.89, y: s * 0.34))
             strokeSolid(up)
+
+        case .group:
+            let m = s * 0.14
+            let hs = s * 0.11
+            let corners = [CGPoint(x: m, y: m), CGPoint(x: s - m, y: m), CGPoint(x: m, y: s - m), CGPoint(x: s - m, y: s - m)]
+            cg.setFillColor(color.cgColor)
+            for c in corners {
+                let rect = CGRect(x: c.x - hs * 0.5, y: c.y - hs * 0.5, width: hs, height: hs)
+                cg.addPath(UIBezierPath(roundedRect: rect, cornerRadius: s * 0.022).cgPath)
+                cg.fillPath()
+            }
+            let frameEdges = CGMutablePath()
+            frameEdges.move(to: CGPoint(x: m + hs * 0.5, y: m))
+            frameEdges.addLine(to: CGPoint(x: s - m - hs * 0.5, y: m))
+            frameEdges.move(to: CGPoint(x: m + hs * 0.5, y: s - m))
+            frameEdges.addLine(to: CGPoint(x: s - m - hs * 0.5, y: s - m))
+            frameEdges.move(to: CGPoint(x: m, y: m + hs * 0.5))
+            frameEdges.addLine(to: CGPoint(x: m, y: s - m - hs * 0.5))
+            frameEdges.move(to: CGPoint(x: s - m, y: m + hs * 0.5))
+            frameEdges.addLine(to: CGPoint(x: s - m, y: s - m - hs * 0.5))
+            strokeSolid(frameEdges)
+            strokeSolid(UIBezierPath(roundedRect: CGRect(x: s * 0.27, y: s * 0.27, width: s * 0.28, height: s * 0.28), cornerRadius: s * 0.06).cgPath)
+            let objB = CGMutablePath()
+            objB.move(to: CGPoint(x: s * 0.55, y: s * 0.45))
+            objB.addLine(to: CGPoint(x: s * 0.67, y: s * 0.45))
+            objB.addQuadCurve(to: CGPoint(x: s * 0.73, y: s * 0.51), control: CGPoint(x: s * 0.73, y: s * 0.45))
+            objB.addLine(to: CGPoint(x: s * 0.73, y: s * 0.67))
+            objB.addQuadCurve(to: CGPoint(x: s * 0.67, y: s * 0.73), control: CGPoint(x: s * 0.73, y: s * 0.73))
+            objB.addLine(to: CGPoint(x: s * 0.51, y: s * 0.73))
+            objB.addQuadCurve(to: CGPoint(x: s * 0.45, y: s * 0.67), control: CGPoint(x: s * 0.45, y: s * 0.73))
+            objB.addLine(to: CGPoint(x: s * 0.45, y: s * 0.55))
+            strokeSolid(objB)
+
+        case .ungroup:
+            strokeDashed(UIBezierPath(roundedRect: CGRect(x: s * 0.12, y: s * 0.12, width: s * 0.76, height: s * 0.76), cornerRadius: s * 0.11).cgPath)
+            strokeSolid(UIBezierPath(roundedRect: CGRect(x: s * 0.23, y: s * 0.23, width: s * 0.24, height: s * 0.24), cornerRadius: s * 0.055).cgPath)
+            strokeSolid(UIBezierPath(roundedRect: CGRect(x: s * 0.53, y: s * 0.53, width: s * 0.24, height: s * 0.24), cornerRadius: s * 0.055).cgPath)
 
         case .moveDown:
             strokeDashed(UIBezierPath(roundedRect: CGRect(x: s * 0.16, y: s * 0.18, width: s * 0.44, height: s * 0.28), cornerRadius: s * 0.08).cgPath)
@@ -943,30 +1034,48 @@ private struct CalligraphyBrushIcon: View {
                 CGPoint(x: ox + x * s, y: oy + y * s)
             }
 
-            // Tapered brush handle (upper-right diagonal, matching paintbrush.pointed.fill)
-            var handle = Path()
-            handle.move(to: pt(12.6, 15.6))
-            handle.addCurve(to: pt(26.6, 3.6),
-                            control1: pt(16.8, 10.8),
-                            control2: pt(22.4, 6.2))
-            handle.addQuadCurve(to: pt(28.4, 5.4), control: pt(28.2, 3.8))
-            handle.addCurve(to: pt(16.4, 19.4),
-                            control1: pt(25.8, 9.6),
-                            control2: pt(21.2, 15.2))
-            handle.closeSubpath()
-            ctx.fill(handle, with: .color(bodyColor))
+            let bodyStroke = StrokeStyle(lineWidth: 2.1 * s, lineCap: .round, lineJoin: .round)
+            let tipStroke = StrokeStyle(lineWidth: 2.15 * s, lineCap: .round, lineJoin: .round)
+            let accentStroke = StrokeStyle(lineWidth: 2.0 * s, lineCap: .round, lineJoin: .round)
 
-            // Pointed S-curved brush head / tuft (笔头) tinted in active brush ink color
+            // Hollow S-curved brush head / tuft (笔头) tinted in active brush ink color
             var tip = Path()
-            tip.move(to: pt(11.3, 17.0))
-            tip.addCurve(to: pt(3.2, 27.2),
-                         control1: pt(7.2, 18.6),
-                         control2: pt(7.0, 25.0))
-            tip.addCurve(to: pt(15.0, 20.7),
-                         control1: pt(8.6, 28.4),
-                         control2: pt(14.8, 25.6))
+            tip.move(to: pt(12.2, 15.6))
+            tip.addCurve(to: pt(3.6, 27.6),
+                         control1: pt(7.6, 17.5),
+                         control2: pt(7.4, 24.4))
+            tip.addCurve(to: pt(16.4, 19.8),
+                         control1: pt(9.4, 28.4),
+                         control2: pt(15.2, 24.8))
             tip.closeSubpath()
-            ctx.fill(tip, with: .color(inkColor))
+            ctx.fill(tip, with: .color(inkColor.opacity(0.15)))
+            ctx.stroke(tip, with: .color(inkColor), style: tipStroke)
+
+            // Inner bristle accent line (matching ToolaeroPenDetail / ToolpencilDetail wireframe language)
+            var innerInk = Path()
+            innerInk.move(to: pt(6.0, 25.8))
+            innerInk.addCurve(to: pt(12.2, 20.4),
+                              control1: pt(8.4, 24.4),
+                              control2: pt(10.4, 22.6))
+            ctx.stroke(innerInk, with: .color(inkColor), style: accentStroke)
+
+            // Hollow tapered brush handle + ferrule collar (matching 2.1pt wireframe toolbar icons)
+            var handle = Path()
+            handle.move(to: pt(12.2, 15.6))
+            handle.addCurve(to: pt(26.4, 3.8),
+                            control1: pt(16.5, 11.0),
+                            control2: pt(22.0, 6.4))
+            handle.addQuadCurve(to: pt(28.2, 5.6), control: pt(28.1, 3.9))
+            handle.addCurve(to: pt(16.4, 19.8),
+                            control1: pt(25.6, 10.0),
+                            control2: pt(21.0, 15.5))
+            handle.closeSubpath()
+            ctx.stroke(handle, with: .color(bodyColor), style: bodyStroke)
+
+            var collar = Path()
+            collar.move(to: pt(14.3, 13.6))
+            collar.addLine(to: pt(18.4, 17.7))
+            ctx.stroke(collar, with: .color(bodyColor), style: bodyStroke)
         }
         .aspectRatio(1, contentMode: .fit)
     }
