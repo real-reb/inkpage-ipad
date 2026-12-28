@@ -6229,7 +6229,12 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private var textKeyboardObservers: [NSObjectProtocol] = []
     private var textBoxIsNewlyCreated = false
     private var textBoxLastKeyboardHeight: CGFloat = 0
+    private var lastKnownKeyboardScreenFrame: CGRect?
     private var whiteboardTextScrollTimer: Timer?
+    private weak var savedTextScrollView: UIScrollView?
+    private var savedTextScrollBottomInset: CGFloat?
+    private weak var pendingTextDismissTouch: UITouch?
+    private var pendingTextDismissStartWin: CGPoint = .zero
 
     /// Finds the enclosing PDFView's internal UIScrollView (skipping the UITextView itself).
     private func enclosingPDFScrollView() -> UIScrollView? {
@@ -6310,61 +6315,114 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     }
                 }
 
-                // Smoothly scroll by the minimal distance needed so the full text box stays visible above the keyboard.
-                if name == UIResponder.keyboardWillShowNotification || name == UIResponder.keyboardWillChangeFrameNotification {
-                    let kbHeight = kbFrame?.height ?? 0
-                    if kbHeight > 20 && (self.textBoxIsNewlyCreated || abs(kbHeight - self.textBoxLastKeyboardHeight) > 8) {
-                        self.textBoxLastKeyboardHeight = kbHeight
-                        self.smoothScrollTextBoxIntoView(keyboardEndFrameInScreen: kbFrame, duration: duration)
-                    }
+                // Always keep text box & caret unobstructed by the keyboard at the current viewport zoom.
+                if let kbFrame {
+                    self.lastKnownKeyboardScreenFrame = kbFrame
+                }
+                let kbHeight = kbFrame?.height ?? self.lastKnownKeyboardScreenFrame?.height ?? 0
+                if kbHeight > 20 {
+                    self.textBoxLastKeyboardHeight = kbHeight
+                    self.smoothScrollTextBoxIntoView(
+                        keyboardEndFrameInScreen: kbFrame ?? self.lastKnownKeyboardScreenFrame,
+                        duration: duration
+                    )
                 }
             }
         }
     }
 
-    /// Computes the minimal horizontal & vertical shift so the entire active text box is comfortably visible
-    /// without being occluded by the software keyboard or top chrome, then smoothly animates there.
+    /// Computes the minimal horizontal & vertical shift so the active text box (and/or active cursor
+    /// at high zoom) is comfortably visible without being occluded by the keyboard or top chrome,
+    /// adding temporary bottom scroll clearance if needed so even bottom-of-page boxes scroll cleanly.
     private func smoothScrollTextBoxIntoView(keyboardEndFrameInScreen: CGRect?, duration: TimeInterval) {
         guard let editor = inlineText, let win = window else { return }
         let editorRectInWin = editor.convert(editor.bounds, to: win)
         guard !editorRectInWin.isNull, !editorRectInWin.isEmpty else { return }
 
+        let rawKB = keyboardEndFrameInScreen ?? lastKnownKeyboardScreenFrame
         let kbRectInWin: CGRect = {
-            guard let raw = keyboardEndFrameInScreen, raw.height > 20 else { return .zero }
+            guard let raw = rawKB, raw.height > 20 else { return .zero }
             return win.convert(raw, from: nil)
         }()
 
-        if isInfiniteWhiteboard {
-            let viewportInWin = convert(bounds, to: win)
-            let topSafeY = viewportInWin.minY + 96
-            let kbTopY = kbRectInWin.height > 20 ? kbRectInWin.minY : viewportInWin.maxY
-            let bottomSafeY = min(viewportInWin.maxY, kbTopY) - 28
-            let leftSafeX = viewportInWin.minX + 20
-            let rightSafeX = viewportInWin.maxX - 20
+        // Compute the visible focus band: prefer full text box (+18pt bottom drag handle clearance)
+        // when it fits cleanly above the keyboard; if zoomed in / tall box, focus on active caret band!
+        let caretRectInWin: CGRect = {
+            let pos = editor.selectedTextRange?.end ?? editor.endOfDocument
+            let raw = editor.caretRect(for: pos)
+            guard !raw.isNull, !raw.isInfinite, raw.height > 0 else { return editorRectInWin }
+            return editor.convert(raw, to: win)
+        }()
+
+        func computeShift(
+            in viewportRect: CGRect,
+            topSafeY: CGFloat,
+            bottomSafeY: CGFloat,
+            leftSafeX: CGFloat,
+            rightSafeX: CGFloat
+        ) -> CGPoint {
+            let boxPad = CGRect(
+                x: editorRectInWin.minX - 6,
+                y: editorRectInWin.minY - 8,
+                width: editorRectInWin.width + 12,
+                height: editorRectInWin.height + 24
+            )
+            let availH = max(44, bottomSafeY - topSafeY)
+            let focusBand: CGRect
+            if boxPad.height <= availH {
+                focusBand = boxPad
+            } else {
+                // High zoom or tall text box: guarantee the active caret & its immediate neighborhood stay visible.
+                focusBand = CGRect(
+                    x: min(caretRectInWin.minX - 18, editorRectInWin.minX),
+                    y: max(boxPad.minY, caretRectInWin.minY - 22),
+                    width: max(40, caretRectInWin.width + 36),
+                    height: min(availH, max(44, caretRectInWin.height + 54))
+                )
+            }
 
             var deltaY: CGFloat = 0
-            if editorRectInWin.maxY > bottomSafeY {
-                let needed = editorRectInWin.maxY - bottomSafeY
-                let headroom = max(0, editorRectInWin.minY - topSafeY)
-                deltaY = editorRectInWin.height > (bottomSafeY - topSafeY)
-                    ? (editorRectInWin.minY - topSafeY)
-                    : min(needed, headroom)
-            } else if editorRectInWin.minY < topSafeY {
-                deltaY = editorRectInWin.minY - topSafeY
+            if focusBand.maxY > bottomSafeY {
+                deltaY = focusBand.maxY - bottomSafeY
+                let maxUp = max(0, focusBand.minY - topSafeY)
+                if boxPad.height > availH {
+                    // When tall/zoomed, don't clip the caret below the keyboard just to preserve box top above viewport!
+                    deltaY = focusBand.maxY - bottomSafeY
+                } else {
+                    deltaY = min(deltaY, maxUp)
+                }
+            } else if focusBand.minY < topSafeY {
+                deltaY = focusBand.minY - topSafeY
             }
 
             var deltaX: CGFloat = 0
-            if editorRectInWin.maxX > rightSafeX {
-                let needed = editorRectInWin.maxX - rightSafeX
-                let headroom = max(0, editorRectInWin.minX - leftSafeX)
-                deltaX = min(needed, headroom)
-            } else if editorRectInWin.minX < leftSafeX {
-                deltaX = editorRectInWin.minX - leftSafeX
+            if focusBand.maxX > rightSafeX {
+                let needed = focusBand.maxX - rightSafeX
+                let headroom = max(0, focusBand.minX - leftSafeX)
+                deltaX = focusBand.width > (rightSafeX - leftSafeX)
+                    ? (caretRectInWin.midX - (leftSafeX + rightSafeX) * 0.5)
+                    : min(needed, headroom)
+            } else if focusBand.minX < leftSafeX {
+                deltaX = focusBand.minX - leftSafeX
             }
+            return CGPoint(x: deltaX, y: deltaY)
+        }
 
-            guard hypot(deltaX, deltaY) > 1.5 else { return }
+        if isInfiniteWhiteboard {
+            let viewportInWin = convert(bounds, to: win)
+            let topSafeY = viewportInWin.minY + max(win.safeAreaInsets.top + 88, 118)
+            let kbTopY = kbRectInWin.height > 20 ? kbRectInWin.minY : viewportInWin.maxY
+            let bottomSafeY = min(viewportInWin.maxY, kbTopY) - 24
+            let delta = computeShift(
+                in: viewportInWin,
+                topSafeY: topSafeY,
+                bottomSafeY: bottomSafeY,
+                leftSafeX: viewportInWin.minX + 20,
+                rightSafeX: viewportInWin.maxX - 20
+            )
+            guard hypot(delta.x, delta.y) > 1.5 else { return }
             let startOffset = cameraOffset
-            let targetOffset = CGPoint(x: startOffset.x - deltaX, y: startOffset.y - deltaY)
+            let targetOffset = CGPoint(x: startOffset.x - delta.x, y: startOffset.y - delta.y)
             whiteboardTextScrollTimer?.invalidate()
             let totalDuration = max(0.22, min(0.36, duration))
             let startTime = CACurrentMediaTime()
@@ -6395,33 +6453,36 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let scrollRectInWin = scroll.convert(scroll.bounds, to: win)
         guard scrollRectInWin.width > 1, scrollRectInWin.height > 1 else { return }
 
-        let topSafeY = scrollRectInWin.minY + max(scroll.adjustedContentInset.top, 84)
+        let topSafeY = scrollRectInWin.minY + max(scroll.adjustedContentInset.top, win.safeAreaInsets.top + 96, 118)
         let kbTopY = kbRectInWin.height > 20 ? kbRectInWin.minY : scrollRectInWin.maxY
-        let bottomSafeY = min(scrollRectInWin.maxY, kbTopY) - 28
-        let leftSafeX = scrollRectInWin.minX + 16
-        let rightSafeX = scrollRectInWin.maxX - 16
+        let bottomSafeY = min(scrollRectInWin.maxY, kbTopY) - 24
 
-        var deltaY: CGFloat = 0
-        if editorRectInWin.maxY > bottomSafeY {
-            let needed = editorRectInWin.maxY - bottomSafeY
-            let headroom = max(0, editorRectInWin.minY - topSafeY)
-            deltaY = editorRectInWin.height > (bottomSafeY - topSafeY)
-                ? (editorRectInWin.minY - topSafeY)
-                : min(needed, headroom)
-        } else if editorRectInWin.minY < topSafeY {
-            deltaY = editorRectInWin.minY - topSafeY
+        // Add temporary bottom contentInset while editing so bottom-of-page / last-page text boxes
+        // can actually scroll upward above the keyboard instead of hitting maxY prematurely.
+        let kbOverlap = max(0, scrollRectInWin.maxY - kbTopY)
+        if kbOverlap > 20 {
+            if savedTextScrollView !== scroll {
+                if let oldScroll = savedTextScrollView, let oldInset = savedTextScrollBottomInset {
+                    oldScroll.contentInset.bottom = oldInset
+                }
+                savedTextScrollView = scroll
+                savedTextScrollBottomInset = scroll.contentInset.bottom
+            }
+            let baseBottom = savedTextScrollBottomInset ?? scroll.contentInset.bottom
+            let neededBottom = baseBottom + (kbOverlap + 44) * (scroll.bounds.height / scrollRectInWin.height)
+            if scroll.contentInset.bottom < neededBottom - 1 {
+                scroll.contentInset.bottom = neededBottom
+            }
         }
 
-        var deltaX: CGFloat = 0
-        if editorRectInWin.maxX > rightSafeX {
-            let needed = editorRectInWin.maxX - rightSafeX
-            let headroom = max(0, editorRectInWin.minX - leftSafeX)
-            deltaX = min(needed, headroom)
-        } else if editorRectInWin.minX < leftSafeX {
-            deltaX = editorRectInWin.minX - leftSafeX
-        }
-
-        guard hypot(deltaX, deltaY) > 1.5 else { return }
+        let delta = computeShift(
+            in: scrollRectInWin,
+            topSafeY: topSafeY,
+            bottomSafeY: bottomSafeY,
+            leftSafeX: scrollRectInWin.minX + 16,
+            rightSafeX: scrollRectInWin.maxX - 16
+        )
+        guard hypot(delta.x, delta.y) > 1.5 else { return }
 
         let baseOffset = textScrollLockedOffset ?? scroll.contentOffset
         let ratioX = scroll.bounds.width / scrollRectInWin.width
@@ -6431,12 +6492,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let minY = -scroll.adjustedContentInset.top
         let maxY = max(minY, scroll.contentSize.height - scroll.bounds.height + scroll.adjustedContentInset.bottom)
         let targetOffset = CGPoint(
-            x: min(maxX, max(minX, baseOffset.x + deltaX * ratioX)),
-            y: min(maxY, max(minY, baseOffset.y + deltaY * ratioY))
+            x: min(maxX, max(minX, baseOffset.x + delta.x * ratioX)),
+            y: min(maxY, max(minY, baseOffset.y + delta.y * ratioY))
         )
         guard hypot(targetOffset.x - baseOffset.x, targetOffset.y - baseOffset.y) > 1.0 else { return }
 
-        // Advance lock token & target so earlier preserveEnclosingScrollOffset checkpoints don't pull back.
         textScrollLockedOffset = targetOffset
         textScrollLockToken &+= 1
         let animDuration = max(0.24, min(0.38, duration))
@@ -6448,6 +6508,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             options: [.curveEaseOut, .beginFromCurrentState, .allowUserInteraction]
         ) {
             scroll.contentOffset = targetOffset
+        } completion: { [weak self] _ in
+            guard let self, let activeEditor = self.inlineText else { return }
+            self.positionText(activeEditor)
         }
     }
 
@@ -6458,14 +6521,23 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         textKeyboardObservers.removeAll()
         whiteboardTextScrollTimer?.invalidate()
         whiteboardTextScrollTimer = nil
+        if let scroll = savedTextScrollView, let baseBottom = savedTextScrollBottomInset {
+            scroll.contentInset.bottom = baseBottom
+        }
+        savedTextScrollView = nil
+        savedTextScrollBottomInset = nil
         textScrollLockedOffset = nil
         textScrollLockToken &+= 1
         textBoxIsNewlyCreated = false
         textBoxLastKeyboardHeight = 0
+        lastKnownKeyboardScreenFrame = nil
+        pendingTextDismissTouch = nil
     }
 
-    /// Hides the floating action bar during scroll/pan/zoom while keeping the text box alive (never deletes on scroll/zoom).
+    /// Hides ONLY the floating action bar during scroll/pan/zoom while keeping keyboard & drag handles active.
     private func repositionTextChromeDuringNavigation(_ editor: UITextView) {
+        textScrollLockedOffset = nil
+        textScrollLockToken &+= 1
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
@@ -6476,10 +6548,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             editor.transform = CGAffineTransform(rotationAngle: textAngle).scaledBy(x: ratio / d, y: ratio / d)
         }
         let unit = 1 / max(0.05, zoomRenderScale)
-        if let panel = textBackdrop {
-            panel.isHidden = true
-        }
-        textPalettePopover?.isHidden = true
+        hideTextActionBar()
         for control in editorControls {
             let x = control.tag == 0 ? editor.bounds.width * 0.5 : (control.tag % 2 == 0 ? editor.bounds.width : 0)
             control.transform = CGAffineTransform(scaleX: unit, y: unit)
@@ -6568,9 +6637,20 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     pop.bounds = CGRect(x: 0, y: 0, width: popW, height: popH)
                     pop.transform = CGAffineTransform(scaleX: unit, y: unit)
                     let minWinY = (winArea?.minY ?? bounds.minY) + 56 * unit
+                    let maxWinY = (winArea?.maxY ?? bounds.maxY) - 24 * unit
                     let aboveCenterY = panel.frame.minY - 8 * unit - (popH * 0.5) * unit
                     let belowCenterY = panel.frame.maxY + 8 * unit + (popH * 0.5) * unit
-                    let popCenterY = (aboveCenterY - (popH * 0.5) * unit >= minWinY) ? aboveCenterY : belowCenterY
+                    let panelAboveBox = panel.center.y < editor.frame.midY
+                    let popCenterY: CGFloat
+                    if panelAboveBox {
+                        // Prefer opening UPWARD away from text box center unless squeezed at top
+                        let aboveFits = (aboveCenterY - (popH * 0.5) * unit >= minWinY)
+                        popCenterY = aboveFits ? aboveCenterY : belowCenterY
+                    } else {
+                        // Bar is below text box -> prefer opening DOWNWARD away from text box center unless squeezed at bottom
+                        let belowFits = (belowCenterY + (popH * 0.5) * unit <= maxWinY)
+                        popCenterY = belowFits ? belowCenterY : aboveCenterY
+                    }
                     var popCenterX = panel.center.x
                     if let winArea {
                         let halfW = (popW * 0.5) * unit
@@ -6616,11 +6696,17 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         preserveEnclosingScrollOffset(duration: 0.16) {
             positionText(textView)
         }
+        if let kbFrame = lastKnownKeyboardScreenFrame, kbFrame.height > 20 {
+            smoothScrollTextBoxIntoView(keyboardEndFrameInScreen: kbFrame, duration: 0.22)
+        }
         syncTextFormattingBar()
     }
 
     func textViewDidChangeSelection(_ textView: UITextView) {
         syncTextFormattingBar()
+        if let kbFrame = lastKnownKeyboardScreenFrame, kbFrame.height > 20 {
+            smoothScrollTextBoxIntoView(keyboardEndFrameInScreen: kbFrame, duration: 0.20)
+        }
     }
 
     func textViewDidEndEditing(_ textView: UITextView) {
@@ -9814,6 +9900,20 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     return
                 }
             }
+            let allTouchCount = event?.allTouches?.count ?? touches.count
+            if let directTouch = touches.first(where: { $0.type == .direct }) {
+                // Keep keyboard & drag handles open while scrolling/pinching; only hide action bar.
+                // Defer resignation to touchesEnded ONLY if this turns out to be a genuine static tap.
+                hideTextActionBar()
+                if allTouchCount <= 1 && touches.count <= 1 {
+                    pendingTextDismissTouch = directTouch
+                    pendingTextDismissStartWin = directTouch.location(in: window)
+                } else {
+                    pendingTextDismissTouch = nil
+                }
+                return
+            }
+            pendingTextDismissTouch = nil
             dismissedTextAt = CACurrentMediaTime()
             editor.resignFirstResponder()
             return
@@ -10254,6 +10354,14 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        if let pending = pendingTextDismissTouch {
+            let cur = pending.location(in: window)
+            let allCount = event?.allTouches?.count ?? touches.count
+            if allCount > 1 || isNavigatingWhiteboard
+                || hypot(cur.x - pendingTextDismissStartWin.x, cur.y - pendingTextDismissStartWin.y) > 8 {
+                pendingTextDismissTouch = nil
+            }
+        }
         guard let active = activeTouch, touches.contains(active) else { return }
         if active.type == .pencil {
             Self.lastPencilActivityUptime = ProcessInfo.processInfo.systemUptime
@@ -10730,6 +10838,18 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        if let pending = pendingTextDismissTouch, touches.contains(pending) {
+            pendingTextDismissTouch = nil
+            let cur = pending.location(in: window)
+            let scroll = enclosingPDFScrollView()
+            let scrollBusy = (scroll?.isDragging == true) || (scroll?.isDecelerating == true) || (scroll?.isZooming == true)
+            let moved = hypot(cur.x - pendingTextDismissStartWin.x, cur.y - pendingTextDismissStartWin.y)
+            let allCount = event?.allTouches?.count ?? touches.count
+            if !isNavigatingWhiteboard && !scrollBusy && allCount <= 1 && moved <= 8, let editor = inlineText {
+                dismissedTextAt = CACurrentMediaTime()
+                editor.resignFirstResponder()
+            }
+        }
         guard let active = activeTouch, touches.contains(active) else { return }
         let settings = settingsProvider()
         let currentTool = lockedTool ?? settings.selectedTool
@@ -11224,6 +11344,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        if let pending = pendingTextDismissTouch, touches.contains(pending) {
+            // Scroll or pinch took over: keep keyboard & drag handles active!
+            pendingTextDismissTouch = nil
+        }
         guard let active = activeTouch, touches.contains(active) else { return }
         if lockedTool == .lasso && isMovingSelection {
             InkDiagnostics.shared.record("sel_drag_cancel p\(pageIndex) reason=touchesCancelled travel=\(Int(lassoMaxViewTravel))")

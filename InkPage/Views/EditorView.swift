@@ -408,6 +408,7 @@ private struct EditorWorkspaceView: View {
     @State private var showingInNoteScanner = false
     @State private var pendingInNoteImport: ImportRequest?
     @State private var showingPDFMarkupColors = false
+    @State private var pdfMarkupPopoverArrowEdge: Edge = .bottom
     @State private var lookupTerm: String?
     @State private var translateShareText: String?
 
@@ -491,6 +492,7 @@ private struct EditorWorkspaceView: View {
     @State private var showFilters = false
     @State private var showingLassoColorPopover = false
     @State private var showingLassoFillColorPopover = false
+    @State private var selectionPopoverArrowEdge: Edge = .bottom
     @State private var eyedropperSession: EyedropperSession? = nil
     @State private var showColorRow = true
     @State private var selectionBarWidth:CGFloat = 600
@@ -642,6 +644,12 @@ private struct EditorWorkspaceView: View {
                                 let half = min(selectionBarWidth/2 + 4, geo.size.width / 2)
                                 let topClearance: CGFloat = effectiveToolbarDockEdge == .top ? 128 : 80
                                 let y = top > topClearance ? (top - 48) : (bottom + 114 < geo.size.height ? bottom + 74 : max(topClearance - 32, top - 48))
+                                let resolvedBarY = min(max(40, y), geo.size.height - 38)
+                                let desiredArrowEdge = awayPopoverEdge(
+                                    barMidY: resolvedBarY,
+                                    targetMidY: (top + bottom) * 0.5,
+                                    containerHeight: geo.size.height
+                                )
                                 let needsScroll = selectionBarWidth > geo.size.width - 16
                                 Group {
                                     if needsScroll {
@@ -669,7 +677,15 @@ private struct EditorWorkspaceView: View {
                                     }
                                     #endif
                                 .position(x: min(max(half, x), geo.size.width - half),
-                                          y: min(max(40, y), geo.size.height - 38))
+                                          y: resolvedBarY)
+                                .onAppear {
+                                    if selectionPopoverArrowEdge != desiredArrowEdge {
+                                        selectionPopoverArrowEdge = desiredArrowEdge
+                                    }
+                                }
+                                .onChange(of: desiredArrowEdge) { nextEdge in
+                                    selectionPopoverArrowEdge = nextEdge
+                                }
                         }
                     }
                     .opacity(isEyedropperActive ? 0 : 1)
@@ -700,9 +716,24 @@ private struct EditorWorkspaceView: View {
                         let top = markupSel.screenBounds.minY - origin.y
                         let bottom = markupSel.screenBounds.maxY - origin.y
                         let y = top > 96 ? top - 36 : min(geo.size.height - 44, bottom + 36)
+                        let resolvedY = min(max(44, y), geo.size.height - 40)
+                        let desiredMarkupEdge = awayPopoverEdge(
+                            barMidY: resolvedY,
+                            targetMidY: (top + bottom) * 0.5,
+                            containerHeight: geo.size.height,
+                            neededPopHeight: 110
+                        )
                         pdfMarkupEditBar(markup)
                             .position(x: min(max(165, x), max(165, geo.size.width - 165)),
-                                      y: min(max(44, y), geo.size.height - 40))
+                                      y: resolvedY)
+                            .onAppear {
+                                if pdfMarkupPopoverArrowEdge != desiredMarkupEdge {
+                                    pdfMarkupPopoverArrowEdge = desiredMarkupEdge
+                                }
+                            }
+                            .onChange(of: desiredMarkupEdge) { nextEdge in
+                                pdfMarkupPopoverArrowEdge = nextEdge
+                            }
                     }
                     .opacity(isEyedropperActive ? 0 : 1)
                     .allowsHitTesting(!isEyedropperActive)
@@ -773,6 +804,7 @@ private struct EditorWorkspaceView: View {
         }
         .frame(width: rootGeo.size.width, height: rootGeo.size.height)
         }
+        .ignoresSafeArea(.keyboard)
         #if targetEnvironment(simulator)
         .onAppear {
             if CommandLine.arguments.contains("-InkPageSearchPreview") {
@@ -1392,7 +1424,7 @@ private struct EditorWorkspaceView: View {
                     .overlay(Circle().strokeBorder(Color.primary.opacity(0.22), lineWidth: 1))
                     .frame(width: 40, height: 38)
             }
-            .popover(isPresented: $showingPDFMarkupColors, arrowEdge: .bottom) {
+            .popover(isPresented: $showingPDFMarkupColors, arrowEdge: pdfMarkupPopoverArrowEdge) {
                 HStack(spacing: 11) {
                     ForEach(swatches, id: \.self) { hex in
                         Button {
@@ -4090,7 +4122,7 @@ private struct EditorWorkspaceView: View {
                 }.accessibilityLabel("编辑文本")
                 Button { showingLassoColorPopover.toggle() } label: {
                     Image(systemName: "paintpalette").frame(width: 40, height: 38)
-                }.popover(isPresented: $showingLassoColorPopover, arrowEdge: toolbarPopoverArrowEdge) {
+                }.popover(isPresented: $showingLassoColorPopover, arrowEdge: selectionPopoverArrowEdge) {
                     HStack(spacing: 10) {
                         ForEach(["#1C1C1E", "#0A5CFF", "#FF3B30", "#15803D", "#AF52DE"], id: \.self) { hex in
                             Button {
@@ -4269,7 +4301,7 @@ private struct EditorWorkspaceView: View {
                     Image(systemName: "paintpalette").frame(width: 40, height: 38)
                 }
                 .accessibilityLabel("样式")
-                .popover(isPresented: $showingLassoColorPopover, arrowEdge: toolbarPopoverArrowEdge) {
+                .popover(isPresented: $showingLassoColorPopover, arrowEdge: selectionPopoverArrowEdge) {
                     lassoStylePopoverContent
                 }
                 if activeViewModel.selectedHasFillableStroke {
@@ -4278,7 +4310,7 @@ private struct EditorWorkspaceView: View {
                             .frame(width: 40, height: 38)
                     }
                     .accessibilityLabel("填充颜色")
-                    .popover(isPresented: $showingLassoFillColorPopover, arrowEdge: toolbarPopoverArrowEdge) {
+                    .popover(isPresented: $showingLassoFillColorPopover, arrowEdge: selectionPopoverArrowEdge) {
                         lassoFillColorPopoverContent
                     }
                 }
@@ -4362,7 +4394,7 @@ private struct EditorWorkspaceView: View {
                 Image(systemName: "paintpalette").frame(width: 40, height: 38)
             }
             .accessibilityLabel("样式")
-            .popover(isPresented: $showingLassoColorPopover, arrowEdge: toolbarPopoverArrowEdge) {
+            .popover(isPresented: $showingLassoColorPopover, arrowEdge: selectionPopoverArrowEdge) {
                 lassoStylePopoverContent
             }
             if activeViewModel.selectedHasFillableStroke {
@@ -4371,7 +4403,7 @@ private struct EditorWorkspaceView: View {
                         .frame(width: 40, height: 38)
                 }
                 .accessibilityLabel("填充颜色")
-                .popover(isPresented: $showingLassoFillColorPopover, arrowEdge: toolbarPopoverArrowEdge) {
+                .popover(isPresented: $showingLassoFillColorPopover, arrowEdge: selectionPopoverArrowEdge) {
                     lassoFillColorPopoverContent
                 }
             }
@@ -6129,6 +6161,31 @@ private struct EditorWorkspaceView: View {
         }
     }
 
+
+    /// Computes popover `arrowEdge` that opens AWAY from the selected object's center unless squeezed.
+    private func awayPopoverEdge(
+        barMidY: CGFloat,
+        targetMidY: CGFloat,
+        containerHeight: CGFloat,
+        barHeight: CGFloat = 44,
+        neededPopHeight: CGFloat = 200
+    ) -> Edge {
+        let aboveSpace = max(0, barMidY - barHeight * 0.5 - windowStatusBarTopInset - 8)
+        let belowSpace = max(0, containerHeight - (barMidY + barHeight * 0.5) - 16)
+        if barMidY <= targetMidY {
+            // Action bar is ABOVE the selected object -> open UPWARD (.bottom arrow) unless truly squeezed.
+            if aboveSpace < neededPopHeight && belowSpace > aboveSpace + 40 {
+                return .top
+            }
+            return .bottom
+        } else {
+            // Action bar is BELOW the selected object -> open DOWNWARD (.top arrow) unless truly squeezed.
+            if belowSpace < neededPopHeight && aboveSpace > belowSpace + 40 {
+                return .bottom
+            }
+            return .top
+        }
+    }
 
     // MARK: - Notability-Style Interactive Eyedropper Flow
 
