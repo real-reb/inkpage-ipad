@@ -491,6 +491,7 @@ private struct EditorWorkspaceView: View {
     @State private var showFilters = false
     @State private var showingLassoColorPopover = false
     @State private var showingLassoFillColorPopover = false
+    @State private var eyedropperSession: EyedropperSession? = nil
     @State private var showColorRow = true
     @State private var selectionBarWidth:CGFloat = 600
     @State private var showingSplitPicker = false
@@ -511,6 +512,7 @@ private struct EditorWorkspaceView: View {
     private var settings: ToolSettings { activeViewModel.settings }
     private var tool: ToolKind { settings.selectedTool }
     private var isSplit: Bool { secondarySession != nil }
+    private var isEyedropperActive: Bool { eyedropperSession != nil }
     private var rightSidebarShadowColor: Color { Color.black.opacity(colorScheme == .dark ? 0.30 : 0.08) }
 
     private var windowStatusBarTopInset: CGFloat {
@@ -622,6 +624,9 @@ private struct EditorWorkspaceView: View {
                 }
                 .ignoresSafeArea(.keyboard)
                 .coordinateSpace(name: "editorChrome")
+                .opacity(isEyedropperActive ? 0 : 1)
+                .allowsHitTesting(!isEyedropperActive)
+                .animation(.easeOut(duration: 0.18), value: isEyedropperActive)
 
                 // Full-screen edge-to-edge Note Switcher layer (truly ignores safe area so neither
                 // the dimmed scrim nor the sidebar ever leaves a white strip behind the status bar!)
@@ -666,7 +671,10 @@ private struct EditorWorkspaceView: View {
                                 .position(x: min(max(half, x), geo.size.width - half),
                                           y: min(max(40, y), geo.size.height - 38))
                         }
-                    }.transition(.identity).transaction { $0.disablesAnimations = true }
+                    }
+                    .opacity(isEyedropperActive ? 0 : 1)
+                    .allowsHitTesting(!isEyedropperActive)
+                    .transition(.identity).transaction { $0.disablesAnimations = true }
                 }
                 if let pdfSel = activeViewModel.activePDFTextSelection {
                     GeometryReader { geo in
@@ -679,6 +687,8 @@ private struct EditorWorkspaceView: View {
                             .position(x: min(max(190, x), max(190, geo.size.width - 190)),
                                       y: min(max(44, y), geo.size.height - 40))
                     }
+                    .opacity(isEyedropperActive ? 0 : 1)
+                    .allowsHitTesting(!isEyedropperActive)
                     .transition(.identity)
                     .transaction { $0.disablesAnimations = true }
                 }
@@ -694,14 +704,29 @@ private struct EditorWorkspaceView: View {
                             .position(x: min(max(165, x), max(165, geo.size.width - 165)),
                                       y: min(max(44, y), geo.size.height - 40))
                     }
+                    .opacity(isEyedropperActive ? 0 : 1)
+                    .allowsHitTesting(!isEyedropperActive)
                     .transition(.identity)
                     .transaction { $0.disablesAnimations = true }
+                }
+                if let session = eyedropperSession, session.snapshot != nil {
+                    NotabilityEyedropperOverlay(
+                        session: Binding(
+                            get: { eyedropperSession ?? session },
+                            set: { eyedropperSession = $0 }
+                        ),
+                        topInset: windowStatusBarTopInset,
+                        onCancel: { finishEyedropper(apply: false) },
+                        onConfirm: { finishEyedropper(apply: true) }
+                    )
+                    .zIndex(90)
+                    .transition(.opacity.animation(.easeOut(duration: 0.16)))
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .clipped()
 
-            if !narrowRightOverlay {
+            if !narrowRightOverlay && !isEyedropperActive {
                 if showingTranscriptSidebar {
                     TranscriptSidebarView(audio: activeAudio, topInset: windowStatusBarTopInset) {
                         withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
@@ -725,7 +750,7 @@ private struct EditorWorkspaceView: View {
         // In narrow Slide Over / Split View (< 700pt), present right sidebars (Page Manager, Search, Transcript)
         // as non-blocking slide-over drawers with soft edge shadows and NO dimming scrim so the note canvas
         // stays full-brightness and supports simultaneous writing, scrolling, and toolbar actions.
-        if narrowRightOverlay && showingTranscriptSidebar {
+        if narrowRightOverlay && !isEyedropperActive && showingTranscriptSidebar {
             TranscriptSidebarView(audio: activeAudio, topInset: windowStatusBarTopInset) {
                 withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
                     showingTranscriptSidebar = false
@@ -737,7 +762,7 @@ private struct EditorWorkspaceView: View {
             .shadow(color: rightSidebarShadowColor, radius: 14, x: -4, y: 0)
             .zIndex(21)
             .transition(.move(edge: .trailing))
-        } else if narrowRightOverlay && showingThumbnails {
+        } else if narrowRightOverlay && !isEyedropperActive && showingThumbnails {
             thumbnailSidebar(width: rightDrawerWidth)
                 .frame(maxHeight: .infinity)
                 .background(Color(uiColor: .secondarySystemGroupedBackground))
@@ -1401,6 +1426,18 @@ private struct EditorWorkspaceView: View {
                     .labelsHidden()
                     .frame(width: 28, height: 28)
                     .accessibilityLabel("自定义颜色")
+
+                    Button {
+                        beginEyedropper(for: .pdfMarkupColor(markupID: markup.id), initialHex: markup.colorHex)
+                    } label: {
+                        Image(systemName: "eyedropper")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(Color.markAccent)
+                            .frame(width: 28, height: 28)
+                            .background(Circle().fill(Color.secondary.opacity(0.14)))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("吸取颜色")
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
@@ -2365,8 +2402,18 @@ private struct EditorWorkspaceView: View {
                     get: { palettePopoverSlot == idx },
                     set: { if !$0 && palettePopoverSlot == idx { palettePopoverSlot = nil } }
                 ), arrowEdge: toolbarPopoverArrowEdge) {
-                    PalettePanel(viewModel: activeViewModel, editingSlotIndex: idx)
-                        .frame(width: 360, height: 470)
+                    PalettePanel(
+                        viewModel: activeViewModel,
+                        editingSlotIndex: idx,
+                        onStartEyedropper: {
+                            beginEyedropper(
+                                for: .toolColor(editingSlot: idx, wasShowingPalette: false),
+                                initialHex: hex
+                            )
+                        }
+                    )
+                    .frame(minWidth: 270, idealWidth: 340, maxWidth: 360, minHeight: 200, idealHeight: 450, maxHeight: 470)
+                    .modifier(CompactPopoverAdaptation())
                 }
                 .contextMenu {
                     Button {
@@ -2409,8 +2456,18 @@ private struct EditorWorkspaceView: View {
                     }
                 }
             ), arrowEdge: toolbarPopoverArrowEdge) {
-                PalettePanel(viewModel: activeViewModel, editingSlotIndex: nil)
-                    .frame(width: 360, height: 470)
+                PalettePanel(
+                    viewModel: activeViewModel,
+                    editingSlotIndex: nil,
+                    onStartEyedropper: {
+                        beginEyedropper(
+                            for: .toolColor(editingSlot: nil, wasShowingPalette: showingPalette),
+                            initialHex: activeHex
+                        )
+                    }
+                )
+                .frame(minWidth: 270, idealWidth: 340, maxWidth: 360, minHeight: 200, idealHeight: 450, maxHeight: 470)
+                .modifier(CompactPopoverAdaptation())
             }
         }
     }
@@ -3267,8 +3324,18 @@ private struct EditorWorkspaceView: View {
                     get: { palettePopoverSlot == idx },
                     set: { if !$0 && palettePopoverSlot == idx { palettePopoverSlot = nil } }
                 ), arrowEdge: toolbarPopoverArrowEdge) {
-                    PalettePanel(viewModel: activeViewModel, editingSlotIndex: idx)
-                        .frame(width: 360, height: 470)
+                    PalettePanel(
+                        viewModel: activeViewModel,
+                        editingSlotIndex: idx,
+                        onStartEyedropper: {
+                            beginEyedropper(
+                                for: .toolColor(editingSlot: idx, wasShowingPalette: false),
+                                initialHex: hex
+                            )
+                        }
+                    )
+                    .frame(minWidth: 270, idealWidth: 340, maxWidth: 360, minHeight: 200, idealHeight: 450, maxHeight: 470)
+                    .modifier(CompactPopoverAdaptation())
                 }
                 .contextMenu {
                     Button {
@@ -3311,8 +3378,18 @@ private struct EditorWorkspaceView: View {
                     }
                 }
             ), arrowEdge: toolbarPopoverArrowEdge) {
-                PalettePanel(viewModel: activeViewModel, editingSlotIndex: nil)
-                    .frame(width: 360, height: 470)
+                PalettePanel(
+                    viewModel: activeViewModel,
+                    editingSlotIndex: nil,
+                    onStartEyedropper: {
+                        beginEyedropper(
+                            for: .toolColor(editingSlot: nil, wasShowingPalette: showingPalette),
+                            initialHex: activeHex
+                        )
+                    }
+                )
+                .frame(minWidth: 270, idealWidth: 340, maxWidth: 360, minHeight: 200, idealHeight: 450, maxHeight: 470)
+                .modifier(CompactPopoverAdaptation())
             }
         }
     }
@@ -3778,6 +3855,21 @@ private struct EditorWorkspaceView: View {
                 .labelsHidden()
                 .frame(width: 28, height: 28)
                 .accessibilityLabel("自定义颜色")
+
+                Button {
+                    beginEyedropper(
+                        for: .lassoStrokeColor(tool: swatchTool),
+                        initialHex: activeViewModel.settings.colorHex(for: swatchTool)
+                    )
+                } label: {
+                    Image(systemName: "eyedropper")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(Color.markAccent)
+                        .frame(width: 28, height: 28)
+                        .background(Circle().fill(Color.secondary.opacity(0.14)))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("吸取颜色")
             }
 
             if let sel = activeViewModel.selection, !sel.strokeIDs.isEmpty {
@@ -3827,8 +3919,9 @@ private struct EditorWorkspaceView: View {
         let swatches = Array(activeViewModel.settings.swatches(for: swatchTool).prefix(6))
         let curFillTool = activeViewModel.selectedFillTool
         let isFilled = activeViewModel.selectedFillColorHex != nil
-        VStack(spacing: 14) {
-            // Top: 3 fill style options
+        ScrollView(.vertical, showsIndicators: true) {
+            VStack(spacing: 14) {
+                // Top: 3 fill style options
             HStack(spacing: 10) {
                 let styles: [(title: String, tool: ToolKind)] = [
                     ("纯色", .aeroPen),
@@ -3933,20 +4026,39 @@ private struct EditorWorkspaceView: View {
 
             Divider()
 
-            // Bottom: custom fill color picker
-            ColorPicker(
-                "自定义填充颜色",
-                selection: Binding(
-                    get: { Color(hex: activeViewModel.selectedFillColorHex ?? "#0A5CFF") },
-                    set: { activeViewModel.setSelectionFillColor(hex: $0.hexString) }
-                ),
-                supportsOpacity: false
-            )
-            .font(.subheadline)
+            // Bottom: custom fill color picker + eyedropper
+            HStack(spacing: 10) {
+                ColorPicker(
+                    "自定义填充颜色",
+                    selection: Binding(
+                        get: { Color(hex: activeViewModel.selectedFillColorHex ?? "#0A5CFF") },
+                        set: { activeViewModel.setSelectionFillColor(hex: $0.hexString) }
+                    ),
+                    supportsOpacity: false
+                )
+                .font(.subheadline)
+
+                Button {
+                    beginEyedropper(
+                        for: .lassoFillColor,
+                        initialHex: activeViewModel.selectedFillColorHex ?? activeViewModel.settings.colorHex(for: activeViewModel.settings.selectedTool)
+                    )
+                } label: {
+                    Image(systemName: "eyedropper")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(Color.markAccent)
+                        .frame(width: 30, height: 30)
+                        .background(Circle().fill(Color.secondary.opacity(0.14)))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("吸取填充颜色")
+            }
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 16)
-        .frame(width: 316)
+        }
+        .frame(minWidth: 270, idealWidth: 316, maxWidth: 336)
+        .modifier(CompactPopoverAdaptation())
     }
 
     @ViewBuilder private var selectionBar: some View {
@@ -6017,6 +6129,115 @@ private struct EditorWorkspaceView: View {
         }
     }
 
+
+    // MARK: - Notability-Style Interactive Eyedropper Flow
+
+    private func beginEyedropper(for target: EyedropperTarget, initialHex: String) {
+        let hadSelBar = activeViewModel.isSelectionToolbarVisible
+        let savedMarkup = activeViewModel.selectedPDFMarkup
+        // Suspend all open popovers cleanly and hide chrome for an unobstructed "清屏" view.
+        palettePopoverSlot = nil
+        showingPalette = false
+        showingLassoColorPopover = false
+        showingLassoFillColorPopover = false
+        showingPDFMarkupColors = false
+
+        let initialCenter = EyedropperSnapshot.defaultGlobalCenter()
+        withAnimation(.easeOut(duration: 0.16)) {
+            eyedropperSession = EyedropperSession(
+                target: target,
+                initialHex: initialHex,
+                sampledHex: initialHex,
+                globalLocation: initialCenter,
+                snapshot: nil,
+                hadSelectionBar: hadSelBar,
+                savedPDFMarkup: savedMarkup
+            )
+        }
+
+        // Wait until popover dismiss + toolbar fade complete, then capture the clean canvas.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.24) {
+            guard var current = eyedropperSession else { return }
+            let snap = EyedropperSnapshot.captureKeyWindow()
+            let center = snap.map { CGPoint(x: $0.bounds.midX, y: $0.bounds.midY) } ?? initialCenter
+            current.snapshot = snap
+            current.globalLocation = center
+            if let snap {
+                current.sampledHex = snap.hex(atGlobalPoint: center) ?? current.initialHex
+            }
+            withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
+                eyedropperSession = current
+            }
+        }
+    }
+
+    private func finishEyedropper(apply: Bool) {
+        guard let session = eyedropperSession else { return }
+        if apply {
+            applyEyedropperColor(session.sampledHex, target: session.target)
+        }
+        withAnimation(.easeOut(duration: 0.18)) {
+            eyedropperSession = nil
+        }
+
+        if session.hadSelectionBar && activeViewModel.selection != nil {
+            activeViewModel.isSelectionToolbarVisible = true
+        }
+        if let savedMarkup = session.savedPDFMarkup, activeViewModel.selectedPDFMarkup == nil {
+            activeViewModel.selectedPDFMarkup = savedMarkup
+        }
+
+        // Restore the exact original open popover(s) smoothly once toolbar/action anchors reappear.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+            switch session.target {
+            case let .toolColor(editingSlot, wasShowingPalette):
+                if let editingSlot {
+                    palettePopoverSlot = editingSlot
+                } else if wasShowingPalette {
+                    showingPalette = true
+                } else {
+                    palettePopoverSlot = -1
+                }
+            case .lassoStrokeColor:
+                if activeViewModel.selection != nil {
+                    activeViewModel.isSelectionToolbarVisible = true
+                    showingLassoColorPopover = true
+                }
+            case .lassoFillColor:
+                if activeViewModel.selection != nil {
+                    activeViewModel.isSelectionToolbarVisible = true
+                    showingLassoFillColorPopover = true
+                }
+            case .pdfMarkupColor:
+                if activeViewModel.selectedPDFMarkup != nil {
+                    showingPDFMarkupColors = true
+                }
+            }
+        }
+    }
+
+    private func applyEyedropperColor(_ hex: String, target: EyedropperTarget) {
+        let normalized = hex.uppercased()
+        switch target {
+        case let .toolColor(editingSlot, _):
+            let currentTool = activeViewModel.settings.selectedTool
+            if let slot = editingSlot {
+                activeViewModel.settings.replaceSwatch(at: slot, with: normalized, for: currentTool)
+            } else {
+                activeViewModel.settings.addSwatch(normalized, for: currentTool)
+            }
+            var recent = activeViewModel.settings.recentColors
+            recent.removeAll { $0.uppercased() == normalized }
+            recent.insert(normalized, at: 0)
+            activeViewModel.settings.recentColors = Array(recent.prefix(12))
+        case .lassoStrokeColor:
+            activeViewModel.recolorSelection(hex: normalized)
+        case .lassoFillColor:
+            activeViewModel.setSelectionFillColor(hex: normalized)
+        case .pdfMarkupColor:
+            activeViewModel.recolorSelectedPDFMarkup(colorHex: normalized)
+        }
+    }
 
 }
 
@@ -8297,6 +8518,7 @@ private struct LayerThumbnailView: View {
 struct PalettePanel: View {
     @ObservedObject var viewModel: EditorViewModel
     var editingSlotIndex: Int? = nil
+    var onStartEyedropper: (() -> Void)? = nil
     @State private var pendingHex: String?
     @State private var hexText = ""
 
@@ -8311,80 +8533,98 @@ struct PalettePanel: View {
     private var tool: ToolKind { viewModel.settings.selectedTool }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(editingSlotIndex != nil ? "编辑\(tool.title)颜色" : "\(tool.title)调色盘")
-                        .font(.headline)
-                    Text("各工具色板独立保存，可拖拽工具栏圆点排序")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-                Circle()
-                    .fill(Color.markSample(viewModel.settings.colorHex(for: tool)))
-                    .frame(width: 26, height: 26)
-                    .overlay(Circle().stroke(Color.secondary.opacity(0.3)))
-                Text(viewModel.settings.colorHex(for: tool).uppercased())
-                    .font(.subheadline.monospaced())
-                    .foregroundStyle(.secondary)
-            }
-
-            LazyVGrid(columns: columns, spacing: 10) {
-                ForEach(palette, id: \.self) { hex in
-                    colorDot(hex, size: 38)
-                }
-            }
-
-            if !viewModel.settings.recentColors.isEmpty {
-                Text("最近使用")
-                    .font(.subheadline.weight(.semibold))
-                HStack(spacing: 10) {
-                    ForEach(viewModel.settings.recentColors.prefix(8), id: \.self) { hex in
-                        colorDot(hex, size: 30)
+        ScrollView(.vertical, showsIndicators: true) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(editingSlotIndex != nil ? "编辑\(tool.title)颜色" : "\(tool.title)调色盘")
+                            .font(.headline)
+                        Text("各工具色板独立保存，可拖拽工具栏圆点排序")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
                     }
                     Spacer()
+                    Circle()
+                        .fill(Color.markSample(viewModel.settings.colorHex(for: tool)))
+                        .frame(width: 26, height: 26)
+                        .overlay(Circle().stroke(Color.secondary.opacity(0.3)))
+                    Text(viewModel.settings.colorHex(for: tool).uppercased())
+                        .font(.subheadline.monospaced())
+                        .foregroundStyle(.secondary)
                 }
-            }
 
-            Divider()
+                LazyVGrid(columns: columns, spacing: 10) {
+                    ForEach(palette, id: \.self) { hex in
+                        colorDot(hex, size: 36)
+                    }
+                }
 
-            HStack(spacing: 12) {
-                ColorPicker("自定义颜色", selection: Binding(
-                    get: { Color(hex: viewModel.settings.colorHex(for: tool)) },
-                    set: { color in
-                        let hex = color.hexString
-                        pendingHex = hex
-                        if let slot = editingSlotIndex {
-                            viewModel.settings.replaceSwatch(at: slot, with: hex, for: tool)
-                        } else {
-                            viewModel.settings.setColorHex(hex, for: tool)
+                if !viewModel.settings.recentColors.isEmpty {
+                    Text("最近使用")
+                        .font(.subheadline.weight(.semibold))
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 10) {
+                            ForEach(viewModel.settings.recentColors.prefix(8), id: \.self) { hex in
+                                colorDot(hex, size: 30)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+
+                Divider()
+
+                HStack(spacing: 10) {
+                    ColorPicker("自定义颜色", selection: Binding(
+                        get: { Color(hex: viewModel.settings.colorHex(for: tool)) },
+                        set: { color in
+                            let hex = color.hexString
+                            pendingHex = hex
+                            if let slot = editingSlotIndex {
+                                viewModel.settings.replaceSwatch(at: slot, with: hex, for: tool)
+                            } else {
+                                viewModel.settings.setColorHex(hex, for: tool)
+                            }
+                        }
+                    ), supportsOpacity: false)
+                    .font(.subheadline)
+
+                    if let onStartEyedropper {
+                        Button {
+                            onStartEyedropper()
+                        } label: {
+                            Label("吸取", systemImage: "eyedropper")
+                                .font(.subheadline.weight(.medium))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(Capsule().fill(Color.secondary.opacity(0.14)))
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(Color.markAccent)
+                        .accessibilityLabel("吸取屏幕颜色")
+                    }
+                }
+                HStack(spacing: 10) {
+                    Text("#")
+                        .foregroundStyle(.secondary)
+                    TextField("RRGGBB", text: $hexText)
+                        .textFieldStyle(.roundedBorder)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.characters)
+                    Button("应用") {
+                        let cleaned = hexText
+                            .trimmingCharacters(in: .whitespaces)
+                            .replacingOccurrences(of: "#", with: "")
+                        if cleaned.count == 6,
+                           cleaned.allSatisfy({ $0.isHexDigit }) {
+                            pick("#" + cleaned.uppercased())
                         }
                     }
-                ))
-                .font(.subheadline)
-            }
-            HStack(spacing: 10) {
-                Text("#")
-                    .foregroundStyle(.secondary)
-                TextField("RRGGBB", text: $hexText)
-                    .textFieldStyle(.roundedBorder)
-                    .autocorrectionDisabled()
-                    .textInputAutocapitalization(.characters)
-                Button("应用") {
-                    let cleaned = hexText
-                        .trimmingCharacters(in: .whitespaces)
-                        .replacingOccurrences(of: "#", with: "")
-                    if cleaned.count == 6,
-                       cleaned.allSatisfy({ $0.isHexDigit }) {
-                        pick("#" + cleaned.uppercased())
-                    }
+                    .buttonStyle(.borderedProminent)
                 }
-                .buttonStyle(.borderedProminent)
             }
-            Spacer(minLength: 0)
+            .padding(16)
         }
-        .padding(18)
         .onDisappear {
             if let pendingHex { pick(pendingHex) }
         }
@@ -9781,5 +10021,333 @@ private struct ConvertToTextIconView: View {
             text.draw(at: CGPoint(x: size - tSize.width - 0.4 * sx, y: size - tSize.height + 1.2 * sy), withAttributes: attrs)
         }
         return img.withRenderingMode(.alwaysTemplate)
+    }
+}
+
+// MARK: - Notability-Style Interactive Eyedropper & Pixel Snapshot
+
+private enum EyedropperTarget: Equatable {
+    case toolColor(editingSlot: Int?, wasShowingPalette: Bool)
+    case lassoStrokeColor(tool: ToolKind)
+    case lassoFillColor
+    case pdfMarkupColor(markupID: UUID)
+}
+
+private struct EyedropperSession {
+    let target: EyedropperTarget
+    let initialHex: String
+    var sampledHex: String
+    var globalLocation: CGPoint
+    var snapshot: EyedropperSnapshot?
+    let hadSelectionBar: Bool
+    let savedPDFMarkup: PDFTextMarkup?
+}
+
+private final class EyedropperSnapshot {
+    let bounds: CGRect
+    let scale: CGFloat
+    let pixelWidth: Int
+    let pixelHeight: Int
+    let cgImage: CGImage
+    private let rgbaBytes: [UInt8]
+
+    private init(
+        bounds: CGRect,
+        scale: CGFloat,
+        pixelWidth: Int,
+        pixelHeight: Int,
+        cgImage: CGImage,
+        rgbaBytes: [UInt8]
+    ) {
+        self.bounds = bounds
+        self.scale = scale
+        self.pixelWidth = pixelWidth
+        self.pixelHeight = pixelHeight
+        self.cgImage = cgImage
+        self.rgbaBytes = rgbaBytes
+    }
+
+    static func keyWindow() -> UIWindow? {
+        for scene in UIApplication.shared.connectedScenes {
+            guard let ws = scene as? UIWindowScene,
+                  ws.activationState == .foregroundActive || ws.activationState == .foregroundInactive else { continue }
+            if let key = ws.windows.first(where: { $0.isKeyWindow }) { return key }
+            if let first = ws.windows.first { return first }
+        }
+        return nil
+    }
+
+    static func defaultGlobalCenter() -> CGPoint {
+        guard let b = keyWindow()?.bounds else { return CGPoint(x: 300, y: 400) }
+        return CGPoint(x: b.midX, y: b.midY)
+    }
+
+    static func captureKeyWindow() -> EyedropperSnapshot? {
+        guard let window = keyWindow(),
+              window.bounds.width > 16, window.bounds.height > 16 else { return nil }
+        let scale = min(2.0, max(1.0, window.screen.scale))
+        let bounds = window.bounds
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = scale
+        format.opaque = true
+        let rawImage = UIGraphicsImageRenderer(bounds: bounds, format: format).image { _ in
+            window.drawHierarchy(in: bounds, afterScreenUpdates: true)
+        }
+        guard let rawCG = rawImage.cgImage else { return nil }
+
+        let pxW = max(1, Int((bounds.width * scale).rounded()))
+        let pxH = max(1, Int((bounds.height * scale).rounded()))
+        var bytes = [UInt8](repeating: 255, count: pxW * pxH * 4)
+        let srgb = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        let drew = bytes.withUnsafeMutableBytes { buf -> CGImage? in
+            guard let base = buf.baseAddress,
+                  let ctx = CGContext(
+                      data: base,
+                      width: pxW,
+                      height: pxH,
+                      bitsPerComponent: 8,
+                      bytesPerRow: pxW * 4,
+                      space: srgb,
+                      bitmapInfo: bitmapInfo
+                  ) else { return nil }
+            ctx.draw(rawCG, in: CGRect(x: 0, y: 0, width: pxW, height: pxH))
+            return ctx.makeImage()
+        }
+        guard let srgbCG = drew else { return nil }
+        return EyedropperSnapshot(
+            bounds: bounds,
+            scale: scale,
+            pixelWidth: pxW,
+            pixelHeight: pxH,
+            cgImage: srgbCG,
+            rgbaBytes: bytes
+        )
+    }
+
+    func hex(atGlobalPoint pt: CGPoint) -> String? {
+        let px = max(0, min(pixelWidth - 1, Int(((pt.x - bounds.minX) * scale).rounded())))
+        let py = max(0, min(pixelHeight - 1, Int(((pt.y - bounds.minY) * scale).rounded())))
+        let offset = (py * pixelWidth + px) * 4
+        guard offset + 3 < rgbaBytes.count else { return nil }
+        var r = Int(rgbaBytes[offset])
+        var g = Int(rgbaBytes[offset + 1])
+        var b = Int(rgbaBytes[offset + 2])
+        let a = Int(rgbaBytes[offset + 3])
+        if a > 0 && a < 255 {
+            r = min(255, (r * 255) / a)
+            g = min(255, (g * 255) / a)
+            b = min(255, (b * 255) / a)
+        } else if a == 0 {
+            return "#FFFFFF"
+        }
+        return String(format: "#%02X%02X%02X", r, g, b)
+    }
+
+    func loupeCGImage(atGlobalPoint pt: CGPoint, loupeDiameterPt: CGFloat = 108, zoom: CGFloat = 5.0) -> CGImage? {
+        let sampleSpanPx = max(16, Int((loupeDiameterPt / zoom * scale).rounded()))
+        let half = sampleSpanPx / 2
+        let centerPxX = Int(((pt.x - bounds.minX) * scale).rounded())
+        let centerPxY = Int(((pt.y - bounds.minY) * scale).rounded())
+        let cropMinX = CGFloat(centerPxX - half)
+        let cropMaxY = CGFloat(centerPxY + (sampleSpanPx - half))
+
+        let srgb = cgImage.colorSpace ?? CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        guard let ctx = CGContext(
+            data: nil,
+            width: sampleSpanPx,
+            height: sampleSpanPx,
+            bitsPerComponent: 8,
+            bytesPerRow: sampleSpanPx * 4,
+            space: srgb,
+            bitmapInfo: bitmapInfo
+        ) else { return nil }
+        ctx.setFillColor(UIColor.systemBackground.cgColor)
+        ctx.fill(CGRect(x: 0, y: 0, width: sampleSpanPx, height: sampleSpanPx))
+        ctx.draw(
+            cgImage,
+            in: CGRect(
+                x: -cropMinX,
+                y: cropMaxY - CGFloat(pixelHeight),
+                width: CGFloat(pixelWidth),
+                height: CGFloat(pixelHeight)
+            )
+        )
+        return ctx.makeImage()
+    }
+}
+
+private struct NotabilityEyedropperOverlay: View {
+    @Binding var session: EyedropperSession
+    let topInset: CGFloat
+    let onCancel: () -> Void
+    let onConfirm: () -> Void
+
+    private enum DragMode {
+        case relative(startCrosshair: CGPoint)
+        case direct
+    }
+    @State private var dragMode: DragMode? = nil
+
+    var body: some View {
+        GeometryReader { geo in
+            let frame = geo.frame(in: .global)
+            let safeW = max(1, geo.size.width)
+            let safeH = max(1, geo.size.height)
+            let localCrosshair = CGPoint(
+                x: min(max(6, session.globalLocation.x - frame.minX), safeW - 6),
+                y: min(max(6, session.globalLocation.y - frame.minY), safeH - 6)
+            )
+            let loupeSize: CGFloat = 108
+            let loupeFlipBelow = localCrosshair.y < (topInset + 145)
+            let loupeOffsetY: CGFloat = loupeFlipBelow ? 86 : -86
+            let loupePos = CGPoint(
+                x: min(max(loupeSize * 0.5 + 10, localCrosshair.x), safeW - loupeSize * 0.5 - 10),
+                y: min(max(loupeSize * 0.5 + topInset + 56, localCrosshair.y + loupeOffsetY), safeH - loupeSize * 0.5 - 12)
+            )
+            let sampledColor = Color(hex: session.sampledHex)
+
+            ZStack(alignment: .top) {
+                // Full-screen interactive drag/tap canvas: lifting finger NEVER exits; drag adjusts cleanly.
+                Color.black.opacity(0.001)
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 0, coordinateSpace: .global)
+                            .onChanged { value in
+                                if dragMode == nil {
+                                    let loupeGlobal = CGPoint(x: frame.minX + loupePos.x, y: frame.minY + loupePos.y)
+                                    let dLoupe = hypot(value.startLocation.x - loupeGlobal.x, value.startLocation.y - loupeGlobal.y)
+                                    let dCross = hypot(value.startLocation.x - session.globalLocation.x, value.startLocation.y - session.globalLocation.y)
+                                    if dLoupe <= 72 || dCross <= 44 {
+                                        dragMode = .relative(startCrosshair: session.globalLocation)
+                                    } else {
+                                        dragMode = .direct
+                                    }
+                                }
+                                let nextGlobal: CGPoint
+                                switch dragMode {
+                                case let .relative(startCrosshair):
+                                    nextGlobal = CGPoint(
+                                        x: startCrosshair.x + value.translation.width,
+                                        y: startCrosshair.y + value.translation.height
+                                    )
+                                case .direct, .none:
+                                    nextGlobal = value.location
+                                }
+                                let clamped = CGPoint(
+                                    x: min(max(frame.minX + 4, nextGlobal.x), frame.maxX - 4),
+                                    y: min(max(frame.minY + 4, nextGlobal.y), frame.maxY - 4)
+                                )
+                                session.globalLocation = clamped
+                                if let hex = session.snapshot?.hex(atGlobalPoint: clamped) {
+                                    session.sampledHex = hex
+                                }
+                            }
+                            .onEnded { _ in
+                                dragMode = nil
+                            }
+                    )
+
+                // Exact pixel crosshair reticle + stem
+                Circle()
+                    .strokeBorder(Color.white, lineWidth: 2.2)
+                    .background(Circle().strokeBorder(Color.black.opacity(0.55), lineWidth: 1))
+                    .frame(width: 16, height: 16)
+                    .position(localCrosshair)
+                    .allowsHitTesting(false)
+
+                // Magnified draggable Notability-style loupe
+                ZStack {
+                    if let cgLoupe = session.snapshot?.loupeCGImage(atGlobalPoint: session.globalLocation, loupeDiameterPt: loupeSize, zoom: 5.0) {
+                        Image(decorative: cgLoupe, scale: 1.0)
+                            .resizable()
+                            .interpolation(.none)
+                            .frame(width: loupeSize, height: loupeSize)
+                            .clipShape(Circle())
+                    } else {
+                        Circle()
+                            .fill(sampledColor)
+                            .frame(width: loupeSize, height: loupeSize)
+                    }
+                    // Pixel aiming square in the center of the loupe
+                    RoundedRectangle(cornerRadius: 1.5)
+                        .strokeBorder(Color.white, lineWidth: 1.5)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 1.5)
+                                .strokeBorder(Color.black.opacity(0.65), lineWidth: 0.7)
+                                .padding(-0.8)
+                        )
+                        .frame(width: 7, height: 7)
+                    // Outer live-color indicator ring
+                    Circle()
+                        .strokeBorder(sampledColor, lineWidth: 8)
+                        .overlay(
+                            Circle().strokeBorder(Color.white.opacity(0.85), lineWidth: 1.2)
+                        )
+                        .overlay(
+                            Circle().strokeBorder(Color.black.opacity(0.22), lineWidth: 0.8).padding(-0.8)
+                        )
+                }
+                .frame(width: loupeSize, height: loupeSize)
+                .shadow(color: .black.opacity(0.26), radius: 12, y: 5)
+                .position(loupePos)
+                .allowsHitTesting(false)
+
+                // Clean floating Close / Live-Hex / Confirm capsule
+                HStack(spacing: 12) {
+                    Button {
+                        onCancel()
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 13, weight: .bold))
+                            Text("关闭")
+                                .font(.subheadline.weight(.semibold))
+                        }
+                        .foregroundStyle(.primary)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(Capsule().fill(Color.secondary.opacity(0.14)))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("关闭吸取颜色")
+
+                    HStack(spacing: 8) {
+                        Circle()
+                            .fill(sampledColor)
+                            .frame(width: 24, height: 24)
+                            .overlay(Circle().strokeBorder(Color.primary.opacity(0.22), lineWidth: 1))
+                        Text(session.sampledHex.uppercased())
+                            .font(.subheadline.monospaced().weight(.semibold))
+                            .foregroundStyle(.primary)
+                    }
+                    .padding(.horizontal, 6)
+
+                    Button {
+                        onConfirm()
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 13, weight: .bold))
+                            Text("确定")
+                                .font(.subheadline.weight(.semibold))
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(Capsule().fill(Color.markAccent))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("确定吸取颜色")
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .liquidGlass(cornerRadius: 999, interactive: true)
+                .shadow(color: .black.opacity(0.18), radius: 14, y: 6)
+                .padding(.top, max(12, topInset + 8))
+            }
+        }
+        .ignoresSafeArea()
     }
 }
