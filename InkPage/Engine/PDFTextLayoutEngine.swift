@@ -28,6 +28,12 @@ final class PDFTextLayoutEngine {
         let tokenRange: ClosedRange<Int>
     }
 
+    struct SearchMatch {
+        let snippet: String
+        let rects: [CGRect]
+        let usedVisionOCR: Bool
+    }
+
     struct GlyphToken {
         enum Source {
             case cgpdf
@@ -113,6 +119,11 @@ final class PDFTextLayoutEngine {
 
     private let lock = NSLock()
     private let cache = NSMapTable<PDFPage, CachedEntry>.weakToStrongObjects()
+    private let pageKeyCache: NSCache<NSString, CachedEntry> = {
+        let c = NSCache<NSString, CachedEntry>()
+        c.countLimit = 180
+        return c
+    }()
     private let visionQueue = DispatchQueue(label: "com.lou.inkpage.pdf-text-vision", qos: .userInitiated)
     private static let sharedCIContext = CIContext(options: [.useSoftwareRenderer: false])
 
@@ -309,13 +320,248 @@ final class PDFTextLayoutEngine {
         return (text, bands)
     }
 
+    // MARK: - Full-Text & Scanned-PDF Search API
+
+    /// Returns `true` when searching this page benefits from Vision OCR (scanned page, sparse/broken vector text, or large embedded raster diagram/table).
+    func needsSearchVisionOCR(for pdfPage: PDFPage) -> Bool {
+        let entry = ensureVectorEntry(for: pdfPage)
+        return needsSearchVisionSupplement(entry: entry)
+    }
+
+    /// Fast Tier-1 (vector stream) page text without triggering synchronous Vision OCR.
+    func extractVectorSearchText(for pdfPage: PDFPage) -> String {
+        let entry = ensureVectorEntry(for: pdfPage)
+        lock.lock()
+        let layout = entry.layout
+        lock.unlock()
+        let text = Self.linearizeLayoutText(layout)
+        if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return text
+        }
+        return pdfPage.string ?? ""
+    }
+
+    /// Full multi-tier searchable page text (automatically runs Tier-2 Vision OCR for scanned/garbled/image-rich PDF pages).
+    func extractSearchableText(for pdfPage: PDFPage, runVisionIfNeeded: Bool = true) -> String {
+        let layout = resolvedSearchLayout(for: pdfPage, allowVisionIfNeeded: runVisionIfNeeded)
+        let text = Self.linearizeLayoutText(layout)
+        if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return text
+        }
+        return pdfPage.string ?? ""
+    }
+
+    /// Searches normalized vector + Vision OCR tokens on `pdfPage`, returning accurate top-left page-space highlight rects.
+    func searchMatches(
+        query rawQuery: String,
+        on pdfPage: PDFPage,
+        allowVisionIfNeeded: Bool = true
+    ) -> [SearchMatch] {
+        let query = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return [] }
+        let layout = resolvedSearchLayout(for: pdfPage, allowVisionIfNeeded: allowVisionIfNeeded)
+        guard !layout.lines.isEmpty else { return [] }
+
+        let usedOCR = layout.hasVisionSupplement && (layout.isScannedPage || layout.garbledRatio > 0.12 || Self.hasLargeEmbeddedImage(layout))
+
+        struct TokenSpan {
+            let range: NSRange
+            let lineIdx: Int
+            let localIdx: Int
+        }
+
+        func buildSearchBuffer(compactWhitespace: Bool) -> (text: String, spans: [TokenSpan]) {
+            var out = ""
+            out.reserveCapacity(layout.tokens.count * 2)
+            var spans: [TokenSpan] = []
+            spans.reserveCapacity(layout.tokens.count)
+            var utf16Cursor = 0
+
+            for (li, line) in layout.lines.enumerated() {
+                guard !line.tokens.isEmpty else { continue }
+                if li > 0 && !compactWhitespace {
+                    out.append("\n")
+                    utf16Cursor += 1
+                }
+                var prev: GlyphToken?
+                for (ti, tok) in line.tokens.enumerated() {
+                    if !compactWhitespace, let p = prev {
+                        let gap = line.isVertical ? (tok.tightRect.minY - p.tightRect.maxY) : (tok.tightRect.minX - p.tightRect.maxX)
+                        let bothCJK = Self.isCJKOrFullWidthPunct(p.text) || Self.isCJKOrFullWidthPunct(tok.text)
+                        let threshold = bothCJK ? max(6.0, line.height * 0.78) : max(1.5, line.height * 0.22)
+                        if gap > threshold {
+                            out.append(" ")
+                            utf16Cursor += 1
+                        }
+                    }
+                    let piece = compactWhitespace
+                        ? String(tok.text.unicodeScalars.filter { !CharacterSet.whitespacesAndNewlines.contains($0) })
+                        : tok.text
+                    let len = (piece as NSString).length
+                    if len > 0 {
+                        out.append(piece)
+                        spans.append(TokenSpan(range: NSRange(location: utf16Cursor, length: len), lineIdx: li, localIdx: ti))
+                        utf16Cursor += len
+                    }
+                    prev = tok
+                }
+            }
+            return (out, spans)
+        }
+
+        func collectMatches(in text: String, spans: [TokenSpan], queryStr: String) -> [SearchMatch] {
+            guard !text.isEmpty, !spans.isEmpty else { return [] }
+            let nsText = text as NSString
+            let totalLen = nsText.length
+            let qLen = (queryStr as NSString).length
+            guard qLen > 0, totalLen >= qLen else { return [] }
+
+            let opts: NSString.CompareOptions = [.caseInsensitive, .diacriticInsensitive, .widthInsensitive]
+            var searchLoc = 0
+            var results: [SearchMatch] = []
+
+            func firstSpanIndex(intersecting targetLoc: Int) -> Int {
+                var lo = 0
+                var hi = spans.count - 1
+                var ans = spans.count
+                while lo <= hi {
+                    let mid = (lo + hi) >> 1
+                    let r = spans[mid].range
+                    if NSMaxRange(r) > targetLoc {
+                        ans = mid
+                        hi = mid - 1
+                    } else {
+                        lo = mid + 1
+                    }
+                }
+                return ans
+            }
+
+            while searchLoc < totalLen && results.count < 160 {
+                let match = nsText.range(of: queryStr, options: opts, range: NSRange(location: searchLoc, length: totalLen - searchLoc))
+                guard match.location != NSNotFound, match.length > 0 else { break }
+                searchLoc = NSMaxRange(match)
+
+                var idx = firstSpanIndex(intersecting: match.location)
+                var byLine: [Int: [(localIdx: Int, rect: CGRect)]] = [:]
+                while idx < spans.count {
+                    let sp = spans[idx]
+                    if sp.range.location >= NSMaxRange(match) { break }
+                    let inter = NSIntersectionRange(sp.range, match)
+                    if inter.length > 0 {
+                        let line = layout.lines[sp.lineIdx]
+                        let tok = line.tokens[sp.localIdx]
+                        var r = tok.tightRect
+                        if !line.isVertical && sp.range.length > 1 && inter.length < sp.range.length {
+                            let f0 = CGFloat(inter.location - sp.range.location) / CGFloat(sp.range.length)
+                            let f1 = CGFloat(NSMaxRange(inter) - sp.range.location) / CGFloat(sp.range.length)
+                            r = CGRect(
+                                x: tok.tightRect.minX + tok.tightRect.width * f0,
+                                y: tok.tightRect.minY,
+                                width: max(1.5, tok.tightRect.width * (f1 - f0)),
+                                height: tok.tightRect.height
+                            )
+                        }
+                        byLine[sp.lineIdx, default: []].append((sp.localIdx, r))
+                    }
+                    idx += 1
+                }
+
+                var hitRects: [CGRect] = []
+                for lineIdx in byLine.keys.sorted() {
+                    guard let items = byLine[lineIdx], !items.isEmpty else { continue }
+                    let line = layout.lines[lineIdx]
+                    let sortedItems = items.sorted { $0.localIdx < $1.localIdx }
+                    let splitGap = max(48.0, line.height * 4.2)
+                    let padX: CGFloat = 0.8
+                    var seg = sortedItems[0].rect
+                    for item in sortedItems.dropFirst() {
+                        let gap = line.isVertical ? (item.rect.minY - seg.maxY) : (item.rect.minX - seg.maxX)
+                        if gap > splitGap {
+                            hitRects.append(Self.bandRect(for: seg, on: line, pageSize: layout.pageSize, pad: padX))
+                            seg = item.rect
+                        } else {
+                            seg = seg.union(item.rect)
+                        }
+                    }
+                    hitRects.append(Self.bandRect(for: seg, on: line, pageSize: layout.pageSize, pad: padX))
+                }
+
+                guard !hitRects.isEmpty else { continue }
+                let snipStart = max(0, match.location - 18)
+                let snipEnd = min(totalLen, NSMaxRange(match) + 22)
+                var snippet = nsText.substring(with: NSRange(location: snipStart, length: snipEnd - snipStart))
+                    .replacingOccurrences(of: "\n", with: " ")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if snipStart > 0 { snippet = "…" + snippet }
+                if snipEnd < totalLen { snippet += "…" }
+                results.append(SearchMatch(snippet: snippet, rects: hitRects, usedVisionOCR: usedOCR))
+            }
+            return results
+        }
+
+        let direct = buildSearchBuffer(compactWhitespace: false)
+        let directHits = collectMatches(in: direct.text, spans: direct.spans, queryStr: query)
+        if !directHits.isEmpty {
+            return directHits
+        }
+        // Fallback when OCR/layout inserted a space or soft wrap inside an unbroken query
+        let compactQuery = String(query.unicodeScalars.filter { !CharacterSet.whitespacesAndNewlines.contains($0) })
+        if compactQuery.count >= 2 {
+            let compact = buildSearchBuffer(compactWhitespace: true)
+            return collectMatches(in: compact.text, spans: compact.spans, queryStr: compactQuery)
+        }
+        return []
+    }
+
+    private static func bandRect(for tokenUnion: CGRect, on line: VisualLine, pageSize: CGSize, pad: CGFloat) -> CGRect {
+        if line.isVertical {
+            let y0 = max(0, tokenUnion.minY - pad)
+            let y1 = min(pageSize.height, tokenUnion.maxY + pad)
+            return CGRect(x: line.bounds.minX, y: y0, width: max(2.0, line.bounds.width), height: max(2.0, y1 - y0))
+        } else {
+            let x0 = max(0, tokenUnion.minX - pad)
+            let x1 = min(pageSize.width, tokenUnion.maxX + pad)
+            return CGRect(x: x0, y: line.coreTop, width: max(2.0, x1 - x0), height: line.height)
+        }
+    }
+
+    private static func linearizeLayoutText(_ layout: PageLayout) -> String {
+        guard !layout.lines.isEmpty else { return "" }
+        return layout.lines
+            .map { buildLineText(tokens: ArraySlice($0.tokens), lineHeight: $0.height) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
+    }
+
+    private static func hasLargeEmbeddedImage(_ layout: PageLayout) -> Bool {
+        let pageArea = max(1.0, layout.pageSize.width * layout.pageSize.height)
+        return layout.imageRegions.contains { ($0.width * $0.height) >= pageArea * 0.16 }
+    }
+
     // MARK: - Layout Caching & Vision Fusion
 
+    private static func pageCacheKey(for pdfPage: PDFPage) -> NSString? {
+        guard let doc = pdfPage.document, let url = doc.documentURL else { return nil }
+        let idx = doc.index(for: pdfPage)
+        guard idx != NSNotFound else { return nil }
+        let vals = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+        let mtime = vals?.contentModificationDate?.timeIntervalSince1970 ?? 0
+        let size = vals?.fileSize ?? 0
+        return "\(url.path)#\(Int64(mtime.rounded()))#\(size)#\(idx)" as NSString
+    }
+
     private func ensureVectorEntry(for pdfPage: PDFPage) -> CachedEntry {
+        let persistentKey = Self.pageCacheKey(for: pdfPage)
         lock.lock()
         if let existing = cache.object(forKey: pdfPage) {
             lock.unlock()
             return existing
+        }
+        if let persistentKey, let crossInstance = pageKeyCache.object(forKey: persistentKey) {
+            cache.setObject(crossInstance, forKey: pdfPage)
+            lock.unlock()
+            return crossInstance
         }
         lock.unlock()
 
@@ -350,8 +596,32 @@ final class PDFTextLayoutEngine {
             return raced
         }
         cache.setObject(entry, forKey: pdfPage)
+        if let persistentKey {
+            pageKeyCache.setObject(entry, forKey: persistentKey)
+        }
         lock.unlock()
         return entry
+    }
+
+    private func needsSearchVisionSupplement(entry: CachedEntry) -> Bool {
+        if needsVisionSupplement(entry: entry, near: nil) { return true }
+        lock.lock()
+        let didRun = entry.didRunVision
+        let layout = entry.layout
+        lock.unlock()
+        if didRun { return false }
+        return Self.hasLargeEmbeddedImage(layout)
+    }
+
+    private func resolvedSearchLayout(for pdfPage: PDFPage, allowVisionIfNeeded: Bool) -> PageLayout {
+        let entry = ensureVectorEntry(for: pdfPage)
+        if allowVisionIfNeeded && needsSearchVisionSupplement(entry: entry) {
+            runVisionSynchronously(for: pdfPage, entry: entry)
+        }
+        lock.lock()
+        let current = entry.layout
+        lock.unlock()
+        return current
     }
 
     private func needsVisionSupplement(entry: CachedEntry, near pt: CGPoint?) -> Bool {

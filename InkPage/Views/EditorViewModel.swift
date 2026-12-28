@@ -3338,33 +3338,47 @@ final class EditorViewModel: ObservableObject {
     @MainActor func pdfMatches(_ query: String) async -> [SearchHit] {
         guard !item.isWhiteboard, document != nil else { return [] }
         let url = store.pdfURL(for: item)
-        guard !query.isEmpty else { return [] }
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
         let worker = Task.detached(priority: .userInitiated) { () -> [SearchHit] in
             guard let document = PDFDocument(url: url) else { return [] }
             var pdfHits: [SearchHit] = []
+            let engine = PDFTextLayoutEngine.shared
             for index in 0..<document.pageCount {
                 if Task.isCancelled { return [] }
-                guard let page = document.page(at: index), let string = page.string else { continue }
+                guard let page = document.page(at: index) else { continue }
+                let engineMatches: [PDFTextLayoutEngine.SearchMatch] = autoreleasepool {
+                    engine.searchMatches(query: trimmed, on: page, allowVisionIfNeeded: true)
+                }
+                if !engineMatches.isEmpty {
+                    let allRects = engineMatches.flatMap(\.rects)
+                    let snippet = engineMatches.first?.snippet ?? trimmed
+                    let source = engineMatches.contains(where: \.usedVisionOCR) ? "PDF OCR" : "PDF 文本"
+                    pdfHits.append(SearchHit(page: index, snippet: snippet, source: source, rects: allRects))
+                    continue
+                }
+                // Secondary fallback via PDFKit native selection if layout engine produced no hit
+                guard let string = page.string else { continue }
                 let text = string as NSString
                 var start = 0
                 while start < text.length && !Task.isCancelled {
-                    let range = text.range(of: query, options: .caseInsensitive, range: NSRange(location: start, length: text.length-start))
+                    let range = text.range(of: trimmed, options: .caseInsensitive, range: NSRange(location: start, length: text.length - start))
                     guard range.location != NSNotFound, range.length > 0 else { break }
                     start = NSMaxRange(range)
                     guard let selection = page.selection(for: range) else { continue }
-                let pageBounds = page.bounds(for: .cropBox)
-                let rect = selection.bounds(for: page)
-                let highlight = CGRect(
-                    x: rect.minX - pageBounds.minX,
-                    y: pageBounds.height - (rect.maxY - pageBounds.minY),
-                    width: rect.width, height: rect.height)
+                    let pageBounds = page.bounds(for: .cropBox)
+                    let rect = selection.bounds(for: page)
+                    let highlight = CGRect(
+                        x: rect.minX - pageBounds.minX,
+                        y: pageBounds.height - (rect.maxY - pageBounds.minY),
+                        width: rect.width, height: rect.height)
                     if pdfHits.last?.page == index {
                         let last = pdfHits.count - 1
                         pdfHits[last].rects.append(highlight)
                         continue
                     }
                     pdfHits.append(SearchHit(page: index,
-                                 snippet: selection.string ?? query,
+                                 snippet: selection.string ?? trimmed,
                                  source: "PDF 文本",
                                  rects: [highlight]))
                 }

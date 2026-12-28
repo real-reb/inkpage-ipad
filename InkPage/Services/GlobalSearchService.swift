@@ -36,7 +36,10 @@ final class GlobalSearchService: ObservableObject {
         var boxText: String
         var handwritingOCR: String
         var tags: [String]
+        var pdfOCRVersion: Int? = nil
     }
+
+    private static let currentPDFOCRVersion = 1
 
     struct IndexedNote: Codable, Equatable {
         var noteID: UUID
@@ -116,6 +119,7 @@ final class GlobalSearchService: ObservableObject {
             updated = updated.filter { validIDs.contains($0.key) }
 
             var ocrQueue: [(item: LibraryItem, pageIndex: Int, strokes: [InkStroke], strokeHash: Int)] = []
+            var pdfOCRQueue: [(item: LibraryItem, pageIndex: Int, pdfURL: URL)] = []
 
             for entry in snapshots {
                 let ink = Self.loadInkDirect(from: entry.inkURL)
@@ -140,10 +144,22 @@ final class GlobalSearchService: ObservableObject {
                     let prevPage = prevPages[p]
 
                     let pdfText: String
-                    if let prev = prevPage, prevNote?.modifiedAt == entry.item.modifiedAt, !prev.pdfText.isEmpty {
+                    var pagePDFOCRVersion: Int? = nil
+                    if let prev = prevPage,
+                       prevNote?.modifiedAt == entry.item.modifiedAt,
+                       prev.pdfOCRVersion == Self.currentPDFOCRVersion {
                         pdfText = prev.pdfText
+                        pagePDFOCRVersion = Self.currentPDFOCRVersion
+                    } else if let pdfPage = pdfDoc?.page(at: p) {
+                        pdfText = PDFTextLayoutEngine.shared.extractVectorSearchText(for: pdfPage)
+                        if runBackgroundOCR && PDFTextLayoutEngine.shared.needsSearchVisionOCR(for: pdfPage) {
+                            pdfOCRQueue.append((entry.item, p, entry.pdfURL))
+                        } else {
+                            pagePDFOCRVersion = Self.currentPDFOCRVersion
+                        }
                     } else {
-                        pdfText = pdfDoc?.page(at: p)?.string ?? ""
+                        pdfText = ""
+                        pagePDFOCRVersion = Self.currentPDFOCRVersion
                     }
 
                     let boxText = ink.texts(for: p).map(\.text).joined(separator: "\n")
@@ -165,7 +181,8 @@ final class GlobalSearchService: ObservableObject {
                         pdfText: pdfText,
                         boxText: boxText,
                         handwritingOCR: cachedOCR,
-                        tags: tags
+                        tags: tags,
+                        pdfOCRVersion: pagePDFOCRVersion
                     ))
                 }
 
@@ -183,8 +200,8 @@ final class GlobalSearchService: ObservableObject {
                 self.indexByNoteID = updated
             }
 
-            if runBackgroundOCR && !ocrQueue.isEmpty {
-                self.scheduleBackgroundOCR(ocrQueue)
+            if runBackgroundOCR && (!ocrQueue.isEmpty || !pdfOCRQueue.isEmpty) {
+                self.scheduleBackgroundOCR(ocrQueue, pdfJobs: pdfOCRQueue)
             }
         }
     }
@@ -208,12 +225,28 @@ final class GlobalSearchService: ObservableObject {
 
             var indexedPages: [IndexedPage] = []
             var ocrQueue: [(item: LibraryItem, pageIndex: Int, strokes: [InkStroke], strokeHash: Int)] = []
+            var pdfOCRQueue: [(item: LibraryItem, pageIndex: Int, pdfURL: URL)] = []
 
             for p in 0..<totalPages {
                 let strokes = ink.strokes(for: p).filter { $0.tool != .highlighter && $0.tool != .laserPointer }
                 let sHash = Self.strokeFingerprint(strokes)
                 let prevPage = prevPages[p]
-                let pdfText = prevPage?.pdfText.isEmpty == false ? prevPage!.pdfText : (pdfDoc?.page(at: p)?.string ?? "")
+                let pdfText: String
+                var pagePDFOCRVersion: Int? = nil
+                if let prev = prevPage, prev.pdfOCRVersion == Self.currentPDFOCRVersion {
+                    pdfText = prev.pdfText
+                    pagePDFOCRVersion = Self.currentPDFOCRVersion
+                } else if let pdfPage = pdfDoc?.page(at: p) {
+                    pdfText = PDFTextLayoutEngine.shared.extractVectorSearchText(for: pdfPage)
+                    if PDFTextLayoutEngine.shared.needsSearchVisionOCR(for: pdfPage) {
+                        pdfOCRQueue.append((item, p, pdfURL))
+                    } else {
+                        pagePDFOCRVersion = Self.currentPDFOCRVersion
+                    }
+                } else {
+                    pdfText = ""
+                    pagePDFOCRVersion = Self.currentPDFOCRVersion
+                }
                 let boxText = ink.texts(for: p).map(\.text).joined(separator: "\n")
                 let tags = ink.tags(for: p)
 
@@ -232,7 +265,8 @@ final class GlobalSearchService: ObservableObject {
                     pdfText: pdfText,
                     boxText: boxText,
                     handwritingOCR: cachedOCR,
-                    tags: tags
+                    tags: tags,
+                    pdfOCRVersion: pagePDFOCRVersion
                 ))
             }
 
@@ -249,23 +283,30 @@ final class GlobalSearchService: ObservableObject {
                 let snapshot = self.indexByNoteID
                 self.workQueue.async { self.saveToDisk(snapshot) }
             }
-            if !ocrQueue.isEmpty {
-                self.scheduleBackgroundOCR(ocrQueue)
+            if !ocrQueue.isEmpty || !pdfOCRQueue.isEmpty {
+                self.scheduleBackgroundOCR(ocrQueue, pdfJobs: pdfOCRQueue)
             }
         }
     }
 
-    private func scheduleBackgroundOCR(_ jobs: [(item: LibraryItem, pageIndex: Int, strokes: [InkStroke], strokeHash: Int)]) {
+    private func scheduleBackgroundOCR(
+        _ jobs: [(item: LibraryItem, pageIndex: Int, strokes: [InkStroke], strokeHash: Int)],
+        pdfJobs: [(item: LibraryItem, pageIndex: Int, pdfURL: URL)] = []
+    ) {
+        let totalCount = jobs.count + pdfJobs.count
+        guard totalCount > 0 else { return }
         ocrTask?.cancel()
         ocrTask = Task.detached(priority: .utility) { [weak self] in
             guard let self else { return }
             await MainActor.run {
                 self.isIndexingOCR = true
-                self.ocrProgressText = "正在后台索引手写内容（\(jobs.count) 页）…"
+                self.ocrProgressText = "正在后台索引手写与扫描 PDF（\(totalCount) 页）…"
             }
-            for (idx, job) in jobs.enumerated() {
+            var completed = 0
+            for job in jobs {
                 if Task.isCancelled { break }
                 let recognized = Self.recognizeHandwriting(strokes: job.strokes)
+                completed += 1
                 await MainActor.run {
                     if var note = self.indexByNoteID[job.item.id],
                        let pIdx = note.pages.firstIndex(where: { $0.pageIndex == job.pageIndex }) {
@@ -274,12 +315,40 @@ final class GlobalSearchService: ObservableObject {
                             self.indexByNoteID[job.item.id] = note
                         }
                     }
-                    if idx == jobs.count - 1 || idx % 3 == 2 {
+                    if completed == totalCount || completed % 3 == 0 {
                         let snap = self.indexByNoteID
                         self.workQueue.async { self.saveToDisk(snap) }
                     }
                 }
             }
+
+            var cachedPDFURL: URL?
+            var cachedPDFDoc: PDFDocument?
+            for pdfJob in pdfJobs {
+                if Task.isCancelled { break }
+                if cachedPDFURL != pdfJob.pdfURL {
+                    cachedPDFURL = pdfJob.pdfURL
+                    cachedPDFDoc = PDFDocument(url: pdfJob.pdfURL)
+                }
+                let recognizedPDF: String = autoreleasepool {
+                    guard let page = cachedPDFDoc?.page(at: pdfJob.pageIndex) else { return "" }
+                    return PDFTextLayoutEngine.shared.extractSearchableText(for: page, runVisionIfNeeded: true)
+                }
+                completed += 1
+                await MainActor.run {
+                    if var note = self.indexByNoteID[pdfJob.item.id],
+                       let pIdx = note.pages.firstIndex(where: { $0.pageIndex == pdfJob.pageIndex }) {
+                        note.pages[pIdx].pdfText = recognizedPDF
+                        note.pages[pIdx].pdfOCRVersion = Self.currentPDFOCRVersion
+                        self.indexByNoteID[pdfJob.item.id] = note
+                    }
+                    if completed == totalCount || completed % 3 == 0 {
+                        let snap = self.indexByNoteID
+                        self.workQueue.async { self.saveToDisk(snap) }
+                    }
+                }
+            }
+
             await MainActor.run {
                 self.isIndexingOCR = false
                 self.ocrProgressText = nil
