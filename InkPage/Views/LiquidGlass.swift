@@ -1302,7 +1302,8 @@ private func drawBrushStyleIndicator(
         }
 
     case .dashed:
-        let segments: [(CGFloat, CGFloat)] = [(14.2, 17.2), (19.4, 22.4), (24.6, 27.6)]
+        // 明确拉开三段虚线间距，避免 round 线帽扩张后粘连成实线
+        let segments: [(CGFloat, CGFloat)] = [(12.0, 14.5), (19.0, 21.5), (26.0, 28.5)]
         var dashes = Path()
         for (a, b) in segments {
             dashes.move(to: pt(a, 27.6))
@@ -1310,27 +1311,27 @@ private func drawBrushStyleIndicator(
         }
         if let backing = contrastBacking {
             ctx.stroke(dashes, with: .color(backing),
-                       style: StrokeStyle(lineWidth: 3.3 * s, lineCap: .round))
+                       style: StrokeStyle(lineWidth: 2.95 * s, lineCap: .round))
             ctx.stroke(dashes, with: .color(metrics.inkColor),
-                       style: StrokeStyle(lineWidth: 2.0 * s, lineCap: .round))
+                       style: StrokeStyle(lineWidth: 1.95 * s, lineCap: .round))
         } else {
             ctx.stroke(dashes, with: .color(metrics.inkColor.opacity(0.92)),
-                       style: StrokeStyle(lineWidth: 2.55 * s, lineCap: .round))
+                       style: StrokeStyle(lineWidth: 2.15 * s, lineCap: .round))
         }
 
     case .dotted:
-        let xs: [CGFloat] = [14.8, 19.0, 23.2, 27.4]
+        let xs: [CGFloat] = [13.6, 18.4, 23.2, 28.0]
         for x in xs {
             let c = pt(x, 27.6)
             if let backing = contrastBacking {
-                let rOut = 1.75 * s
-                let rIn = 1.15 * s
+                let rOut = 1.65 * s
+                let rIn = 1.12 * s
                 ctx.fill(Path(ellipseIn: CGRect(x: c.x - rOut, y: c.y - rOut, width: rOut * 2, height: rOut * 2)),
                          with: .color(backing))
                 ctx.fill(Path(ellipseIn: CGRect(x: c.x - rIn, y: c.y - rIn, width: rIn * 2, height: rIn * 2)),
                          with: .color(metrics.inkColor))
             } else {
-                let r = 1.38 * s
+                let r = 1.32 * s
                 ctx.fill(Path(ellipseIn: CGRect(x: c.x - r, y: c.y - r, width: r * 2, height: r * 2)),
                          with: .color(metrics.inkColor.opacity(0.92)))
             }
@@ -1838,44 +1839,44 @@ private struct EraserIcon: View {
             let oy = (size.height - 32.0 * s) * 0.5
             let pt = { (x: CGFloat, y: CGFloat) in CGPoint(x: ox + x * s, y: oy + y * s) }
 
-            let center = pt(16.4, 15.6)
+            let center = pt(15.6, 14.9)
             var transform = CGAffineTransform(translationX: center.x, y: center.y)
             transform = transform.rotated(by: -.pi / 4.0)
 
-            let bodyRect = CGRect(x: -9.6 * s, y: -5.65 * s, width: 19.2 * s, height: 11.3 * s)
-            let outerPath = Path(roundedRect: bodyRect, cornerRadius: 2.8 * s)
+            let bodyRect = CGRect(x: -10.8 * s, y: -6.5 * s, width: 21.6 * s, height: 13.0 * s)
+            let outerPath = Path(roundedRect: bodyRect, cornerRadius: 3.1 * s)
                 .applying(transform)
 
             ctx.drawLayer { inner in
                 inner.clip(to: outerPath)
-                let topRubber = Path(CGRect(x: -0.2 * s, y: -7.0 * s, width: 12.0 * s, height: 14.0 * s))
+                let topRubber = Path(CGRect(x: -0.2 * s, y: -8.0 * s, width: 13.0 * s, height: 16.0 * s))
                     .applying(transform)
-                let sleeve = Path(CGRect(x: -11.0 * s, y: -7.0 * s, width: 10.8 * s, height: 14.0 * s))
+                let sleeve = Path(CGRect(x: -12.8 * s, y: -8.0 * s, width: 12.6 * s, height: 16.0 * s))
                     .applying(transform)
                 inner.fill(topRubber, with: .color(Color(hex: "#FF6482").opacity(isDark ? 0.36 : 0.28)))
                 inner.fill(sleeve, with: .color(accentColor.opacity(isDark ? 0.20 : 0.14)))
             }
 
             var divider = Path()
-            divider.move(to: pt(12.2, 11.8))
-            divider.addLine(to: pt(20.2, 19.8))
-            ctx.stroke(divider, with: .color(bodyColor),
-                       style: StrokeStyle(lineWidth: 1.9 * s, lineCap: .round, lineJoin: .round))
+            divider.move(to: CGPoint(x: -0.2 * s, y: -6.4 * s))
+            divider.addLine(to: CGPoint(x: -0.2 * s, y: 6.4 * s))
+            ctx.stroke(divider.applying(transform), with: .color(bodyColor),
+                       style: StrokeStyle(lineWidth: 1.95 * s, lineCap: .round, lineJoin: .round))
 
             var sheen = Path()
-            sheen.move(to: pt(18.0, 9.6))
-            sheen.addLine(to: pt(21.6, 6.0))
-            ctx.stroke(sheen, with: .color(Color.white.opacity(isDark ? 0.32 : 0.55)),
-                       style: StrokeStyle(lineWidth: 1.2 * s, lineCap: .round))
+            sheen.move(to: CGPoint(x: 2.2 * s, y: -4.1 * s))
+            sheen.addLine(to: CGPoint(x: 7.4 * s, y: -4.1 * s))
+            ctx.stroke(sheen.applying(transform), with: .color(Color.white.opacity(isDark ? 0.32 : 0.55)),
+                       style: StrokeStyle(lineWidth: 1.25 * s, lineCap: .round))
 
             ctx.stroke(outerPath, with: .color(bodyColor),
-                       style: StrokeStyle(lineWidth: 2.0 * s, lineCap: .round, lineJoin: .round))
+                       style: StrokeStyle(lineWidth: 2.05 * s, lineCap: .round, lineJoin: .round))
 
             var eraseMark = Path()
-            eraseMark.move(to: pt(14.5, 27.5))
-            eraseMark.addLine(to: pt(27.2, 27.5))
+            eraseMark.move(to: pt(15.6, 27.6))
+            eraseMark.addLine(to: pt(28.2, 27.6))
             ctx.stroke(eraseMark, with: .color(bodyColor.opacity(0.48)),
-                       style: StrokeStyle(lineWidth: 1.9 * s, lineCap: .round))
+                       style: StrokeStyle(lineWidth: 1.95 * s, lineCap: .round))
         }
         .aspectRatio(1, contentMode: .fit)
     }

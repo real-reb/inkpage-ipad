@@ -736,7 +736,7 @@ final class MetalLiveInkView: UIView {
         let minInterval = 0.55 / hz
         let now = CACurrentMediaTime()
         if !hasPresented || isHidden || (now - lastPresentTime) >= minInterval {
-            presentFrame(allowEmptyClear: false, syncWithTransaction: isHidden)
+            presentFrame(allowEmptyClear: false, syncWithTransaction: false)
         } else {
             scheduleDisplayLink()
         }
@@ -745,7 +745,8 @@ final class MetalLiveInkView: UIView {
 
     @discardableResult
     func sealActiveStroke(id: UUID, finalStroke: InkStroke?, area: CGRect, density: CGFloat,
-                          origin: CGPoint, sx: CGFloat, sy: CGFloat, layerOpacity: CGFloat) -> Bool {
+                          origin: CGPoint, sx: CGFloat, sy: CGFloat, layerOpacity: CGFloat,
+                          syncWithTransaction: Bool = false) -> Bool {
         guard let (device, _, _) = Self.sharedResources else { return false }
         if let finalStroke, !finalStroke.points.isEmpty {
             // Rebuild once from the committed `finalStroke` so any behind-tip stabilization smoothing
@@ -796,11 +797,11 @@ final class MetalLiveInkView: UIView {
         queuedStrokes.append(entry)
         resetUnsealedActiveStroke()
         needsEmptyClearPass = false
-        presentFrame(allowEmptyClear: false, syncWithTransaction: true)
+        presentFrame(allowEmptyClear: false, syncWithTransaction: syncWithTransaction)
         return true
     }
 
-    func retireStrokes(_ ids: Set<UUID>, onPresented: (() -> Void)? = nil) {
+    func retireStrokes(_ ids: Set<UUID>, syncWithTransaction: Bool = false, onPresented: (() -> Void)? = nil) {
         if let onPresented {
             pendingPresentCallbacks.append(onPresented)
         }
@@ -812,7 +813,7 @@ final class MetalLiveInkView: UIView {
         guard changed || onPresented != nil else { return }
         if hasQueuedOrActiveStrokes {
             needsEmptyClearPass = false
-            presentFrame(allowEmptyClear: false, syncWithTransaction: true)
+            presentFrame(allowEmptyClear: false, syncWithTransaction: syncWithTransaction)
         } else {
             // Synchronously hide inside the caller's CATransaction (zero 1-2 frame double-alpha flash
             // against staticInkLayer / MetalWhiteboardView, and release private scratch textures immediately).

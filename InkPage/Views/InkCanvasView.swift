@@ -459,7 +459,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     var onConsolidateCrossPageLasso: ((Int, LassoSelection, [(sourcePage: Int, selection: LassoSelection, dx: Double, dy: Double)]) -> LassoSelection)?
     var onHoverErasePreviewChanged: ((Set<UUID>, Set<UUID>, Set<UUID>) -> Void)?
     var onCrossPageStrokesFinished: (([(Int, InkStroke)]) -> Void)?
-    var onCrossPageErasePoint: ((Int, CGPoint?, CGPoint, ToolSettings) -> Void)?
+    var onCrossPageErasePoint: ((Int, CGPoint?, CGPoint, ToolSettings, Bool) -> Void)?
     var onLocalEraseModified: ((Int) -> Void)?
     var onCrossPageEraseEnded: (() -> Void)?
     var onCrossPageSmartHighlightChanged: ((Int, CGPoint, CGPoint, InkCanvasView) -> Void)?
@@ -903,16 +903,17 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }
     }
     @discardableResult
-    func applyExternalEraser(from prevPoint: CGPoint?, to point: CGPoint, settings: ToolSettings) -> Bool {
+    func applyExternalEraser(from prevPoint: CGPoint?, to point: CGPoint, settings: ToolSettings, allowCrossPageForward: Bool = false) -> Bool {
         if !isErasing {
             isErasing = true
+            seamBridgeLayer.isHidden = true
             eraseGrid = EraseGrid(strokes)
             onEraseBegan?(pageIndex)
         }
         if let prevPoint {
             previousEraserPoint = prevPoint
         }
-        let result = applyEraser(at: point, settings: settings, allowCrossPageForward: false)
+        let result = applyEraser(at: point, settings: settings, allowCrossPageForward: allowCrossPageForward)
         return result.modified
     }
     func finishExternalEraser() {
@@ -924,6 +925,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         eraseGrid = nil
         eraserCenter = nil
         previousEraserPoint = nil
+        externalCrossErasePrevPoints.removeAll()
         updateEraserCursorLayer(center: nil, settings: nil)
         invalidateCache()
     }
@@ -2332,6 +2334,16 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private var moveOffset: CGPoint = .zero
     private var shapeStart: CGPoint?
     private var shapeCurrent: CGPoint?
+    private var connectorTargetsCache: [ObjectAnchorEngine.ObjectTarget] = []
+    private var connectorStartBinding: ShapeEndpointBinding?
+    private var connectorStartNormal: CGPoint?
+    private var connectorEndBinding: ShapeEndpointBinding?
+    private var connectorEndNormal: CGPoint?
+    private var connectorCurveC1: CGPoint?
+    private var connectorCurveC2: CGPoint?
+    private var lastConnectorSnapKey: String?
+    private let connectorAnchorsLayer = CAShapeLayer()
+    private let connectorActiveAnchorLayer = CAShapeLayer()
     private var tapePoints: [InkPoint] = []
     private var liveTapeID: UUID = UUID()
     private var tapeSnapPreview: TapeAnnotation?
@@ -2399,10 +2411,19 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         rotationIcon.zPosition = 186
         shapePreviewLayer.zPosition = 140
         for part in [navigationLayer, dragLayer, outline, selectionFrame, knobs, rotationIcon,
-                     shapePreviewLayer, eraserCursorLayer, pdfTextSelectionFillLayer, pdfTextSelectionHandlesLayer,
+                     shapePreviewLayer, connectorAnchorsLayer, connectorActiveAnchorLayer,
+                     eraserCursorLayer, pdfTextSelectionFillLayer, pdfTextSelectionHandlesLayer,
                      pdfSmartHighlightPreviewLayer, alignSolidLayer, alignDashedLayer, alignSpacingLayer] as [CALayer] {
             part.actions = noActions
         }
+        connectorAnchorsLayer.fillColor = UIColor.systemBackground.withAlphaComponent(0.94).cgColor
+        connectorAnchorsLayer.strokeColor = UIColor.systemTeal.cgColor
+        connectorAnchorsLayer.zPosition = 175
+        connectorActiveAnchorLayer.fillColor = UIColor.systemTeal.withAlphaComponent(0.28).cgColor
+        connectorActiveAnchorLayer.strokeColor = UIColor.systemTeal.cgColor
+        connectorActiveAnchorLayer.zPosition = 176
+        layer.addSublayer(connectorAnchorsLayer)
+        layer.addSublayer(connectorActiveAnchorLayer)
         alignSolidLayer.fillColor = nil
         alignSolidLayer.strokeColor = UIColor.systemTeal.cgColor
         alignSolidLayer.zPosition = 170
@@ -3255,7 +3276,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             guard isEditable(stroke.layerID), stroke.isFillOnlyRegion != true, stroke.isClosedFillable else { continue }
             let path = StrokeRenderer.closedFillPath(for: stroke)
             let bounds = path.boundingBoxOfPath
-            guard !bounds.isNull, bounds.contains(pagePt), path.contains(pagePt, using: .winding) else { continue }
+            guard !bounds.isNull, bounds.contains(pagePt), path.contains(pagePt, using: .evenOdd) else { continue }
             let area = closedPolygonArea(of: stroke)
             // Always prefer the strictly innermost (smallest enclosed area) closed loop containing the press point
             if best == nil || area < best!.area {
@@ -3271,7 +3292,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             guard isEditable(stroke.layerID), stroke.isFillOnlyRegion == true, stroke.shapeFilled == true else { continue }
             let path = StrokeRenderer.closedFillPath(for: stroke)
             let bounds = path.boundingBoxOfPath
-            guard !bounds.isNull, bounds.contains(pagePt), path.contains(pagePt, using: .winding) else { continue }
+            guard !bounds.isNull, bounds.contains(pagePt), path.contains(pagePt, using: .evenOdd) else { continue }
             let area = closedPolygonArea(of: stroke)
             if best == nil || area < best!.area {
                 best = (stroke, area)
@@ -3282,6 +3303,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
     private struct MultiStrokeEnclosedRegion {
         let polygon: [CGPoint]
+        let holes: [[CGPoint]]
         let area: CGFloat
         let dominantTool: ToolKind
         let dominantColorHex: String
@@ -3439,55 +3461,102 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
         func endTangent(of poly: [CGPoint], atEnd: Bool) -> CGPoint {
             let p0 = atEnd ? poly[poly.count - 1] : poly[0]
-            let idx = atEnd ? max(0, poly.count - 5) : min(poly.count - 1, 4)
+            var idx = atEnd ? max(0, poly.count - 2) : min(poly.count - 1, 1)
+            var steps = 0
+            if atEnd {
+                while idx > 0 && steps < 12 && hypot(p0.x - poly[idx].x, p0.y - poly[idx].y) < 2.5 {
+                    idx -= 1
+                    steps += 1
+                }
+            } else {
+                while idx < poly.count - 1 && steps < 12 && hypot(p0.x - poly[idx].x, p0.y - poly[idx].y) < 2.5 {
+                    idx += 1
+                    steps += 1
+                }
+            }
             let p1 = poly[idx]
             let dx = p0.x - p1.x, dy = p0.y - p1.y
             let len = hypot(dx, dy)
             return len > 1e-4 ? CGPoint(x: dx / len, y: dy / len) : .zero
         }
 
-        func buildOpenGapBridges() -> [(poly: [CGPoint], width: CGFloat, candidateIdx: Int)] {
+        func buildOpenGapBridges(in domain: CGRect, maxGapOverride: CGFloat? = nil) -> [(poly: [CGPoint], width: CGFloat, candidateIdx: Int)] {
             var bridges: [(poly: [CGPoint], width: CGFloat, candidateIdx: Int)] = []
+            func closestPointOnPoly(_ p: CGPoint, poly: [CGPoint]) -> (dist: CGFloat, pt: CGPoint) {
+                var bestD2 = CGFloat.greatestFiniteMagnitude
+                var bestQ = poly[0]
+                for k in 0..<(poly.count - 1) {
+                    let a = poly[k], b = poly[k + 1]
+                    let dx = b.x - a.x, dy = b.y - a.y
+                    let len2 = dx * dx + dy * dy
+                    let t: CGFloat = len2 > 1e-6 ? min(1, max(0, ((p.x - a.x) * dx + (p.y - a.y) * dy) / len2)) : 0
+                    let q = CGPoint(x: a.x + dx * t, y: a.y + dy * t)
+                    let d2 = (p.x - q.x) * (p.x - q.x) + (p.y - q.y) * (p.y - q.y)
+                    if d2 < bestD2 {
+                        bestD2 = d2
+                        bestQ = q
+                    }
+                }
+                return (sqrt(bestD2), bestQ)
+            }
+
             // 1) Bridge small self-closure gaps on open single strokes (e.g. an open triangle).
-            for (cIdx, entry) in candidates.enumerated() where entry.poly.count >= 5 {
+            for (cIdx, entry) in candidates.enumerated() where entry.poly.count >= 5 && entry.bounds.intersects(domain) {
                 let pStart = entry.poly.first!
                 let pEnd = entry.poly.last!
                 let gap = hypot(pEnd.x - pStart.x, pEnd.y - pStart.y)
                 let minSpan = min(entry.bounds.width, entry.bounds.height)
-                let selfLimit = max(24.0, min(42.0, max(minSpan * 0.36, CGFloat(entry.stroke.baseWidth) * 4.5)))
-                if gap > 0.5 && gap <= selfLimit {
+                let selfLimit = maxGapOverride ?? max(24.0, min(42.0, max(minSpan * 0.36, CGFloat(entry.stroke.baseWidth) * 4.5)))
+                if gap > 0.3 && gap <= selfLimit {
                     let tEnd = endTangent(of: entry.poly, atEnd: true)
                     let tStart = endTangent(of: entry.poly, atEnd: false)
                     bridges.append((hermiteBridge(from: pEnd, tangentA: tEnd, to: pStart, tangentB: tStart),
                                     max(1.2, CGFloat(entry.stroke.baseWidth)), cIdx))
                 }
             }
-            // 2) Bridge closest dangling endpoint gaps across distinct candidate strokes.
+            // 2) Bridge closest dangling endpoint gaps across distinct candidate strokes (tip-to-tip & tip-to-segment T-junctions).
             struct EndTip { let cIdx: Int; let pt: CGPoint; let tan: CGPoint; let w: CGFloat }
             var tips: [EndTip] = []
-            for (cIdx, entry) in candidates.enumerated() where entry.stroke.shapeKind == nil {
+            for (cIdx, entry) in candidates.enumerated() where entry.stroke.shapeKind == nil && entry.bounds.intersects(domain) {
                 tips.append(EndTip(cIdx: cIdx, pt: entry.poly.first!, tan: endTangent(of: entry.poly, atEnd: false), w: CGFloat(entry.stroke.baseWidth)))
                 tips.append(EndTip(cIdx: cIdx, pt: entry.poly.last!, tan: endTangent(of: entry.poly, atEnd: true), w: CGFloat(entry.stroke.baseWidth)))
             }
-            let crossLimit: CGFloat = max(18.0, min(28.0, max(clampedUnion.width, clampedUnion.height) * 0.08))
-            var usedPairs = Set<Int>()
+            let crossLimit: CGFloat = maxGapOverride ?? max(18.0, min(28.0, max(domain.width, domain.height) * 0.08))
+            var bridgedTips = Set<Int>()
             for i in 0..<tips.count {
                 var bestJ = -1
-                var bestD = crossLimit
+                var bestD = crossLimit * 0.75
                 for j in (i + 1)..<tips.count where tips[j].cIdx != tips[i].cIdx {
                     let d = hypot(tips[j].pt.x - tips[i].pt.x, tips[j].pt.y - tips[i].pt.y)
-                    if d > 0.5 && d < bestD {
+                    if d > 0.3 && d < bestD {
                         bestD = d
                         bestJ = j
                     }
                 }
                 if bestJ >= 0 {
-                    let key = i * 10000 + bestJ
-                    if !usedPairs.contains(key) {
-                        usedPairs.insert(key)
-                        bridges.append((hermiteBridge(from: tips[i].pt, tangentA: tips[i].tan, to: tips[bestJ].pt, tangentB: tips[bestJ].tan),
-                                        max(1.2, (tips[i].w + tips[bestJ].w) * 0.5), tips[i].cIdx))
+                    bridgedTips.insert(i)
+                    bridgedTips.insert(bestJ)
+                    bridges.append((hermiteBridge(from: tips[i].pt, tangentA: tips[i].tan, to: tips[bestJ].pt, tangentB: tips[bestJ].tan),
+                                    max(1.2, (tips[i].w + tips[bestJ].w) * 0.5), tips[i].cIdx))
+                }
+            }
+            let segLimit = maxGapOverride ?? min(16.0, crossLimit)
+            for (i, tip) in tips.enumerated() where !bridgedTips.contains(i) {
+                var bestD = segLimit
+                var bestQ: CGPoint? = nil
+                var bestW = tip.w
+                for (cj, entry) in candidates.enumerated() where cj != tip.cIdx && entry.poly.count >= 2 {
+                    guard entry.bounds.insetBy(dx: -segLimit, dy: -segLimit).contains(tip.pt) else { continue }
+                    let hit = closestPointOnPoly(tip.pt, poly: entry.poly)
+                    if hit.dist > 0.3 && hit.dist < bestD {
+                        bestD = hit.dist
+                        bestQ = hit.pt
+                        bestW = CGFloat(entry.stroke.baseWidth)
                     }
+                }
+                if let q = bestQ {
+                    bridges.append((hermiteBridge(from: tip.pt, tangentA: tip.tan, to: q, tangentB: .zero),
+                                    max(1.2, (tip.w + bestW) * 0.5), tip.cIdx))
                 }
             }
             return bridges
@@ -3536,13 +3605,26 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                         continue
                     }
                     let dist = hypot(p1.x - p0.x, p1.y - p0.y)
-                    let steps = max(1, Int(ceil(dist / (cellSize * 0.35))))
+                    let steps = max(1, Int(ceil(dist / (cellSize * 0.25))))
+                    var prevGX: Int? = nil
+                    var prevGY: Int? = nil
                     for s in 0...steps {
                         let t = CGFloat(s) / CGFloat(steps)
                         let gx = Int(floor((p0.x + (p1.x - p0.x) * t - originX) / cellSize))
                         let gy = Int(floor((p0.y + (p1.y - p0.y) * t - originY) / cellSize))
                         if gx >= 0 && gx < cols && gy >= 0 && gy < rows {
                             centerGrid[gy * cols + gx] = 1
+                            // Ensure 4-connected supercover continuity on centerGrid so dilation never jumps diagonally across it.
+                            if let pgx = prevGX, let pgy = prevGY, abs(gx - pgx) == 1 && abs(gy - pgy) == 1 {
+                                if pgx >= 0 && pgx < cols {
+                                    centerGrid[gy * cols + pgx] = 1
+                                }
+                            }
+                            prevGX = gx
+                            prevGY = gy
+                        } else {
+                            prevGX = nil
+                            prevGY = nil
                         }
                         let minY = max(0, gy - halfThickPx), maxY = min(rows - 1, gy + halfThickPx)
                         let minX = max(0, gx - halfThickPx), maxX = min(cols - 1, gx + halfThickPx)
@@ -3616,14 +3698,45 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             )
         }
 
-        // Pass 1: fast leak & gap-bridging check over candidate union.
+        // Pass 1: try local neighborhood first on wide pages so small enclosed shapes aren't swallowed by coarse cells.
+        // Always pre-seal hairline multi-stroke T-junction gaps (<= 6.5pt) so nested inner holes don't leak internally.
         var activeBridges: [(poly: [CGPoint], width: CGFloat, candidateIdx: Int)] = []
-        var pass1 = runFlood(domain: clampedUnion, maxDim: 220, bridges: [], maxTotalSteps: 60000)
-        if pass1 == nil || pass1!.touchedBorder {
-            let bridges = buildOpenGapBridges()
-            if !bridges.isEmpty {
-                activeBridges = bridges
-                pass1 = runFlood(domain: clampedUnion, maxDim: 220, bridges: bridges, maxTotalSteps: 60000)
+        var pass1: FloodResult? = nil
+        if max(clampedUnion.width, clampedUnion.height) > 320.0 {
+            let localW: CGFloat = 180.0
+            let localRect = CGRect(x: pagePt.x - localW, y: pagePt.y - localW, width: localW * 2, height: localW * 2)
+            let localCands = candidates.filter { $0.bounds.intersects(localRect) }
+            if !localCands.isEmpty {
+                var localUnion = CGRect(x: pagePt.x - 10, y: pagePt.y - 10, width: 20, height: 20)
+                for c in localCands { localUnion = localUnion.union(c.bounds) }
+                let localDomain = localUnion.insetBy(dx: -16, dy: -16)
+                let hairlineLocal = buildOpenGapBridges(in: localDomain, maxGapOverride: 6.5)
+                let p1Local = runFlood(domain: localDomain, maxDim: 240, bridges: hairlineLocal, maxTotalSteps: 80000)
+                if let p1 = p1Local, !p1.touchedBorder {
+                    activeBridges = hairlineLocal
+                    pass1 = p1
+                } else {
+                    let localBridges = buildOpenGapBridges(in: localDomain)
+                    if !localBridges.isEmpty,
+                       let p1Br = runFlood(domain: localDomain, maxDim: 240, bridges: localBridges, maxTotalSteps: 80000),
+                       !p1Br.touchedBorder {
+                        activeBridges = localBridges
+                        pass1 = p1Br
+                    }
+                }
+            }
+        }
+        if pass1 == nil {
+            let hairlineFull = buildOpenGapBridges(in: clampedUnion, maxGapOverride: 6.5)
+            pass1 = runFlood(domain: clampedUnion, maxDim: 240, bridges: hairlineFull, maxTotalSteps: 80000)
+            if let p1 = pass1, !p1.touchedBorder {
+                activeBridges = hairlineFull
+            } else {
+                let bridges = buildOpenGapBridges(in: clampedUnion)
+                if !bridges.isEmpty {
+                    activeBridges = bridges
+                    pass1 = runFlood(domain: clampedUnion, maxDim: 240, bridges: bridges, maxTotalSteps: 80000)
+                }
             }
         }
         guard let coarse = pass1, !coarse.touchedBorder else { return nil }
@@ -3632,8 +3745,16 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let maxW = candidates.reduce(CGFloat(2.0)) { max($0, CGFloat($1.stroke.baseWidth)) }
         let tightPad = max(8.0, maxW * 2.2, max(coarse.worldBounds.width, coarse.worldBounds.height) * 0.14)
         let tightDomain = coarse.worldBounds.insetBy(dx: -tightPad, dy: -tightPad)
-        guard let fine = runFlood(domain: tightDomain, maxDim: 480, bridges: activeBridges, maxTotalSteps: 260000),
-              !fine.touchedBorder else { return nil }
+        var fineOpt = runFlood(domain: tightDomain, maxDim: 560, bridges: activeBridges, maxTotalSteps: 360000)
+        // If Pass 1's coarser pixels masked an open gap (> 6.5pt) that opens up at 560x560, retry Pass 2 with full gap bridges.
+        if fineOpt == nil || fineOpt!.touchedBorder {
+            let fullBridges = buildOpenGapBridges(in: tightDomain)
+            if fullBridges.count > activeBridges.count || activeBridges.isEmpty, !fullBridges.isEmpty {
+                activeBridges = fullBridges
+                fineOpt = runFlood(domain: tightDomain, maxDim: 560, bridges: activeBridges, maxTotalSteps: 360000)
+            }
+        }
+        guard let fine = fineOpt, !fine.touchedBorder else { return nil }
 
         let cellSize = fine.cellSize
         let cols = fine.cols
@@ -3702,8 +3823,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 let cy = idx / cols
                 guard cx > 1 && cx < cols - 2 && cy > 1 && cy < rows - 2 else { continue }
                 let neighbors = [
-                    idx - 1, idx + 1, idx - cols, idx + cols,
-                    idx - cols - 1, idx - cols + 1, idx + cols - 1, idx + cols + 1
+                    idx - 1, idx + 1, idx - cols, idx + cols
                 ]
                 for nIdx in neighbors where visited[nIdx] == 0 && ownerGrid[nIdx] >= 0 {
                     visited[nIdx] = 1
@@ -3715,12 +3835,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             frontier = nextFrontier
         }
 
-        // Trace the outer boundary loop of the dilated mask using directed grid edges.
+        // Trace ALL closed boundary loops (outer wall + any inner nested hole islands) using directed grid edges.
         let strideV = cols + 1
         var outgoing: [Int: [Int]] = [:]
         outgoing.reserveCapacity(filledCells.count)
-        var startEdgeKey = Int.max
-        var startNextKey = -1
 
         for idx in filledCells {
             let c = idx % cols
@@ -3731,7 +3849,6 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             let br = bl + 1
             if visited[idx - cols] == 0 {
                 outgoing[tl, default: []].append(tr)
-                if tl < startEdgeKey { startEdgeKey = tl; startNextKey = tr }
             }
             if visited[idx + 1] == 0 {
                 outgoing[tr, default: []].append(br)
@@ -3743,59 +3860,68 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 outgoing[bl, default: []].append(tl)
             }
         }
-        guard startNextKey >= 0 else { return nil }
+        guard !outgoing.isEmpty else { return nil }
 
-        var loopVerts: [CGPoint] = []
-        var curKey = startEdgeKey
-        var nextKey = startNextKey
-        var prevDir = (1, 0)
-        var steps = 0
-        let maxSteps = max(64, outgoing.count * 4)
-        while steps < maxSteps {
-            let vx = curKey % strideV
-            let vy = curKey / strideV
-            loopVerts.append(CGPoint(x: originX + CGFloat(vx) * cellSize,
-                                     y: originY + CGFloat(vy) * cellSize))
-            if var list = outgoing[curKey], let pos = list.firstIndex(of: nextKey) {
-                list.remove(at: pos)
-                outgoing[curKey] = list
-            }
-            if nextKey == startEdgeKey { break }
-            let nx = nextKey % strideV
-            let ny = nextKey / strideV
-            prevDir = (nx - vx, ny - vy)
-            guard let nextList = outgoing[nextKey], !nextList.isEmpty else { break }
-            let chosen: Int
-            if nextList.count == 1 {
-                chosen = nextList[0]
-            } else {
-                let rightDir = (-prevDir.1, prevDir.0)
-                let straightDir = prevDir
-                let leftDir = (prevDir.1, -prevDir.0)
-                let prefOrder = [rightDir, straightDir, leftDir]
-                var pick = nextList[0]
-                var bestRank = 99
-                for cand in nextList {
-                    let d = ((cand % strideV) - nx, (cand / strideV) - ny)
-                    if let rank = prefOrder.firstIndex(where: { $0.0 == d.0 && $0.1 == d.1 }), rank < bestRank {
-                        bestRank = rank
-                        pick = cand
+        var rawLoops: [[CGPoint]] = []
+        let totalEdgesBudget = max(128, filledCells.count * 4)
+        var consumedEdges = 0
+        while let startEdgeKey = outgoing.keys.min(), let startNextKey = outgoing[startEdgeKey]?.first, consumedEdges < totalEdgesBudget {
+            var loopVerts: [CGPoint] = []
+            var curKey = startEdgeKey
+            var nextKey = startNextKey
+            var prevDir = (1, 0)
+            var steps = 0
+            let maxSteps = max(64, totalEdgesBudget)
+            while steps < maxSteps {
+                let vx = curKey % strideV
+                let vy = curKey / strideV
+                loopVerts.append(CGPoint(x: originX + CGFloat(vx) * cellSize,
+                                         y: originY + CGFloat(vy) * cellSize))
+                if var list = outgoing[curKey], let pos = list.firstIndex(of: nextKey) {
+                    list.remove(at: pos)
+                    if list.isEmpty {
+                        outgoing.removeValue(forKey: curKey)
+                    } else {
+                        outgoing[curKey] = list
                     }
+                    consumedEdges += 1
+                } else {
+                    break
                 }
-                chosen = pick
+                if nextKey == startEdgeKey { break }
+                let nx = nextKey % strideV
+                let ny = nextKey / strideV
+                prevDir = (nx - vx, ny - vy)
+                guard let nextList = outgoing[nextKey], !nextList.isEmpty else { break }
+                let chosen: Int
+                if nextList.count == 1 {
+                    chosen = nextList[0]
+                } else {
+                    let rightDir = (-prevDir.1, prevDir.0)
+                    let straightDir = prevDir
+                    let leftDir = (prevDir.1, -prevDir.0)
+                    let prefOrder = [rightDir, straightDir, leftDir]
+                    var pick = nextList[0]
+                    var bestRank = 99
+                    for cand in nextList {
+                        let d = ((cand % strideV) - nx, (cand / strideV) - ny)
+                        if let rank = prefOrder.firstIndex(where: { $0.0 == d.0 && $0.1 == d.1 }), rank < bestRank {
+                            bestRank = rank
+                            pick = cand
+                        }
+                    }
+                    chosen = pick
+                }
+                curKey = nextKey
+                nextKey = chosen
+                steps += 1
             }
-            curKey = nextKey
-            nextKey = chosen
-            steps += 1
+            if loopVerts.count >= 3 {
+                rawLoops.append(loopVerts)
+            }
         }
-        guard loopVerts.count >= 3 else { return nil }
+        guard !rawLoops.isEmpty else { return nil }
 
-        // 1) Pre-collapse 1-cell Manhattan staircase jitter cleanly into crisp directional chords.
-        var vectorVerts = rdpSimplifyClosed(loopVerts, epsilon: cellSize * 0.95)
-        guard vectorVerts.count >= 3 else { return nil }
-
-        // 2) Project non-corner vertices onto the nearest continuous vector centerline (or smooth bridge curve)
-        //    so diagonal edges, triangle walls, and bridged gaps fit stroke contours cleanly with zero aliasing steps.
         var barrierPolys: [[CGPoint]] = []
         for (cIdx, hits) in boundaryHits.enumerated() where hits > 0 {
             barrierPolys.append(candidates[cIdx].poly)
@@ -3803,12 +3929,14 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         for br in activeBridges {
             barrierPolys.append(br.poly)
         }
-        if !barrierPolys.isEmpty {
-            let maxSnapDist2 = (cellSize * 2.8) * (cellSize * 2.8)
-            for i in 0..<vectorVerts.count {
-                let p = vectorVerts[i]
+
+        func snapToBarriers(_ verts: inout [CGPoint], maxDist: CGFloat) {
+            guard !barrierPolys.isEmpty else { return }
+            let maxD2 = maxDist * maxDist
+            for i in 0..<verts.count {
+                let p = verts[i]
                 var bestPt = p
-                var bestD2 = maxSnapDist2
+                var bestD2 = maxD2
                 for poly in barrierPolys where poly.count >= 2 {
                     for k in 0..<(poly.count - 1) {
                         let a = poly[k], b = poly[k + 1]
@@ -3823,36 +3951,67 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                         }
                     }
                 }
-                vectorVerts[i] = bestPt
+                verts[i] = bestPt
             }
         }
 
-        // 3) Corner-aware non-shrinking smoothing along curves while preserving crisp corners (> 28 deg).
-        if vectorVerts.count >= 4 {
-            let n = vectorVerts.count
-            var next = [CGPoint](repeating: .zero, count: n)
-            for i in 0..<n {
-                let a = vectorVerts[(i + n - 1) % n]
-                let b = vectorVerts[i]
-                let c = vectorVerts[(i + 1) % n]
-                let v1x = b.x - a.x, v1y = b.y - a.y
-                let v2x = c.x - b.x, v2y = c.y - b.y
-                let m1 = hypot(v1x, v1y), m2 = hypot(v2x, v2y)
-                let cosA = (m1 > 1e-4 && m2 > 1e-4) ? (v1x * v2x + v1y * v2y) / (m1 * m2) : 1.0
-                if cosA < 0.88 {
-                    next[i] = b
-                } else {
-                    next[i] = CGPoint(x: a.x * 0.20 + b.x * 0.60 + c.x * 0.20,
-                                      y: a.y * 0.20 + b.y * 0.60 + c.y * 0.20)
+        func smoothAndSnapLoop(_ raw: [CGPoint]) -> [CGPoint]? {
+            var vectorVerts = rdpSimplifyClosed(raw, epsilon: cellSize * 0.90)
+            guard vectorVerts.count >= 3 else { return nil }
+            snapToBarriers(&vectorVerts, maxDist: max(cellSize * 4.5, maxW * 0.65))
+            // Corner-aware Taubin non-shrinking smoothing eliminates sub-grid sawteeth along curves while locking >30° corners.
+            if vectorVerts.count >= 4 {
+                for _ in 0..<2 {
+                    for weight in [CGFloat(0.36), CGFloat(-0.37)] {
+                        let n = vectorVerts.count
+                        var next = [CGPoint](repeating: .zero, count: n)
+                        for i in 0..<n {
+                            let a = vectorVerts[(i + n - 1) % n]
+                            let b = vectorVerts[i]
+                            let c = vectorVerts[(i + 1) % n]
+                            let v1x = b.x - a.x, v1y = b.y - a.y
+                            let v2x = c.x - b.x, v2y = c.y - b.y
+                            let m1 = hypot(v1x, v1y), m2 = hypot(v2x, v2y)
+                            let cosA = (m1 > 1e-4 && m2 > 1e-4) ? (v1x * v2x + v1y * v2y) / (m1 * m2) : 1.0
+                            if cosA < 0.86 {
+                                next[i] = b
+                            } else {
+                                let mx = (a.x + c.x) * 0.5
+                                let my = (a.y + c.y) * 0.5
+                                next[i] = CGPoint(x: b.x + (mx - b.x) * weight,
+                                                  y: b.y + (my - b.y) * weight)
+                            }
+                        }
+                        vectorVerts = next
+                    }
                 }
+                snapToBarriers(&vectorVerts, maxDist: cellSize * 2.2)
             }
-            vectorVerts = next
+            let simplified = rdpSimplifyClosed(vectorVerts, epsilon: max(0.04, cellSize * 0.14))
+            return simplified.count >= 3 ? simplified : nil
         }
-        let simplified = rdpSimplifyClosed(vectorVerts, epsilon: max(0.05, cellSize * 0.28))
-        guard simplified.count >= 3 else { return nil }
+
+        func polygonArea(_ pts: [CGPoint]) -> CGFloat {
+            guard pts.count >= 3 else { return 0 }
+            var sum: CGFloat = 0
+            for i in 0..<pts.count {
+                let a = pts[i], b = pts[(i + 1) % pts.count]
+                sum += a.x * b.y - b.x * a.y
+            }
+            return abs(sum) * 0.5
+        }
+
+        let processedLoops = rawLoops.compactMap { raw -> (pts: [CGPoint], area: CGFloat)? in
+            guard let smooth = smoothAndSnapLoop(raw) else { return nil }
+            let a = polygonArea(smooth)
+            return a >= max(16.0, cellSize * cellSize * 8.0) ? (smooth, a) : nil
+        }.sorted { $0.area > $1.area }
+        guard let outerLoop = processedLoops.first else { return nil }
+        let holeLoops = Array(processedLoops.dropFirst().map(\.pts))
 
         return MultiStrokeEnclosedRegion(
-            polygon: simplified,
+            polygon: outerLoop.pts,
+            holes: holeLoops,
             area: enclosedArea,
             dominantTool: dominantTool,
             dominantColorHex: rep.colorHex,
@@ -3914,21 +4073,33 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 let useMulti: Bool = {
                     guard let multi = multiRegion else { return false }
                     guard let target = singleTarget else { return true }
-                    // Prefer multi-stroke sub-region when dividing lines split a single closed shape into a smaller chamber.
+                    // Prefer multi-stroke region whenever it encloses nested inner closed holes or sub-chambers.
                     let singleArea = self.closedPolygonArea(of: target)
-                    return multi.area < singleArea * 0.88
+                    return !multi.holes.isEmpty || multi.area < singleArea * 0.92
                 }()
 
                 if useMulti, let multi = multiRegion {
                     self.smartFillTimer = nil
                     self.didTriggerSmartFill = true
                     self.clearLiveStrokeForSmartFill()
+                    let effFillTool: ToolKind = (selectedTool.isDrawingTool || selectedTool == .shape) ? selectedTool : multi.dominantTool
+                    let effFillHex: String = (selectedTool.isDrawingTool || selectedTool == .shape) ? selectedHex : multi.dominantColorHex
+                    let effFillOpacity: Double = {
+                        switch effFillTool {
+                        case .highlighter:
+                            return selectedTool == .highlighter ? selectedHlOpacity : multi.dominantOpacity
+                        case .pencil:
+                            return selectedTool == .pencil ? selectedPencilOpacity : multi.dominantOpacity
+                        default:
+                            return 1.0
+                        }
+                    }()
                     let fillPoints = multi.polygon.map {
                         InkPoint(x: Double($0.x), y: Double($0.y), pressure: 0.5, altitude: .pi / 2, azimuth: 0, time: 0)
                     }
                     var fillStroke = InkStroke(
-                        tool: multi.dominantTool,
-                        colorHex: multi.dominantColorHex,
+                        tool: effFillTool,
+                        colorHex: effFillHex,
                         baseWidth: 2.4,
                         pressureSensitivity: 0.5,
                         nibAngleDegrees: nil,
@@ -3940,13 +4111,20 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     fillStroke.shapeFilled = true
                     fillStroke.isFillOnlyRegion = true
                     fillStroke.fillContourStrokeIDs = multi.contourStrokeIDs
-                    fillStroke.shapeFillColorHex = multi.dominantColorHex
-                    fillStroke.shapeFillTool = multi.dominantTool
-                    fillStroke.shapeFillOpacity = multi.dominantOpacity
-                    if multi.dominantTool == .highlighter {
-                        fillStroke.highlighterOpacity = multi.dominantOpacity
-                    } else if multi.dominantTool == .pencil {
-                        fillStroke.pencilOpacity = multi.dominantOpacity
+                    if !multi.holes.isEmpty {
+                        fillStroke.fillHolePolygons = multi.holes.map { hole in
+                            hole.map {
+                                InkPoint(x: Double($0.x), y: Double($0.y), pressure: 0.5, altitude: .pi / 2, azimuth: 0, time: 0)
+                            }
+                        }
+                    }
+                    fillStroke.shapeFillColorHex = effFillHex
+                    fillStroke.shapeFillTool = effFillTool
+                    fillStroke.shapeFillOpacity = effFillOpacity
+                    if effFillTool == .highlighter {
+                        fillStroke.highlighterOpacity = effFillOpacity
+                    } else if effFillTool == .pencil {
+                        fillStroke.pencilOpacity = effFillOpacity
                         fillStroke.graphiteSeed = UInt32.random(in: 1...UInt32.max)
                     }
                     self.textModel?.addMultiStrokeFillRegion(
@@ -3962,15 +4140,15 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 self.smartFillTimer = nil
                 self.didTriggerSmartFill = true
                 self.clearLiveStrokeForSmartFill()
-                // Default fill style follows the contour's tool (highlighter -> highlighter, pencil -> pencil, pen -> pen).
-                let effFillTool: ToolKind = target.tool
-                let effFillHex: String = (selectedTool == .shape || selectedTool != target.tool) ? target.colorHex : selectedHex
+                // Smart fill always uses the active drawing/shape tool's style, color, and opacity.
+                let effFillTool: ToolKind = (selectedTool.isDrawingTool || selectedTool == .shape) ? selectedTool : target.tool
+                let effFillHex: String = (selectedTool.isDrawingTool || selectedTool == .shape) ? selectedHex : target.colorHex
                 let effFillOpacity: Double = {
                     switch effFillTool {
                     case .highlighter:
-                        return target.highlighterOpacity ?? selectedHlOpacity
+                        return selectedTool == .highlighter ? selectedHlOpacity : (target.highlighterOpacity ?? selectedHlOpacity)
                     case .pencil:
-                        return target.pencilOpacity ?? selectedPencilOpacity
+                        return selectedTool == .pencil ? selectedPencilOpacity : (target.pencilOpacity ?? selectedPencilOpacity)
                     default:
                         return 1.0
                     }
@@ -4019,6 +4197,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
     private var activeShapeVertexIndex: Int?
     private var editingShapeBase: InkStroke?
+    private var editingShapeUpdatedStroke: InkStroke?
     private var editingShapePoints: [InkPoint] = []
 
     /// Returns the selected shape stroke when selection is a single shape (enables Notability-style vertex handles).
@@ -4089,71 +4268,237 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         return nil
     }
 
-    private func updatedShapePoints(base: InkStroke, vertexIndex: Int, to newPt: CGPoint) -> [InkPoint] {
+    private func updatedShapeStroke(base: InkStroke, vertexIndex: Int, to newPt: CGPoint) -> InkStroke {
         let templateP = base.points.first ?? InkPoint(x: 0, y: 0, pressure: 0.6, altitude: 1, azimuth: 0, time: 0)
         func makePts(_ coords: [CGPoint]) -> [InkPoint] {
             coords.map { InkPoint(x: $0.x, y: $0.y, pressure: templateP.pressure, altitude: templateP.altitude, azimuth: templateP.azimuth, time: 0) }
         }
+        var out = base
         let rounded = base.shapeRoundedCorners ?? false
         let handles = shapeHandlePoints(for: base)
-        guard handles.indices.contains(vertexIndex) else { return base.points }
+        guard handles.indices.contains(vertexIndex) else { return base }
+        let zoomScale = effectiveAlignZoomScale
+
+        func refreshConnectorTargetsIfNeeded() -> [ObjectAnchorEngine.ObjectTarget] {
+            if connectorTargetsCache.isEmpty {
+                connectorTargetsCache = ObjectAnchorEngine.collectTargets(
+                    in: content,
+                    editableLayers: editableLayerIDSet,
+                    defaultLayerID: layers.first?.id,
+                    excludingStrokeID: base.id
+                )
+            }
+            return connectorTargetsCache
+        }
+
         switch base.shapeKind {
         case .line:
-            let a = vertexIndex == 0 ? newPt : handles[0]
-            let b = vertexIndex == 1 ? newPt : handles[1]
-            return makePts([a, b])
-        case .curve:
-            let p0 = vertexIndex == 0 ? newPt : handles[0]
-            let p2 = vertexIndex == 2 ? newPt : handles[2]
-            var mid = vertexIndex == 1 ? newPt : handles[1]
-            if vertexIndex == 1 {
-                let chord = hypot(p2.x - p0.x, p2.y - p0.y)
-                let snapDist = max(6.0, chord * 0.045)
-                if BrushMath.distance(from: mid, toSegment: p0, p2) < snapDist {
-                    mid = CGPoint(x: (p0.x + p2.x) * 0.5, y: (p0.y + p2.y) * 0.5)
-                }
+            let targets = refreshConnectorTargetsIfNeeded()
+            let excludeID = vertexIndex == 0 ? base.endBinding?.targetID : base.startBinding?.targetID
+            let snapRes = ObjectAnchorEngine.snapEndpoint(newPt, in: targets, zoomScale: zoomScale, excludingTargetID: excludeID)
+            updateConnectorAnchorOverlay(nearbyTargets: snapRes.nearbyTargets, activeSnap: snapRes.snapped)
+            fireConnectorSnapHapticIfNeeded(snapRes.snapped)
+            if vertexIndex == 0 {
+                out.startBinding = snapRes.snapped?.binding
+            } else {
+                out.endBinding = snapRes.snapped?.binding
             }
-            return makePts(InkGeometry.curvePoints(from: p0, through: mid, to: p2))
+            let a = vertexIndex == 0 ? snapRes.point : (base.startBinding.flatMap { ObjectAnchorEngine.resolveBinding($0, in: content)?.point } ?? handles[0])
+            let b = vertexIndex == 1 ? snapRes.point : (base.endBinding.flatMap { ObjectAnchorEngine.resolveBinding($0, in: content)?.point } ?? handles[1])
+            out.points = makePts([a, b])
+            return out
+        case .curve:
+            let isConnector = base.startBinding != nil || base.endBinding != nil || base.curveControl1 != nil || base.curveControl2 != nil || base.tool == .shape
+            if vertexIndex == 0 || vertexIndex == 2 {
+                let targets = refreshConnectorTargetsIfNeeded()
+                let excludeID = vertexIndex == 0 ? base.endBinding?.targetID : base.startBinding?.targetID
+                let snapRes = ObjectAnchorEngine.snapEndpoint(newPt, in: targets, zoomScale: zoomScale, excludingTargetID: excludeID)
+                updateConnectorAnchorOverlay(nearbyTargets: snapRes.nearbyTargets, activeSnap: snapRes.snapped)
+                fireConnectorSnapHapticIfNeeded(snapRes.snapped)
+                if vertexIndex == 0 {
+                    out.startBinding = snapRes.snapped?.binding
+                } else {
+                    out.endBinding = snapRes.snapped?.binding
+                }
+                let startAnchor = out.startBinding.flatMap { ObjectAnchorEngine.resolveBinding($0, in: content) }
+                let endAnchor = out.endBinding.flatMap { ObjectAnchorEngine.resolveBinding($0, in: content) }
+                let p0 = vertexIndex == 0 ? snapRes.point : (startAnchor?.point ?? handles[0])
+                let p2 = vertexIndex == 2 ? snapRes.point : (endAnchor?.point ?? handles[2])
+                if isConnector && base.curveConicWeight == nil {
+                    let midBias = CGPoint(x: out.curveMidOffsetX ?? 0, y: out.curveMidOffsetY ?? 0)
+                    let routed = InkGeometry.curvedConnectorPoints(
+                        from: p0, startNormal: startAnchor?.normal,
+                        to: p2, endNormal: endAnchor?.normal,
+                        midOffset: midBias
+                    )
+                    out.points = makePts(routed.points)
+                    out.curveControl1 = InkPoint(x: routed.c1.x, y: routed.c1.y, pressure: templateP.pressure, altitude: templateP.altitude, azimuth: 0, time: 0)
+                    out.curveControl2 = InkPoint(x: routed.c2.x, y: routed.c2.y, pressure: templateP.pressure, altitude: templateP.altitude, azimuth: 0, time: 0)
+                } else {
+                    // Stretch/rotate conic/function curve proportionally when dragging endpoints
+                    let oldStart = handles[0], oldEnd = handles[2], oldMid = handles[1]
+                    let odx = oldEnd.x - oldStart.x, ody = oldEnd.y - oldStart.y
+                    let origLen = max(1, hypot(odx, ody))
+                    let ndx = p2.x - p0.x, ndy = p2.y - p0.y
+                    let newLen = max(1, hypot(ndx, ndy))
+                    let u0x = odx / origLen, u0y = ody / origLen
+                    let n0x = -u0y, n0y = u0x
+                    let relX = oldMid.x - oldStart.x, relY = oldMid.y - oldStart.y
+                    let along = (relX * u0x + relY * u0y) / origLen
+                    let across = (relX * n0x + relY * n0y) / origLen
+                    let u1x = ndx / newLen, u1y = ndy / newLen
+                    let n1x = -u1y, n1y = u1x
+                    let newMid = CGPoint(x: p0.x + u1x * (along * newLen) + n1x * (across * newLen),
+                                         y: p0.y + u1y * (along * newLen) + n1y * (across * newLen))
+                    let w = CGFloat(base.curveConicWeight ?? 1.0)
+                    out.points = makePts(InkGeometry.rationalCurvePoints(from: p0, through: newMid, to: p2, weight: w))
+                }
+                return out
+            } else {
+                // Dragging middle curve handle (index 1)
+                clearConnectorAnchorOverlay()
+                let startAnchor = base.startBinding.flatMap { ObjectAnchorEngine.resolveBinding($0, in: content) }
+                let endAnchor = base.endBinding.flatMap { ObjectAnchorEngine.resolveBinding($0, in: content) }
+                let p0 = startAnchor?.point ?? handles[0]
+                let p2 = endAnchor?.point ?? handles[2]
+                if base.startBinding != nil || base.endBinding != nil || base.curveControl1 != nil || base.tool == .shape {
+                    let baseAuto = InkGeometry.curvedConnectorPoints(from: p0, startNormal: startAnchor?.normal, to: p2, endNormal: endAnchor?.normal)
+                    let autoMid = baseAuto.points[baseAuto.points.count / 2]
+                    var bias = CGPoint(x: newPt.x - autoMid.x, y: newPt.y - autoMid.y)
+                    let chord = hypot(p2.x - p0.x, p2.y - p0.y)
+                    if hypot(bias.x, bias.y) < max(5.0, chord * 0.03) {
+                        bias = .zero
+                    }
+                    let routed = InkGeometry.curvedConnectorPoints(from: p0, startNormal: startAnchor?.normal, to: p2, endNormal: endAnchor?.normal, midOffset: bias)
+                    out.curveMidOffsetX = Double(bias.x)
+                    out.curveMidOffsetY = Double(bias.y)
+                    out.curveConicWeight = nil
+                    out.curveControl1 = InkPoint(x: routed.c1.x, y: routed.c1.y, pressure: templateP.pressure, altitude: templateP.altitude, azimuth: 0, time: 0)
+                    out.curveControl2 = InkPoint(x: routed.c2.x, y: routed.c2.y, pressure: templateP.pressure, altitude: templateP.altitude, azimuth: 0, time: 0)
+                    out.points = makePts(routed.points)
+                } else {
+                    var mid = newPt
+                    let chord = hypot(p2.x - p0.x, p2.y - p0.y)
+                    let snapDist = max(6.0, chord * 0.045)
+                    if BrushMath.distance(from: mid, toSegment: p0, p2) < snapDist {
+                        mid = CGPoint(x: (p0.x + p2.x) * 0.5, y: (p0.y + p2.y) * 0.5)
+                    }
+                    let w = CGFloat(base.curveConicWeight ?? 1.0)
+                    out.points = makePts(InkGeometry.rationalCurvePoints(from: p0, through: mid, to: p2, weight: w))
+                }
+                return out
+            }
         case .arrow:
-            let a = vertexIndex == 0 ? newPt : handles[0]
-            let b = vertexIndex == 1 ? newPt : handles[1]
-            return makePts(InkGeometry.shapePoints(kind: .arrow, from: a, to: b))
+            let targets = refreshConnectorTargetsIfNeeded()
+            let excludeID = vertexIndex == 0 ? base.endBinding?.targetID : base.startBinding?.targetID
+            let snapRes = ObjectAnchorEngine.snapEndpoint(newPt, in: targets, zoomScale: zoomScale, excludingTargetID: excludeID)
+            updateConnectorAnchorOverlay(nearbyTargets: snapRes.nearbyTargets, activeSnap: snapRes.snapped)
+            fireConnectorSnapHapticIfNeeded(snapRes.snapped)
+            if vertexIndex == 0 {
+                out.startBinding = snapRes.snapped?.binding
+            } else {
+                out.endBinding = snapRes.snapped?.binding
+            }
+            let a = vertexIndex == 0 ? snapRes.point : (base.startBinding.flatMap { ObjectAnchorEngine.resolveBinding($0, in: content)?.point } ?? handles[0])
+            let b = vertexIndex == 1 ? snapRes.point : (base.endBinding.flatMap { ObjectAnchorEngine.resolveBinding($0, in: content)?.point } ?? handles[1])
+            out.points = makePts(InkGeometry.shapePoints(kind: .arrow, from: a, to: b))
+            return out
         case .triangle:
             var verts = handles
             verts[vertexIndex] = newPt
             if rounded {
                 let box = InkGeometry.bounds(of: verts)
-                return makePts(InkGeometry.shapePoints(kind: .triangle, from: CGPoint(x: box.minX, y: box.minY), to: CGPoint(x: box.maxX, y: box.maxY), roundedCorners: true))
+                out.points = makePts(InkGeometry.shapePoints(kind: .triangle, from: CGPoint(x: box.minX, y: box.minY), to: CGPoint(x: box.maxX, y: box.maxY), roundedCorners: true))
+            } else {
+                out.points = makePts(verts + [verts[0]])
             }
-            return makePts(verts + [verts[0]])
+            return out
         case .rectangle:
-            // Anchor opposite corner so dragging any corner smoothly resizes the rectangle!
             let opposite = handles[(vertexIndex + 2) % 4]
-            return makePts(InkGeometry.shapePoints(kind: .rectangle, from: opposite, to: newPt, roundedCorners: rounded))
+            out.points = makePts(InkGeometry.shapePoints(kind: .rectangle, from: opposite, to: newPt, roundedCorners: rounded))
+            return out
         case .ellipse:
             var box = InkGeometry.bounds(of: base.points.map(\.cgPoint))
             switch vertexIndex {
-            case 0: // top
+            case 0:
                 let bottom = box.maxY
                 box = CGRect(x: box.minX, y: min(newPt.y, bottom - 4), width: box.width, height: max(4, bottom - newPt.y))
-            case 1: // right
+            case 1:
                 let left = box.minX
                 box = CGRect(x: left, y: box.minY, width: max(4, newPt.x - left), height: box.height)
-            case 2: // bottom
+            case 2:
                 let top = box.minY
                 box = CGRect(x: box.minX, y: top, width: box.width, height: max(4, newPt.y - top))
-            case 3: // left
+            case 3:
                 let right = box.maxX
                 box = CGRect(x: min(newPt.x, right - 4), y: box.minY, width: max(4, right - newPt.x), height: box.height)
             default: break
             }
-            return makePts(InkGeometry.shapePoints(kind: .ellipse, from: CGPoint(x: box.minX, y: box.minY), to: CGPoint(x: box.maxX, y: box.maxY)))
+            out.points = makePts(InkGeometry.shapePoints(kind: .ellipse, from: CGPoint(x: box.minX, y: box.minY), to: CGPoint(x: box.maxX, y: box.maxY)))
+            return out
         case .pentagon, .hexagon:
             var verts = handles
             verts[vertexIndex] = newPt
-            return makePts(verts + [verts[0]])
+            out.points = makePts(verts + [verts[0]])
+            return out
         case nil:
-            return base.points
+            return base
+        }
+    }
+
+    private func updateConnectorAnchorOverlay(nearbyTargets: [ObjectAnchorEngine.ObjectTarget], activeSnap: ObjectAnchorEngine.AnchorPoint?) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        guard !nearbyTargets.isEmpty else {
+            connectorAnchorsLayer.path = nil
+            connectorActiveAnchorLayer.path = nil
+            return
+        }
+        let unit = 1.0 / max(zoomRenderScale, 0.25)
+        let dotR = 3.8 * unit
+        let centerR = 3.2 * unit
+        let anchorPath = CGMutablePath()
+        for tgt in nearbyTargets {
+            for a in tgt.anchors {
+                let vp = viewPoint(fromPage: a.point)
+                let r = a.binding.anchor == .center ? centerR : dotR
+                anchorPath.addEllipse(in: CGRect(x: vp.x - r, y: vp.y - r, width: r * 2, height: r * 2))
+            }
+        }
+        connectorAnchorsLayer.lineWidth = 1.5 * unit
+        connectorAnchorsLayer.path = anchorPath.isEmpty ? nil : anchorPath
+
+        if let active = activeSnap {
+            let vp = viewPoint(fromPage: active.point)
+            let ringR = 7.0 * unit
+            let activePath = CGMutablePath()
+            activePath.addEllipse(in: CGRect(x: vp.x - ringR, y: vp.y - ringR, width: ringR * 2, height: ringR * 2))
+            connectorActiveAnchorLayer.lineWidth = 2.0 * unit
+            connectorActiveAnchorLayer.path = activePath
+        } else {
+            connectorActiveAnchorLayer.path = nil
+        }
+    }
+
+    private func clearConnectorAnchorOverlay() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        connectorAnchorsLayer.path = nil
+        connectorActiveAnchorLayer.path = nil
+        CATransaction.commit()
+        lastConnectorSnapKey = nil
+    }
+
+    private func fireConnectorSnapHapticIfNeeded(_ snap: ObjectAnchorEngine.AnchorPoint?) {
+        let key = snap?.key
+        guard key != lastConnectorSnapKey else { return }
+        lastConnectorSnapKey = key
+        guard snap != nil else { return }
+        if activeTouch?.type == .pencil {
+            pencilPulse(completed: false)
+        } else {
+            alignHaptic.selectionChanged()
         }
     }
 
@@ -4686,7 +5031,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private var textPalettePopover: UIVisualEffectView?
     private var textPaletteOpen = false
     private var isPresentingTextColorPicker = false
+    private var activeTextBoxMenuCount = 0
+    private var suppressTextBarDismissUntil: CFTimeInterval = 0
     private var textColorPickerCoordinator: TextColorPickerCoordinator?
+    private var externalCrossErasePrevPoints: [Int: CGPoint] = [:]
 
     private enum TextColorPickerTarget {
         case text
@@ -5781,8 +6129,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         actions.distribution = .fillEqually
         actions.spacing = 1
 
-        func makeNotabilityButton(image: UIImage?, label: String, tint: UIColor = .label) -> UIButton {
-            let button = UIButton(type: .system)
+        func makeNotabilityButton(image: UIImage?, label: String, tint: UIColor = .label, menuButton: Bool = false) -> UIButton {
+            let button: UIButton = menuButton ? TextBoxMenuButton(type: .system) : UIButton(type: .system)
             var config = UIButton.Configuration.plain()
             config.contentInsets = .zero
             config.image = image
@@ -5805,16 +6153,42 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             button.tintColor = tint
             return button
         }
-        func makeNotabilityButton(systemName: String, label: String, tint: UIColor = .label, pointSize: CGFloat = 18) -> UIButton {
+        func makeNotabilityButton(systemName: String, label: String, tint: UIColor = .label, pointSize: CGFloat = 18, menuButton: Bool = false) -> UIButton {
             makeNotabilityButton(
                 image: UIImage(systemName: systemName, withConfiguration: UIImage.SymbolConfiguration(pointSize: pointSize, weight: .regular)),
                 label: label,
-                tint: tint
+                tint: tint,
+                menuButton: menuButton
             )
         }
 
-        let styleBtn = makeNotabilityButton(systemName: "pencil", label: "边框样式", pointSize: 21)
+        let handleTextMenuVisibility: (Bool) -> Void = { [weak self] visible in
+            guard let self else { return }
+            if visible {
+                self.activeTextBoxMenuCount += 1
+                self.textActionBarHidden = false
+            } else {
+                self.activeTextBoxMenuCount = max(0, self.activeTextBoxMenuCount - 1)
+                self.suppressTextBarDismissUntil = CACurrentMediaTime() + 0.22
+                self.textActionBarHidden = false
+                if let panel = self.textBackdrop {
+                    panel.isHidden = false
+                    panel.alpha = 1
+                }
+                if let stack = self.textActions {
+                    stack.isHidden = false
+                    stack.alpha = 1
+                }
+                if let ed = self.inlineText {
+                    self.positionText(ed)
+                    self.installTextBarDismissWatcher()
+                }
+            }
+        }
+
+        let styleBtn = makeNotabilityButton(systemName: "pencil", label: "边框样式", pointSize: 21, menuButton: true)
         styleBtn.showsMenuAsPrimaryAction = true
+        (styleBtn as? TextBoxMenuButton)?.onMenuVisibilityChanged = handleTextMenuVisibility
         textStyleButton = styleBtn
 
         let paperBtn = makeNotabilityButton(systemName: "paintpalette", label: "文字颜色与底纸")
@@ -5843,8 +6217,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let delBtn = makeNotabilityButton(systemName: "trash", label: "删除文本框", tint: .systemRed)
         delBtn.addAction(UIAction { [weak self] _ in self?.commitTextAction(5) }, for: .touchUpInside)
 
-        let moreBtn = makeNotabilityButton(systemName: "ellipsis.circle", label: "更多操作")
+        let moreBtn = makeNotabilityButton(systemName: "ellipsis.circle", label: "更多操作", menuButton: true)
         moreBtn.showsMenuAsPrimaryAction = true
+        (moreBtn as? TextBoxMenuButton)?.onMenuVisibilityChanged = handleTextMenuVisibility
         textMoreButton = moreBtn
 
         for btn in [styleBtn, paperBtn, dupBtn, cutBtn, copyBtn, lockBtn, upBtn, downBtn, delBtn, moreBtn] {
@@ -5933,12 +6308,45 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private var lastTextDragEndTime: CFTimeInterval = 0
     private var textOpenTool: ToolKind?
 
+    private final class TextBoxMenuButton: UIButton {
+        private(set) var isMenuOpen = false
+        var onMenuVisibilityChanged: ((Bool) -> Void)?
+
+        override func contextMenuInteraction(_ interaction: UIContextMenuInteraction,
+                                             willDisplayMenuFor configuration: UIContextMenuConfiguration,
+                                             animator: UIContextMenuInteractionAnimating?) {
+            super.contextMenuInteraction(interaction, willDisplayMenuFor: configuration, animator: animator)
+            isMenuOpen = true
+            onMenuVisibilityChanged?(true)
+        }
+
+        override func contextMenuInteraction(_ interaction: UIContextMenuInteraction,
+                                             willEndFor configuration: UIContextMenuConfiguration,
+                                             animator: UIContextMenuInteractionAnimating?) {
+            super.contextMenuInteraction(interaction, willEndFor: configuration, animator: animator)
+            if let animator {
+                animator.addCompletion { [weak self] in
+                    self?.isMenuOpen = false
+                    self?.onMenuVisibilityChanged?(false)
+                }
+            } else {
+                isMenuOpen = false
+                onMenuVisibilityChanged?(false)
+            }
+        }
+    }
+
     private final class TextBarDismissWatcher: UIGestureRecognizer {
         weak var owner: InkCanvasView?
 
         override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
             super.touchesBegan(touches, with: event)
-            guard let owner, let panel = owner.textBackdrop, !panel.isHidden, !owner.isPresentingTextColorPicker else {
+            guard let owner,
+                  owner.activeTextBoxMenuCount == 0,
+                  CACurrentMediaTime() >= owner.suppressTextBarDismissUntil,
+                  (owner.textStyleButton as? TextBoxMenuButton)?.isMenuOpen != true,
+                  (owner.textMoreButton as? TextBoxMenuButton)?.isMenuOpen != true,
+                  let panel = owner.textBackdrop, !panel.isHidden, !owner.isPresentingTextColorPicker else {
                 state = .failed
                 return
             }
@@ -6148,8 +6556,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             if !UserDefaults.standard.bool(forKey:"noFill"),
                let shape = fillableStroke(containing: point) {
                 let s = settingsProvider()
-                let fillTool: ToolKind = tool.isDrawingTool ? tool : shape.tool
-                let defaultHex: String = tool.isDrawingTool ? s.colorHex(for: tool) : shape.colorHex
+                let fillTool: ToolKind = (tool.isDrawingTool || tool == .shape) ? tool : shape.tool
+                let defaultHex: String = (tool.isDrawingTool || tool == .shape) ? s.colorHex(for: tool) : shape.colorHex
                 let fillOpacity: Double = {
                     switch fillTool {
                     case .highlighter: return tool.isDrawingTool ? s.highlighterOpacity : (shape.highlighterOpacity ?? s.highlighterOpacity)
@@ -6720,6 +7128,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         isDraggingTextBox = false
         textActionBarHidden = false
         textOpenTool = nil
+        activeTextBoxMenuCount = 0
+        suppressTextBarDismissUntil = 0
         removeTextBarDismissWatcher()
         removeTextKeyboardScrollGuard()
         if !isInfiniteWhiteboard { setCrossPageElevation(needsPersistentCrossPageElevation) }
@@ -6810,7 +7220,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     nextStrokes.insert(stroke.id)
                 } else if stroke.shapeFilled == true,
                           (!settings.eraserHighlighterOnly || stroke.effectiveFillTool == .highlighter),
-                          StrokeRenderer.closedFillPath(for: stroke).contains(center, using: .winding) {
+                          StrokeRenderer.closedFillPath(for: stroke).contains(center, using: .evenOdd) {
                     nextFillStrokes.insert(stroke.id)
                 }
             }
@@ -6842,7 +7252,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     nextStrokes.insert(stroke.id)
                 } else if stroke.shapeFilled == true,
                           (!settings.eraserHighlighterOnly || stroke.effectiveFillTool == .highlighter),
-                          StrokeRenderer.closedFillPath(for: stroke).contains(np, using: .winding) {
+                          StrokeRenderer.closedFillPath(for: stroke).contains(np, using: .evenOdd) {
                     nextFillStrokes.insert(stroke.id)
                 }
             }
@@ -6896,6 +7306,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
               !(tool == .laserPointer && settings.laserMode == .trail),
               inlineText == nil else {
             clearHoveredWholeErasePreview()
+            clearConnectorAnchorOverlay()
             if (gesture.state == .ended || gesture.state == .cancelled) && cursor.path != nil && cursor.opacity > 0.01 {
                 let currentOp = cursor.presentation()?.opacity ?? cursor.opacity
                 CATransaction.commit()
@@ -6931,6 +7342,14 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             updateHoveredWholeErasePreview(at: p, settings: settings)
         } else {
             clearHoveredWholeErasePreview()
+        }
+        if tool == .shape && settings.shapeKind.isConnectorTool {
+            let pagePt = pagePoint(from: p)
+            let targets = ObjectAnchorEngine.collectTargets(in: content, editableLayers: editableLayerIDSet, defaultLayerID: layers.first?.id)
+            let snap = ObjectAnchorEngine.snapEndpoint(pagePt, in: targets, zoomScale: effectiveAlignZoomScale)
+            updateConnectorAnchorOverlay(nearbyTargets: snap.nearbyTargets, activeSnap: snap.snapped)
+        } else if activeShapeVertexIndex == nil {
+            clearConnectorAnchorOverlay()
         }
         var width = settings.width(for: tool)
         let hex = settings.colorHex(for: tool)
@@ -8774,11 +9193,15 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             setCrossPageElevation(true)
         }
         let hasSelectedContent = !(selection?.isEmpty ?? true)
-        selectionFrame.isHidden = true
-        selectionFrame.path = nil
+        let keepTranslatingFrame = visible && isMovingSelection && handle == nil
+        let shouldShowBoxChrome = visible && (!isMovingSelection || keepTranslatingFrame)
+        if !visible || selectedSingleShape != nil || rotatableSingleSelected {
+            selectionFrame.isHidden = true
+            selectionFrame.path = nil
+        }
         knobs.isHidden = !visible
         rotationIcon.isHidden = !visible || !hasSelectedContent
-        if visible && !isMovingSelection {
+        if shouldShowBoxChrome {
             let box = selectionBox
             let r = 5.5 / zoomRenderScale
             if let shape = selectedSingleShape {
@@ -9068,13 +9491,29 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         content = updated
     }
 
+    private var prewarmedAlignmentSignature: (strokeCount: Int, imageCount: Int, textCount: Int, tapeCount: Int, selIDsHash: Int)?
+
+    private func prewarmAlignmentIfNeeded(for selected: LassoSelection) {
+        var h = Hasher()
+        h.combine(selected.strokeIDs)
+        h.combine(selected.imageIDs)
+        h.combine(selected.textIDs)
+        h.combine(selected.tapeIDs)
+        let sig = (content.strokes.count, content.images.count, content.texts.count, content.tapes.count, h.finalize())
+        if let existing = prewarmedAlignmentSignature, existing == sig {
+            return
+        }
+        prewarmedAlignmentSignature = sig
+        alignmentCandidates = collectAlignmentCandidates(excludingSelection: selected)
+    }
+
     @discardableResult
     private func beginDrag(_ selected: LassoSelection, deferRevealIfNoBackdrop: Bool = true) -> Bool {
         selectionCommitState = .none
         forceClearShapePreviewLayer()
         pendingDragReveal = false
         textModel?.isSelectionToolbarVisible = false
-        alignmentCandidates = collectAlignmentCandidates(excludingSelection: selected)
+        prewarmAlignmentIfNeeded(for: selected)
         lastSnapKeyX = nil
         lastSnapKeyY = nil
         lastSnapAngleDeg = nil
@@ -9139,8 +9578,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             cachedImage = nil
         }
         setCrossPageElevation(true)
-        let shouldDeferReveal = deferRevealIfNoBackdrop && matchedBackdrop == nil
-            && (usesMetalWhiteboard || (!isInfiniteWhiteboard && window != nil && !isErasing && replayFrame == nil && !directViewportDraw))
+        let shouldDeferReveal = deferRevealIfNoBackdrop && matchedBackdrop == nil && usesMetalWhiteboard
         pendingDragReveal = shouldDeferReveal
         dragLayer.isHidden = shouldDeferReveal
         dragLayer.setAffineTransform(.identity)
@@ -9342,7 +9780,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 origin: CGPoint(x: offsetX, y: offsetY),
                 sx: scaleX,
                 sy: scaleY,
-                layerOpacity: strokeOpacity
+                layerOpacity: strokeOpacity,
+                syncWithTransaction: usesMetalWhiteboard
             )
         }()
         if sealedOnGPU {
@@ -9395,7 +9834,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                             "wb_path_handoff tool=\(tr.tool) dt_ms=\(String(format: "%.2f", dtMs)) wbF=\(Self.fmtRect(wb.frame)) wbD=\(Self.fmtSize(wb.drawable)) wbOp=\(wb.opaque ? 1 : 0) wbFB=\(wb.fbOnly ? 1 : 0) wbTx=\(Self.fmtTx(wb.tx)) txDiff=\(String(format: "%.6f", txDiff)) drawDelta=(\(Int(wb.drawable.width - sealDrawSize.width)),\(Int(wb.drawable.height - sealDrawSize.height))) frameDelta=(\(String(format: "%.2f", wb.frame.minX - sealFrame.minX)),\(String(format: "%.2f", wb.frame.minY - sealFrame.minY)))"
                         )
                     }
-                    self.gpuInk?.retireStrokes([committedID])
+                    self.gpuInk?.retireStrokes([committedID], syncWithTransaction: true)
                     if self.gpuInk?.hasQueuedOrActiveStrokes != true {
                         self.awaitingMetalHandoff = false
                     }
@@ -9693,9 +10132,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
     private func recognizeHold(tool: ToolKind) {
         let settings = settingsProvider()
-        guard let (kind, rawVertices) = InkGeometry.recognizedShape(from:livePoints.map(\.cgPoint)),
-              kind == .line ? !UserDefaults.standard.bool(forKey:"noStraight") : settings.shapeSnapEnabled else { return }
-        var vertices = rawVertices
+        guard let recognized = InkGeometry.recognizedShapeDetailed(from: livePoints.map(\.cgPoint)),
+              recognized.kind == .line ? !UserDefaults.standard.bool(forKey:"noStraight") : settings.shapeSnapEnabled else { return }
+        let kind = recognized.kind
+        var vertices = recognized.points
         if (kind == .line || kind == .arrow), let start = vertices.first, let end = vertices.last {
             alignHaptic.prepare()
             let aligned = AlignmentGuideEngine.snapDetectedLineEndpoint(from: start, to: end, lockedAxis: nil, initialHold: true)
@@ -9714,6 +10154,13 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         var stroke = makeStroke(points: snapOriginal, tool: tool, settings: settings)
         stroke.shapeKind = kind
         stroke.shapeRoundedCorners = false
+        stroke.curveConicWeight = recognized.conicWeight
+        if let c1 = recognized.c1 {
+            stroke.curveControl1 = InkPoint(x: c1.x, y: c1.y, pressure: pressure, altitude: avgAltitude, azimuth: 0, time: 0)
+        }
+        if let c2 = recognized.c2 {
+            stroke.curveControl2 = InkPoint(x: c2.x, y: c2.y, pressure: pressure, altitude: avgAltitude, azimuth: 0, time: 0)
+        }
         if usingGPU {
             gpuInk?.cancelActiveStroke()
             usingGPU = false
@@ -9764,25 +10211,33 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 return result
             }
         } else if stroke.shapeKind == .curve, let origEnd = snapOriginal.last?.cgPoint {
-            // Smoothly stretch & rotate the detected curve from `start` to `point` preserving its proportional arch.
-            let origMid = snapOriginal[snapOriginal.count / 2].cgPoint
+            // Smoothly stretch & rotate the detected curve (parabola / hyperbola conic / cubic S-curve) from `start` to `point`.
             let odx = origEnd.x - start.x, ody = origEnd.y - start.y
             let origLen = max(1, hypot(odx, ody))
             let ndx = point.x - start.x, ndy = point.y - start.y
             let newLen = max(1, hypot(ndx, ndy))
             let u0x = odx / origLen, u0y = ody / origLen
             let n0x = -u0y, n0y = u0x
-            let relX = origMid.x - start.x, relY = origMid.y - start.y
-            let along = (relX * u0x + relY * u0y) / origLen
-            let across = (relX * n0x + relY * n0y) / origLen
             let u1x = ndx / newLen, u1y = ndy / newLen
             let n1x = -u1y, n1y = u1x
-            let newMid = CGPoint(
-                x: start.x + u1x * (along * newLen) + n1x * (across * newLen),
-                y: start.y + u1y * (along * newLen) + n1y * (across * newLen)
-            )
-            let vertices = InkGeometry.curvePoints(from: start, through: newMid, to: point, steps: max(8, snapOriginal.count - 1))
+            func mapCurvePt(_ p: CGPoint) -> CGPoint {
+                let rx = p.x - start.x, ry = p.y - start.y
+                let along = (rx * u0x + ry * u0y) / origLen
+                let across = (rx * n0x + ry * n0y) / origLen
+                return CGPoint(x: start.x + u1x * (along * newLen) + n1x * (across * newLen),
+                               y: start.y + u1y * (along * newLen) + n1y * (across * newLen))
+            }
             let templateP = snapOriginal[0]
+            let vertices: [CGPoint]
+            if let oc1 = stroke.curveControl1?.cgPoint, let oc2 = stroke.curveControl2?.cgPoint {
+                let nc1 = mapCurvePt(oc1), nc2 = mapCurvePt(oc2)
+                vertices = InkGeometry.cubicCurvePoints(from: start, c1: nc1, c2: nc2, to: point, steps: max(10, snapOriginal.count - 1))
+            } else {
+                let origMid = snapOriginal[snapOriginal.count / 2].cgPoint
+                let newMid = mapCurvePt(origMid)
+                let w = CGFloat(stroke.curveConicWeight ?? 1.0)
+                vertices = InkGeometry.rationalCurvePoints(from: start, through: newMid, to: point, weight: w, steps: max(10, snapOriginal.count - 1))
+            }
             stroke.points = vertices.map { InkPoint(x: $0.x, y: $0.y, pressure: templateP.pressure, altitude: templateP.altitude, azimuth: 0, time: 0) }
         } else {
             let box = InkGeometry.bounds(of: snapOriginal.map(\.cgPoint))
@@ -9821,6 +10276,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             if !tappedPaste { activeCanvas.dismissPaste(suppressNextTap: true) }
         }
         if let editor = inlineText {
+            if activeTextBoxMenuCount > 0 || CACurrentMediaTime() < suppressTextBarDismissUntil { return }
             if let loc = touches.first?.location(in: self) {
                 if let panel = textBackdrop, !panel.isHidden, panel.frame.insetBy(dx: -4, dy: -4).contains(loc) { return }
                 if editorControls.contains(where: { !$0.isHidden && $0.frame.insetBy(dx: -6, dy: -6).contains(loc) }) { return }
@@ -9870,14 +10326,19 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let selectionTouch = touches.first(where: { $0.type == .direct || $0.type == .pencil })
         if let touch = selectionTouch, selection != nil {
             let pt = pagePoint(from: touch.location(in: self))
-            let isNonBrush = touch.type == .direct || !settings.selectedTool.isDrawingTool
+            let allowQuickConnect = (touch.type == .pencil && settings.selectedTool == .shape && settings.shapeKind.isConnectorTool
+                && !(selectedSingleShape?.shapeKind?.isConnectorTool == true))
+            let isNonBrush = (touch.type == .direct || !settings.selectedTool.isDrawingTool) && !allowQuickConnect
             if isNonBrush {
                 if let vIdx = hitShapeVertexIndex(at: pt), let shape = selectedSingleShape {
                     activeTouch = touch
                     lockedTool = .lasso
                     activeShapeVertexIndex = vIdx
                     editingShapeBase = shape
+                    editingShapeUpdatedStroke = shape
                     editingShapePoints = shape.points
+                    connectorTargetsCache = []
+                    clearConnectorAnchorOverlay()
                     editingShapeInitialBounds = InkGeometry.bounds(of: shape.points.map(\.cgPoint))
                     deferShapePreviewClear = false
                     if let sel = selection {
@@ -9959,7 +10420,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     if let sel = selection, !sel.isEmpty {
                         var eff = effectiveSelection(for: sel)
                         eff.bounds = sel.bounds
+                        activeDragEffectiveSelection = eff
                         prewarmSelectionDragCaches(for: eff)
+                        prewarmAlignmentIfNeeded(for: eff)
                     }
                     activeTouch = touch
                     lockedTool = .lasso
@@ -10080,6 +10543,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 return
             }
             isErasing = true
+            seamBridgeLayer.isHidden = true
             // Cancel any in-flight async PDF render so it cannot overwrite live erasures,
             // and flush pending surface ink so just-written strokes erase IMMEDIATELY without waiting for pen-up!
             if !isInfiniteWhiteboard {
@@ -10115,7 +10579,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 if let sel = selection, !sel.isEmpty {
                     var eff = effectiveSelection(for: sel)
                     eff.bounds = sel.bounds
+                    activeDragEffectiveSelection = eff
                     prewarmSelectionDragCaches(for: eff)
+                    prewarmAlignmentIfNeeded(for: eff)
                 }
                 handle = controlHit(point)
                 let box = InkGeometry.bounds(of: lassoPolygon)
@@ -10151,10 +10617,30 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             if touch.type == .pencil && UserDefaults.standard.bool(forKey:"box.draw") { drawOrigin = point }
             return
         case .shape:
-            shapeStart = point
-            shapeCurrent = point
+            var startPoint = point
+            connectorStartBinding = nil
+            connectorStartNormal = nil
+            connectorEndBinding = nil
+            connectorEndNormal = nil
+            connectorCurveC1 = nil
+            connectorCurveC2 = nil
+            lastConnectorSnapKey = nil
+            if settings.shapeKind.isConnectorTool {
+                connectorTargetsCache = ObjectAnchorEngine.collectTargets(in: content, editableLayers: editableLayerIDSet, defaultLayerID: layers.first?.id)
+                let snapRes = ObjectAnchorEngine.snapEndpoint(point, in: connectorTargetsCache, zoomScale: effectiveAlignZoomScale)
+                startPoint = snapRes.point
+                connectorStartBinding = snapRes.snapped?.binding
+                connectorStartNormal = snapRes.snapped?.normal
+                updateConnectorAnchorOverlay(nearbyTargets: snapRes.nearbyTargets, activeSnap: snapRes.snapped)
+                fireConnectorSnapHapticIfNeeded(snapRes.snapped)
+            } else {
+                connectorTargetsCache = []
+                clearConnectorAnchorOverlay()
+            }
+            shapeStart = startPoint
+            shapeCurrent = startPoint
             armSmartFill(at: point, viewLoc: touch.location(in: self), tool: .shape, settings: settings)
-            let previewPts = InkGeometry.shapePoints(kind: settings.shapeKind, from: point, to: point, roundedCorners: settings.shapeRoundedCorners)
+            let previewPts = InkGeometry.shapePoints(kind: settings.shapeKind, from: startPoint, to: startPoint, roundedCorners: settings.shapeRoundedCorners)
             renderShapePreviewLayer(stroke: makeShapeStroke(points: previewPts, kind: settings.shapeKind, rounded: settings.shapeRoundedCorners, settings: settings))
             return
         case .tape:
@@ -10266,8 +10752,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 let loc = touch.location(in: self)
                 if !isInfiniteWhiteboard, !bounds.contains(loc),
                    let cross = onCrossPageLookup?(loc, self), cross.pageIndex != pageIndex {
-                    onCrossPageErasePoint?(cross.pageIndex, nil, cross.pagePoint, settings)
+                    let prevCrossPt = externalCrossErasePrevPoints[cross.pageIndex]
+                    externalCrossErasePrevPoints[cross.pageIndex] = cross.pagePoint
+                    onCrossPageErasePoint?(cross.pageIndex, prevCrossPt, cross.pagePoint, settings, true)
                 } else {
+                    externalCrossErasePrevPoints.removeAll()
                     let pt = pagePoint(from: loc)
                     lastLocalCenter = pt
                     let res = applyEraser(at: pt, settings: settings, deferDisplay: true)
@@ -10286,12 +10775,13 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             }
             return
         case .lasso:
-            if let vIdx = activeShapeVertexIndex, var base = editingShapeBase {
-                let updated = updatedShapePoints(base: base, vertexIndex: vIdx, to: point)
+            if let vIdx = activeShapeVertexIndex, let base = editingShapeBase {
+                var nextStroke = updatedShapeStroke(base: editingShapeUpdatedStroke ?? base, vertexIndex: vIdx, to: point)
+                nextStroke.shapeRotation = nil
+                editingShapeUpdatedStroke = nextStroke
+                let updated = nextStroke.points
                 editingShapePoints = updated
-                base.points = updated
-                base.shapeRotation = nil
-                renderShapePreviewLayer(stroke: base)
+                renderShapePreviewLayer(stroke: nextStroke)
                 // Update vertex knobs, selection frame, rotation handle, and overlaid companions live at 120fps
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
@@ -10351,11 +10841,17 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             lassoMaxViewTravel = max(lassoMaxViewTravel, viewDist)
 
             if isMovingSelection {
-                guard lassoMaxViewTravel >= (handle == nil ? 7 : 2.01) else { return }
+                guard lassoMaxViewTravel >= (handle == nil ? 4.5 : 2.01) else { return }
                 if !cacheExcludingSelection, let selection {
-                    var effective = effectiveSelection(for: selection)
-                    effective.bounds = selection.bounds
-                    activeDragEffectiveSelection = effective
+                    let effective: LassoSelection = {
+                        if let cached = activeDragEffectiveSelection, cached.bounds == selection.bounds {
+                            return cached
+                        }
+                        var eff = effectiveSelection(for: selection)
+                        eff.bounds = selection.bounds
+                        activeDragEffectiveSelection = eff
+                        return eff
+                    }()
                     let appliedBackdrop = beginDrag(effective)
                     cacheExcludingSelection = true
                     onSelectionDragActiveChanged?(true)
@@ -10440,19 +10936,46 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             }
             var targetPoint = point
             if let start = shapeStart {
-                if settings.shapeKind == .line || settings.shapeKind == .arrow {
-                    let snapped = AlignmentGuideEngine.snapLineEndpoint(from: start, to: point)
-                    targetPoint = snapped.point
-                    renderAlignmentGuides(snapped.guide.map { [$0] } ?? [])
+                connectorEndBinding = nil
+                connectorEndNormal = nil
+                connectorCurveC1 = nil
+                connectorCurveC2 = nil
+                if settings.shapeKind.isConnectorTool {
+                    if connectorTargetsCache.isEmpty {
+                        connectorTargetsCache = ObjectAnchorEngine.collectTargets(in: content, editableLayers: editableLayerIDSet, defaultLayerID: layers.first?.id)
+                    }
+                    let anchorSnap = ObjectAnchorEngine.snapEndpoint(point, in: connectorTargetsCache, zoomScale: effectiveAlignZoomScale, excludingTargetID: connectorStartBinding?.targetID)
+                    updateConnectorAnchorOverlay(nearbyTargets: anchorSnap.nearbyTargets, activeSnap: anchorSnap.snapped)
+                    fireConnectorSnapHapticIfNeeded(anchorSnap.snapped)
+                    if let snapped = anchorSnap.snapped {
+                        targetPoint = snapped.point
+                        connectorEndBinding = snapped.binding
+                        connectorEndNormal = snapped.normal
+                        clearAlignmentGuides()
+                    } else if settings.shapeKind == .line || settings.shapeKind == .arrow {
+                        let snapped = AlignmentGuideEngine.snapLineEndpoint(from: start, to: point)
+                        targetPoint = snapped.point
+                        renderAlignmentGuides(snapped.guide.map { [$0] } ?? [])
+                    } else {
+                        clearAlignmentGuides()
+                    }
                 } else {
                     clearAlignmentGuides()
                 }
                 shapeCurrent = targetPoint
-                let previewPts = InkGeometry.shapePoints(
-                    kind: settings.shapeKind,
-                    from: start, to: targetPoint,
-                    roundedCorners: settings.shapeRoundedCorners
-                )
+                let previewPts: [CGPoint]
+                if settings.shapeKind == .curve {
+                    let routed = InkGeometry.curvedConnectorPoints(from: start, startNormal: connectorStartNormal, to: targetPoint, endNormal: connectorEndNormal)
+                    previewPts = routed.points
+                    connectorCurveC1 = routed.c1
+                    connectorCurveC2 = routed.c2
+                } else {
+                    previewPts = InkGeometry.shapePoints(
+                        kind: settings.shapeKind,
+                        from: start, to: targetPoint,
+                        roundedCorners: settings.shapeRoundedCorners
+                    )
+                }
                 let previewStroke = makeShapeStroke(points: previewPts, kind: settings.shapeKind, rounded: settings.shapeRoundedCorners, settings: settings)
                 renderShapePreviewLayer(stroke: previewStroke)
             } else {
@@ -10701,8 +11224,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 let loc = touch.location(in: self)
                 if !isInfiniteWhiteboard, !bounds.contains(loc),
                    let cross = onCrossPageLookup?(loc, self), cross.pageIndex != pageIndex {
-                    onCrossPageErasePoint?(cross.pageIndex, nil, cross.pagePoint, settings)
+                    let prevCrossPt = externalCrossErasePrevPoints[cross.pageIndex]
+                    externalCrossErasePrevPoints[cross.pageIndex] = cross.pagePoint
+                    onCrossPageErasePoint?(cross.pageIndex, prevCrossPt, cross.pagePoint, settings, true)
                 } else {
+                    externalCrossErasePrevPoints.removeAll()
                     let res = applyEraser(at: pagePoint(from: loc), settings: settings, deferDisplay: true)
                     if res.modified {
                         batchModified = true
@@ -10732,9 +11258,19 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 let newBox = InkGeometry.bounds(of: editingShapePoints.map(\.cgPoint))
                 let companions = selection.map { (textModel?.shouldSuppressOverlaidCompanions(for: $0) == true) ? LassoSelection(pageIndex: pageIndex) : content.overlaidCompanions(for: $0, editableLayerIDs: editableLayerIDSet, defaultLayerID: layers.first?.id) }
                 var updatedContent = content
+                let committedMeta = editingShapeUpdatedStroke
                 if let idx = updatedContent.strokes.firstIndex(where: { $0.id == base.id }) {
                     updatedContent.strokes[idx].points = editingShapePoints
                     updatedContent.strokes[idx].shapeRotation = nil
+                    if let meta = committedMeta {
+                        updatedContent.strokes[idx].startBinding = meta.startBinding
+                        updatedContent.strokes[idx].endBinding = meta.endBinding
+                        updatedContent.strokes[idx].curveConicWeight = meta.curveConicWeight
+                        updatedContent.strokes[idx].curveControl1 = meta.curveControl1
+                        updatedContent.strokes[idx].curveControl2 = meta.curveControl2
+                        updatedContent.strokes[idx].curveMidOffsetX = meta.curveMidOffsetX
+                        updatedContent.strokes[idx].curveMidOffsetY = meta.curveMidOffsetY
+                    }
                     if let companions, !companions.isEmpty, oldBox.width > 1, oldBox.height > 1, newBox.width > 1, newBox.height > 1 {
                         let sx = newBox.width / oldBox.width
                         let sy = newBox.height / oldBox.height
@@ -10752,8 +11288,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 // never flashes 1 frame of the stale pre-drag shape!
                 activeShapeVertexIndex = nil
                 editingShapeBase = nil
+                editingShapeUpdatedStroke = nil
                 let committedPoints = editingShapePoints
                 editingShapePoints = []
+                connectorTargetsCache = []
+                clearConnectorAnchorOverlay()
                 activeDragEffectiveSelection = nil
                 keepExcludedBackdropOnNextContentSet = true
                 let unchanged = (updatedContent == content)
@@ -10763,7 +11302,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     // still re-render to unhide the committed stroke and release `shapePreviewLayer`!
                     invalidateCache()
                 }
-                textModel?.updateShapePoints(page: pageIndex, strokeID: base.id, newPoints: committedPoints)
+                textModel?.updateShapePoints(page: pageIndex, strokeID: base.id, newPoints: committedPoints, updatedStroke: committedMeta)
                 if let rev = textModel?.pageRevision(for: pageIndex) {
                     appliedContentRevision = rev
                 }
@@ -10832,7 +11371,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                         invalidateCache()
                     }
                     onSelectionDragActiveChanged?(false)
-                } else if lassoMaxViewTravel < 7 {
+                } else if lassoMaxViewTravel < 4.5 {
                     // Single tap INSIDE selection -> evoke the modification toolbar!
                     moveOffset = .zero
                     if canDeferDragClear {
@@ -10949,28 +11488,73 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             smartFillTimer = nil
             renderShapePreviewLayer(stroke: nil)
             clearAlignmentGuides()
+            clearConnectorAnchorOverlay()
             if didTriggerSmartFill { break }
             if let start = shapeStart {
                 var targetPoint = point
-                if settings.shapeKind == .line || settings.shapeKind == .arrow {
-                    targetPoint = AlignmentGuideEngine.snapLineEndpoint(from: start, to: point).point
+                if settings.shapeKind.isConnectorTool {
+                    if connectorTargetsCache.isEmpty {
+                        connectorTargetsCache = ObjectAnchorEngine.collectTargets(in: content, editableLayers: editableLayerIDSet, defaultLayerID: layers.first?.id)
+                    }
+                    let anchorSnap = ObjectAnchorEngine.snapEndpoint(point, in: connectorTargetsCache, zoomScale: effectiveAlignZoomScale, excludingTargetID: connectorStartBinding?.targetID)
+                    if let snapped = anchorSnap.snapped {
+                        targetPoint = snapped.point
+                        connectorEndBinding = snapped.binding
+                        connectorEndNormal = snapped.normal
+                    } else if settings.shapeKind == .line || settings.shapeKind == .arrow {
+                        targetPoint = AlignmentGuideEngine.snapLineEndpoint(from: start, to: point).point
+                        connectorEndBinding = nil
+                        connectorEndNormal = nil
+                    } else {
+                        connectorEndBinding = nil
+                        connectorEndNormal = nil
+                    }
                 }
-                let points = InkGeometry.shapePoints(
-                    kind: settings.shapeKind,
-                    from: start, to: targetPoint,
-                    roundedCorners: settings.shapeRoundedCorners
-                )
+                let points: [CGPoint]
+                if settings.shapeKind == .curve {
+                    let routed = InkGeometry.curvedConnectorPoints(from: start, startNormal: connectorStartNormal, to: targetPoint, endNormal: connectorEndNormal)
+                    points = routed.points
+                    connectorCurveC1 = routed.c1
+                    connectorCurveC2 = routed.c2
+                } else {
+                    points = InkGeometry.shapePoints(
+                        kind: settings.shapeKind,
+                        from: start, to: targetPoint,
+                        roundedCorners: settings.shapeRoundedCorners
+                    )
+                }
                 if hypot(targetPoint.x - start.x, targetPoint.y - start.y) > 6 {
-                    let stroke = makeShapeStroke(
+                    var stroke = makeShapeStroke(
                         points: points,
                         kind: settings.shapeKind,
                         rounded: settings.shapeRoundedCorners,
                         settings: settings
                     )
+                    if settings.shapeKind.isConnectorTool {
+                        stroke.startBinding = connectorStartBinding
+                        stroke.endBinding = connectorEndBinding
+                        if settings.shapeKind == .curve {
+                            let alt = stroke.points.first?.altitude ?? 1
+                            let p = stroke.points.first?.pressure ?? 0.6
+                            if let c1 = connectorCurveC1 {
+                                stroke.curveControl1 = InkPoint(x: c1.x, y: c1.y, pressure: p, altitude: alt, azimuth: 0, time: 0)
+                            }
+                            if let c2 = connectorCurveC2 {
+                                stroke.curveControl2 = InkPoint(x: c2.x, y: c2.y, pressure: p, altitude: alt, azimuth: 0, time: 0)
+                            }
+                        }
+                    }
                     commitStrokeLocally(stroke)
                     onStrokeFinished?(pageIndex, stroke)
                 }
             }
+            connectorTargetsCache = []
+            connectorStartBinding = nil
+            connectorStartNormal = nil
+            connectorEndBinding = nil
+            connectorEndNormal = nil
+            connectorCurveC1 = nil
+            connectorCurveC2 = nil
         case .tape:
             if tapeSnapPreview == nil && tapePoints.count <= 1,
                let hit = tapeHit(at: point),
@@ -11186,6 +11770,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         previewDamage = .null
         eraserCenter = nil
         previousEraserPoint = nil
+        externalCrossErasePrevPoints.removeAll()
         updateEraserCursorLayer(center: nil, settings: nil)
         let wasErasing = isErasing
         if isErasing {
@@ -11231,9 +11816,19 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             CATransaction.commit()
         }
         clearAlignmentGuides()
+        clearConnectorAnchorOverlay()
+        connectorTargetsCache = []
+        connectorStartBinding = nil
+        connectorStartNormal = nil
+        connectorEndBinding = nil
+        connectorEndNormal = nil
+        connectorCurveC1 = nil
+        connectorCurveC2 = nil
         alignmentCandidates = []
+        prewarmedAlignmentSignature = nil
         activeShapeVertexIndex = nil
         editingShapeBase = nil
+        editingShapeUpdatedStroke = nil
         editingShapePoints = []
         activeDragEffectiveSelection = nil
         tapePoints = []
@@ -11476,7 +12071,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             selection = result
             onSelectionChanged?(result)
             updateOutline()
-            prewarmSelectionDragCaches(for: result)
+            var prewarmEff = effectiveSelection(for: result)
+            prewarmEff.bounds = result.bounds
+            prewarmSelectionDragCaches(for: prewarmEff)
         }
     }
 
@@ -11975,9 +12572,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         // `allowCrossPageForward == false` when invoked from `applyExternalEraser` prevents mutual ping-pong recursion!
         if allowCrossPageForward, !crossPageOverflow.isEmpty, let onCrossPageErasePoint {
             let sweepStart = prev ?? center
+            let sweepMid = CGPoint(x: (sweepStart.x + center.x) * 0.5, y: (sweepStart.y + center.y) * 0.5)
             for slice in crossPageOverflow {
                 let np = CGPoint(x: center.x - slice.offset.x, y: center.y - slice.offset.y)
                 let prevNP = CGPoint(x: sweepStart.x - slice.offset.x, y: sweepStart.y - slice.offset.y)
+                let midNP = CGPoint(x: sweepMid.x - slice.offset.x, y: sweepMid.y - slice.offset.y)
                 let hitsStroke = slice.strokes.contains { s in
                     guard isEditable(s.layerID) && (!settings.eraserHighlighterOnly || s.tool == .highlighter || (s.shapeFilled == true && s.effectiveFillTool == .highlighter)) else { return false }
                     if BrushMath.strokeHit(s, center: np, radius: radius + 2)
@@ -11987,7 +12586,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     }
                     if s.shapeFilled == true {
                         let fp = StrokeRenderer.closedFillPath(for: s)
-                        if fp.contains(np, using: .winding) || fp.contains(prevNP, using: .winding) { return true }
+                        if fp.contains(np, using: .evenOdd) || fp.contains(prevNP, using: .evenOdd) || fp.contains(midNP, using: .evenOdd) { return true }
                     }
                     return false
                 }
@@ -11995,7 +12594,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     isEditable(t.layerID) && tapeIntersectsEraser(t, from: prevNP, to: np, radius: radius)
                 }
                 if hitsStroke || hitsTape {
-                    onCrossPageErasePoint(slice.sourcePage, prevNP, np, settings)
+                    onCrossPageErasePoint(slice.sourcePage, prevNP, np, settings, false)
                 }
             }
         }
@@ -12032,9 +12631,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                         guard st.shapeFilled == true else { continue }
                         if settings.eraserHighlighterOnly && st.effectiveFillTool != .highlighter { continue }
                         let fillPath = StrokeRenderer.closedFillPath(for: st)
-                        if fillPath.contains(center, using: .winding)
-                            || fillPath.contains(checkStart, using: .winding)
-                            || fillPath.contains(checkMid, using: .winding) {
+                        if fillPath.contains(center, using: .evenOdd)
+                            || fillPath.contains(checkStart, using: .evenOdd)
+                            || fillPath.contains(checkMid, using: .evenOdd) {
                             if st.isFillOnlyRegion == true {
                                 // Remove multi-stroke fill-only regions completely so their perimeter polygon
                                 // never remains behind as an extra zombie outline after erasing the fill!

@@ -1199,15 +1199,8 @@ enum InkGeometry {
         case .line:
             return [start, end]
         case .curve:
-            let dx = end.x - start.x, dy = end.y - start.y
-            let chord = hypot(dx, dy)
-            let midX = (start.x + end.x) * 0.5
-            let midY = (start.y + end.y) * 0.5
-            let nx = chord > 1e-4 ? -dy / chord : 0
-            let ny = chord > 1e-4 ? dx / chord : -1
-            let arch = chord * 0.22
-            let mid = CGPoint(x: midX + nx * arch, y: midY + ny * arch)
-            return curvePoints(from: start, through: mid, to: end)
+            let out = curvedConnectorPoints(from: start, startNormal: nil, to: end, endNormal: nil)
+            return out.points
         case .arrow:
             let angle = atan2(end.y - start.y, end.x - start.x)
             let head = max(14, min(34, hypot(end.x - start.x, end.y - start.y) * 0.22))
@@ -1258,23 +1251,116 @@ enum InkGeometry {
 
     /// Generates a smooth quadratic Bézier curve passing exactly through `start`, `mid` (at t = 0.5), and `end`.
     static func curvePoints(from start: CGPoint, through mid: CGPoint, to end: CGPoint, steps: Int = 36) -> [CGPoint] {
-        let count = max(8, steps % 2 == 0 ? steps : steps + 1)
-        let cx: CGFloat = 2.0 * mid.x - 0.5 * (start.x + end.x)
-        let cy: CGFloat = 2.0 * mid.y - 0.5 * (start.y + end.y)
+        rationalCurvePoints(from: start, through: mid, to: end, weight: 1.0, steps: steps)
+    }
+
+    /// Generates a smooth rational quadratic Bézier (exact conic section: w = 1 parabola, w > 1 hyperbola, w < 1 ellipse arc)
+    /// passing through `start`, `mid` (at t = 0.5), and `end`.
+    static func rationalCurvePoints(from start: CGPoint, through mid: CGPoint, to end: CGPoint,
+                                    weight: CGFloat = 1.0, steps: Int = 40) -> [CGPoint] {
+        let w = max(0.2, weight)
+        let factor = (2.0 + 2.0 * w) / (2.0 * w)
+        let inv2w = 1.0 / (2.0 * w)
+        let ctrl = CGPoint(
+            x: mid.x * factor - (start.x + end.x) * inv2w,
+            y: mid.y * factor - (start.y + end.y) * inv2w
+        )
+        return rationalCurvePoints(from: start, control: ctrl, to: end, weight: w, steps: steps)
+    }
+
+    static func rationalCurvePoints(from start: CGPoint, control: CGPoint, to end: CGPoint,
+                                    weight: CGFloat = 1.0, steps: Int = 40) -> [CGPoint] {
+        let count = max(10, steps % 2 == 0 ? steps : steps + 1)
+        let w = max(0.2, weight)
         let invCount: CGFloat = 1.0 / CGFloat(count)
         var result: [CGPoint] = []
         result.reserveCapacity(count + 1)
         for i in 0...count {
             let t: CGFloat = CGFloat(i) * invCount
             let u: CGFloat = 1.0 - t
-            let w0: CGFloat = u * u
-            let w1: CGFloat = 2.0 * u * t
-            let w2: CGFloat = t * t
-            let px: CGFloat = w0 * start.x + w1 * cx + w2 * end.x
-            let py: CGFloat = w0 * start.y + w1 * cy + w2 * end.y
+            let b0: CGFloat = u * u
+            let b1: CGFloat = 2.0 * w * u * t
+            let b2: CGFloat = t * t
+            let denom: CGFloat = max(1e-7, b0 + b1 + b2)
+            result.append(CGPoint(
+                x: (b0 * start.x + b1 * control.x + b2 * end.x) / denom,
+                y: (b0 * start.y + b1 * control.y + b2 * end.y) / denom
+            ))
+        }
+        return result
+    }
+
+    /// Generates a smooth cubic Bézier curve (used for S-curves and Notability-style curved object connectors).
+    static func cubicCurvePoints(from start: CGPoint, c1: CGPoint, c2: CGPoint, to end: CGPoint, steps: Int = 40) -> [CGPoint] {
+        let count = max(10, steps % 2 == 0 ? steps : steps + 1)
+        let invCount: CGFloat = 1.0 / CGFloat(count)
+        var result: [CGPoint] = []
+        result.reserveCapacity(count + 1)
+        for i in 0...count {
+            let t: CGFloat = CGFloat(i) * invCount
+            let u: CGFloat = 1.0 - t
+            let u2: CGFloat = u * u
+            let t2: CGFloat = t * t
+            let b0: CGFloat = u2 * u
+            let b1: CGFloat = 3.0 * u2 * t
+            let b2: CGFloat = 3.0 * u * t2
+            let b3: CGFloat = t2 * t
+            let px: CGFloat = b0 * start.x + b1 * c1.x + b2 * c2.x + b3 * end.x
+            let py: CGFloat = b0 * start.y + b1 * c1.y + b2 * c2.y + b3 * end.y
             result.append(CGPoint(x: px, y: py))
         }
         return result
+    }
+
+    /// Computes Notability-style curved connector geometry between `start` and `end`.
+    /// When snapped to object edge anchors (`startNormal` / `endNormal`), routes tangentially outward along edge normals
+    /// to form smooth S-curves / 90° arcs / C-loops; in free space, forms a gentle S/arch curve controllable via `midOffset`.
+    static func curvedConnectorPoints(from start: CGPoint, startNormal: CGPoint?,
+                                      to end: CGPoint, endNormal: CGPoint?,
+                                      midOffset: CGPoint = .zero,
+                                      steps: Int = 40) -> (points: [CGPoint], c1: CGPoint, c2: CGPoint) {
+        let dx = end.x - start.x, dy = end.y - start.y
+        let chord = hypot(dx, dy)
+        guard chord > 0.5 else {
+            return ([start, end], start, end)
+        }
+        let dirX = dx / chord, dirY = dy / chord
+
+        func resolveTangent(_ normal: CGPoint?, fallback: CGPoint) -> CGPoint {
+            guard let n = normal else { return fallback }
+            let m = hypot(n.x, n.y)
+            return m > 1e-4 ? CGPoint(x: n.x / m, y: n.y / m) : fallback
+        }
+
+        let hasAnchorNormal = (startNormal.map { hypot($0.x, $0.y) > 1e-4 } == true)
+            || (endNormal.map { hypot($0.x, $0.y) > 1e-4 } == true)
+
+        let baseC1: CGPoint
+        let baseC2: CGPoint
+        if hasAnchorNormal {
+            let t0 = resolveTangent(startNormal, fallback: CGPoint(x: dirX, y: dirY))
+            let t1 = resolveTangent(endNormal, fallback: CGPoint(x: -dirX, y: -dirY))
+            let handleLen = max(24.0, min(max(chord * 0.48, 36.0), 220.0))
+            baseC1 = CGPoint(x: start.x + t0.x * handleLen, y: start.y + t0.y * handleLen)
+            baseC2 = CGPoint(x: end.x + t1.x * handleLen, y: end.y + t1.y * handleLen)
+        } else {
+            // Freehand-style Notability curved connector: gentle perpendicular S-bend/arch controllable from midpoint handle
+            let nx = -dirY, ny = dirX
+            let arch = chord * 0.22
+            let mid = CGPoint(x: (start.x + end.x) * 0.5 + nx * arch,
+                              y: (start.y + end.y) * 0.5 + ny * arch)
+            let quadCtrl = CGPoint(x: 2.0 * mid.x - 0.5 * (start.x + end.x),
+                                   y: 2.0 * mid.y - 0.5 * (start.y + end.y))
+            baseC1 = CGPoint(x: start.x + (quadCtrl.x - start.x) * (2.0 / 3.0),
+                             y: start.y + (quadCtrl.y - start.y) * (2.0 / 3.0))
+            baseC2 = CGPoint(x: end.x + (quadCtrl.x - end.x) * (2.0 / 3.0),
+                             y: end.y + (quadCtrl.y - end.y) * (2.0 / 3.0))
+        }
+        // Shifting both cubic controls by (4/3) * midOffset moves the curve's t = 0.5 point by exact `midOffset`.
+        let shiftScale: CGFloat = 4.0 / 3.0
+        let c1 = CGPoint(x: baseC1.x + midOffset.x * shiftScale, y: baseC1.y + midOffset.y * shiftScale)
+        let c2 = CGPoint(x: baseC2.x + midOffset.x * shiftScale, y: baseC2.y + midOffset.y * shiftScale)
+        return (cubicCurvePoints(from: start, c1: c1, c2: c2, to: end, steps: steps), c1, c2)
     }
 
     /// Generates exact circular-arc rounded corners for any convex polygon (rectangle, triangle…).
@@ -1346,12 +1432,23 @@ enum InkGeometry {
         return output
     }
 
-    /// Draw-and-hold recognition: straight line, ellipse or rectangle.
-    /// Returns recognized `(ShapeKind, [CGPoint])`, or nil to keep the freehand stroke.
-    /// Reliably recognizes lines, arrows, triangles, rectangles/squares, pentagons, hexagons, and circles/ellipses
-    /// even with natural hand-drawn closure gaps, slight corner overshoot, or minor edge wobble.
+    struct RecognizedShapeResult {
+        let kind: ShapeKind
+        let points: [CGPoint]
+        let conicWeight: Double?
+        let c1: CGPoint?
+        let c2: CGPoint?
+    }
+
+    /// Draw-and-hold recognition: straight line, arrow, function curves (parabola / hyperbola / cubic S-curve), ellipse, rectangle, polygon.
     static func recognizedShape(from points: [CGPoint],
                                 roundedCorners: Bool = false) -> (ShapeKind, [CGPoint])? {
+        guard let res = recognizedShapeDetailed(from: points, roundedCorners: roundedCorners) else { return nil }
+        return (res.kind, res.points)
+    }
+
+    static func recognizedShapeDetailed(from points: [CGPoint],
+                                        roundedCorners: Bool = false) -> RecognizedShapeResult? {
         guard points.count >= 3, let first = points.first, let last = points.last else { return nil }
         let box = bounds(of: points)
         let span = hypot(box.width, box.height)
@@ -1363,7 +1460,7 @@ enum InkGeometry {
         // 1) Straight line
         if chord > span * 0.88, travel < chord * 1.18,
            points.allSatisfy({ BrushMath.distance(from: $0, toSegment: first, last) < max(2.5, chord * 0.055) }) {
-            return (.line, [first, last])
+            return RecognizedShapeResult(kind: .line, points: [first, last], conicWeight: nil, c1: nil, c2: nil)
         }
 
         // Douglas-Peucker simplification with configurable epsilon.
@@ -1398,66 +1495,221 @@ enum InkGeometry {
                     if along > 0.04 && across < -0.035 { right = true }
                 }
                 if valid && left && right {
-                    return (.arrow, shapePoints(kind: .arrow, from: first, to: tip))
+                    return RecognizedShapeResult(kind: .arrow, points: shapePoints(kind: .arrow, from: first, to: tip), conicWeight: nil, c1: nil, c2: nil)
                 }
             }
         }
 
-        // 2.5) Smooth Open Curve (Notability 3-point editable quadratic Bézier arc)
-        if chord > max(20, span * 0.30), travel > chord * 1.015, travel < chord * 2.45 {
-            var maxDev: CGFloat = 0
-            for p in points {
-                let d = BrushMath.distance(from: p, toSegment: first, last)
-                if d > maxDev { maxDev = d }
+        // 2.5) Mathematical Function & Smooth Open Curve recognition:
+        // Supports quadratic parabolas (y = ax^2 + bx + c, w = 1), inverse-proportion hyperbolas (y = k/x, w > 1),
+        // deep U-parabolas, and cubic / sinusoidal S-curves (y = x^3, y = sin x) via iterative re-parameterization.
+        let turnStats: (net: CGFloat, absSum: CGFloat) = {
+            let step = max(8.0, span * 0.065)
+            var decimated = [points[0]]
+            for p in points.dropFirst() {
+                if length(p, decimated.last!) >= step { decimated.append(p) }
             }
-            if maxDev >= max(3.8, chord * 0.055), maxDev <= chord * 1.25 {
-                // Least-squares quadratic Bézier control point C parameterized by normalized arc length.
-                var cum = [CGFloat](repeating: 0, count: points.count)
-                for i in 1..<points.count {
-                    cum[i] = cum[i - 1] + length(points[i - 1], points[i])
+            if length(last, decimated.last!) > 1.0 { decimated.append(last) }
+            guard decimated.count >= 3 else { return (0, 0) }
+            var net: CGFloat = 0
+            var absSum: CGFloat = 0
+            for i in 1..<(decimated.count - 1) {
+                let v1x = decimated[i].x - decimated[i - 1].x
+                let v1y = decimated[i].y - decimated[i - 1].y
+                let v2x = decimated[i + 1].x - decimated[i].x
+                let v2y = decimated[i + 1].y - decimated[i].y
+                let a = atan2(v1x * v2y - v1y * v2x, v1x * v2x + v1y * v2y)
+                net += a
+                absSum += abs(a)
+            }
+            return (abs(net), absSum)
+        }()
+
+        if chord > max(12.0, span * 0.14),
+           travel > chord * 1.012, travel < chord * 7.5,
+           turnStats.net <= 3.4, turnStats.absSum <= 5.5 {
+            var maxDev: CGFloat = 0
+            var apexIdx = 0
+            for (i, p) in points.enumerated() {
+                let d = BrushMath.distance(from: p, toSegment: first, last)
+                if d > maxDev {
+                    maxDev = d
+                    apexIdx = i
                 }
-                let totalL = max(1e-4, cum[points.count - 1])
-                var sumW2: CGFloat = 0
-                var sumWRx: CGFloat = 0
-                var sumWRy: CGFloat = 0
-                for i in 1..<(points.count - 1) {
-                    let t: CGFloat = cum[i] / totalL
-                    let u: CGFloat = 1.0 - t
-                    let w: CGFloat = 2.0 * u * t
-                    let w0: CGFloat = u * u
-                    let w2: CGFloat = t * t
-                    let rx: CGFloat = points[i].x - w0 * first.x - w2 * last.x
-                    let ry: CGFloat = points[i].y - w0 * first.y - w2 * last.y
-                    sumW2 += w * w
-                    sumWRx += w * rx
-                    sumWRy += w * ry
-                }
-                if sumW2 > 1e-4 {
-                    let ctrl = CGPoint(x: sumWRx / sumW2, y: sumWRy / sumW2)
-                    let mid = CGPoint(
-                        x: 0.25 * first.x + 0.5 * ctrl.x + 0.25 * last.x,
-                        y: 0.25 * first.y + 0.5 * ctrl.y + 0.25 * last.y
-                    )
-                    var errSqSum: CGFloat = 0
-                    var maxErr: CGFloat = 0
-                    for i in 0..<points.count {
-                        let t: CGFloat = cum[i] / totalL
-                        let u: CGFloat = 1.0 - t
-                        let w0: CGFloat = u * u
-                        let w1: CGFloat = 2.0 * u * t
-                        let w2: CGFloat = t * t
-                        let bx: CGFloat = w0 * first.x + w1 * ctrl.x + w2 * last.x
-                        let by: CGFloat = w0 * first.y + w1 * ctrl.y + w2 * last.y
-                        let e: CGFloat = hypot(points[i].x - bx, points[i].y - by)
-                        errSqSum += e * e
-                        if e > maxErr { maxErr = e }
+            }
+            if maxDev >= max(3.5, chord * 0.05) {
+                var isSharpCorner = false
+                var vRms = CGFloat.greatestFiniteMagnitude
+                if apexIdx > 1 && apexIdx < points.count - 2 {
+                    let corner = points[apexIdx]
+                    let v1x = corner.x - first.x, v1y = corner.y - first.y
+                    let v2x = last.x - corner.x, v2y = last.y - corner.y
+                    let m1 = hypot(v1x, v1y), m2 = hypot(v2x, v2y)
+                    let cosA = (m1 > 1 && m2 > 1) ? (v1x * v2x + v1y * v2y) / (m1 * m2) : 1.0
+                    var sqSum: CGFloat = 0
+                    for k in 0..<points.count {
+                        let d = k <= apexIdx
+                            ? BrushMath.distance(from: points[k], toSegment: first, corner)
+                            : BrushMath.distance(from: points[k], toSegment: corner, last)
+                        sqSum += d * d
                     }
-                    let rmsErr = sqrt(errSqSum / CGFloat(points.count))
-                    // Accept smooth arcs while rejecting sharp V-corners and S-waves.
-                    if rmsErr < max(3.6, span * 0.052),
-                       maxErr < max(7.5, span * 0.105),
-                       maxErr < maxDev * 0.42 {
-                        return (.curve, curvePoints(from: first, through: mid, to: last))
+                    vRms = sqrt(sqSum / CGFloat(points.count))
+                    if cosA < 0.86 && vRms < max(3.0, span * 0.025) {
+                        isSharpCorner = true
+                    }
+                }
+
+                if !isSharpCorner {
+                    var cum = [CGFloat](repeating: 0, count: points.count)
+                    for i in 1..<points.count {
+                        cum[i] = cum[i - 1] + length(points[i - 1], points[i])
+                    }
+                    let totalL = max(1e-4, cum[points.count - 1])
+                    let tsInit = cum.map { $0 / totalL }
+
+                    func reparamTs(_ ts: [CGFloat], evalAt: (CGFloat) -> CGPoint) -> [CGFloat] {
+                        let M = 48
+                        let curve = (0...M).map { evalAt(CGFloat($0) / CGFloat(M)) }
+                        var nextTs = [CGFloat](repeating: 0, count: points.count)
+                        nextTs[points.count - 1] = 1.0
+                        for i in 1..<(points.count - 1) {
+                            let p = points[i]
+                            var bestD2 = CGFloat.greatestFiniteMagnitude
+                            var bestT = ts[i]
+                            for k in 0..<M {
+                                let a = curve[k], b = curve[k + 1]
+                                let dx = b.x - a.x, dy = b.y - a.y
+                                let l2 = dx * dx + dy * dy
+                                let s: CGFloat = l2 > 1e-8 ? min(1, max(0, ((p.x - a.x) * dx + (p.y - a.y) * dy) / l2)) : 0
+                                let qx = a.x + dx * s, qy = a.y + dy * s
+                                let d2 = (p.x - qx) * (p.x - qx) + (p.y - qy) * (p.y - qy)
+                                if d2 < bestD2 {
+                                    bestD2 = d2
+                                    bestT = (CGFloat(k) + s) / CGFloat(M)
+                                }
+                            }
+                            nextTs[i] = max(nextTs[i - 1], bestT)
+                        }
+                        return nextTs
+                    }
+
+                    func polyError(_ curve: [CGPoint]) -> (rms: CGFloat, maxErr: CGFloat) {
+                        var sqSum: CGFloat = 0
+                        var maxE: CGFloat = 0
+                        for p in points {
+                            var bd = CGFloat.greatestFiniteMagnitude
+                            for k in 0..<(curve.count - 1) {
+                                let d = BrushMath.distance(from: p, toSegment: curve[k], curve[k + 1])
+                                if d < bd { bd = d }
+                            }
+                            sqSum += bd * bd
+                            if bd > maxE { maxE = bd }
+                        }
+                        return (sqrt(sqSum / CGFloat(points.count)), maxE)
+                    }
+
+                    func fitRationalQuad(weight w: CGFloat) -> (ctrl: CGPoint, w: CGFloat, rms: CGFloat, maxErr: CGFloat)? {
+                        var ts = tsInit
+                        var c = CGPoint(x: (first.x + last.x) * 0.5, y: (first.y + last.y) * 0.5)
+                        for it in 0..<3 {
+                            var sumA2: CGFloat = 0, sumAx: CGFloat = 0, sumAy: CGFloat = 0
+                            for i in 1..<(points.count - 1) {
+                                let t = ts[i], u = 1.0 - t
+                                let b0 = u * u, b1 = 2.0 * w * u * t, b2 = t * t
+                                let den = max(1e-7, b0 + b1 + b2)
+                                let alpha = b1 / den
+                                let rx = points[i].x - (b0 * first.x + b2 * last.x) / den
+                                let ry = points[i].y - (b0 * first.y + b2 * last.y) / den
+                                sumA2 += alpha * alpha
+                                sumAx += alpha * rx
+                                sumAy += alpha * ry
+                            }
+                            guard sumA2 > 1e-5 else { return nil }
+                            c = CGPoint(x: sumAx / sumA2, y: sumAy / sumA2)
+                            if it < 2 {
+                                ts = reparamTs(ts) { t in
+                                    let u = 1.0 - t
+                                    let b0 = u * u, b1 = 2.0 * w * u * t, b2 = t * t
+                                    let den = max(1e-7, b0 + b1 + b2)
+                                    return CGPoint(x: (b0 * first.x + b1 * c.x + b2 * last.x) / den,
+                                                   y: (b0 * first.y + b1 * c.y + b2 * last.y) / den)
+                                }
+                            }
+                        }
+                        let sampled = rationalCurvePoints(from: first, control: c, to: last, weight: w, steps: 56)
+                        let err = polyError(sampled)
+                        return (c, w, err.rms, err.maxErr)
+                    }
+
+                    var bestConic = fitRationalQuad(weight: 1.0)
+                    for w in [CGFloat(1.4), CGFloat(2.0), CGFloat(2.8), CGFloat(4.0)] {
+                        if let cand = fitRationalQuad(weight: w),
+                           bestConic == nil || cand.rms < bestConic!.rms * 0.82 {
+                            bestConic = cand
+                        }
+                    }
+                    if let conic = bestConic,
+                       (conic.w <= 1.5 || conic.rms < vRms * 0.72),
+                       conic.rms < max(3.8, span * 0.048),
+                       conic.maxErr < max(8.0, span * 0.105),
+                       conic.maxErr < max(maxDev, span * 0.25) * 0.48 {
+                        let ptsOut = rationalCurvePoints(from: first, control: conic.ctrl, to: last, weight: conic.w, steps: 40)
+                        return RecognizedShapeResult(
+                            kind: .curve,
+                            points: ptsOut,
+                            conicWeight: Double(conic.w),
+                            c1: nil,
+                            c2: nil
+                        )
+                    }
+
+                    // Cubic S-curve fallback (y = x^3, y = sin x)
+                    var ts = tsInit
+                    var c1 = first, c2 = last
+                    var cubicValid = true
+                    for it in 0..<3 {
+                        var a11: CGFloat = 0, a12: CGFloat = 0, a22: CGFloat = 0
+                        var bx1: CGFloat = 0, by1: CGFloat = 0, bx2: CGFloat = 0, by2: CGFloat = 0
+                        for i in 1..<(points.count - 1) {
+                            let t = ts[i], u = 1.0 - t
+                            let b0 = u * u * u
+                            let b1 = 3.0 * u * u * t
+                            let b2 = 3.0 * u * t * t
+                            let b3 = t * t * t
+                            let rx = points[i].x - b0 * first.x - b3 * last.x
+                            let ry = points[i].y - b0 * first.y - b3 * last.y
+                            a11 += b1 * b1; a12 += b1 * b2; a22 += b2 * b2
+                            bx1 += b1 * rx; by1 += b1 * ry
+                            bx2 += b2 * rx; by2 += b2 * ry
+                        }
+                        let det = a11 * a22 - a12 * a12
+                        guard abs(det) > 1e-7 else { cubicValid = false; break }
+                        c1 = CGPoint(x: (a22 * bx1 - a12 * bx2) / det, y: (a22 * by1 - a12 * by2) / det)
+                        c2 = CGPoint(x: (-a12 * bx1 + a11 * bx2) / det, y: (-a12 * by1 + a11 * by2) / det)
+                        if it < 2 {
+                            ts = reparamTs(ts) { t in
+                                let u = 1.0 - t
+                                let b0 = u * u * u, b1 = 3 * u * u * t, b2 = 3 * u * t * t, b3 = t * t * t
+                                return CGPoint(x: b0 * first.x + b1 * c1.x + b2 * c2.x + b3 * last.x,
+                                               y: b0 * first.y + b1 * c1.y + b2 * c2.y + b3 * last.y)
+                            }
+                        }
+                    }
+                    if cubicValid {
+                        let sampled = cubicCurvePoints(from: first, c1: c1, c2: c2, to: last, steps: 56)
+                        let err = polyError(sampled)
+                        if err.rms < vRms * 0.75,
+                           err.rms < max(3.8, span * 0.048),
+                           err.maxErr < max(8.2, span * 0.105) {
+                            let ptsOut = cubicCurvePoints(from: first, c1: c1, c2: c2, to: last, steps: 40)
+                            return RecognizedShapeResult(
+                                kind: .curve,
+                                points: ptsOut,
+                                conicWeight: nil,
+                                c1: c1,
+                                c2: c2
+                            )
+                        }
                     }
                 }
             }
@@ -1546,18 +1798,19 @@ enum InkGeometry {
         guard boxArea > 1, polyArea > boxArea * 0.22 else { return nil }
         let windingSign: Double = signedArea(v) >= 0 ? 1.0 : -1.0
 
+        func wrap(_ kind: ShapeKind, _ pts: [CGPoint]) -> RecognizedShapeResult {
+            RecognizedShapeResult(kind: kind, points: pts, conicWeight: nil, c1: nil, c2: nil)
+        }
+
         // Check if vertices are sharply cornered vs smoothly curved (circle/ellipse).
-        // A true circle/ellipse has very low meanRadialErr (< 0.13) and usually >= 5 simplified vertices or rounded corners.
         if v.count == 3 {
-            // Confirm it isn't actually a circle that simplified coarsely
             if meanRadialErr < 0.09 && radialErrMax < 0.20 {
-                return (.ellipse, shapePoints(kind: .ellipse, from: a, to: b))
+                return wrap(.ellipse, shapePoints(kind: .ellipse, from: a, to: b))
             }
-            return (.triangle, v + [v[0]])
+            return wrap(.triangle, v + [v[0]])
         }
 
         if v.count == 4 {
-            // Check corner angles — rectangles have corners near 90 deg (|cos| < 0.48, i.e., 61..119 deg).
             var rightAngleCount = 0
             for i in 0..<4 {
                 let prev = v[(i + 3) % 4], curr = v[i], next = v[(i + 1) % 4]
@@ -1568,31 +1821,30 @@ enum InkGeometry {
                     rightAngleCount += 1
                 }
             }
-            // If it fits an ellipse much better than a rectangle (e.g. a hand-drawn circle with 4-quadrant wobble), return ellipse!
             if meanRadialErr < 0.11 && radialErrMax < 0.24 && polyArea < boxArea * 0.80 {
-                return (.ellipse, shapePoints(kind: .ellipse, from: a, to: b))
+                return wrap(.ellipse, shapePoints(kind: .ellipse, from: a, to: b))
             }
             if rightAngleCount >= 3 {
                 let u = CGPoint(x: v[1].x - v[0].x, y: v[1].y - v[0].y)
                 let angle = atan2(u.y, u.x)
                 if abs(sin(2 * angle)) < 0.30 {
-                    return (.rectangle, shapePoints(kind: .rectangle, from: a, to: b, roundedCorners: roundedCorners))
+                    return wrap(.rectangle, shapePoints(kind: .rectangle, from: a, to: b, roundedCorners: roundedCorners))
                 }
                 let t = CGPoint(x: v[2].x - v[1].x, y: v[2].y - v[1].y)
                 let size = max(1, hypot(u.x, u.y))
                 let normal = CGPoint(x: -u.y / size, y: u.x / size)
                 let height = normal.x * t.x + normal.y * t.y
                 let offset = CGPoint(x: normal.x * height, y: normal.y * height)
-                return (.rectangle, [v[0], v[1],
-                                     CGPoint(x: v[1].x + offset.x, y: v[1].y + offset.y),
-                                     CGPoint(x: v[0].x + offset.x, y: v[0].y + offset.y),
-                                     v[0]])
+                return wrap(.rectangle, [v[0], v[1],
+                                          CGPoint(x: v[1].x + offset.x, y: v[1].y + offset.y),
+                                          CGPoint(x: v[0].x + offset.x, y: v[0].y + offset.y),
+                                          v[0]])
             }
         }
 
         // 4) Circle / Ellipse (robust RMS radial check — tolerates natural hand wobble!)
         if meanRadialErr < 0.18 && radialErrMax < 0.38 {
-            return (.ellipse, shapePoints(kind: .ellipse, from: a, to: b))
+            return wrap(.ellipse, shapePoints(kind: .ellipse, from: a, to: b))
         }
 
         // 5) Regular Pentagon / Hexagon
@@ -1607,7 +1859,7 @@ enum InkGeometry {
                 return CGPoint(x: center.x + radius * cos(theta), y: center.y + radius * sin(theta))
             }
             if zip(v, regular).allSatisfy({ length($0.0, $0.1) < span * 0.14 }) {
-                return (v.count == 5 ? .pentagon : .hexagon, regular + [regular[0]])
+                return wrap(v.count == 5 ? .pentagon : .hexagon, regular + [regular[0]])
             }
         }
 

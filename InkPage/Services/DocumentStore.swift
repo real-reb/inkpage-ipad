@@ -1413,11 +1413,11 @@ final class DocumentStore: ObservableObject {
 
     func renderWhiteboardImage(ink: DocumentInkData, maxDimension: CGFloat = 1600,
                                maxScale: CGFloat = 2.0,
+                               maxPixels: CGFloat = 36_000_000,
                                includeBackground: Bool = true) -> UIImage? {
         let worldRect = Self.whiteboardWorldRect(ink: ink, padding: 56)
         let w = max(worldRect.width, 1)
         let h = max(worldRect.height, 1)
-        let maxPixels: CGFloat = 36_000_000
         let areaScale = sqrt(maxPixels / max(w * h, 1))
         let scale = max(0.25, min(maxScale, min(maxDimension / max(w, h), areaScale)))
         let size = CGSize(width: max(1, (w * scale).rounded()),
@@ -1425,6 +1425,8 @@ final class DocumentStore: ObservableObject {
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         format.opaque = includeBackground
+        // 导出超大图时锁定 8-bit sRGB，避免 P3 广色域分配双倍浮点像素缓冲
+        format.preferredRange = .standard
         let loadedSettings = ToolSettings.loadFromDefaults()
         let hlStack = loadedSettings.highlighterStacking
         let hlBlend = loadedSettings.highlighterBlendMode
@@ -1434,6 +1436,7 @@ final class DocumentStore: ObservableObject {
             cg.interpolationQuality = .high
             cg.setAllowsAntialiasing(true)
             cg.setShouldAntialias(true)
+            cg.setShouldSmoothFonts(true)
             if includeBackground {
                 let bg = wbStyle.isDefaultWhiteBackground ? UIColor.white : UIColor(hex: wbStyle.backgroundHex)
                 bg.setFill()
@@ -1449,6 +1452,7 @@ final class DocumentStore: ObservableObject {
                 context: cg,
                 infiniteBoard: true,
                 paperStyle: includeBackground ? wbStyle : PaperStyle(template: .none),
+                preferSprites: false,
                 highlighterStacking: hlStack,
                 highlighterBlendMode: hlBlend
             )
@@ -1680,24 +1684,36 @@ final class DocumentStore: ObservableObject {
     }
 
     func exportCustomURLs(item: LibraryItem, ink: DocumentInkData,
-                          options: ExportOptions) -> [URL] {
+                          options: ExportOptions,
+                          progress: ((Double, String) -> Void)? = nil) -> [URL] {
+        let hasAudio = options.includeAudio && !audioRecordingFiles(for: item).isEmpty
+        let docShare = hasAudio ? 0.80 : 0.96
+        let docProgress: (Double, String) -> Void = { frac, stage in
+            progress?(min(max(frac, 0), 1) * docShare, stage)
+        }
+
         let baseURLs: [URL]
         if options.asMark {
+            docProgress(0.15, "正在整理矢量笔迹与图层结构...")
             do {
+                docProgress(0.45, "正在打包 .mark 原生工程文件...")
                 let markURL = try MarkArchiveService.exportMarkFile(item: item, ink: ink, store: self)
+                docProgress(1.0, "原生工程文件打包完成")
                 baseURLs = [markURL]
             } catch {
                 errorMessageOnMain("导出 .mark 文件失败：\(error.localizedDescription)")
                 return []
             }
         } else {
-            baseURLs = exportDocumentOnlyURLs(item: item, ink: ink, options: options)
+            baseURLs = exportDocumentOnlyURLs(
+                item: item, ink: ink, options: options, progress: docProgress)
         }
         guard !baseURLs.isEmpty else { return [] }
 
         let audioURLs = audioRecordingFiles(for: item)
         // If user did NOT choose to include audio (or note has no audio), return PDF/PNG directly!
         guard options.includeAudio, !audioURLs.isEmpty else {
+            progress?(1.0, "导出完成")
             return baseURLs
         }
 
@@ -1717,6 +1733,10 @@ final class DocumentStore: ObservableObject {
         dateFormatter.dateFormat = "yyyy-MM-dd_HH-mm-ss"
 
         for (idx, m4aURL) in audioURLs.enumerated() {
+            let audioFrac = docShare + (0.94 - docShare) * Double(idx) / Double(max(1, audioURLs.count))
+            progress?(audioFrac, options.audioAsMP3
+                      ? "正在转码录音 \(idx + 1)/\(audioURLs.count) (MP3)..."
+                      : "正在打包录音 \(idx + 1)/\(audioURLs.count)...")
             let stamp = TimeInterval(m4aURL.deletingPathExtension().lastPathComponent)
             let date = stamp.map { Date(timeIntervalSince1970: $0) } ?? Date()
             let readableStamp = dateFormatter.string(from: date)
@@ -1746,10 +1766,12 @@ final class DocumentStore: ObservableObject {
             }
         }
 
+        progress?(0.96, "正在封装 ZIP 导出压缩包...")
         let zipURL = fileManager.temporaryDirectory
             .appendingPathComponent("\(safeTitle)-笔记与录音.zip")
         do {
             try AudioArchiveExporter.writeZip(entries: entries, to: zipURL)
+            progress?(1.0, "导出完成")
             return [zipURL]
         } catch {
             errorMessageOnMain("打包压缩包失败：\(error.localizedDescription)")
@@ -1766,7 +1788,9 @@ final class DocumentStore: ObservableObject {
     }
 
     private func exportDocumentOnlyURLs(item: LibraryItem, ink: DocumentInkData,
-                                        options: ExportOptions) -> [URL] {
+                                        options: ExportOptions,
+                                        progress: ((Double, String) -> Void)? = nil) -> [URL] {
+        progress?(0.04, "正在准备导出内容与图层...")
         var filtered = ink
         if !options.includeNotes {
             filtered.pages = [:]; filtered.textPages = [:]; filtered.imagePages = [:]; filtered.markupPages = [:]
@@ -1796,20 +1820,41 @@ final class DocumentStore: ObservableObject {
 
         if item.isWhiteboard {
             if options.asPNG {
-                guard let image = renderWhiteboardImage(
-                    ink: filtered, maxDimension: 6000, maxScale: 6.0,
-                    includeBackground: options.includeBackground
-                ), let data = AuthorInfo.pngData(image, title: item.title) else { return [] }
+                let worldRect = Self.whiteboardWorldRect(ink: filtered, padding: 56)
+                let maxDim: CGFloat = 12000
+                let maxPx: CGFloat = 100_000_000
+                let maxScale: CGFloat = 6.0
+                let estAreaScale = sqrt(maxPx / max(worldRect.width * worldRect.height, 1))
+                let estScale = max(0.25, min(maxScale, min(maxDim / max(worldRect.width, worldRect.height, 1), estAreaScale)))
+                let pxW = max(1, Int((worldRect.width * estScale).rounded()))
+                let pxH = max(1, Int((worldRect.height * estScale).rounded()))
+
+                progress?(0.18, "正在以 \(pxW)×\(pxH) 渲染高清白板...")
                 let url = fileManager.temporaryDirectory
                     .appendingPathComponent("\(safeTitle).png")
-                do { try data.write(to: url, options: .atomic); return [url] }
-                catch { errorMessage = "导出失败：\(error.localizedDescription)"; return [] }
+                var ok = false
+                autoreleasepool {
+                    guard let image = renderWhiteboardImage(
+                        ink: filtered, maxDimension: maxDim, maxScale: maxScale,
+                        maxPixels: maxPx, includeBackground: options.includeBackground
+                    ) else { return }
+                    progress?(0.74, "正在编码高清 PNG 图像文件...")
+                    ok = AuthorInfo.writePNG(image, to: url, title: item.title)
+                }
+                guard ok else {
+                    errorMessageOnMain("导出白板 PNG 失败。")
+                    return []
+                }
+                progress?(1.0, "白板高清 PNG 渲染完成")
+                return [url]
             }
+            progress?(0.20, "正在计算白板画布尺寸...")
             let worldRect = Self.whiteboardWorldRect(ink: filtered, padding: 56)
             let pageBounds = CGRect(origin: .zero, size: worldRect.size)
             let wbStyle = filtered.effectivePaperStyle(for: 0)
             let renderer = UIGraphicsPDFRenderer(
                 bounds: pageBounds, format: AuthorInfo.pdfFormat(title: item.title))
+            progress?(0.45, "正在渲染白板矢量笔迹与媒体内容...")
             let data = renderer.pdfData { context in
                 context.beginPage(withBounds: pageBounds, pageInfo: [:])
                 let cg = context.cgContext
@@ -1827,16 +1872,25 @@ final class DocumentStore: ObservableObject {
                     context: cg,
                     infiniteBoard: true,
                     paperStyle: options.includeBackground ? wbStyle : PaperStyle(template: .none),
+                    preferSprites: false,
                     highlighterStacking: hlStack,
                     highlighterBlendMode: hlBlend
                 )
             }
+            progress?(0.85, "正在写入 PDF 文档...")
             let url = fileManager.temporaryDirectory
                 .appendingPathComponent("\(safeTitle).pdf")
-            do { try data.write(to: url, options: .atomic); return [url] }
-            catch { errorMessage = "导出失败：\(error.localizedDescription)"; return [] }
+            do {
+                try data.write(to: url, options: .atomic)
+                progress?(1.0, "白板 PDF 导出完成")
+                return [url]
+            } catch {
+                errorMessageOnMain("导出失败：\(error.localizedDescription)")
+                return []
+            }
         }
 
+        progress?(0.08, "正在加载 PDF 底图文档...")
         guard let document = loadDocument(for: item) else { return [] }
         let pages = options.pages.filter { $0 >= 0 && $0 < document.pageCount }
         guard !pages.isEmpty else { return [] }
@@ -1846,8 +1900,11 @@ final class DocumentStore: ObservableObject {
             let maxDimension: CGFloat = 6000
             let maxPixels: CGFloat = 36_000_000
             let targetScale: CGFloat = 8.0
-            for pageIndex in pages {
+            let total = max(1, pages.count)
+            for (idx, pageIndex) in pages.enumerated() {
                 autoreleasepool {
+                    let pageBase = 0.10 + 0.85 * Double(idx) / Double(total)
+                    progress?(pageBase, "正在渲染第 \(pageIndex + 1) 页高清图像（\(idx + 1)/\(total)）...")
                     guard let pdfPage = document.page(at: pageIndex) else { return }
                     let bounds = pdfPage.bounds(for: .cropBox)
                     let pw = max(bounds.width, 1)
@@ -1857,62 +1914,77 @@ final class DocumentStore: ObservableObject {
                     let exportScale = max(2.0, min(targetScale, min(dimScale, areaScale)))
                     guard let image = renderPageImage(
                         item: item, ink: filtered, page: pageIndex, scale: exportScale,
-                        includeBackground: options.includeBackground),
-                          let data = AuthorInfo.pngData(image, title: item.title) else { return }
+                        includeBackground: options.includeBackground) else { return }
+                    progress?(0.10 + 0.85 * (Double(idx) + 0.65) / Double(total),
+                              "正在编码第 \(pageIndex + 1) 页 PNG（\(idx + 1)/\(total)）...")
                     let url = fileManager.temporaryDirectory
                         .appendingPathComponent("\(safeTitle)-第\(pageIndex + 1)页.png")
-                    if (try? data.write(to: url, options: .atomic)) != nil {
+                    if AuthorInfo.writePNG(image, to: url, title: item.title) {
                         urls.append(url)
                     }
                 }
             }
-            if urls.isEmpty { errorMessage = "导出 PNG 失败。" }
+            if urls.isEmpty { errorMessageOnMain("导出 PNG 失败。") }
+            else { progress?(1.0, "全部 \(total) 页 PNG 渲染完成") }
             return urls
         }
 
         guard let firstPage = document.page(at: pages[0]) else { return [] }
+        let total = max(1, pages.count)
         let renderer = UIGraphicsPDFRenderer(
             bounds: CGRect(origin: .zero,
                            size: firstPage.bounds(for: .cropBox).size),
             format: AuthorInfo.pdfFormat(title: item.title))
         let data = renderer.pdfData { context in
-            for index in pages {
-                guard let page = document.page(at: index) else { continue }
-                let bounds = page.bounds(for: .cropBox)
-                context.beginPage(
-                    withBounds: CGRect(origin: .zero, size: bounds.size),
-                    pageInfo: [:])
-                let cg = context.cgContext
-                if options.includeBackground {
-                    cg.saveGState()
-                    cg.translateBy(x: 0, y: bounds.height)
-                    cg.scaleBy(x: 1, y: -1)
-                    cg.translateBy(x: -bounds.origin.x, y: -bounds.origin.y)
-                    page.draw(with: .cropBox, to: cg)
-                    cg.restoreGState()
-                }
-                StrokeRenderer.drawPage(
-                    template: options.includeBackground ? filtered.effectivePaperStyle(for: index).template : .none,
-                    content: filtered.content(for: index),
-                    layers: filtered.layers,
-                    in: CGRect(origin: .zero, size: bounds.size),
-                    context: cg,
-                    paperStyle: options.includeBackground ? filtered.effectivePaperStyle(for: index) : PaperStyle(template: .none),
-                    highlighterStacking: hlStack,
-                    highlighterBlendMode: hlBlend
-                )
-                if options.includeNotes || options.includeTape {
-                    drawCrossPageOverflowForExport(
-                        ink: filtered, document: document, index: index,
-                        pageSize: bounds.size, highlighterStacking: hlStack,
-                        highlighterBlendMode: hlBlend, context: cg)
+            for (idx, index) in pages.enumerated() {
+                autoreleasepool {
+                    progress?(0.10 + 0.74 * Double(idx) / Double(total),
+                              "正在渲染第 \(index + 1) 页内容（\(idx + 1)/\(total)）...")
+                    guard let page = document.page(at: index) else { return }
+                    let bounds = page.bounds(for: .cropBox)
+                    context.beginPage(
+                        withBounds: CGRect(origin: .zero, size: bounds.size),
+                        pageInfo: [:])
+                    let cg = context.cgContext
+                    if options.includeBackground {
+                        cg.saveGState()
+                        cg.translateBy(x: 0, y: bounds.height)
+                        cg.scaleBy(x: 1, y: -1)
+                        cg.translateBy(x: -bounds.origin.x, y: -bounds.origin.y)
+                        page.draw(with: .cropBox, to: cg)
+                        cg.restoreGState()
+                    }
+                    StrokeRenderer.drawPage(
+                        template: options.includeBackground ? filtered.effectivePaperStyle(for: index).template : .none,
+                        content: filtered.content(for: index),
+                        layers: filtered.layers,
+                        in: CGRect(origin: .zero, size: bounds.size),
+                        context: cg,
+                        paperStyle: options.includeBackground ? filtered.effectivePaperStyle(for: index) : PaperStyle(template: .none),
+                        preferSprites: false,
+                        highlighterStacking: hlStack,
+                        highlighterBlendMode: hlBlend
+                    )
+                    if options.includeNotes || options.includeTape {
+                        drawCrossPageOverflowForExport(
+                            ink: filtered, document: document, index: index,
+                            pageSize: bounds.size, highlighterStacking: hlStack,
+                            highlighterBlendMode: hlBlend, context: cg)
+                    }
                 }
             }
         }
+        progress?(0.88, "正在写入 PDF 文件...")
         let url = fileManager.temporaryDirectory
             .appendingPathComponent("\(safeTitle).pdf")
-        do { try data.write(to: url, options: .atomic); return [url] }
-        catch { errorMessage = "导出失败：\(error.localizedDescription)"; return [] }
+        do {
+            try data.write(to: url, options: .atomic)
+            progress?(1.0, "PDF 文件生成完成")
+            return [url]
+        } catch {
+            errorMessageOnMain("导出失败：\(error.localizedDescription)")
+            return []
+        }
     }
 
     func exportCustom(item: LibraryItem, ink: DocumentInkData,

@@ -57,6 +57,18 @@ enum AuthorInfo {
         return format
     }
 
+    private static func pngProperties(title: String) -> CFDictionary {
+        [
+            kCGImagePropertyPNGDictionary: [
+                kCGImagePropertyPNGAuthor: author,
+                kCGImagePropertyPNGCopyright: copyright,
+                kCGImagePropertyPNGDescription: fileStamp,
+                kCGImagePropertyPNGSoftware: "\(appName) by \(author)",
+                kCGImagePropertyPNGTitle: title
+            ]
+        ] as CFDictionary
+    }
+
     /// 带作者元数据（PNG tEXt：Author / Copyright / Description / Software / Title）的 PNG 数据。
     static func pngData(_ image: UIImage, title: String) -> Data? {
         guard let cgImage = image.cgImage else { return image.pngData() }
@@ -65,17 +77,40 @@ enum AuthorInfo {
             data, UTType.png.identifier as CFString, 1, nil) else {
             return image.pngData()
         }
-        let properties: [CFString: Any] = [
-            kCGImagePropertyPNGDictionary: [
-                kCGImagePropertyPNGAuthor: author,
-                kCGImagePropertyPNGCopyright: copyright,
-                kCGImagePropertyPNGDescription: fileStamp,
-                kCGImagePropertyPNGSoftware: "\(appName) by \(author)",
-                kCGImagePropertyPNGTitle: title
-            ]
-        ]
-        CGImageDestinationAddImage(destination, cgImage, properties as CFDictionary)
+        CGImageDestinationAddImage(destination, cgImage, pngProperties(title: title))
         guard CGImageDestinationFinalize(destination) else { return image.pngData() }
         return data as Data
+    }
+
+    /// 直接流式写入 PNG 文件至目标 URL，避免为超大尺寸白板在内存中再分配一份完整的 PNG Data 副本。
+    @discardableResult
+    static func writePNG(_ image: UIImage, to url: URL, title: String) -> Bool {
+        guard let cgImage = image.cgImage else {
+            guard let fallback = image.pngData() else { return false }
+            return (try? fallback.write(to: url, options: .atomic)) != nil
+        }
+        let tempURL = url.deletingLastPathComponent()
+            .appendingPathComponent(".\(UUID().uuidString)-\(url.lastPathComponent)")
+        guard let destination = CGImageDestinationCreateWithURL(
+            tempURL as CFURL, UTType.png.identifier as CFString, 1, nil) else {
+            guard let fallback = pngData(image, title: title) else { return false }
+            return (try? fallback.write(to: url, options: .atomic)) != nil
+        }
+        CGImageDestinationAddImage(destination, cgImage, pngProperties(title: title))
+        guard CGImageDestinationFinalize(destination) else {
+            try? FileManager.default.removeItem(at: tempURL)
+            return false
+        }
+        let fm = FileManager.default
+        do {
+            if fm.fileExists(atPath: url.path) {
+                try fm.removeItem(at: url)
+            }
+            try fm.moveItem(at: tempURL, to: url)
+            return true
+        } catch {
+            try? fm.removeItem(at: tempURL)
+            return false
+        }
     }
 }

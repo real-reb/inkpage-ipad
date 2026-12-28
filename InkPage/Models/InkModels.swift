@@ -481,6 +481,27 @@ enum ShapeKind: String, Codable, CaseIterable, Identifiable {
     var supportsCornerStyle: Bool {
         self == .rectangle || self == .triangle
     }
+    var isConnectorTool: Bool {
+        self == .curve || self == .line || self == .arrow
+    }
+}
+
+/// Binds an endpoint of a shape connector (curved line / straight line / arrow) to one of the
+/// 8 perimeter anchors (corners + edge midpoints) or the center anchor of an image, text box, or 2D shape.
+struct ShapeEndpointBinding: Codable, Equatable, Hashable {
+    enum TargetKind: String, Codable, Equatable, Hashable {
+        case image, text, shape
+    }
+    enum AnchorSlot: String, Codable, Equatable, Hashable, CaseIterable {
+        case topLeft, topCenter, topRight
+        case middleRight
+        case bottomRight, bottomCenter, bottomLeft
+        case middleLeft
+        case center
+    }
+    var targetKind: TargetKind
+    var targetID: UUID
+    var anchor: AnchorSlot
 }
 
 // MARK: - Stroke data (vector ink, stored per page in PDF/world points)
@@ -565,11 +586,21 @@ struct InkStroke: Codable, Identifiable, Equatable {
     /// IDs of the surrounding contour strokes for multi-stroke fill-only regions so translucent fills
     /// can cleanly knock out the inner half of contour strokes without a dark double-alpha overlap ring.
     var fillContourStrokeIDs: [UUID]? = nil
+    /// Interior hole polygons (even-odd cutouts) when enclosing nested closed shapes inside a fill region.
+    var fillHolePolygons: [[InkPoint]]? = nil
     var shapeFillColorHex: String? = nil
     var shapeFillTool: ToolKind? = nil
     var shapeFillOpacity: Double? = nil
     var shapeRoundedCorners: Bool?
     var shapeRotation: Double? = nil
+    /// Notability-style connector anchor bindings & curved routing/function-curve parameters.
+    var startBinding: ShapeEndpointBinding? = nil
+    var endBinding: ShapeEndpointBinding? = nil
+    var curveConicWeight: Double? = nil
+    var curveControl1: InkPoint? = nil
+    var curveControl2: InkPoint? = nil
+    var curveMidOffsetX: Double? = nil
+    var curveMidOffsetY: Double? = nil
     var lineStyle: StrokeLineStyle?
     var highlighterOpacity: Double? = nil
     var writtenAt: Date? = nil

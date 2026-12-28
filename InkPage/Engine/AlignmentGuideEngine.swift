@@ -531,3 +531,283 @@ enum AlignmentGuideEngine {
         return (snapped, axis, guide)
     }
 }
+
+/// Notability-style object attachment anchor detection & dynamic connector routing for
+/// Images, Text Boxes, and 2D Shapes (8 perimeter corners/midpoints + center anchor).
+enum ObjectAnchorEngine {
+
+    struct AnchorPoint: Equatable {
+        let binding: ShapeEndpointBinding
+        let point: CGPoint
+        let normal: CGPoint
+        var key: String { "\(binding.targetID.uuidString).\(binding.anchor.rawValue)" }
+    }
+
+    struct ObjectTarget {
+        let id: UUID
+        let kind: ShapeEndpointBinding.TargetKind
+        let corners: [CGPoint] // [TL, TR, BR, BL]
+        let bounds: CGRect
+        let anchors: [AnchorPoint] // 8 perimeter + 1 center
+    }
+
+    static func anchorsForOrientedQuad(
+        corners c: [CGPoint],
+        rotation: CGFloat,
+        targetID: UUID,
+        kind: ShapeEndpointBinding.TargetKind
+    ) -> [AnchorPoint] {
+        guard c.count >= 4 else { return [] }
+        let tl = c[0], tr = c[1], br = c[2], bl = c[3]
+        let tc = CGPoint(x: (tl.x + tr.x) * 0.5, y: (tl.y + tr.y) * 0.5)
+        let mr = CGPoint(x: (tr.x + br.x) * 0.5, y: (tr.y + br.y) * 0.5)
+        let bc = CGPoint(x: (br.x + bl.x) * 0.5, y: (br.y + bl.y) * 0.5)
+        let ml = CGPoint(x: (bl.x + tl.x) * 0.5, y: (bl.y + tl.y) * 0.5)
+        let center = CGPoint(x: (tl.x + br.x) * 0.5, y: (tl.y + br.y) * 0.5)
+
+        let diag = CGFloat(1.0 / sqrt(2.0))
+        func rot(_ vx: CGFloat, _ vy: CGFloat) -> CGPoint {
+            guard abs(rotation) > 1e-5 else { return CGPoint(x: vx, y: vy) }
+            let cs = cos(rotation), sn = sin(rotation)
+            return CGPoint(x: vx * cs - vy * sn, y: vx * sn + vy * cs)
+        }
+
+        let specs: [(ShapeEndpointBinding.AnchorSlot, CGPoint, CGPoint)] = [
+            (.topLeft, tl, rot(-diag, -diag)),
+            (.topCenter, tc, rot(0, -1)),
+            (.topRight, tr, rot(diag, -diag)),
+            (.middleRight, mr, rot(1, 0)),
+            (.bottomRight, br, rot(diag, diag)),
+            (.bottomCenter, bc, rot(0, 1)),
+            (.bottomLeft, bl, rot(-diag, diag)),
+            (.middleLeft, ml, rot(-1, 0)),
+            (.center, center, .zero)
+        ]
+        return specs.map { slot, pt, n in
+            AnchorPoint(
+                binding: ShapeEndpointBinding(targetKind: kind, targetID: targetID, anchor: slot),
+                point: pt,
+                normal: n
+            )
+        }
+    }
+
+    static func target(for image: ImageAnnotation) -> ObjectTarget {
+        let rot = CGFloat(image.rotation ?? 0)
+        let xf = CGAffineTransform(translationX: image.x, y: image.y).rotated(by: rot)
+        let corners = [
+            CGPoint(x: 0, y: 0),
+            CGPoint(x: image.width, y: 0),
+            CGPoint(x: image.width, y: image.height),
+            CGPoint(x: 0, y: image.height)
+        ].map { $0.applying(xf) }
+        return ObjectTarget(
+            id: image.id,
+            kind: .image,
+            corners: corners,
+            bounds: InkGeometry.bounds(of: corners),
+            anchors: anchorsForOrientedQuad(corners: corners, rotation: rot, targetID: image.id, kind: .image)
+        )
+    }
+
+    static func target(for text: TextAnnotation) -> ObjectTarget {
+        let rot = CGFloat(text.rotation ?? 0)
+        var unrot = text
+        unrot.rotation = nil
+        let rect = StrokeRenderer.actualTextRect(unrot)
+        let origin = CGPoint(x: text.x, y: text.y)
+        let xf = CGAffineTransform(translationX: origin.x, y: origin.y)
+            .rotated(by: rot)
+            .translatedBy(x: -origin.x, y: -origin.y)
+        let corners = [
+            CGPoint(x: rect.minX, y: rect.minY),
+            CGPoint(x: rect.maxX, y: rect.minY),
+            CGPoint(x: rect.maxX, y: rect.maxY),
+            CGPoint(x: rect.minX, y: rect.maxY)
+        ].map { abs(rot) > 1e-5 ? $0.applying(xf) : $0 }
+        return ObjectTarget(
+            id: text.id,
+            kind: .text,
+            corners: corners,
+            bounds: InkGeometry.bounds(of: corners),
+            anchors: anchorsForOrientedQuad(corners: corners, rotation: rot, targetID: text.id, kind: .text)
+        )
+    }
+
+    static func target(for shape: InkStroke) -> ObjectTarget? {
+        guard let kind = shape.shapeKind,
+              !kind.isConnectorTool,
+              shape.points.count >= 2 else { return nil }
+        let pts = shape.points.map(\.cgPoint)
+        let rot = CGFloat(shape.shapeRotation ?? 0)
+        let rawBox = InkGeometry.bounds(of: pts)
+        let corners: [CGPoint]
+        if abs(rot) < 1e-5 {
+            corners = [
+                CGPoint(x: rawBox.minX, y: rawBox.minY),
+                CGPoint(x: rawBox.maxX, y: rawBox.minY),
+                CGPoint(x: rawBox.maxX, y: rawBox.maxY),
+                CGPoint(x: rawBox.minX, y: rawBox.maxY)
+            ]
+        } else {
+            let center = CGPoint(x: rawBox.midX, y: rawBox.midY)
+            let toLocal = CGAffineTransform(translationX: center.x, y: center.y)
+                .rotated(by: -rot)
+                .translatedBy(x: -center.x, y: -center.y)
+            let localBox = InkGeometry.bounds(of: pts.map { $0.applying(toLocal) })
+            let toWorld = CGAffineTransform(translationX: center.x, y: center.y)
+                .rotated(by: rot)
+                .translatedBy(x: -center.x, y: -center.y)
+            corners = [
+                CGPoint(x: localBox.minX, y: localBox.minY),
+                CGPoint(x: localBox.maxX, y: localBox.minY),
+                CGPoint(x: localBox.maxX, y: localBox.maxY),
+                CGPoint(x: localBox.minX, y: localBox.maxY)
+            ].map { $0.applying(toWorld) }
+        }
+        return ObjectTarget(
+            id: shape.id,
+            kind: .shape,
+            corners: corners,
+            bounds: InkGeometry.bounds(of: corners),
+            anchors: anchorsForOrientedQuad(corners: corners, rotation: rot, targetID: shape.id, kind: .shape)
+        )
+    }
+
+    static func collectTargets(
+        in content: PageContent,
+        editableLayers: Set<UUID>? = nil,
+        defaultLayerID: UUID? = nil,
+        excludingStrokeID: UUID? = nil
+    ) -> [ObjectTarget] {
+        func isEditableLayer(_ lid: UUID?) -> Bool {
+            guard let editableLayers else { return true }
+            return editableLayers.contains(lid ?? defaultLayerID ?? UUID())
+        }
+        var out: [ObjectTarget] = []
+        out.reserveCapacity(content.images.count + content.texts.count + 8)
+        for img in content.images where isEditableLayer(img.layerID) {
+            out.append(target(for: img))
+        }
+        for txt in content.texts where isEditableLayer(txt.layerID) {
+            out.append(target(for: txt))
+        }
+        for st in content.strokes where st.id != excludingStrokeID && isEditableLayer(st.layerID) {
+            if let t = target(for: st) { out.append(t) }
+        }
+        return out
+    }
+
+    static func snapEndpoint(
+        _ point: CGPoint,
+        in targets: [ObjectTarget],
+        zoomScale: CGFloat,
+        excludingTargetID: UUID? = nil
+    ) -> (point: CGPoint, snapped: AnchorPoint?, nearbyTargets: [ObjectTarget]) {
+        let z = max(zoomScale, 0.25)
+        let snapDist = min(24.0, max(6.0, 15.0 / z))
+        let revealPad = min(72.0, max(24.0, 44.0 / z))
+
+        var nearby: [ObjectTarget] = []
+        var bestAnchor: AnchorPoint? = nil
+        var bestDist = snapDist + 0.001
+
+        for tgt in targets {
+            let expanded = tgt.bounds.insetBy(dx: -revealPad, dy: -revealPad)
+            if expanded.contains(point) {
+                nearby.append(tgt)
+            }
+            if let excludingTargetID, tgt.id == excludingTargetID { continue }
+            guard tgt.bounds.insetBy(dx: -snapDist, dy: -snapDist).contains(point) else { continue }
+            for anchor in tgt.anchors {
+                let d = hypot(anchor.point.x - point.x, anchor.point.y - point.y)
+                // Slight tie-break preference for perimeter anchors over center when practically overlapping on small objects
+                let effD = anchor.binding.anchor == .center ? (d + 0.5) : d
+                if d < snapDist && effD < bestDist {
+                    bestDist = effD
+                    bestAnchor = anchor
+                }
+            }
+        }
+        return (bestAnchor?.point ?? point, bestAnchor, nearby)
+    }
+
+    static func resolveBinding(_ binding: ShapeEndpointBinding, in content: PageContent) -> AnchorPoint? {
+        let tgt: ObjectTarget?
+        switch binding.targetKind {
+        case .image:
+            tgt = content.images.first(where: { $0.id == binding.targetID }).map(target(for:))
+        case .text:
+            tgt = content.texts.first(where: { $0.id == binding.targetID }).map(target(for:))
+        case .shape:
+            tgt = content.strokes.first(where: { $0.id == binding.targetID }).flatMap(target(for:))
+        }
+        return tgt?.anchors.first(where: { $0.binding.anchor == binding.anchor })
+    }
+}
+
+extension PageContent {
+    /// Recomputes geometry for any connector strokes (`.curve` / `.line` / `.arrow`) attached to moved,
+    /// resized, or rotated Images, Text Boxes, or 2D Shapes. Pass `movedAloneStrokeIDs` when a connector
+    /// itself was dragged without its target object so its stale binding cleanly detaches.
+    mutating func recomputeAttachedConnectors(detachingMovedStrokeIDs: Set<UUID> = [], movedObjectIDs: Set<UUID>? = nil) {
+        guard strokes.contains(where: { $0.startBinding != nil || $0.endBinding != nil }) else { return }
+        for i in strokes.indices {
+            guard let kind = strokes[i].shapeKind, kind.isConnectorTool,
+                  strokes[i].startBinding != nil || strokes[i].endBinding != nil else { continue }
+            let id = strokes[i].id
+            if detachingMovedStrokeIDs.contains(id) {
+                if let sb = strokes[i].startBinding, movedObjectIDs?.contains(sb.targetID) != true {
+                    strokes[i].startBinding = nil
+                }
+                if let eb = strokes[i].endBinding, movedObjectIDs?.contains(eb.targetID) != true {
+                    strokes[i].endBinding = nil
+                }
+            }
+            let curStart = strokes[i].points.first?.cgPoint ?? .zero
+            let curEnd = strokes[i].points.last?.cgPoint ?? curStart
+
+            var p0 = curStart
+            var n0: CGPoint? = nil
+            if let sb = strokes[i].startBinding {
+                if let resolved = ObjectAnchorEngine.resolveBinding(sb, in: self) {
+                    p0 = resolved.point
+                    n0 = resolved.normal
+                } else {
+                    strokes[i].startBinding = nil
+                }
+            }
+
+            var p1 = (kind == .arrow && strokes[i].points.count >= 2) ? strokes[i].points[1].cgPoint : curEnd
+            var n1: CGPoint? = nil
+            if let eb = strokes[i].endBinding {
+                if let resolved = ObjectAnchorEngine.resolveBinding(eb, in: self) {
+                    p1 = resolved.point
+                    n1 = resolved.normal
+                } else {
+                    strokes[i].endBinding = nil
+                }
+            }
+
+            guard strokes[i].startBinding != nil || strokes[i].endBinding != nil else { continue }
+            let tpl = strokes[i].points.first ?? InkPoint(x: 0, y: 0, pressure: 0.6, altitude: 1, azimuth: 0, time: 0)
+            func wrapPts(_ coords: [CGPoint]) -> [InkPoint] {
+                coords.map { InkPoint(x: $0.x, y: $0.y, pressure: tpl.pressure, altitude: tpl.altitude, azimuth: tpl.azimuth, time: 0) }
+            }
+            switch kind {
+            case .line:
+                strokes[i].points = wrapPts([p0, p1])
+            case .arrow:
+                strokes[i].points = wrapPts(InkGeometry.shapePoints(kind: .arrow, from: p0, to: p1))
+            case .curve:
+                let midBias = CGPoint(x: strokes[i].curveMidOffsetX ?? 0, y: strokes[i].curveMidOffsetY ?? 0)
+                let routed = InkGeometry.curvedConnectorPoints(from: p0, startNormal: n0, to: p1, endNormal: n1, midOffset: midBias)
+                strokes[i].points = wrapPts(routed.points)
+                strokes[i].curveControl1 = InkPoint(x: routed.c1.x, y: routed.c1.y, pressure: tpl.pressure, altitude: tpl.altitude, azimuth: 0, time: 0)
+                strokes[i].curveControl2 = InkPoint(x: routed.c2.x, y: routed.c2.y, pressure: tpl.pressure, altitude: tpl.altitude, azimuth: 0, time: 0)
+            default:
+                break
+            }
+        }
+    }
+}

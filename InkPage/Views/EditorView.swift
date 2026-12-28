@@ -36,17 +36,55 @@ final class SecondaryNoteSession: Identifiable {
     }
 }
 
+private struct PersistedSplitState: Codable {
+    var secondaryItemID: UUID
+    var ratio: Double
+    var reversed: Bool
+    var splitVertical: Bool
+    var activeSide: String
+}
+
 /// Top-level Editor container managing single-note and dual-note split view
 /// with a SINGLE unified navigation bar & toolbox that operates on whichever side is active.
 struct EditorView: View {
     @State private var promoted: SecondaryNoteSession?
     @State private var recorded = false
+    @State private var restoredSplitChecked = false
     private var primaryViewModel:EditorViewModel { promoted?.viewModel ?? initialModel }
     private var primaryAudio:AudioService { promoted?.audio ?? initialAudio }
     @StateObject private var initialModel: EditorViewModel
     @StateObject private var initialAudio: AudioService
     @State private var secondarySession: SecondaryNoteSession?
     @State private var activeSide: SplitPaneSide = .primary
+    @State private var splitRatio: CGFloat = 0.5
+    @State private var splitReversed: Bool = false
+    @State private var splitVertical: Bool = false
+
+    private static func splitStateKey(for primaryID: UUID) -> String {
+        "splitSession." + primaryID.uuidString
+    }
+
+    private func saveSplitState() {
+        let key = Self.splitStateKey(for: primaryViewModel.item.id)
+        guard let sec = secondarySession else {
+            UserDefaults.standard.removeObject(forKey: key)
+            return
+        }
+        let payload = PersistedSplitState(
+            secondaryItemID: sec.item.id,
+            ratio: Double(max(0.05, min(0.95, splitRatio))),
+            reversed: splitReversed,
+            splitVertical: splitVertical,
+            activeSide: activeSide == .secondary ? "secondary" : "primary"
+        )
+        if let data = try? JSONEncoder().encode(payload) {
+            UserDefaults.standard.set(data, forKey: key)
+        }
+    }
+
+    private func clearSplitState(for id: UUID) {
+        UserDefaults.standard.removeObject(forKey: Self.splitStateKey(for: id))
+    }
 
     let store: DocumentStore
 
@@ -86,11 +124,15 @@ struct EditorView: View {
             onSwitch: { item in
                 guard item.id != primaryViewModel.item.id else { return }
                 primaryViewModel.flushPendingSave()
+                clearSplitState(for: primaryViewModel.item.id)
                 primaryAudio.stopPlayback()
                 primaryAudio.stopRecording()
                 primaryViewModel.onSettingsChanged = nil
                 store.recordOpening(item)
                 promoted = SecondaryNoteSession(item:item,store:store,initialSettings:primaryViewModel.settings)
+                splitRatio = 0.5
+                splitReversed = false
+                splitVertical = false
                 activeSide = .primary
             },
             onOpenSplit: { splitTarget in
@@ -108,6 +150,7 @@ struct EditorView: View {
                 wireSettingsSync(secondary: session.viewModel)
                 secondarySession = session
                 activeSide = .secondary
+                saveSplitState()
             },
             onCloseSplit: {
                 secondarySession?.viewModel.flushPendingSave()
@@ -118,9 +161,14 @@ struct EditorView: View {
                 primaryViewModel.onSettingsChanged = nil
                 secondarySession = nil
                 activeSide = .primary
+                splitRatio = 0.5
+                splitReversed = false
+                clearSplitState(for: primaryViewModel.item.id)
             },
             onClosePrimary: {
                 guard let session = secondarySession else { return }
+                let oldPrimaryID = primaryViewModel.item.id
+                clearSplitState(for: oldPrimaryID)
                 if session.viewModel !== primaryViewModel {
                     primaryViewModel.flushPendingSave()
                     primaryAudio.stopRecording()
@@ -131,7 +179,12 @@ struct EditorView: View {
                 }
                 secondarySession = nil
                 activeSide = .primary
-            }
+                splitRatio = 0.5
+                splitReversed = false
+            },
+            ratio: $splitRatio,
+            reversed: $splitReversed,
+            splitVertical: $splitVertical
         )
         .id(primaryViewModel.item.id)
         .onAppear {
@@ -144,6 +197,27 @@ struct EditorView: View {
                     }
                 }
             }
+            if !restoredSplitChecked {
+                restoredSplitChecked = true
+                let key = Self.splitStateKey(for: primaryViewModel.item.id)
+                if secondarySession == nil,
+                   let data = UserDefaults.standard.data(forKey: key),
+                   let saved = try? JSONDecoder().decode(PersistedSplitState.self, from: data) {
+                    if let partner = store.items.first(where: { $0.id == saved.secondaryItemID }) {
+                        let session = partner.id == primaryViewModel.item.id
+                            ? SecondaryNoteSession(shared: primaryViewModel, audio: primaryAudio)
+                            : SecondaryNoteSession(item: partner, store: store, initialSettings: primaryViewModel.settings)
+                        wireSettingsSync(secondary: session.viewModel)
+                        splitVertical = saved.splitVertical
+                        splitReversed = saved.reversed
+                        splitRatio = CGFloat(max(0.05, min(0.95, saved.ratio)))
+                        secondarySession = session
+                        activeSide = (saved.activeSide == "secondary") ? .secondary : .primary
+                    } else {
+                        UserDefaults.standard.removeObject(forKey: key)
+                    }
+                }
+            }
             primaryViewModel.replayAudio = primaryAudio
             if beginRecording {
                 beginRecording = false
@@ -153,11 +227,17 @@ struct EditorView: View {
                 wireSettingsSync(secondary: sec)
             }
         }
+        .onChange(of: splitRatio) { _ in saveSplitState() }
+        .onChange(of: splitReversed) { _ in saveSplitState() }
+        .onChange(of: splitVertical) { _ in saveSplitState() }
+        .onChange(of: activeSide) { _ in saveSplitState() }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
+            saveSplitState()
             primaryViewModel.flushPendingSave()
             secondarySession?.viewModel.flushPendingSave()
         }
         .onDisappear {
+            saveSplitState()
             primaryViewModel.flushPendingSave()
             secondarySession?.viewModel.flushPendingSave()
             primaryAudio.stopRecording()
@@ -306,16 +386,16 @@ private struct EditorWorkspaceView: View {
     @State private var switcherCollapsedFolders: Set<String> = []
     @State private var switcherDraggedNote: LibraryItem? = nil
     @State private var switcherDragPoint: CGPoint = .zero
-    @State private var pendingSplitReversed: Bool? = nil
     let onSwitch:(LibraryItem)->Void
     let onOpenSplit: (LibraryItem) -> Void
     let onCloseSplit: () -> Void
     let onClosePrimary: () -> Void
-    @State private var ratio:CGFloat = 0.5
+    @Binding var ratio: CGFloat
     @State private var dragOrigin:CGFloat?
     @State private var isDraggingSplitDivider = false
     @State private var isClosingSplitViaDrag = false
-    @State private var reversed = false
+    @State private var didDragSwapButton = false
+    @Binding var reversed: Bool
 
     private let minHorizontalSplitPane: CGFloat = 320
     private let minHorizontalSplitTotal: CGFloat = 680
@@ -423,7 +503,7 @@ private struct EditorWorkspaceView: View {
     @State private var tagEditorPage: Int? = nil
     @State private var croppingImage: ImageAnnotation? = nil
     @State private var containerWidth: CGFloat = 1200
-    @State private var splitVertical: Bool = false
+    @Binding var splitVertical: Bool
     @State private var topPaletteHeight: CGFloat = 0
     @State private var bottomPaletteHeight: CGFloat = 0
     @State private var rightPaletteWidth: CGFloat = 0
@@ -463,9 +543,6 @@ private struct EditorWorkspaceView: View {
                     }
                 }
                 .onChange(of:secondarySession?.id) { _ in
-                    ratio = 0.5
-                    reversed = pendingSplitReversed ?? false
-                    pendingSplitReversed = nil
                     dragOrigin = nil
                 }
                 .ignoresSafeArea()
@@ -1112,25 +1189,84 @@ private struct EditorWorkspaceView: View {
                 .gesture(dividerDrag)
                 .position(x:vertical ? w/2 : cut,y:vertical ? cut : h/2)
 
-                // Preserved center Swap button (also draggable as divider handle)
-                Button {
-                    withAnimation(.easeInOut(duration: 0.18)) {
-                        reversed.toggle()
-                        ratio = 1 - ratio
-                    }
-                } label: {
-                    Image(systemName:vertical ? "arrow.up.arrow.down" : "arrow.left.arrow.right")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(closeReady ? Color.white : Color.primary)
-                        .frame(width:38,height:38)
-                        .background(closeReady ? AnyShapeStyle(Color.red) : AnyShapeStyle(.regularMaterial), in:Circle())
-                        .overlay(Circle().strokeBorder(Color.primary.opacity(0.14), lineWidth: 1))
-                        .shadow(color: .black.opacity(0.14), radius: 5, y: 2)
-                }
-                .buttonStyle(.plain)
-                .simultaneousGesture(dividerDrag)
-                .accessibilityLabel("交换两侧笔记（可拖动分割线调节比例）")
-                .position(x:vertical ? w/2 : cut,y:vertical ? cut : h/2)
+                // Center Swap button: dragging adjusts divider ratio without ever triggering swap; only a clean tap (<6pt) swaps panes.
+                Image(systemName: vertical ? "arrow.up.arrow.down" : "arrow.left.arrow.right")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(closeReady ? Color.white : Color.primary)
+                    .frame(width: 38, height: 38)
+                    .background(closeReady ? AnyShapeStyle(Color.red) : AnyShapeStyle(.regularMaterial), in: Circle())
+                    .overlay(Circle().strokeBorder(Color.primary.opacity(0.14), lineWidth: 1))
+                    .shadow(color: .black.opacity(0.14), radius: 5, y: 2)
+                    .contentShape(Circle())
+                    .gesture(
+                        DragGesture(minimumDistance: 0, coordinateSpace: .global)
+                            .onChanged { value in
+                                guard !isClosingSplitViaDrag else { return }
+                                if !didDragSwapButton && hypot(value.translation.width, value.translation.height) >= 6 {
+                                    didDragSwapButton = true
+                                }
+                                guard didDragSwapButton else { return }
+                                let initial = dragOrigin ?? ratio
+                                dragOrigin = initial
+                                isDraggingSplitDivider = true
+                                let delta = vertical ? value.translation.height : value.translation.width
+                                ratio = max(0, min(1, initial + delta / length))
+                            }
+                            .onEnded { value in
+                                guard !isClosingSplitViaDrag else {
+                                    didDragSwapButton = false
+                                    return
+                                }
+                                if didDragSwapButton {
+                                    didDragSwapButton = false
+                                    let initial = dragOrigin ?? ratio
+                                    let delta = vertical ? value.translation.height : value.translation.width
+                                    let predictedDelta = vertical ? value.predictedEndTranslation.height : value.predictedEndTranslation.width
+                                    let proposedPx = max(0, min(length, (initial + delta / length) * length))
+                                    let predictedPx = (initial + predictedDelta / length) * length
+                                    dragOrigin = nil
+                                    isDraggingSplitDivider = false
+
+                                    let closeFirst = proposedPx < closeEdge || (proposedPx < minPane && predictedPx < closeEdge * 0.4)
+                                    let closeSecond = (length - proposedPx) < closeEdge || ((length - proposedPx) < minPane && (length - predictedPx) < closeEdge * 0.4)
+                                    if closeFirst || closeSecond {
+                                        isClosingSplitViaDrag = true
+                                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                                        withAnimation(.spring(response: 0.30, dampingFraction: 0.90)) {
+                                            ratio = closeFirst ? 0 : 1
+                                        }
+                                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) {
+                                            let closingLeading = closeFirst
+                                            isClosingSplitViaDrag = false
+                                            if closingLeading == reversed {
+                                                onCloseSplit()
+                                            } else {
+                                                onClosePrimary()
+                                            }
+                                        }
+                                    } else if proposedPx < minPane {
+                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                        withAnimation(.spring(response: 0.42, dampingFraction: 0.72)) {
+                                            ratio = minPane / length
+                                        }
+                                    } else if (length - proposedPx) < minPane {
+                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                        withAnimation(.spring(response: 0.42, dampingFraction: 0.72)) {
+                                            ratio = (length - minPane) / length
+                                        }
+                                    }
+                                } else {
+                                    dragOrigin = nil
+                                    isDraggingSplitDivider = false
+                                    withAnimation(.easeInOut(duration: 0.18)) {
+                                        reversed.toggle()
+                                        ratio = 1 - ratio
+                                    }
+                                }
+                            }
+                    )
+                    .accessibilityLabel("交换两侧笔记（仅单击生效，拖拽调节分屏比例）")
+                    .position(x: vertical ? w / 2 : cut, y: vertical ? cut : h / 2)
 
             }
             .onChange(of: allowHoriz) { canH in
@@ -1331,13 +1467,14 @@ private struct EditorWorkspaceView: View {
                     WhiteboardCanvasView(
                         viewModel: viewModel,
                         isActive: isActive,
+                        isSecondaryPane: isSplit && side == .secondary,
                         centerBottomInset: wbCenterBottom,
                         centerTrailingInset: wbCenterTrailing
                     ) {
                         if activeSide != side { activeSide = side }
                     }
                 } else {
-                    PDFCanvasView(viewModel: viewModel,isActive:isActive) {
+                    PDFCanvasView(viewModel: viewModel, isActive: isActive, isSecondaryPane: isSplit && side == .secondary) {
                         if activeSide != side { activeSide = side }
                     }
                 }
@@ -4854,8 +4991,8 @@ private struct EditorWorkspaceView: View {
         let vertical = (effectiveZone == .top || effectiveZone == .bottom)
         let rev = (effectiveZone == .left || effectiveZone == .top)
         splitVertical = vertical
-        pendingSplitReversed = rev
         reversed = rev
+        ratio = 0.5
         onOpenSplit(candidate)
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         closeNoteSwitcher()
@@ -6830,67 +6967,6 @@ struct EditorSettingsSheet: View {
                         .font(.caption)
                         .foregroundStyle(.red)
                 }
-
-                let previewTint = Color(hex: appTheme.themeHex)
-                let previewAccent = AppTheme.accentColor(for: appTheme.themeHex, isDark: colorScheme == .dark)
-                let previewText = AppTheme.contrastingTextColor(for: appTheme.themeHex)
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack(spacing: 10) {
-                        MarkableLogoView()
-                            .frame(width: 24, height: 26)
-
-                        Label("新建", systemImage: "plus")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(previewText)
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 6)
-                            .background(previewTint, in: Capsule())
-
-                        Label("导出", systemImage: "square.and.arrow.up")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(previewText)
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 6)
-                            .background(previewTint.opacity(0.90), in: Capsule())
-
-                        HStack(spacing: 5) {
-                            Image(systemName: "folder.fill")
-                                .foregroundStyle(previewAccent)
-                            Text("文件夹")
-                                .font(.caption.weight(.medium))
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(Color.secondary.opacity(0.10), in: Capsule())
-
-                        Spacer()
-                    }
-
-                    HStack(spacing: 10) {
-                        ForEach([ToolKind.text, .lasso, .tape, .hand], id: \.self) { kind in
-                            MarkTool(tool: kind)
-                                .frame(width: 22, height: 22)
-                                .padding(5)
-                                .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        }
-                        Spacer()
-                        HStack(spacing: 6) {
-                            Image(systemName: "icloud.fill")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(previewAccent)
-                            Capsule()
-                                .fill(previewAccent)
-                                .frame(width: 34, height: 20)
-                                .overlay(alignment: .trailing) {
-                                    Circle()
-                                        .fill(Color.white)
-                                        .frame(width: 16, height: 16)
-                                        .padding(2)
-                                }
-                        }
-                    }
-                }
-                .padding(.top, 2)
             }
             .padding(.vertical, 4)
         } header: { Text("主题颜色") } footer: {
@@ -7742,6 +7818,7 @@ struct LayersPanel: View {
     @State private var swipeAnchorID: UUID?
     @State private var swipeTargetState: Bool?
     @State private var preSwipeSelection: Set<UUID>?
+    @State private var didSwipeMove = false
 
     private var reversedLayers: [InkLayer] {
         Array(viewModel.ink.layers.reversed())
@@ -7791,14 +7868,24 @@ struct LayersPanel: View {
             .overlay(alignment: .leading) {
                 if isSelecting {
                     Color.clear
-                        .frame(width: 56)
+                        .frame(width: 52)
                         .contentShape(Rectangle())
                         .gesture(
-                            DragGesture(minimumDistance: 10, coordinateSpace: .global)
+                            DragGesture(minimumDistance: 0, coordinateSpace: .global)
                                 .onChanged { value in
-                                    handleSwipeSelect(atY: value.location.y)
+                                    let dist = hypot(value.translation.width, value.translation.height)
+                                    if !didSwipeMove && dist >= 8 {
+                                        didSwipeMove = true
+                                    }
+                                    if didSwipeMove {
+                                        handleSwipeSelect(atY: value.location.y)
+                                    }
                                 }
-                                .onEnded { _ in
+                                .onEnded { value in
+                                    if !didSwipeMove {
+                                        toggleLayerSelection(atY: value.location.y)
+                                    }
+                                    didSwipeMove = false
                                     swipeAnchorID = nil
                                     swipeTargetState = nil
                                     preSwipeSelection = nil
@@ -7877,6 +7964,21 @@ struct LayersPanel: View {
             }
             Button("取消", role: .cancel) {}
         }
+    }
+
+    private func toggleLayerSelection(atY y: CGFloat) {
+        let ordered = reversedLayers
+        guard !ordered.isEmpty else { return }
+        let hitID: UUID? = rowFrames.first(where: { y >= $0.value.minY - 6 && y <= $0.value.maxY + 6 })?.key
+            ?? rowFrames.min(by: { abs($0.value.midY - y) < abs($1.value.midY - y) })
+                .flatMap { abs($0.value.midY - y) <= 44 ? $0.key : nil }
+        guard let hitID else { return }
+        if selectedLayerIDs.contains(hitID) {
+            selectedLayerIDs.remove(hitID)
+        } else {
+            selectedLayerIDs.insert(hitID)
+        }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
     }
 
     private func handleSwipeSelect(atY y: CGFloat) {
@@ -8769,6 +8871,10 @@ struct ExportOptionsView: View {
     @State private var includeAudio = false
     @State private var audioAsMP3 = true
     @State private var isExporting = false
+    @State private var showExportProgressOverlay = false
+    @State private var exportProgress: Double = 0.0
+    @State private var exportStageText: String = "正在准备导出..."
+    @State private var exportSessionID = UUID()
 
     private let tealAccent = Color.markAccent
     private var audioCount: Int { viewModel.audioRecordingCount }
@@ -8812,6 +8918,17 @@ struct ExportOptionsView: View {
             }
         }
         .tint(tealAccent)
+        .overlay {
+            if showExportProgressOverlay {
+                NotabilityExportProgressOverlay(
+                    progress: exportProgress,
+                    stageText: exportStageText,
+                    accentColor: tealAccent
+                )
+                .transition(.opacity.combined(with: .scale(scale: 0.96)))
+                .zIndex(50)
+            }
+        }
         .onAppear {
             guard !initialized else { return }
             initialized = true
@@ -8922,6 +9039,32 @@ struct ExportOptionsView: View {
         }
     }
 
+    private func isLikelyLargeExport(pages: [Int]) -> Bool {
+        if exportFormat == .mark {
+            let strokeCount = viewModel.ink.pages.values.reduce(0) { $0 + $1.strokes.count }
+            let imageCount = viewModel.ink.imagePages.values.reduce(0) { $0 + $1.count }
+            let pdfBytes = (try? FileManager.default.attributesOfItem(
+                atPath: viewModel.store.pdfURL(for: viewModel.item).path)[.size] as? NSNumber)?.int64Value ?? 0
+            return viewModel.pageCount >= 8 || strokeCount >= 220 || imageCount >= 3 || pdfBytes >= 4_500_000 || (includeAudio && audioCount > 0)
+        }
+        if viewModel.item.isWhiteboard {
+            let wb = viewModel.ink.content(for: 0)
+            let world = DocumentStore.whiteboardWorldRect(ink: viewModel.ink, padding: 56)
+            let area = world.width * world.height
+            return exportFormat == .png
+                ? (area >= 1_800_000 || wb.strokes.count >= 80 || !wb.images.isEmpty)
+                : (area >= 6_000_000 || wb.strokes.count >= 250 || wb.images.count >= 3 || (includeAudio && audioCount > 0 && audioAsMP3))
+        }
+        let subsetStrokes = pages.reduce(0) { acc, p in
+            let content = viewModel.ink.content(for: p)
+            return acc + content.strokes.count + content.images.count * 20
+        }
+        if exportFormat == .png {
+            return pages.count >= 2 || subsetStrokes >= 120
+        }
+        return pages.count >= 8 || subsetStrokes >= 240 || (includeAudio && audioCount > 0 && audioAsMP3)
+    }
+
     private func runExport() {
         let pages = viewModel.item.isWhiteboard ? [0] : selectedPages.sorted()
         var options = DocumentStore.ExportOptions(pages: pages)
@@ -8935,20 +9078,61 @@ struct ExportOptionsView: View {
 
         let itemSnapshot = viewModel.item
         let inkSnapshot = viewModel.ink
+        let session = UUID()
         viewModel.trace.add("export", "pages=\(pages)", viewModel.currentPage)
+        exportSessionID = session
+        exportProgress = 0.04
+        exportStageText = "正在准备导出内容..."
         isExporting = true
+        let largeImmediately = isLikelyLargeExport(pages: pages)
+        if largeImmediately {
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                showExportProgressOverlay = true
+            }
+        } else {
+            showExportProgressOverlay = false
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                if isExporting && exportSessionID == session {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                        showExportProgressOverlay = true
+                    }
+                }
+            }
+        }
+
         DispatchQueue.global(qos: .userInitiated).async {
             let urls = viewModel.exportInBackground(
                 itemSnapshot: itemSnapshot,
                 inkSnapshot: inkSnapshot,
                 options: options
-            )
+            ) { value, stage in
+                DispatchQueue.main.async {
+                    guard exportSessionID == session else { return }
+                    withAnimation(.easeOut(duration: 0.20)) {
+                        exportProgress = max(exportProgress, min(max(value, 0), 1))
+                    }
+                    exportStageText = stage
+                }
+            }
             DispatchQueue.main.async {
+                guard exportSessionID == session else { return }
                 viewModel.trace.add("export", urls.isEmpty ? "failed" : urls.map { $0.lastPathComponent }.joined(separator: ", "), viewModel.currentPage)
                 InkDiagnostics.shared.record(urls.isEmpty ? "export failed" : "export ok")
-                isExporting = false
-                if !urls.isEmpty {
-                    onExport(urls)
+                let finalize = {
+                    isExporting = false
+                    showExportProgressOverlay = false
+                    if !urls.isEmpty {
+                        onExport(urls)
+                    }
+                }
+                if !urls.isEmpty && showExportProgressOverlay {
+                    withAnimation(.easeOut(duration: 0.14)) {
+                        exportProgress = 1.0
+                    }
+                    exportStageText = "导出完成，即将调起分享..."
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.16, execute: finalize)
+                } else {
+                    finalize()
                 }
             }
         }
@@ -9069,6 +9253,79 @@ struct ExportOptionsView: View {
             }
         }
         return result
+    }
+}
+
+/// 大文件导出时的 Notability 风格进度弹窗与线性进度条
+private struct NotabilityExportProgressOverlay: View {
+    let progress: Double
+    let stageText: String
+    let accentColor: Color
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var clampedProgress: Double {
+        min(max(progress, 0.02), 1.0)
+    }
+
+    var body: some View {
+        let isDark = colorScheme == .dark
+        let cardBG = isDark ? Color(hex: "#1E2026") : Color(hex: "#FCFBFD")
+        let border = Color.primary.opacity(isDark ? 0.14 : 0.08)
+
+        ZStack {
+            Color.black.opacity(isDark ? 0.46 : 0.24)
+                .ignoresSafeArea()
+
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 11) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .fill(accentColor.opacity(isDark ? 0.22 : 0.13))
+                            .frame(width: 38, height: 38)
+                        Image(systemName: "doc.richtext")
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundStyle(accentColor)
+                    }
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("该文件体积较大，正在全力导出...")
+                            .font(.system(size: 16, weight: .semibold, design: .rounded))
+                            .foregroundStyle(.primary)
+                        Text("正在高质量渲染笔迹、底图与媒体资源")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 0)
+                }
+
+                ProgressView(value: clampedProgress, total: 1.0)
+                    .progressViewStyle(.linear)
+                    .tint(accentColor)
+
+                HStack(spacing: 8) {
+                    Text(stageText)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                    Spacer(minLength: 8)
+                    Text("\(Int((clampedProgress * 100).rounded()))%")
+                        .font(.subheadline.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(accentColor)
+                }
+            }
+            .padding(20)
+            .frame(maxWidth: 368)
+            .background {
+                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                    .fill(cardBG)
+            }
+            .overlay {
+                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                    .strokeBorder(border, lineWidth: 0.9)
+            }
+            .shadow(color: .black.opacity(isDark ? 0.48 : 0.18), radius: 28, y: 14)
+            .padding(.horizontal, 24)
+        }
     }
 }
 

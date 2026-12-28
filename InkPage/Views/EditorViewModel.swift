@@ -1511,6 +1511,7 @@ final class EditorViewModel: ObservableObject {
         let before = ink.content(for: page)
         var content = before
         mutate(&content)
+        content.recomputeAttachedConnectors()
         ink.setContent(content, for: page)
         if item.isWhiteboard && page == 0 {
             recordWhiteboardDiff(before: before, after: content)
@@ -1526,7 +1527,7 @@ final class EditorViewModel: ObservableObject {
         return [active.id]
     }
 
-    func updateShapePoints(page: Int, strokeID: UUID, newPoints: [InkPoint]) {
+    func updateShapePoints(page: Int, strokeID: UUID, newPoints: [InkPoint], updatedStroke: InkStroke? = nil) {
         let finishTrace = traceMutation()
         defer { finishTrace() }
         let editableLayers = editableLayerIDSet
@@ -1540,6 +1541,15 @@ final class EditorViewModel: ObservableObject {
 
             content.strokes[idx].points = newPoints
             content.strokes[idx].shapeRotation = nil
+            if let meta = updatedStroke {
+                content.strokes[idx].startBinding = meta.startBinding
+                content.strokes[idx].endBinding = meta.endBinding
+                content.strokes[idx].curveConicWeight = meta.curveConicWeight
+                content.strokes[idx].curveControl1 = meta.curveControl1
+                content.strokes[idx].curveControl2 = meta.curveControl2
+                content.strokes[idx].curveMidOffsetX = meta.curveMidOffsetX
+                content.strokes[idx].curveMidOffsetY = meta.curveMidOffsetY
+            }
 
             let newBox = InkGeometry.bounds(of: newPoints.map(\.cgPoint))
             if !companions.isEmpty, oldBox.width > 1, oldBox.height > 1, newBox.width > 1, newBox.height > 1 {
@@ -1591,6 +1601,8 @@ final class EditorViewModel: ObservableObject {
                 }
                 return copy
             }
+            let movedObjects = effective.imageIDs.union(effective.textIDs).union(effective.strokeIDs)
+            content.recomputeAttachedConnectors(detachingMovedStrokeIDs: effective.strokeIDs, movedObjectIDs: movedObjects)
         }
         selection = moved
     }
@@ -4407,8 +4419,10 @@ final class EditorViewModel: ObservableObject {
 
     func exportInBackground(itemSnapshot: LibraryItem,
                             inkSnapshot: DocumentInkData,
-                            options: DocumentStore.ExportOptions) -> [URL] {
-        let urls = store.exportCustomURLs(item: itemSnapshot, ink: inkSnapshot, options: options)
+                            options: DocumentStore.ExportOptions,
+                            progress: ((Double, String) -> Void)? = nil) -> [URL] {
+        let urls = store.exportCustomURLs(
+            item: itemSnapshot, ink: inkSnapshot, options: options, progress: progress)
         if urls.isEmpty {
             DispatchQueue.main.async { [weak self] in
                 self?.errorMessage = self?.store.errorMessage ?? "导出失败。"

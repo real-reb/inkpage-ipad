@@ -3,6 +3,7 @@ import UIKit
 extension PageContent {
     mutating func renewIDs(layer: UUID?) {
         var groups: [UUID: UUID] = [:]
+        var objectIDs: [UUID: UUID] = [:]
         func mapped(_ old: UUID?) -> UUID? {
             guard let old else { return nil }
             if groups[old] == nil { groups[old] = UUID() }
@@ -10,19 +11,25 @@ extension PageContent {
         }
         for i in strokes.indices {
             strokes[i].stackRank = nil
-            strokes[i].id = UUID()
+            let newID = UUID()
+            objectIDs[strokes[i].id] = newID
+            strokes[i].id = newID
             strokes[i].groupID = mapped(strokes[i].groupID)
             if let layer { strokes[i].layerID = layer }
         }
         for i in texts.indices {
             texts[i].stackRank = nil
-            texts[i].id = UUID()
+            let newID = UUID()
+            objectIDs[texts[i].id] = newID
+            texts[i].id = newID
             texts[i].groupID = mapped(texts[i].groupID)
             if let layer { texts[i].layerID = layer }
         }
         for i in images.indices {
             images[i].stackRank = nil
-            images[i].id = UUID()
+            let newID = UUID()
+            objectIDs[images[i].id] = newID
+            images[i].id = newID
             images[i].groupID = mapped(images[i].groupID)
             if let layer { images[i].layerID = layer }
         }
@@ -32,7 +39,24 @@ extension PageContent {
             tapes[i].groupID = mapped(tapes[i].groupID)
             if let layer { tapes[i].layerID = layer }
         }
-
+        for i in strokes.indices {
+            if var sb = strokes[i].startBinding {
+                if let mappedTarget = objectIDs[sb.targetID] {
+                    sb.targetID = mappedTarget
+                    strokes[i].startBinding = sb
+                } else {
+                    strokes[i].startBinding = nil
+                }
+            }
+            if var eb = strokes[i].endBinding {
+                if let mappedTarget = objectIDs[eb.targetID] {
+                    eb.targetID = mappedTarget
+                    strokes[i].endBinding = eb
+                } else {
+                    strokes[i].endBinding = nil
+                }
+            }
+        }
     }
 
     mutating func transformAll(by transform: CGAffineTransform, scale: Double, angle: Double,
@@ -48,6 +72,13 @@ extension PageContent {
         for i in strokes.indices where selection?.strokeIDs.contains(strokes[i].id) != false {
             strokes[i].points = strokes[i].points.map(convert)
             strokes[i].baseWidth *= scale
+            if let c1 = strokes[i].curveControl1 { strokes[i].curveControl1 = convert(c1) }
+            if let c2 = strokes[i].curveControl2 { strokes[i].curveControl2 = convert(c2) }
+            if let mx = strokes[i].curveMidOffsetX, let my = strokes[i].curveMidOffsetY {
+                let dv = CGSize(width: mx, height: my).applying(transform)
+                strokes[i].curveMidOffsetX = dv.width
+                strokes[i].curveMidOffsetY = dv.height
+            }
             if let spine = strokes[i].bakedSpine {
                 let count = spine.count
                 strokes[i].bakedSpine = spine.enumerated().map { idx, node in

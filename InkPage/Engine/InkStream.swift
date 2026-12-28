@@ -348,8 +348,8 @@ final class InkStream {
                              a: storeAngles ? quantizeAng(points[$0].azimuth) : nil)
             }
         }
-        let posTol = 0.025
-        let widthTol = max(0.015, baseWidth * 0.008)
+        let posTol = storeAngles ? 0.010 : 0.025
+        let widthTol = storeAngles ? max(0.006, baseWidth * 0.004) : max(0.015, baseWidth * 0.008)
         var keep = [Bool](repeating: false, count: n)
         keep[0] = true
         keep[n - 1] = true
@@ -433,7 +433,9 @@ final class InkStream {
                               spineOut: inout [BakedInkNode],
                               sink: MeshSink? = nil) -> CGPath {
         let real = stroke.points
-        let faired = (stroke.tool != .shape && stroke.tool != .highlighter && stroke.shapeKind == nil && real.count >= 4)
+        // Calligraphy relies on causal flowFilter coordinates; skipping non-causal lookahead curve fairing
+        // prevents already-drawn corners behind the nib from shifting/shrinking as new samples arrive.
+        let faired = (stroke.tool != .shape && stroke.tool != .highlighter && stroke.tool != .calligraphyBrush && stroke.shapeKind == nil && real.count >= 4)
             ? BrushMath.fairLocalSlice(real: real, start: start, end: min(end, real.count - 1), baseWidth: stroke.baseWidth)
             : (offset: 0, points: real)
         func sample(_ index: Int) -> InkPoint {
@@ -481,7 +483,7 @@ final class InkStream {
                     p = BrushMath.interpolatePoint(b, c, t: t)
                 } else {
                     p = BrushMath.centripetalCatmullRom(a, b, c, d, t)
-                    let limit = distance * 0.35
+                    let limit = distance * (stroke.tool == .calligraphyBrush ? 0.14 : 0.35)
                     let x = b.x + (c.x-b.x)*t, y = b.y + (c.y-b.y)*t
                     p.x = BrushMath.clamp(p.x, x-limit, x+limit)
                     p.y = BrushMath.clamp(p.y, y-limit, y+limit)

@@ -2223,8 +2223,61 @@ enum StrokeRenderer {
         return path
     }
 
-    /// Closed interior fill path for both geometric shapes and freehand closed loops.
-    /// Uses exact sampled polyline vertices for freehand loops so acute corners & tips fill 100% cleanly without quad-curve corner rounding gaps.
+    /// Appends a closed polygon loop using corner-preserving quadratic midpoint curves on smooth edges
+    /// while locking sharp corners (cosA < 0.86), eliminating staircase polygon facets at any zoom.
+    private static func addSmoothClosedPolygon(_ rawPts: [CGPoint], to path: CGMutablePath) {
+        var pts: [CGPoint] = []
+        pts.reserveCapacity(rawPts.count)
+        for p in rawPts {
+            if let last = pts.last {
+                if hypot(p.x - last.x, p.y - last.y) > 0.01 {
+                    pts.append(p)
+                }
+            } else {
+                pts.append(p)
+            }
+        }
+        if pts.count > 3, let first = pts.first, let last = pts.last,
+           hypot(first.x - last.x, first.y - last.y) <= 0.01 {
+            pts.removeLast()
+        }
+        let n = pts.count
+        guard n >= 3 else { return }
+        if n == 3 {
+            path.addLines(between: pts)
+            path.closeSubpath()
+            return
+        }
+        var isCorner = [Bool](repeating: false, count: n)
+        for i in 0..<n {
+            let prev = pts[(i + n - 1) % n]
+            let curr = pts[i]
+            let next = pts[(i + 1) % n]
+            let v1x = curr.x - prev.x, v1y = curr.y - prev.y
+            let v2x = next.x - curr.x, v2y = next.y - curr.y
+            let m1 = hypot(v1x, v1y), m2 = hypot(v2x, v2y)
+            let cosA = (m1 > 1e-4 && m2 > 1e-4) ? (v1x * v2x + v1y * v2y) / (m1 * m2) : 1.0
+            isCorner[i] = cosA < 0.86
+        }
+        func segStart(_ i: Int) -> CGPoint {
+            let a = pts[i], b = pts[(i + 1) % n]
+            return isCorner[i] ? a : CGPoint(x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5)
+        }
+        path.move(to: segStart(0))
+        for i in 0..<n {
+            let nextIdx = (i + 1) % n
+            let ctrl = pts[nextIdx]
+            let nextStart = segStart(nextIdx)
+            if isCorner[nextIdx] {
+                path.addLine(to: ctrl)
+            } else {
+                path.addQuadCurve(to: nextStart, control: ctrl)
+            }
+        }
+        path.closeSubpath()
+    }
+
+    /// Closed interior fill path for geometric shapes, freehand loops, and multi-hole even-odd regions.
     static func closedFillPath(for stroke: InkStroke) -> CGPath {
         if stroke.tool == .shape || stroke.shapeKind != nil {
             return shapeCGPath(for: stroke)
@@ -2232,148 +2285,98 @@ enum StrokeRenderer {
         let pts = stroke.points.map(\.cgPoint)
         let path = CGMutablePath()
         guard pts.count >= 3 else { return path }
-        path.addLines(between: pts)
-        path.closeSubpath()
+        addSmoothClosedPolygon(pts, to: path)
+        if let holes = stroke.fillHolePolygons {
+            for hole in holes where hole.count >= 3 {
+                addSmoothClosedPolygon(hole.map(\.cgPoint), to: path)
+            }
+        }
         return path
     }
 
-    /// Paper-space textured interior fill that matches the selected brush used to fill:
-    /// - Pencil: organic graphite paper-tooth grain tile
-    /// - Highlighter: uniform translucent wash at the exact highlighter opacity
-    /// - Pen / Ballpoint / InkFeather / Shape: 100% solid opaque fill (or custom fill opacity)
-    /// For translucent outlines (highlighter / pencil / translucent fills), punches out the exact
-    /// outline footprint via `.destinationOut` inside an isolated transparency layer so the fill sits
-    /// strictly inside the contour with ZERO dark overlap ring!
-    /// Intelligent contour-adaptive graphite particle fill:
-    /// - Zero flat background wash so genuine white paper-tooth pores remain visible at all zoom levels.
-    /// - Samples pressure, tilt, and nib width along the outer contour and smoothly interpolates them
-    ///   across the interior via inverse-distance weighting (IDW), so light-pressure edges stay airy/fine
-    ///   while heavy-pressure edges gain richer graphite density.
-    /// - Stamps zoom-adaptive `DustAtlas` sprites (or vector dust paths for PDF export) on a paper-locked
-    ///   jittered grid, eliminating low-res mosaic pixelation and tile seams completely.
-    /// Synthesizes a seamless 256×256 paper-space colored-pencil shading tile with:
-    /// - Diagonal hand-shaded stroke bands (~45°) & broad organic pressure clouds
-    /// - Subtle cross-grain depth & fine paper-tooth micro-pores
-    /// - Rich, dense pigment coverage matching authentic colored-pencil shading
-    /// Synthesizes a seamless 512×512 paper-space scattered graphite powder ('撒石墨粉') tile:
-    /// - Fine-to-medium crisp scattered graphite granules with organic hand-rubbed tonal clouding
-    /// - Natural paper-tooth micro-pores so paper breathes cleanly through the pigment
-    /// - Zero diagonal stripe artifacts and zero double-alpha border fringe
-    private static func pencilShadingTile(hex: String, baseColor: UIColor, seed: UInt32, opacity: Double) -> CGImage? {
+    /// Synthesizes a seamless toroidal 512×512 (256×256pt @2x) graphite tile built directly from the exact
+    /// GoodNotes `dustPaths(level: 3)` granules used by normal pencil writing (`drawDust`), ensuring fill
+    /// texture, granule scale, and paper-pore granularity match real pencil strokes 1:1.
+    private static func pencilShadingTile(hex: String, baseColor: UIColor, seed: UInt32, contourWidth: Double, opacity: Double) -> CGImage? {
         let opBucket = Int((BrushMath.clamp(opacity, 0.05, 1.0) * 20.0).rounded())
+        let wBucket = Int((BrushMath.clamp(contourWidth, 1.5, 14.0) * 2.0).rounded())
         let seedBucket = seed & 0x1F
-        let key = "v52_gp_\(hex)_\(seedBucket)_\(opBucket)" as NSString
+        let key = "v60_dust_\(hex)_\(seedBucket)_\(wBucket)_\(opBucket)" as NSString
         if let cached = graphiteFillImages.object(forKey: key) {
             return cached
         }
 
-        var rF: CGFloat = 0, gF: CGFloat = 0, bF: CGFloat = 0, aF: CGFloat = 1
-        if !baseColor.getRed(&rF, green: &gF, blue: &bF, alpha: &aF) {
-            var w: CGFloat = 0
-            if baseColor.getWhite(&w, alpha: &aF) { rF = w; gF = w; bF = w }
+        let worldSide = 256.0
+        let pxPerPt = 2.0
+        let pxSide = Int(worldSide * pxPerPt)
+        let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(data: nil, width: pxSide, height: pxSide, bitsPerComponent: 8,
+                                  bytesPerRow: pxSide * 4, space: space, bitmapInfo: bitmapInfo) else {
+            return nil
         }
-        let cr = Double(rF), cg = Double(gF), cb = Double(bF)
+        ctx.clear(CGRect(x: 0, y: 0, width: pxSide, height: pxSide))
+        ctx.scaleBy(x: CGFloat(pxPerPt), y: CGFloat(pxPerPt))
+        ctx.setFillColor(baseColor.cgColor)
 
-        let dim = 512
-        let bytesPerRow = dim * 4
-        var pixels = [UInt8](repeating: 0, count: bytesPerRow * dim)
+        let dusts = dustPaths(level: 3)
+        let effW = BrushMath.clamp(contourWidth, 2.0, 9.0)
+        let rBase = effW * 0.60
+        let pitch = max(1.35, effW * 0.56)
+        let cells = max(24, Int(round(worldSide / pitch)))
+        let cellSize = worldSide / Double(cells)
+        let wrapOffsets: [(Double, Double)] = [
+            (0, 0), (-worldSide, 0), (worldSide, 0),
+            (0, -worldSide), (0, worldSide),
+            (-worldSide, -worldSide), (worldSide, -worldSide),
+            (-worldSide, worldSide), (worldSide, worldSide)
+        ]
 
-        let s0 = UInt64(seedBucket) &* 0x9E3779B97F4A7C15
-        @inline(__always)
-        func hash2(_ ix: Int, _ iy: Int, _ salt: UInt64) -> Double {
-            var h = (UInt64(bitPattern: Int64(ix)) &* 0x9E3779B97F4A7C15)
-                ^ (UInt64(bitPattern: Int64(iy)) &* 0xBF58476D1CE4E5B9)
-                ^ salt
-            h = (h ^ (h >> 30)) &* 0xBF58476D1CE4E5B9
-            h = (h ^ (h >> 27)) &* 0x94D049BB133111EB
-            h = h ^ (h >> 31)
-            return Double(h & 0xFFFF) / 65535.0
-        }
+        var rng = SplitMix64(seed: UInt64(seedBucket) &* 0x9E37_79B9_7F4A_7C15 ^ 0x51A7_D057)
+        let densityScale = BrushMath.clamp(opacity, 0.08, 1.0)
+        let twoPi = Double.pi * 2.0
 
-        @inline(__always)
-        func periodicNoise(_ x: Double, _ y: Double, _ period: Int, _ salt: UInt64) -> Double {
-            let fx = floor(x)
-            let fy = floor(y)
-            let tx = x - fx
-            let ty = y - fy
-            let sx = tx * tx * (3.0 - 2.0 * tx)
-            let sy = ty * ty * (3.0 - 2.0 * ty)
-            let ix0 = ((Int(fx) % period) + period) % period
-            let iy0 = ((Int(fy) % period) + period) % period
-            let ix1 = (ix0 + 1) % period
-            let iy1 = (iy0 + 1) % period
-            let n00 = hash2(ix0, iy0, salt)
-            let n10 = hash2(ix1, iy0, salt)
-            let n01 = hash2(ix0, iy1, salt)
-            let n11 = hash2(ix1, iy1, salt)
-            let nx0 = n00 + (n10 - n00) * sx
-            let nx1 = n01 + (n11 - n01) * sx
-            return nx0 + (nx1 - nx0) * sy
-        }
+        for row in 0..<cells {
+            for col in 0..<cells {
+                // Organic paper-tooth modulation so paper pores remain visible just like normal pencil strokes.
+                let nx = Double(col) / Double(cells) * twoPi
+                let ny = Double(row) / Double(cells) * twoPi
+                let cloud = 0.5 + 0.25 * sin(nx * 2.0 + ny) + 0.25 * cos(nx * 3.0 - ny * 2.0)
+                if rng.nextDouble() > (0.58 + 0.34 * cloud) { continue }
 
-        let opCurve = pow(BrushMath.clamp(opacity, 0.08, 1.0), 0.58)
-        let invDim = 1.0 / Double(dim)
+                let px = (Double(col) + 0.15 + 0.70 * rng.nextDouble()) * cellSize
+                let py = (Double(row) + 0.15 + 0.70 * rng.nextDouble()) * cellSize
+                let band = min(4, max(0, Int((0.25 + 0.75 * cloud) * 4.6 * (0.4 + 0.6 * rng.nextDouble()))))
+                let glyphIdx = min(63, max(0, band * 8 + Int(rng.nextDouble() * 8.0)))
+                let r = rBase * (0.82 + 0.36 * rng.nextDouble())
+                let angle = rng.nextDouble() * twoPi
+                let alpha = BrushMath.clamp((0.14 + 0.38 * pow(cloud, 1.2)) * densityScale, 0.04, 0.78)
+                ctx.setAlpha(CGFloat(alpha))
 
-        for py in 0..<dim {
-            let v = Double(py) * invDim
-            let rowOff = py * bytesPerRow
-            for px in 0..<dim {
-                let u = Double(px) * invDim
-
-                // 1) Soft organic hand-rubbed graphite clouding (isotropic — no ugly diagonal stripes)
-                let c1 = periodicNoise(u * 4.0, v * 4.0, 4, s0 ^ 0x1111)
-                let c2 = periodicNoise(u * 10.0, v * 10.0, 10, s0 ^ 0x2222)
-                let c3 = periodicNoise(u * 24.0, v * 24.0, 24, s0 ^ 0x3333)
-                let cloud = 0.45 * c1 + 0.35 * c2 + 0.20 * c3
-
-                // 2) Crisp multi-scale scattered graphite powder granules + paper-tooth grain
-                let toothMed = periodicNoise(u * 64.0, v * 64.0, 64, s0 ^ 0x4444)
-                let toothFine = periodicNoise(u * 160.0, v * 160.0, 160, s0 ^ 0x5555)
-                let speckle = hash2(px, py, s0 ^ 0x6666)
-                let powder = 0.42 * toothFine + 0.36 * speckle + 0.22 * toothMed
-
-                let raw = BrushMath.clamp((cloud * 0.52 + powder * 0.88 - 0.22) / 0.72, 0.0, 1.0)
-                let granule = raw * raw * (3.0 - 2.0 * raw)
-                let microSpeck = speckle > 0.78 ? (0.22 * (speckle - 0.78) / 0.22) : 0.0
-                let pore = (toothMed < 0.22 && speckle < 0.45) ? 0.38 : 1.0
-                let density = BrushMath.clamp((granule + microSpeck) * pore, 0.0, 1.0)
-
-                let alpha = BrushMath.clamp((0.18 + 0.80 * density) * opCurve, 0.0, 0.96)
-                let shade = 0.86 + 0.14 * (1.0 - density)
-                let pr = UInt8(BrushMath.clamp((cr * shade * alpha * 255.0).rounded(), 0, 255))
-                let pg = UInt8(BrushMath.clamp((cg * shade * alpha * 255.0).rounded(), 0, 255))
-                let pb = UInt8(BrushMath.clamp((cb * shade * alpha * 255.0).rounded(), 0, 255))
-                let pa = UInt8(BrushMath.clamp((alpha * 255.0).rounded(), 0, 255))
-
-                let idx = rowOff + px * 4
-                pixels[idx] = pr
-                pixels[idx + 1] = pg
-                pixels[idx + 2] = pb
-                pixels[idx + 3] = pa
+                for (wx, wy) in wrapOffsets {
+                    let tx = px + wx
+                    let ty = py + wy
+                    if tx < -r * 1.6 || tx > worldSide + r * 1.6 || ty < -r * 1.6 || ty > worldSide + r * 1.6 {
+                        continue
+                    }
+                    ctx.saveGState()
+                    ctx.translateBy(x: tx, y: ty)
+                    ctx.rotate(by: angle)
+                    ctx.scaleBy(x: r / 0.64, y: r / 0.64)
+                    ctx.addPath(dusts[glyphIdx])
+                    ctx.fillPath()
+                    ctx.restoreGState()
+                }
             }
         }
 
-        let data = Data(pixels)
-        guard let provider = CGDataProvider(data: data as CFData),
-              let space = CGColorSpace(name: CGColorSpace.sRGB),
-              let cgImage = CGImage(
-                width: dim,
-                height: dim,
-                bitsPerComponent: 8,
-                bitsPerPixel: 32,
-                bytesPerRow: bytesPerRow,
-                space: space,
-                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
-                provider: provider,
-                decode: nil,
-                shouldInterpolate: true,
-                intent: .defaultIntent
-              ) else { return nil }
-        graphiteFillImages.setObject(cgImage, forKey: key, cost: bytesPerRow * dim)
+        guard let cgImage = ctx.makeImage() else { return nil }
+        graphiteFillImages.setObject(cgImage, forKey: key, cost: pxSide * pxSide * 4)
         return cgImage
     }
 
-    private static func flattenCGPath(_ path: CGPath) -> [CGPoint] {
+    private static func flattenCGPathSubpaths(_ path: CGPath) -> [[CGPoint]] {
+        var subpaths: [[CGPoint]] = []
         var poly: [CGPoint] = []
         var cur = CGPoint.zero
         var firstPt = CGPoint.zero
@@ -2381,9 +2384,10 @@ enum StrokeRenderer {
             let el = elemPtr.pointee
             switch el.type {
             case .moveToPoint:
+                if poly.count >= 2 { subpaths.append(poly) }
                 cur = el.points[0]
                 firstPt = cur
-                poly.append(cur)
+                poly = [cur]
             case .addLineToPoint:
                 cur = el.points[0]
                 poly.append(cur)
@@ -2424,11 +2428,14 @@ enum StrokeRenderer {
             case .closeSubpath:
                 poly.append(firstPt)
                 cur = firstPt
+                if poly.count >= 2 { subpaths.append(poly) }
+                poly = []
             @unknown default:
                 break
             }
         }
-        return poly
+        if poly.count >= 2 { subpaths.append(poly) }
+        return subpaths
     }
 
     private static func drawAdaptivePencilFill(
@@ -2485,11 +2492,11 @@ enum StrokeRenderer {
             return wSum > 0 ? BrushMath.clamp(dSum / wSum, 0.10, 1.0) : 0.72
         }
 
-        // Build compact bilinear 36x36 spatial alpha mask over `box` so interior graphite tile density adapts
+        // Build compact bilinear 64x64 spatial alpha mask over `box` so interior graphite tile density adapts
         // smoothly to the nearest edge (e.g. light-pressure left edge -> heavy-pressure right edge).
         let alphaModImage: CGImage? = {
             guard samples.count >= 2, box.width > 2, box.height > 2 else { return nil }
-            let gridDim = 36
+            let gridDim = 64
             var rgba = [UInt8](repeating: 0, count: gridDim * gridDim * 4)
             for row in 0..<gridDim {
                 let v = Double(row) / Double(gridDim - 1)
@@ -2498,7 +2505,7 @@ enum StrokeRenderer {
                     let u = Double(col) / Double(gridDim - 1)
                     let wx = Double(box.minX) + u * Double(box.width)
                     let edgeD = localEdgeDensity(x: wx, y: wy)
-                    let alpha = BrushMath.clamp(fillOpacity * (0.14 + 0.86 * edgeD), 0.05, 0.96)
+                    let alpha = BrushMath.clamp(fillOpacity * (0.20 + 0.80 * pow(edgeD, 1.05)), 0.05, 0.96)
                     let idx = (row * gridDim + col) * 4
                     rgba[idx] = 255
                     rgba[idx + 1] = 255
@@ -2524,11 +2531,11 @@ enum StrokeRenderer {
         }()
 
         let tileBaseOp = (alphaModImage != nil) ? 1.0 : fillOpacity
-        if let tile = pencilShadingTile(hex: fillHex, baseColor: baseColor, seed: seed, opacity: tileBaseOp) {
-            let tileRect = CGRect(x: 0, y: 0, width: 192, height: 192)
+        if let tile = pencilShadingTile(hex: fillHex, baseColor: baseColor, seed: seed, contourWidth: contourWidth, opacity: tileBaseOp) {
+            let tileRect = CGRect(x: 0, y: 0, width: 256, height: 256)
             context.saveGState()
             context.addPath(path)
-            context.clip(using: .winding)
+            context.clip(using: .evenOdd)
             if let modImg = alphaModImage {
                 context.beginTransparencyLayer(in: box, auxiliaryInfo: nil)
                 context.interpolationQuality = .high
@@ -2547,47 +2554,52 @@ enum StrokeRenderer {
             context.saveGState()
             context.addPath(path)
             context.setFillColor(baseColor.withAlphaComponent(CGFloat(fillOpacity * 0.72)).cgColor)
-            context.fillPath(using: .winding)
+            context.fillPath(using: .evenOdd)
             context.restoreGState()
         }
 
-        // Seamless edge transition: scatter contour-scale bitten graphite dust granules modulated by nearest edge density.
-        let poly = flattenCGPath(path)
-        guard poly.count >= 2 else { return }
+        // Seamless edge transition clipped strictly inside `path` so edge dust never leaks jagged spikes outside,
+        // and tracing each subpath independently so nested holes never bridge dust granules across the interior.
+        let subpaths = flattenCGPathSubpaths(path)
+        guard !subpaths.isEmpty else { return }
         let dusts = dustPaths(level: 3)
         let bridgeW = max(1.6, contourWidth)
         let step = max(0.9, bridgeW * 0.42)
-        let rGranule = bridgeW * 0.46
+        let rGranule = bridgeW * 0.48
         var rng = SplitMix64(seed: UInt64(seed) ^ 0xA531_7E0F)
         context.saveGState()
+        context.addPath(path)
+        context.clip(using: .evenOdd)
         context.setFillColor(baseColor.cgColor)
-        var acc = 0.0
-        for i in 0..<(poly.count - 1) {
-            let a = poly[i], b = poly[i + 1]
-            let dx = Double(b.x - a.x), dy = Double(b.y - a.y)
-            let len = hypot(dx, dy)
-            guard len > 1e-4 else { continue }
-            let nx = -dy / len, ny = dx / len
-            var d = acc
-            while d <= len {
-                let t = d / len
-                let jitterN = (rng.nextDouble() - 0.52) * bridgeW * 0.68
-                let px = Double(a.x) + dx * t + nx * jitterN
-                let py = Double(a.y) + dy * t + ny * jitterN
-                let edgeD = localEdgeDensity(x: px, y: py)
-                let bandIdx = min(4, max(0, Int(BrushMath.clamp(edgeD, 0.12, 1.0) * 4.5)))
-                let key = min(63, max(0, bandIdx * 8 + Int(rng.nextDouble() * 8.0)))
-                let alpha = BrushMath.clamp(fillOpacity * (0.12 + 0.88 * edgeD) * (0.20 + 0.32 * rng.nextDouble()), 0.03, 0.72)
-                context.setAlpha(CGFloat(alpha))
-                context.saveGState()
-                context.translateBy(x: px, y: py)
-                context.scaleBy(x: rGranule / 0.64, y: rGranule / 0.64)
-                context.addPath(dusts[key])
-                context.fillPath()
-                context.restoreGState()
-                d += step
+        for poly in subpaths where poly.count >= 2 {
+            var acc = 0.0
+            for i in 0..<(poly.count - 1) {
+                let a = poly[i], b = poly[i + 1]
+                let dx = Double(b.x - a.x), dy = Double(b.y - a.y)
+                let len = hypot(dx, dy)
+                guard len > 1e-4 else { continue }
+                let nx = -dy / len, ny = dx / len
+                var d = acc
+                while d <= len {
+                    let t = d / len
+                    let jitterN = (rng.nextDouble() - 0.52) * bridgeW * 0.68
+                    let px = Double(a.x) + dx * t + nx * jitterN
+                    let py = Double(a.y) + dy * t + ny * jitterN
+                    let edgeD = localEdgeDensity(x: px, y: py)
+                    let bandIdx = min(4, max(0, Int(BrushMath.clamp(edgeD, 0.12, 1.0) * 4.5)))
+                    let key = min(63, max(0, bandIdx * 8 + Int(rng.nextDouble() * 8.0)))
+                    let alpha = BrushMath.clamp(fillOpacity * (0.12 + 0.88 * edgeD) * (0.20 + 0.32 * rng.nextDouble()), 0.03, 0.72)
+                    context.setAlpha(CGFloat(alpha))
+                    context.saveGState()
+                    context.translateBy(x: px, y: py)
+                    context.scaleBy(x: rGranule / 0.64, y: rGranule / 0.64)
+                    context.addPath(dusts[key])
+                    context.fillPath()
+                    context.restoreGState()
+                    d += step
+                }
+                acc = d - len
             }
-            acc = d - len
         }
         context.restoreGState()
     }
@@ -2640,6 +2652,8 @@ enum StrokeRenderer {
 
         context.saveGState()
         defer { context.restoreGState() }
+        context.setAllowsAntialiasing(true)
+        context.setShouldAntialias(true)
 
         if fillTool == .highlighter && highlighterBlendMode != .normal {
             context.setBlendMode(highlighterBlendMode)
@@ -2670,7 +2684,7 @@ enum StrokeRenderer {
         case .highlighter:
             context.addPath(path)
             context.setFillColor(baseColor.withAlphaComponent(fillOp).cgColor)
-            context.fillPath(using: .winding)
+            context.fillPath(using: .evenOdd)
 
         case .inkFeather:
             var temp = stroke
@@ -2678,13 +2692,13 @@ enum StrokeRenderer {
             let featherColor = inkColor(temp, alpha: fillOp)
             context.addPath(path)
             context.setFillColor(featherColor.cgColor)
-            context.fillPath(using: .winding)
+            context.fillPath(using: .evenOdd)
 
         default:
             // Pen / Ballpoint / Shape default: 100% solid opaque fill (or custom fill opacity)
             context.addPath(path)
             context.setFillColor(baseColor.withAlphaComponent(fillOp).cgColor)
-            context.fillPath(using: .winding)
+            context.fillPath(using: .evenOdd)
         }
 
         if punchOutline {
@@ -3713,7 +3727,7 @@ enum EraserEngine {
             if stroke.isFillOnlyRegion == true {
                 // Fill-only region is atomic even in partial-erase mode: never slice its perimeter polygon into open strips.
                 let hitBorder = BrushMath.strokeHit(stroke, center: center, radius: radius)
-                let hitInside = StrokeRenderer.closedFillPath(for: stroke).contains(center, using: .winding)
+                let hitInside = StrokeRenderer.closedFillPath(for: stroke).contains(center, using: .evenOdd)
                 if !(hitBorder || hitInside) {
                     result.append(stroke)
                 }

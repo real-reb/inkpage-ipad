@@ -120,17 +120,15 @@ struct PDFCanvasView: UIViewRepresentable {
     var night: Bool { nightEnabled && paperScheme == .dark }
     @ObservedObject var viewModel: EditorViewModel
     var isActive = true
+    var isSecondaryPane = false
     var onActivate: (() -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(viewModel: viewModel, onActivate: onActivate)
+        Coordinator(viewModel: viewModel, isSecondaryPane: isSecondaryPane, onActivate: onActivate)
     }
 
     static func dismantleUIView(_ view: PDFView, coordinator: Coordinator) {
-        let id = coordinator.noteID
-        guard let page = view.currentPage, let doc = view.document else { return }
-        let p = view.convert(CGPoint(x:view.bounds.midX,y:view.bounds.midY),to:page)
-        UserDefaults.standard.set([Double(doc.index(for:page)),Double(p.x),Double(p.y),Double(view.scaleFactor)],forKey:"reader."+id.uuidString)
+        coordinator.saveReaderPosition(view)
     }
 
     func makeUIView(context: Context) -> PDFView {
@@ -238,7 +236,11 @@ struct PDFCanvasView: UIViewRepresentable {
         let pencilInteraction = UIPencilInteraction()
         pencilInteraction.delegate = context.coordinator
         pdfView.addInteraction(pencilInteraction)
-        var positionFirstPage = UserDefaults.standard.array(forKey: "reader."+viewModel.item.id.uuidString) == nil && (viewModel.requestedPage ?? 0) == 0
+        let savedReader = context.coordinator.loadSavedReaderPosition()
+        if viewModel.requestedPage == nil, let savedReader {
+            context.coordinator.pendingRestoreState = savedReader
+        }
+        var positionFirstPage = (savedReader == nil) && (viewModel.requestedPage ?? 0) == 0
         pdfView.updateWritingInset = { [weak pdfView, weak coordinator = context.coordinator] in
             guard let view = pdfView, let scroll = coordinator?.configuredScroll,
                   coordinator?.viewModel?.showTextEditor != true,
@@ -247,23 +249,18 @@ struct PDFCanvasView: UIViewRepresentable {
             let height = view.convert(first.bounds(for: view.displayBox), from: first).height
             guard height.isFinite, height > 0 else { return }
             let top = round(height * 0.2)
-            let initial = positionFirstPage
+            let initial = positionFirstPage && coordinator?.pendingRestoreState == nil
             positionFirstPage = false
             if abs(scroll.contentInset.top - top) > 0.5 { scroll.contentInset.top = top }
-            if initial { scroll.contentOffset.y = -scroll.adjustedContentInset.top }
+            if coordinator?.pendingRestoreState != nil {
+                coordinator?.restoreReaderPositionIfNeeded(view)
+            } else if initial {
+                scroll.contentOffset.y = -scroll.adjustedContentInset.top
+            }
         }
         pdfView.setNeedsLayout()
         viewModel.linkedPDFs.add(pdfView)
-        if let a = UserDefaults.standard.array(forKey:"reader."+viewModel.item.id.uuidString) as? [Double], a.count == 4,
-           viewModel.requestedPage == nil, let page = pdfView.document?.page(at:Int(a[0])) {
-            DispatchQueue.main.async { [weak pdfView] in
-                guard let v = pdfView else { return }
-                v.scaleFactor = CGFloat(a[3])
-                v.layoutDocumentView()
-                let size = v.convert(v.bounds,to:page).size
-                v.go(to:PDFDestination(page:page,at:CGPoint(x:CGFloat(a[1])-size.width/2,y:CGFloat(a[2])+size.height/2)))
-            }
-        }
+        context.coordinator.attachLifecyclePersistence(for: pdfView)
         return pdfView
     }
 
@@ -272,6 +269,7 @@ struct PDFCanvasView: UIViewRepresentable {
         context.coordinator.viewModel = viewModel
         context.coordinator.onActivate = onActivate
         context.coordinator.applyDisplayLayout(to: pdfView, singlePage: effectiveSinglePage, narrowMargins: narrowMargins)
+        context.coordinator.restoreReaderPositionIfNeeded(pdfView)
 
         let docNeedsReload = context.coordinator.usesIndependentDocument
             ? (context.coordinator.lastPageSession != viewModel.pageSession)
@@ -365,11 +363,19 @@ struct PDFCanvasView: UIViewRepresentable {
 
     final class Coordinator: NSObject, PDFPageOverlayViewProvider, UIPencilInteractionDelegate, UIGestureRecognizerDelegate {
         let noteID: UUID
+        let isSecondaryPane: Bool
         var night = false
         let shortcuts = CanvasShortcuts()
         weak var viewModel: EditorViewModel?
         var onActivate: (() -> Void)?
         weak var pdfView: PDFView?
+        private var resignObserver: NSObjectProtocol?
+        var pendingRestoreState: [Double]?
+        private var restoreRetryCount = 0
+
+        private var viewportStorageKey: String {
+            isSecondaryPane ? "reader.split." + noteID.uuidString : "reader." + noteID.uuidString
+        }
         weak var selectionDragGuard: SelectionDragGuardRecognizer?
         weak var activationTapRecognizer: UITapGestureRecognizer?
         weak var twoFingerUndoRecognizer: UITapGestureRecognizer?
@@ -390,8 +396,9 @@ struct PDFCanvasView: UIViewRepresentable {
         private var isDraggingLassoSelection = false
         var lastZoomResetToken = 0
 
-        init(viewModel: EditorViewModel, onActivate: (() -> Void)?) {
+        init(viewModel: EditorViewModel, isSecondaryPane: Bool, onActivate: (() -> Void)?) {
             noteID = viewModel.item.id
+            self.isSecondaryPane = isSecondaryPane
             self.viewModel = viewModel
             self.onActivate = onActivate
         }
@@ -399,7 +406,77 @@ struct PDFCanvasView: UIViewRepresentable {
         deinit {
             if let pageObserver { NotificationCenter.default.removeObserver(pageObserver) }
             if let scaleObserver { NotificationCenter.default.removeObserver(scaleObserver) }
+            if let resignObserver { NotificationCenter.default.removeObserver(resignObserver) }
             palmGuardWorkItem?.cancel()
+        }
+
+        func loadSavedReaderPosition() -> [Double]? {
+            if let own = UserDefaults.standard.array(forKey: viewportStorageKey) as? [Double], own.count == 4 {
+                return own
+            }
+            if isSecondaryPane,
+               let fallback = UserDefaults.standard.array(forKey: "reader." + noteID.uuidString) as? [Double],
+               fallback.count == 4 {
+                return fallback
+            }
+            return nil
+        }
+
+        func saveReaderPosition(_ view: PDFView) {
+            guard pendingRestoreState == nil,
+                  view.bounds.width > 10, view.bounds.height > 10,
+                  let page = view.currentPage, let doc = view.document else { return }
+            let idx = doc.index(for: page)
+            guard idx != NSNotFound else { return }
+            let p = view.convert(CGPoint(x: view.bounds.midX, y: view.bounds.midY), to: page)
+            guard p.x.isFinite && p.y.isFinite && view.scaleFactor.isFinite else { return }
+            UserDefaults.standard.set([Double(idx), Double(p.x), Double(p.y), Double(view.scaleFactor)],
+                                      forKey: viewportStorageKey)
+        }
+
+        func attachLifecyclePersistence(for view: PDFView) {
+            if let resignObserver {
+                NotificationCenter.default.removeObserver(resignObserver)
+            }
+            resignObserver = NotificationCenter.default.addObserver(
+                forName: UIApplication.willResignActiveNotification, object: nil, queue: .main
+            ) { [weak self, weak view] _ in
+                guard let self, let view else { return }
+                self.saveReaderPosition(view)
+            }
+        }
+
+        func restoreReaderPositionIfNeeded(_ view: PDFView) {
+            guard let a = pendingRestoreState, a.count == 4,
+                  view.bounds.width > 10, view.bounds.height > 10,
+                  let doc = view.document,
+                  let page = doc.page(at: min(max(0, Int(a[0])), max(0, doc.pageCount - 1))) else { return }
+            let targetScale = CGFloat(a[3])
+            guard targetScale > 0.05 && targetScale.isFinite else {
+                pendingRestoreState = nil
+                return
+            }
+            isProgrammaticZoom = true
+            view.scaleFactor = targetScale
+            view.layoutDocumentView()
+            let docReady = (view.documentView?.bounds.height ?? 0) > 10
+            let size = view.convert(view.bounds, to: page).size
+            let dest = PDFDestination(page: page, at: CGPoint(x: CGFloat(a[1]) - size.width * 0.5,
+                                                              y: CGFloat(a[2]) + size.height * 0.5))
+            view.go(to: dest)
+            isProgrammaticZoom = false
+            captureBaselineScaleIfNeeded(view)
+            if docReady || restoreRetryCount >= 4 {
+                pendingRestoreState = nil
+                restoreRetryCount = 0
+                updateCanvasZoomScales()
+            } else {
+                restoreRetryCount += 1
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) { [weak self, weak view] in
+                    guard let self, let view else { return }
+                    self.restoreReaderPositionIfNeeded(view)
+                }
+            }
         }
 
         @objc func handleContainerTap(_ gesture: UITapGestureRecognizer) {
@@ -534,6 +611,9 @@ struct PDFCanvasView: UIViewRepresentable {
                 }
                 self.viewModel?.noteDidScroll(isActivelyScrolling: false)
                 self.updateCanvasZoomScales()
+                if let pdfView = self.pdfView {
+                    self.saveReaderPosition(pdfView)
+                }
             }
             sharpness = job
             DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: job)
@@ -658,7 +738,8 @@ struct PDFCanvasView: UIViewRepresentable {
                 guard let viewModel else { return }
                 let rev = viewModel.eraseEnded(page: page, content: strokes)
                 canvas?.appliedContentRevision = rev
-                self?.syncCrossPageOverflow()
+                // Keep live-erased snapshots active for any neighbor pages not yet finalized until `onCrossPageEraseEnded` finishes them.
+                self?.syncCrossPageOverflow(useLiveEraseContent: !(self?.externalErasedPages.isEmpty ?? true))
             }
             canvas.onSelectionChanged = { [weak viewModel] selection in
                 viewModel?.selectionChanged(selection)
@@ -821,28 +902,41 @@ struct PDFCanvasView: UIViewRepresentable {
                     otherCanvas.setExternalHoveredErasePreview(strokes: strokeIDs, fills: fillIDs, tapes: tapeIDs)
                 }
             }
-            canvas.onCrossPageErasePoint = { [weak self] targetPage, prevPoint, targetPoint, settings in
-                guard let self, !self.forwardingCrossPageErase,
+            canvas.onCrossPageErasePoint = { [weak self] targetPage, prevPoint, targetPoint, settings, allowCrossForward in
+                guard let self,
+                      !self.visitedCrossErasePages.contains(targetPage),
                       let targetCanvas = self.canvases[targetPage] else { return }
-                self.forwardingCrossPageErase = true
-                defer { self.forwardingCrossPageErase = false }
+                let isTopLevel = self.visitedCrossErasePages.isEmpty
+                self.visitedCrossErasePages.insert(targetPage)
+                defer {
+                    if isTopLevel {
+                        self.visitedCrossErasePages.removeAll()
+                    }
+                }
                 self.externalErasedPages.insert(targetPage)
-                let modified = targetCanvas.applyExternalEraser(from: prevPoint, to: targetPoint, settings: settings)
+                let modified = targetCanvas.applyExternalEraser(
+                    from: prevPoint, to: targetPoint, settings: settings, allowCrossPageForward: allowCrossForward)
                 if modified {
                     self.syncCrossPageOverflow(useLiveEraseContent: true, immediateEraseRefresh: true)
                 }
             }
-            canvas.onLocalEraseModified = { [weak self] _ in
-                guard let self, !self.forwardingCrossPageErase else { return }
+            canvas.onLocalEraseModified = { [weak self] sourcePage in
+                guard let self, self.visitedCrossErasePages.isEmpty else { return }
+                self.visitedCrossErasePages.insert(sourcePage)
+                defer { self.visitedCrossErasePages.remove(sourcePage) }
                 self.syncCrossPageOverflow(useLiveEraseContent: true, immediateEraseRefresh: true)
             }
             canvas.onCrossPageEraseEnded = { [weak self] in
                 guard let self else { return }
+                let hadExternal = !self.externalErasedPages.isEmpty
                 for page in self.externalErasedPages {
                     self.canvases[page]?.finishExternalEraser()
                 }
                 self.externalErasedPages.removeAll()
-                self.syncCrossPageOverflow()
+                self.visitedCrossErasePages.removeAll()
+                if hadExternal {
+                    self.syncCrossPageOverflow()
+                }
             }
             canvas.onCrossPageSmartHighlightChanged = { [weak self] sourcePage, startPagePt, viewPt, sourceCanvas in
                 guard let self else { return }
@@ -1235,7 +1329,7 @@ struct PDFCanvasView: UIViewRepresentable {
         private var gestureState: [Bool] = []
         private var lastAppliedLayout: (Bool, Bool)?
         private var externalErasedPages = Set<Int>()
-        private var forwardingCrossPageErase = false
+        private var visitedCrossErasePages = Set<Int>()
         private var activeSmartHighlightPages = Set<Int>()
         private var lastSmartHighlightPreviewByPage: [Int: (rects: [CGRect], text: String)] = [:]
         private var lastSmartHighlightSegmentCount = 0

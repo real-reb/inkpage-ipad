@@ -12,12 +12,13 @@ struct WhiteboardCanvasView: UIViewRepresentable {
     var night: Bool { nightEnabled && paperScheme == .dark }
     @ObservedObject var viewModel: EditorViewModel
     var isActive = true
+    var isSecondaryPane = false
     var centerBottomInset: CGFloat = 24
     var centerTrailingInset: CGFloat = 20
     var onActivate: (() -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(viewModel: viewModel, onActivate: onActivate)
+        Coordinator(viewModel: viewModel, isSecondaryPane: isSecondaryPane, onActivate: onActivate)
     }
 
     static func dismantleUIView(_ canvas: InkCanvasView, coordinator: Coordinator) {
@@ -122,12 +123,18 @@ struct WhiteboardCanvasView: UIViewRepresentable {
 
     final class Coordinator: NSObject, UIGestureRecognizerDelegate, UIPencilInteractionDelegate {
         let noteID: UUID
+        let isSecondaryPane: Bool
         let shortcuts = CanvasShortcuts()
         weak var viewModel: EditorViewModel?
         var onActivate: (() -> Void)?
         weak var canvas: InkCanvasView?
         var centerBottomConstraint: NSLayoutConstraint?
         var centerTrailingConstraint: NSLayoutConstraint?
+        private var resignObserver: NSObjectProtocol?
+
+        private var viewportStorageKey: String {
+            isSecondaryPane ? "board.split." + noteID.uuidString : "board." + noteID.uuidString
+        }
 
         private var panGesture: UIPanGestureRecognizer?
         private var pinchGesture: UIPinchGestureRecognizer?
@@ -140,8 +147,13 @@ struct WhiteboardCanvasView: UIViewRepresentable {
         private func stopGlide() {
             coast?.invalidate()
             coast = nil
-            canvas?.isNavigatingWhiteboard = false
-            viewModel?.whiteboardViewportRect = canvas?.visibleWorldRect ?? .zero
+            if let canvas {
+                canvas.isNavigatingWhiteboard = false
+                viewModel?.whiteboardViewportRect = canvas.visibleWorldRect
+                saveCamera(canvas)
+            } else {
+                viewModel?.whiteboardViewportRect = .zero
+            }
         }
 
         private func glide(_ velocity: CGPoint) {
@@ -188,23 +200,40 @@ struct WhiteboardCanvasView: UIViewRepresentable {
         var lastSelectionScaleToken = 0
         var lastZoomResetToken = 0
 
-        init(viewModel: EditorViewModel, onActivate: (() -> Void)?) {
+        init(viewModel: EditorViewModel, isSecondaryPane: Bool, onActivate: (() -> Void)?) {
             noteID = viewModel.item.id
+            self.isSecondaryPane = isSecondaryPane
             self.viewModel = viewModel
             self.onActivate = onActivate
+            super.init()
+            resignObserver = NotificationCenter.default.addObserver(
+                forName: UIApplication.willResignActiveNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                guard let self, let canvas = self.canvas else { return }
+                self.saveCamera(canvas)
+            }
+        }
+
+        deinit {
+            if let resignObserver {
+                NotificationCenter.default.removeObserver(resignObserver)
+            }
         }
 
         func saveCamera(_ canvas: InkCanvasView) {
             guard didInitializeCamera else { return }
-            let id = noteID
             let rect = canvas.visibleWorldRect
-            UserDefaults.standard.set([Double(rect.midX),Double(rect.midY),Double(canvas.whiteboardZoom)],forKey:"board."+id.uuidString)
+            UserDefaults.standard.set([Double(rect.midX), Double(rect.midY), Double(canvas.whiteboardZoom)],
+                                      forKey: viewportStorageKey)
         }
 
         func initializeCameraIfNeeded(_ canvas: InkCanvasView) {
             guard !didInitializeCamera, canvas.bounds.width > 10, canvas.bounds.height > 10 else { return }
             didInitializeCamera = true
-            if let id = viewModel?.item.id, let a = UserDefaults.standard.array(forKey:"board."+id.uuidString) as? [Double], a.count == 3 {
+            let primaryFallback = "board." + noteID.uuidString
+            let saved = (UserDefaults.standard.array(forKey: viewportStorageKey) as? [Double])
+                ?? (isSecondaryPane ? UserDefaults.standard.array(forKey: primaryFallback) as? [Double] : nil)
+            if let a = saved, a.count == 3 {
                 canvas.whiteboardZoom = CGFloat(a[2])
                 canvas.cameraOffset = CGPoint(x:canvas.bounds.midX-CGFloat(a[0]*a[2]),y:canvas.bounds.midY-CGFloat(a[1]*a[2]))
                 viewModel?.whiteboardViewportRect = canvas.visibleWorldRect
@@ -436,6 +465,7 @@ struct WhiteboardCanvasView: UIViewRepresentable {
                 if gesture.state == .ended { glide(gesture.velocity(in: canvas)); return }
                 canvas.isNavigatingWhiteboard = false
                 viewModel?.whiteboardViewportRect = canvas.visibleWorldRect
+                saveCamera(canvas)
             default:
                 break
             }
@@ -472,6 +502,7 @@ struct WhiteboardCanvasView: UIViewRepresentable {
                 let pct = Int(round(canvas.whiteboardZoom * 100))
                 viewModel?.reportZoomChanged(percentage: pct, interactive: true)
                 viewModel?.whiteboardViewportRect = canvas.visibleWorldRect
+                saveCamera(canvas)
             default:
                 break
             }
