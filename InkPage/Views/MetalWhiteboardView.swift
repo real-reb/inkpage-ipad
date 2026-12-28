@@ -28,6 +28,7 @@ final class MetalWhiteboardView: UIView {
         var dimmedTapeIDs: Set<UUID> = []
         var replay: InkReplay? = nil
         var highlighterStacking: Bool = true
+        var highlighterBlendMode: HighlighterBlendMode = .auto
     }
 
     private struct TemplateUniforms {
@@ -50,6 +51,7 @@ final class MetalWhiteboardView: UIView {
     private struct QuadUniforms {
         var transform = SIMD4<Float>()
         var tint = SIMD4<Float>() // rgba premultiplied or rgb + alpha multiplier
+        var params = SIMD4<Float>.zero // x = blendMode (0: normal/linear, 1: multiply, 2: screen)
     }
 
     private final class CachedStrokeMesh {
@@ -894,14 +896,15 @@ final class MetalWhiteboardView: UIView {
     private enum DrawCommand {
         case directStroke(mesh: CachedStrokeMesh, count: Int, r: Float, g: Float, b: Float, alpha: Float, isPencil: Bool)
         case directChunk(buffer: MTLBuffer, count: Int, r: Float, g: Float, b: Float, alpha: Float)
-        case unionScratch(slot: Int, alpha: Float)
-        case objectQuad(texture: MTLTexture, rect: CGRect, alpha: Float)
+        case unionScratch(slot: Int, alpha: Float, blendCode: Float)
+        case objectQuad(texture: MTLTexture, rect: CGRect, alpha: Float, blendCode: Float)
     }
 
     private struct UnionPassJob {
         let slot: Int
         let colorHex: String
         let isPencil: Bool
+        let blendCode: Float
         var items: [(mesh: CachedStrokeMesh, r: Float, g: Float, b: Float)]
     }
 
@@ -972,6 +975,8 @@ final class MetalWhiteboardView: UIView {
         var unionJobs: [UnionPassJob] = []
         let maxBatchSlots = 8
         let excluded = scene.excludedSelection
+        let darkSurface = scene.night || scene.paperStyle.isDarkBackground
+        let hlBlendCode = scene.highlighterBlendMode.metalCode(darkSurface: darkSurface)
 
         // Prune stroke & chunk caches occasionally so deleted strokes don't linger in RAM.
         if (strokeCache.count > activeStrokes.count + 256 || batchChunkCache.count > 256) && scene.erasingStrokes == nil {
@@ -1009,11 +1014,13 @@ final class MetalWhiteboardView: UIView {
                     ? (pencilLayerAlpha < 0.995)
                     : (mesh.isTranslucent || effOpacity < 0.995 || (rawStroke.tool != .ballpoint && rgba.a < 0.995))
                 if wantsUnion {
+                    let strokeBlendCode: Float = (rawStroke.tool == .highlighter) ? hlBlendCode : 0.0
                     let allowMerge = !isPencil && !(rawStroke.tool == .highlighter && scene.highlighterStacking)
                     if allowMerge,
                        let lastCmd = commands.last,
-                       case .unionScratch(let slot, let existingAlpha) = lastCmd,
+                       case .unionScratch(let slot, let existingAlpha, let existingBlend) = lastCmd,
                        abs(existingAlpha - drawAlpha) < 0.005,
+                       abs(existingBlend - strokeBlendCode) < 0.1,
                        slot == unionJobs.count - 1,
                        !unionJobs[slot].isPencil,
                        unionJobs[slot].colorHex == rawStroke.colorHex {
@@ -1021,8 +1028,9 @@ final class MetalWhiteboardView: UIView {
                     } else {
                         let slot = unionJobs.count
                         unionJobs.append(UnionPassJob(slot: slot, colorHex: rawStroke.colorHex, isPencil: isPencil,
+                                                      blendCode: strokeBlendCode,
                                                       items: [(mesh, rgba.r, rgba.g, rgba.b)]))
-                        commands.append(.unionScratch(slot: slot, alpha: drawAlpha))
+                        commands.append(.unionScratch(slot: slot, alpha: drawAlpha, blendCode: strokeBlendCode))
                     }
                 } else {
                     commands.append(.directStroke(mesh: mesh, count: mesh.vertexCount, r: rgba.r, g: rgba.g, b: rgba.b, alpha: drawAlpha, isPencil: isPencil))
@@ -1048,7 +1056,8 @@ final class MetalWhiteboardView: UIView {
                       let tex = cachedObjectTexture(for: item, screenScale: screenScale, zoom: zoom,
                                                     visibleWorld: visibleWorld, night: scene.night, isNavigating: scene.isNavigating && !handoff,
                                                     allowSync: allowSync, device: res.device) else { return }
-                commands.append(.objectQuad(texture: tex.texture, rect: tex.isCropped ? tex.worldRect : rect, alpha: Float(effOpacity)))
+                let objBlend: Float = (rawStroke.tool == .highlighter || rawStroke.effectiveFillTool == .highlighter) ? hlBlendCode : 0.0
+                commands.append(.objectQuad(texture: tex.texture, rect: tex.isCropped ? tex.worldRect : rect, alpha: Float(effOpacity), blendCode: objBlend))
             }
         }
 
@@ -1061,7 +1070,7 @@ final class MetalWhiteboardView: UIView {
                   let tex = cachedObjectTexture(for: item, screenScale: screenScale, zoom: zoom,
                                                 visibleWorld: visibleWorld, night: scene.night, isNavigating: scene.isNavigating,
                                                 allowSync: allowSync, device: res.device) else { return }
-            commands.append(.objectQuad(texture: tex.texture, rect: rect, alpha: Float(layerOpacity)))
+            commands.append(.objectQuad(texture: tex.texture, rect: rect, alpha: Float(layerOpacity), blendCode: 0.0))
         }
 
         func appendText(_ txt: TextAnnotation, layerOpacity: CGFloat) {
@@ -1074,7 +1083,7 @@ final class MetalWhiteboardView: UIView {
                   let tex = cachedObjectTexture(for: item, screenScale: screenScale, zoom: zoom,
                                                 visibleWorld: visibleWorld, night: scene.night, isNavigating: scene.isNavigating,
                                                 allowSync: allowSync, device: res.device) else { return }
-            commands.append(.objectQuad(texture: tex.texture, rect: rect, alpha: Float(layerOpacity)))
+            commands.append(.objectQuad(texture: tex.texture, rect: rect, alpha: Float(layerOpacity), blendCode: 0.0))
         }
 
         func appendTape(_ tape: TapeAnnotation, layerOpacity: CGFloat) {
@@ -1087,7 +1096,7 @@ final class MetalWhiteboardView: UIView {
                   let tex = cachedObjectTexture(for: item, screenScale: screenScale, zoom: zoom,
                                                 visibleWorld: visibleWorld, night: scene.night, isNavigating: scene.isNavigating && !handoff,
                                                 allowSync: allowSync, device: res.device) else { return }
-            commands.append(.objectQuad(texture: tex.texture, rect: tex.isCropped ? tex.worldRect : rect, alpha: Float(effOpacity)))
+            commands.append(.objectQuad(texture: tex.texture, rect: tex.isCropped ? tex.worldRect : rect, alpha: Float(effOpacity), blendCode: 0.0))
         }
 
         func canBatchVectorStroke(_ s: InkStroke, layerOpacity: CGFloat) -> Bool {
@@ -1406,7 +1415,7 @@ final class MetalWhiteboardView: UIView {
                 encoder.setVertexBuffer(buffer, offset: 0, index: 0)
                 encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: count)
 
-            case .unionScratch(let jobIndex, let alpha):
+            case .unionScratch(let jobIndex, let alpha, let blendCode):
                 lastUniformKey = nil
                 if jobIndex >= loadedUnionBatchStart + maxBatchSlots {
                     encoder.endEncoding()
@@ -1425,24 +1434,29 @@ final class MetalWhiteboardView: UIView {
                 }
                 let localSlot = jobIndex - loadedUnionBatchStart
                 guard localSlot >= 0, localSlot < scratchTextures.count else { continue }
-                if activePipelineTag != 4 {
-                    encoder.setRenderPipelineState(res.quadPipeline)
+                let useProgBlend = blendCode > 0.5
+                let wantedTag = useProgBlend ? 5 : 4
+                if activePipelineTag != wantedTag {
+                    encoder.setRenderPipelineState(useProgBlend ? res.unionQuadPipeline : res.quadPipeline)
                     encoder.setFragmentSamplerState(res.sampler, index: 0)
-                    activePipelineTag = 4
+                    activePipelineTag = wantedTag
                 }
-                var qu = QuadUniforms(transform: identityTransform, tint: SIMD4<Float>(1, 1, 1, alpha))
+                var qu = QuadUniforms(transform: identityTransform, tint: SIMD4<Float>(1, 1, 1, alpha),
+                                      params: SIMD4<Float>(blendCode, 0, 0, 0))
                 encoder.setVertexBytes(fullNDCQuad, length: MemoryLayout<QuadVertex>.stride * 4, index: 0)
                 encoder.setVertexBytes(&qu, length: MemoryLayout<QuadUniforms>.stride, index: 1)
                 encoder.setFragmentBytes(&qu, length: MemoryLayout<QuadUniforms>.stride, index: 1)
                 encoder.setFragmentTexture(scratchTextures[localSlot], index: 0)
                 encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
 
-            case .objectQuad(let texture, let rect, let alpha):
+            case .objectQuad(let texture, let rect, let alpha, let blendCode):
                 lastUniformKey = nil
-                if activePipelineTag != 4 {
-                    encoder.setRenderPipelineState(res.quadPipeline)
+                let useProgBlend = blendCode > 0.5
+                let wantedTag = useProgBlend ? 5 : 4
+                if activePipelineTag != wantedTag {
+                    encoder.setRenderPipelineState(useProgBlend ? res.unionQuadPipeline : res.quadPipeline)
                     encoder.setFragmentSamplerState(res.sampler, index: 0)
-                    activePipelineTag = 4
+                    activePipelineTag = wantedTag
                 }
                 let x0 = Float(rect.minX), y0 = Float(rect.minY)
                 let x1 = Float(rect.maxX), y1 = Float(rect.maxY)
@@ -1452,7 +1466,8 @@ final class MetalWhiteboardView: UIView {
                     QuadVertex(pos: SIMD2<Float>(x0, y1), uv: SIMD2<Float>(0, 1)),
                     QuadVertex(pos: SIMD2<Float>(x1, y1), uv: SIMD2<Float>(1, 1))
                 ]
-                var qu = QuadUniforms(transform: worldTransform, tint: SIMD4<Float>(1, 1, 1, alpha))
+                var qu = QuadUniforms(transform: worldTransform, tint: SIMD4<Float>(1, 1, 1, alpha),
+                                      params: SIMD4<Float>(blendCode, 0, 0, 0))
                 encoder.setVertexBytes(verts, length: MemoryLayout<QuadVertex>.stride * 4, index: 0)
                 encoder.setVertexBytes(&qu, length: MemoryLayout<QuadUniforms>.stride, index: 1)
                 encoder.setFragmentBytes(&qu, length: MemoryLayout<QuadUniforms>.stride, index: 1)
@@ -1685,6 +1700,7 @@ struct QuadVertex {
 struct QuadUniforms {
     float4 transform;
     float4 tint;
+    float4 params;
 };
 
 struct QuadOut {
@@ -1732,6 +1748,16 @@ fragment float4 wbUnionQuadFragment(QuadOut in [[stage_in]],
     float a = saturate(c.a * u.tint.a);
     if (a <= 0.0005f) { return dst; }
     float3 srcSRGB = saturate(c.rgb / max(c.a, 0.0001f));
+    int mode = int(u.params.x + 0.5f);
+    if (mode == 1) {
+        // Multiply (正片叠底): matches CoreGraphics .multiply in sRGB 1:1
+        return float4(saturate(dst.rgb) * mix(float3(1.0f), srcSRGB, a), 1.0f);
+    } else if (mode == 2) {
+        // Screen (滤色): matches CoreGraphics .screen in sRGB 1:1
+        float3 d = saturate(dst.rgb);
+        float3 screened = 1.0f - (1.0f - d) * (1.0f - srcSRGB);
+        return float4(mix(d, screened, a), 1.0f);
+    }
     float3 outLin = wbSRGBToLinear(srcSRGB) * a + wbSRGBToLinear(saturate(dst.rgb)) * (1.0f - a);
     return float4(wbLinearToSRGB(outLin), 1.0f);
 }

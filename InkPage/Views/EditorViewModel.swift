@@ -192,7 +192,8 @@ final class EditorViewModel: ObservableObject {
                 }
                 trace.add("tool", settings.selectedTool.rawValue, currentPage)
             }
-            if oldValue.highlighterStacking != settings.highlighterStacking {
+            if oldValue.highlighterStacking != settings.highlighterStacking
+                || oldValue.highlighterBlendMode != settings.highlighterBlendMode {
                 bumpAllPageRevisions()
                 inkVersion += 1
             }

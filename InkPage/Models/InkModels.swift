@@ -177,6 +177,44 @@ enum LaserPointerMode: String, Codable, CaseIterable, Identifiable {
     var systemImage: String { self == .dot ? "smallcircle.filled.circle" : "scribble" }
 }
 
+/// 荧光笔混合模式（参考 GoodNotes：自动在浅色纸张使用正片叠底、深色纸张使用滤色，避免涂抹在笔画上方时改变底层笔迹颜色）
+enum HighlighterBlendMode: String, Codable, CaseIterable, Identifiable {
+    case auto     // 自动（浅色正片叠底 / 深色滤色）
+    case normal   // 正常
+    case multiply // 正片叠底
+    case screen   // 滤色
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .auto: return "自动"
+        case .normal: return "正常"
+        case .multiply: return "正片叠底"
+        case .screen: return "滤色"
+        }
+    }
+
+    func resolved(darkSurface: Bool) -> HighlighterBlendMode {
+        self == .auto ? (darkSurface ? .screen : .multiply) : self
+    }
+
+    func cgBlendMode(darkSurface: Bool) -> CGBlendMode {
+        switch resolved(darkSurface: darkSurface) {
+        case .auto, .normal: return .normal
+        case .multiply: return .multiply
+        case .screen: return .screen
+        }
+    }
+
+    func metalCode(darkSurface: Bool) -> Float {
+        switch resolved(darkSurface: darkSurface) {
+        case .auto, .normal: return 0.0
+        case .multiply: return 1.0
+        case .screen: return 2.0
+        }
+    }
+}
+
 /// Notability-style 4 stroke styles: uniform solid, variable calligraphic, dashed, dotted.
 enum StrokeLineStyle: String, Codable, CaseIterable, Identifiable {
     case uniform    // 均匀实线
@@ -1094,6 +1132,7 @@ struct ToolSettings: Codable, Equatable {
     var followsPencil = false
     var highlighterOpacity = 0.38
     var highlighterStacking = true
+    var highlighterBlendMode: HighlighterBlendMode = .auto
     var rectangularLasso = false
     var tipSharpness: Double = 0.38
     var velocityThinning: Bool = true
@@ -1268,7 +1307,7 @@ struct ToolSettings: Codable, Equatable {
     private enum CodingKeys: String, CodingKey {
         case selectedTool, colors, widths, widthPresets, activeWidthSlot, lineStyles
         case stabilization, pressureSensitivity
-        case highlighterOpacity, highlighterStacking, followsPencil, rectangularLasso, tipSharpness, velocityThinning, eraserMode
+        case highlighterOpacity, highlighterStacking, highlighterBlendMode, followsPencil, rectangularLasso, tipSharpness, velocityThinning, eraserMode
         case excludedKinds, eraserHighlighterOnly, laserMode, fingerDrawing, palmRejection, twoFingerUndoEnabled
         case shapeKind, shapeRoundedCorners, shapeSnapEnabled
         case textBold, favorites, tiltShading, minWidthFactor, recentColors, swatches, toolSwatches
@@ -1293,6 +1332,7 @@ struct ToolSettings: Codable, Equatable {
         followsPencil = try c.decodeIfPresent(Bool.self, forKey: .followsPencil) ?? false
         highlighterOpacity = try c.decodeIfPresent(Double.self, forKey: .highlighterOpacity) ?? 0.38
         highlighterStacking = try c.decodeIfPresent(Bool.self, forKey: .highlighterStacking) ?? true
+        highlighterBlendMode = try c.decodeIfPresent(HighlighterBlendMode.self, forKey: .highlighterBlendMode) ?? .auto
         rectangularLasso = try c.decodeIfPresent(Bool.self, forKey: .rectangularLasso) ?? false
         tipSharpness = try c.decodeIfPresent(Double.self, forKey: .tipSharpness) ?? 0.38
         velocityThinning = try c.decodeIfPresent(Bool.self, forKey: .velocityThinning) ?? true
@@ -1535,6 +1575,7 @@ struct ToolSettings: Codable, Equatable {
         case .highlighter:
             highlighterOpacity = 0.38
             highlighterStacking = true
+            highlighterBlendMode = .auto
         default:
             stabilization = 0.22
         }

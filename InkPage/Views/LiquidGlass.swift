@@ -985,7 +985,8 @@ struct MarkActionIcon: View {
 
 struct MarkTool: View {
     let tool: ToolKind
-    var hex:String? = nil
+    var hex: String? = nil
+    var lineStyle: StrokeLineStyle? = nil
     @Environment(\.colorScheme) private var scheme
     @AppStorage(NightPaper.enabledKey) private var nightPaper = true
     @AppStorage(NightPaper.grayKey) private var nightPaperGray = NightPaper.defaultGray
@@ -1005,20 +1006,34 @@ struct MarkTool: View {
             let rawHex = hex ?? defaultHex
             let effectiveHex = (isDark && nightPaper) ? NightPaper.hex(rawHex) : rawHex
             let metrics = InkIconMetrics(bodyColor: bodyColor, inkHex: effectiveHex, isDark: isDark)
+            let resolvedStyle: StrokeLineStyle? = lineStyle ?? (name == "highlighter" ? .uniform : nil)
             Group {
                 switch name {
                 case "aeroPen":
-                    AeroPenIcon(metrics: metrics)
+                    AeroPenIcon(metrics: metrics, lineStyle: resolvedStyle)
                 case "ballpoint":
-                    BallpointPenIcon(metrics: metrics)
+                    BallpointPenIcon(metrics: metrics, lineStyle: resolvedStyle)
                 case "highlighter":
-                    HighlighterIcon(metrics: metrics)
+                    HighlighterIcon(metrics: metrics, lineStyle: resolvedStyle ?? .uniform)
                 case "calligraphyBrush":
-                    CalligraphyBrushIcon(metrics: metrics)
+                    CalligraphyBrushIcon(metrics: metrics, lineStyle: resolvedStyle)
                 case "pencil":
-                    PencilIcon(metrics: metrics)
+                    PencilIcon(metrics: metrics, lineStyle: resolvedStyle)
                 default:
                     LaserPointerIcon(metrics: metrics)
+                }
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(tool.title)
+        } else if ["eraser", "text", "shape"].contains(name) {
+            Group {
+                switch name {
+                case "eraser":
+                    EraserIcon(bodyColor: bodyColor, isDark: isDark)
+                case "text":
+                    TextToolIcon(bodyColor: bodyColor, isDark: isDark)
+                default:
+                    ShapeToolIcon(bodyColor: bodyColor, isDark: isDark)
                 }
             }
             .accessibilityElement(children: .ignore)
@@ -1062,10 +1077,115 @@ private struct InkIconMetrics {
     var detailColor: Color { inkLuminance > 0.62 ? Color(hex: "#163558").opacity(0.92) : Color.white.opacity(0.95) }
 }
 
+/// 在笔刷图标右下方绘制 Notability 风格的当前笔刷样式指示条（均匀实线 / 压感粗细变化 / 虚线 / 点线），
+/// 随当前所选墨水颜色自适应高对比描边。
+private func drawBrushStyleIndicator(
+    in ctx: inout GraphicsContext,
+    metrics: InkIconMetrics,
+    style: StrokeLineStyle?,
+    ox: CGFloat,
+    oy: CGFloat,
+    s: CGFloat
+) {
+    guard let style else { return }
+    func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: ox + x * s, y: oy + y * s) }
+    let needsLightFrame = metrics.isNearWhite && !metrics.isDark
+    let needsDarkRim = metrics.inkLuminance < 0.14 && metrics.isDark
+    let contrastBacking: Color? = needsLightFrame
+        ? Color(hex: "#163558").opacity(0.65)
+        : (needsDarkRim ? metrics.bodyColor.opacity(0.45) : nil)
+
+    switch style {
+    case .uniform:
+        var swipe = Path()
+        swipe.move(to: pt(14.2, 27.6))
+        swipe.addLine(to: pt(27.6, 27.6))
+        if let backing = contrastBacking {
+            ctx.stroke(swipe, with: .color(backing),
+                       style: StrokeStyle(lineWidth: 3.6 * s, lineCap: .round))
+            ctx.stroke(swipe, with: .color(metrics.inkColor),
+                       style: StrokeStyle(lineWidth: 2.2 * s, lineCap: .round))
+        } else {
+            ctx.stroke(swipe, with: .color(metrics.inkColor.opacity(0.92)),
+                       style: StrokeStyle(lineWidth: 2.9 * s, lineCap: .round))
+        }
+
+    case .variable:
+        // 压感笔锋示意：左起细尖 -> 中段饱满膨胀 -> 右尾顺滑收锋
+        let yBase: CGFloat = 27.5
+        let x0: CGFloat = 13.8
+        let x1: CGFloat = 28.0
+        let samples = 20
+        var top: [CGPoint] = []
+        var bottom: [CGPoint] = []
+        top.reserveCapacity(samples + 1)
+        bottom.reserveCapacity(samples + 1)
+        for i in 0...samples {
+            let t = CGFloat(i) / CGFloat(samples)
+            let x = x0 + (x1 - x0) * t
+            let env = sin(t * .pi)
+            let swell = env * (0.55 + 0.45 * (1.0 - t))
+            let halfH = 0.36 + 1.55 * pow(max(0, swell), 0.85)
+            top.append(pt(x, yBase - halfH))
+            bottom.append(pt(x, yBase + halfH))
+        }
+        var ribbon = Path()
+        if let first = top.first {
+            ribbon.move(to: first)
+            for p in top.dropFirst() { ribbon.addLine(to: p) }
+            for p in bottom.reversed() { ribbon.addLine(to: p) }
+            ribbon.closeSubpath()
+        }
+        if let backing = contrastBacking {
+            ctx.stroke(ribbon, with: .color(backing),
+                       style: StrokeStyle(lineWidth: 1.45 * s, lineCap: .round, lineJoin: .round))
+            ctx.fill(ribbon, with: .color(metrics.inkColor))
+        } else {
+            ctx.fill(ribbon, with: .color(metrics.inkColor.opacity(0.94)))
+        }
+
+    case .dashed:
+        let segments: [(CGFloat, CGFloat)] = [(14.2, 17.2), (19.4, 22.4), (24.6, 27.6)]
+        var dashes = Path()
+        for (a, b) in segments {
+            dashes.move(to: pt(a, 27.6))
+            dashes.addLine(to: pt(b, 27.6))
+        }
+        if let backing = contrastBacking {
+            ctx.stroke(dashes, with: .color(backing),
+                       style: StrokeStyle(lineWidth: 3.3 * s, lineCap: .round))
+            ctx.stroke(dashes, with: .color(metrics.inkColor),
+                       style: StrokeStyle(lineWidth: 2.0 * s, lineCap: .round))
+        } else {
+            ctx.stroke(dashes, with: .color(metrics.inkColor.opacity(0.92)),
+                       style: StrokeStyle(lineWidth: 2.55 * s, lineCap: .round))
+        }
+
+    case .dotted:
+        let xs: [CGFloat] = [14.8, 19.0, 23.2, 27.4]
+        for x in xs {
+            let c = pt(x, 27.6)
+            if let backing = contrastBacking {
+                let rOut = 1.75 * s
+                let rIn = 1.15 * s
+                ctx.fill(Path(ellipseIn: CGRect(x: c.x - rOut, y: c.y - rOut, width: rOut * 2, height: rOut * 2)),
+                         with: .color(backing))
+                ctx.fill(Path(ellipseIn: CGRect(x: c.x - rIn, y: c.y - rIn, width: rIn * 2, height: rIn * 2)),
+                         with: .color(metrics.inkColor))
+            } else {
+                let r = 1.38 * s
+                ctx.fill(Path(ellipseIn: CGRect(x: c.x - r, y: c.y - r, width: r * 2, height: r * 2)),
+                         with: .color(metrics.inkColor.opacity(0.92)))
+            }
+        }
+    }
+}
+
 /// Unified pointed calligraphy brush icon in the AeroPen style: full ink-filled S-curved tuft,
 /// subtle bevel on near-white ink, unbroken outer wireframe ON TOP, and luminance-adaptive ink sheen.
 private struct CalligraphyBrushIcon: View {
     let metrics: InkIconMetrics
+    var lineStyle: StrokeLineStyle? = nil
 
     var body: some View {
         Canvas { ctx, size in
@@ -1121,6 +1241,7 @@ private struct CalligraphyBrushIcon: View {
             inner.addCurve(to: pt(12.2, 17.8), control1: pt(9.8, 21.3), control2: pt(11.2, 19.6))
             ctx.stroke(inner, with: .color(metrics.detailColor),
                        style: StrokeStyle(lineWidth: 1.30 * s, lineCap: .round, lineJoin: .round))
+            drawBrushStyleIndicator(in: &ctx, metrics: metrics, style: lineStyle, ox: ox, oy: oy, s: s)
         }
         .aspectRatio(1, contentMode: .fit)
     }
@@ -1130,6 +1251,7 @@ private struct CalligraphyBrushIcon: View {
 /// and luminance-adaptive slit & breather hole so pure white (`#FFFFFF`) ink stays razor-crisp on any glass surface.
 private struct AeroPenIcon: View {
     let metrics: InkIconMetrics
+    var lineStyle: StrokeLineStyle? = nil
 
     var body: some View {
         Canvas { ctx, size in
@@ -1182,6 +1304,7 @@ private struct AeroPenIcon: View {
                 height: 3.6 * s
             ))
             ctx.fill(hole, with: .color(metrics.detailColor))
+            drawBrushStyleIndicator(in: &ctx, metrics: metrics, style: lineStyle, ox: ox, oy: oy, s: s)
         }
         .aspectRatio(1, contentMode: .fit)
     }
@@ -1191,6 +1314,7 @@ private struct AeroPenIcon: View {
 /// pocket clip, clicker ring, and framed ball nib visible on white and dark glass.
 private struct BallpointPenIcon: View {
     let metrics: InkIconMetrics
+    var lineStyle: StrokeLineStyle? = nil
 
     var body: some View {
         Canvas { ctx, size in
@@ -1265,6 +1389,7 @@ private struct BallpointPenIcon: View {
                 let ball = Path(ellipseIn: CGRect(x: ox + (3.9 - 1.2) * s, y: oy + (28.1 - 1.2) * s, width: 2.4 * s, height: 2.4 * s))
                 ctx.fill(ball, with: .color(metrics.inkColor))
             }
+            drawBrushStyleIndicator(in: &ctx, metrics: metrics, style: lineStyle, ox: ox, oy: oy, s: s)
         }
         .aspectRatio(1, contentMode: .fit)
     }
@@ -1274,6 +1399,7 @@ private struct BallpointPenIcon: View {
 /// with unbroken body wireframe and adaptive highlight underline.
 private struct HighlighterIcon: View {
     let metrics: InkIconMetrics
+    var lineStyle: StrokeLineStyle = .uniform
 
     var body: some View {
         Canvas { ctx, size in
@@ -1339,23 +1465,7 @@ private struct HighlighterIcon: View {
             ctx.stroke(glint, with: .color(metrics.detailColor),
                        style: StrokeStyle(lineWidth: 1.45 * s, lineCap: .round))
 
-            var swipe = Path()
-            swipe.move(to: pt(14.2, 27.6))
-            swipe.addLine(to: pt(27.6, 27.6))
-            if metrics.isNearWhite && !metrics.isDark {
-                ctx.stroke(swipe, with: .color(Color(hex: "#163558").opacity(0.65)),
-                           style: StrokeStyle(lineWidth: 3.6 * s, lineCap: .round))
-                ctx.stroke(swipe, with: .color(metrics.inkColor),
-                           style: StrokeStyle(lineWidth: 2.0 * s, lineCap: .round))
-            } else if metrics.inkLuminance < 0.14 && metrics.isDark {
-                ctx.stroke(swipe, with: .color(metrics.bodyColor.opacity(0.45)),
-                           style: StrokeStyle(lineWidth: 3.6 * s, lineCap: .round))
-                ctx.stroke(swipe, with: .color(metrics.inkColor),
-                           style: StrokeStyle(lineWidth: 2.4 * s, lineCap: .round))
-            } else {
-                ctx.stroke(swipe, with: .color(metrics.inkColor.opacity(0.90)),
-                           style: StrokeStyle(lineWidth: 3.0 * s, lineCap: .round))
-            }
+            drawBrushStyleIndicator(in: &ctx, metrics: metrics, style: lineStyle, ox: ox, oy: oy, s: s)
         }
         .aspectRatio(1, contentMode: .fit)
     }
@@ -1471,6 +1581,7 @@ private struct LaserPointerIcon: View {
 /// unbroken body wireframe ON TOP, subtle bevel on white ink, and adaptive hexagonal center ridge.
 private struct PencilIcon: View {
     let metrics: InkIconMetrics
+    var lineStyle: StrokeLineStyle? = nil
 
     var body: some View {
         Canvas { ctx, size in
@@ -1551,6 +1662,230 @@ private struct PencilIcon: View {
                 ctx.stroke(leadEdge, with: .color(metrics.bodyColor.opacity(0.55)),
                            style: StrokeStyle(lineWidth: 1.35 * s, lineCap: .round))
             }
+            drawBrushStyleIndicator(in: &ctx, metrics: metrics, style: lineStyle, ox: ox, oy: oy, s: s)
+        }
+        .aspectRatio(1, contentMode: .fit)
+    }
+}
+
+/// 橡皮擦工具图标（固定双色斜切胶套 + 底部擦除短线，延续 AeroPen 线条规范）
+private struct EraserIcon: View {
+    let bodyColor: Color
+    let isDark: Bool
+
+    var body: some View {
+        Canvas { ctx, size in
+            let s = min(size.width, size.height) / 32.0
+            let ox = (size.width - 32.0 * s) * 0.5
+            let oy = (size.height - 32.0 * s) * 0.5
+            let pt = { (x: CGFloat, y: CGFloat) in CGPoint(x: ox + x * s, y: oy + y * s) }
+
+            let center = pt(16.4, 15.6)
+            var transform = CGAffineTransform(translationX: center.x, y: center.y)
+            transform = transform.rotated(by: -.pi / 4.0)
+
+            let bodyRect = CGRect(x: -9.6 * s, y: -5.65 * s, width: 19.2 * s, height: 11.3 * s)
+            let outerPath = Path(roundedRect: bodyRect, cornerRadius: 2.8 * s)
+                .applying(transform)
+
+            ctx.drawLayer { inner in
+                inner.clip(to: outerPath)
+                let topRubber = Path(CGRect(x: -0.2 * s, y: -7.0 * s, width: 12.0 * s, height: 14.0 * s))
+                    .applying(transform)
+                let sleeve = Path(CGRect(x: -11.0 * s, y: -7.0 * s, width: 10.8 * s, height: 14.0 * s))
+                    .applying(transform)
+                inner.fill(topRubber, with: .color(Color(hex: "#FF6482").opacity(isDark ? 0.36 : 0.28)))
+                inner.fill(sleeve, with: .color(Color(hex: "#328EFA").opacity(isDark ? 0.16 : 0.13)))
+            }
+
+            var divider = Path()
+            divider.move(to: pt(12.2, 11.8))
+            divider.addLine(to: pt(20.2, 19.8))
+            ctx.stroke(divider, with: .color(bodyColor),
+                       style: StrokeStyle(lineWidth: 1.9 * s, lineCap: .round, lineJoin: .round))
+
+            var sheen = Path()
+            sheen.move(to: pt(18.0, 9.6))
+            sheen.addLine(to: pt(21.6, 6.0))
+            ctx.stroke(sheen, with: .color(Color.white.opacity(isDark ? 0.32 : 0.55)),
+                       style: StrokeStyle(lineWidth: 1.2 * s, lineCap: .round))
+
+            ctx.stroke(outerPath, with: .color(bodyColor),
+                       style: StrokeStyle(lineWidth: 2.0 * s, lineCap: .round, lineJoin: .round))
+
+            var eraseMark = Path()
+            eraseMark.move(to: pt(14.5, 27.5))
+            eraseMark.addLine(to: pt(27.2, 27.5))
+            ctx.stroke(eraseMark, with: .color(bodyColor.opacity(0.48)),
+                       style: StrokeStyle(lineWidth: 1.9 * s, lineCap: .round))
+        }
+        .aspectRatio(1, contentMode: .fit)
+    }
+}
+
+/// 文本框工具图标（固定样式：圆角边框 + 衬线几何字母 T）
+private struct TextToolIcon: View {
+    let bodyColor: Color
+    let isDark: Bool
+
+    var body: some View {
+        Canvas { ctx, size in
+            let s = min(size.width, size.height) / 32.0
+            let ox = (size.width - 32.0 * s) * 0.5
+            let oy = (size.height - 32.0 * s) * 0.5
+            let pt = { (x: CGFloat, y: CGFloat) in CGPoint(x: ox + x * s, y: oy + y * s) }
+
+            let box = Path(roundedRect: CGRect(x: ox + 4.6 * s, y: oy + 4.6 * s, width: 22.8 * s, height: 22.8 * s),
+                           cornerRadius: 4.5 * s)
+            ctx.fill(box, with: .color(Color(hex: "#328EFA").opacity(isDark ? 0.12 : 0.09)))
+            ctx.stroke(box, with: .color(bodyColor),
+                       style: StrokeStyle(lineWidth: 2.0 * s, lineCap: .round, lineJoin: .round))
+
+            var glyph = Path()
+            glyph.move(to: pt(10.2, 12.2))
+            glyph.addLine(to: pt(10.2, 10.4))
+            glyph.addLine(to: pt(21.8, 10.4))
+            glyph.addLine(to: pt(21.8, 12.2))
+            glyph.move(to: pt(16.0, 10.4))
+            glyph.addLine(to: pt(16.0, 22.0))
+            glyph.move(to: pt(13.2, 22.0))
+            glyph.addLine(to: pt(18.8, 22.0))
+            ctx.stroke(glyph, with: .color(bodyColor),
+                       style: StrokeStyle(lineWidth: 2.0 * s, lineCap: .round, lineJoin: .round))
+        }
+        .aspectRatio(1, contentMode: .fit)
+    }
+}
+
+/// 形状工具图标（固定样式：前圆后方叠加 + 间隙切割）
+private struct ShapeToolIcon: View {
+    let bodyColor: Color
+    let isDark: Bool
+
+    var body: some View {
+        Canvas { ctx, size in
+            let s = min(size.width, size.height) / 32.0
+            let ox = (size.width - 32.0 * s) * 0.5
+            let oy = (size.height - 32.0 * s) * 0.5
+            let pt = { (x: CGFloat, y: CGFloat) in CGPoint(x: ox + x * s, y: oy + y * s) }
+
+            let sqPath = Path(roundedRect: CGRect(x: ox + 4.4 * s, y: oy + 4.4 * s, width: 14.2 * s, height: 14.2 * s),
+                              cornerRadius: 3.6 * s)
+            let circleCenter = pt(20.0, 20.0)
+
+            ctx.drawLayer { inner in
+                inner.fill(sqPath, with: .color(Color(hex: "#328EFA").opacity(isDark ? 0.16 : 0.12)))
+                inner.stroke(sqPath, with: .color(bodyColor),
+                             style: StrokeStyle(lineWidth: 2.0 * s, lineCap: .round, lineJoin: .round))
+                let halo = Path(ellipseIn: CGRect(x: circleCenter.x - 9.0 * s, y: circleCenter.y - 9.0 * s, width: 18.0 * s, height: 18.0 * s))
+                inner.blendMode = .destinationOut
+                inner.fill(halo, with: .color(.black))
+            }
+
+            let circlePath = Path(ellipseIn: CGRect(x: circleCenter.x - 7.6 * s, y: circleCenter.y - 7.6 * s, width: 15.2 * s, height: 15.2 * s))
+            ctx.fill(circlePath, with: .color(Color(hex: "#328EFA").opacity(isDark ? 0.28 : 0.22)))
+            ctx.stroke(circlePath, with: .color(bodyColor),
+                       style: StrokeStyle(lineWidth: 2.0 * s, lineCap: .round, lineJoin: .round))
+        }
+        .aspectRatio(1, contentMode: .fit)
+    }
+}
+
+/// 工具栏麦克风图标（支持录音中红色状态与常规 AeroPen 线条样式）
+struct ToolbarMicIcon: View {
+    var isRecording: Bool = false
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let isDark = scheme == .dark
+        let bodyColor = isRecording ? Color.red : Color(hex: isDark ? "#DFEBFE" : "#163558")
+        Canvas { ctx, size in
+            let s = min(size.width, size.height) / 32.0
+            let ox = (size.width - 32.0 * s) * 0.5
+            let oy = (size.height - 32.0 * s) * 0.5
+            let pt = { (x: CGFloat, y: CGFloat) in CGPoint(x: ox + x * s, y: oy + y * s) }
+
+            let pillPath = Path(roundedRect: CGRect(x: ox + 11.6 * s, y: oy + 3.8 * s, width: 8.8 * s, height: 14.0 * s),
+                                cornerRadius: 4.4 * s)
+            let pillFill = isRecording
+                ? Color.red.opacity(0.28)
+                : Color(hex: "#328EFA").opacity(isDark ? 0.22 : 0.16)
+            ctx.fill(pillPath, with: .color(pillFill))
+
+            if isRecording {
+                let dot = Path(ellipseIn: CGRect(x: ox + 14.0 * s, y: oy + 8.8 * s, width: 4.0 * s, height: 4.0 * s))
+                ctx.fill(dot, with: .color(Color.red))
+            } else {
+                var grille = Path()
+                grille.move(to: pt(14.2, 8.8))
+                grille.addLine(to: pt(17.8, 8.8))
+                grille.move(to: pt(14.2, 11.6))
+                grille.addLine(to: pt(17.8, 11.6))
+                ctx.stroke(grille, with: .color(bodyColor.opacity(0.45)),
+                           style: StrokeStyle(lineWidth: 1.4 * s, lineCap: .round))
+            }
+
+            ctx.stroke(pillPath, with: .color(bodyColor),
+                       style: StrokeStyle(lineWidth: 2.0 * s, lineCap: .round, lineJoin: .round))
+
+            let cradleBezier = UIBezierPath(arcCenter: pt(16.0, 13.4), radius: 8.2 * s,
+                                            startAngle: 0, endAngle: .pi, clockwise: true)
+            let cradlePath = Path(cradleBezier.cgPath)
+            ctx.stroke(cradlePath, with: .color(bodyColor),
+                       style: StrokeStyle(lineWidth: 2.0 * s, lineCap: .round, lineJoin: .round))
+
+            var stand = Path()
+            stand.move(to: pt(16.0, 21.6))
+            stand.addLine(to: pt(16.0, 27.6))
+            stand.move(to: pt(11.4, 27.6))
+            stand.addLine(to: pt(20.6, 27.6))
+            ctx.stroke(stand, with: .color(bodyColor),
+                       style: StrokeStyle(lineWidth: 2.0 * s, lineCap: .round, lineJoin: .round))
+        }
+        .aspectRatio(1, contentMode: .fit)
+    }
+}
+
+/// 工具栏搜索图标（光学镜面 + 反光弧 + 领环粗手柄）
+struct ToolbarSearchIcon: View {
+    var isActive: Bool = false
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let isDark = scheme == .dark
+        let bodyColor = isActive ? Color.markAccent : Color(hex: isDark ? "#DFEBFE" : "#163558")
+        Canvas { ctx, size in
+            let s = min(size.width, size.height) / 32.0
+            let ox = (size.width - 32.0 * s) * 0.5
+            let oy = (size.height - 32.0 * s) * 0.5
+            let pt = { (x: CGFloat, y: CGFloat) in CGPoint(x: ox + x * s, y: oy + y * s) }
+
+            let lensCenter = pt(13.6, 13.6)
+            let lensPath = Path(ellipseIn: CGRect(x: lensCenter.x - 8.4 * s, y: lensCenter.y - 8.4 * s,
+                                                  width: 16.8 * s, height: 16.8 * s))
+            let lensTint = (isActive ? Color.markAccent : Color(hex: "#328EFA"))
+                .opacity(isDark ? (isActive ? 0.24 : 0.14) : (isActive ? 0.18 : 0.10))
+            ctx.fill(lensPath, with: .color(lensTint))
+
+            let sheenBezier = UIBezierPath(arcCenter: lensCenter, radius: 5.2 * s,
+                                           startAngle: 1.12 * .pi, endAngle: 1.46 * .pi, clockwise: true)
+            ctx.stroke(Path(sheenBezier.cgPath), with: .color(Color.white.opacity(isDark ? 0.35 : 0.72)),
+                       style: StrokeStyle(lineWidth: 1.4 * s, lineCap: .round))
+
+            ctx.stroke(lensPath, with: .color(bodyColor),
+                       style: StrokeStyle(lineWidth: 2.0 * s, lineCap: .round, lineJoin: .round))
+
+            var neck = Path()
+            neck.move(to: pt(19.6, 19.6))
+            neck.addLine(to: pt(22.0, 22.0))
+            ctx.stroke(neck, with: .color(bodyColor),
+                       style: StrokeStyle(lineWidth: 2.1 * s, lineCap: .round))
+
+            var grip = Path()
+            grip.move(to: pt(22.2, 22.2))
+            grip.addLine(to: pt(27.2, 27.2))
+            ctx.stroke(grip, with: .color(bodyColor),
+                       style: StrokeStyle(lineWidth: 3.4 * s, lineCap: .round))
         }
         .aspectRatio(1, contentMode: .fit)
     }

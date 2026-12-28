@@ -164,8 +164,11 @@ enum StrokeRenderer {
                          nightPaper: Bool = false,
                          preferSprites: Bool = false,
                          spatialIndex: EraseGrid? = nil,
-                         highlighterStacking: Bool = true) {
+                         highlighterStacking: Bool = true,
+                         highlighterBlendMode: HighlighterBlendMode = .auto) {
         let effectiveStyle = paperStyle ?? PaperStyle(template: template)
+        let darkSurface = nightPaper || effectiveStyle.isDarkBackground
+        let hlBlend = highlighterBlendMode.cgBlendMode(darkSurface: darkSurface)
         drawTemplate(effectiveStyle, in: rect, context: context, infiniteBoard: infiniteBoard, nightPaper: nightPaper)
         let effectiveLayers = layers.isEmpty ? [InkLayer(name: "图层 1")] : layers
         let visibleRect = cullRect?.insetBy(dx: -80, dy: -80)
@@ -221,7 +224,7 @@ enum StrokeRenderer {
                       replay.elapsed - onset < (stroke.points.last?.time ?? 0) else {
                     if stroke.tool == .pencil, [7,8,9,11].contains(stroke.inkVersion ?? 0) {
                         if stroke.shapeFilled == true {
-                            drawStrokeFill(stroke, context: context, alphaScale: dimmedFill ? 0.20 : 1.0, contourStrokes: cStrokes)
+                            drawStrokeFill(stroke, context: context, alphaScale: dimmedFill ? 0.20 : 1.0, contourStrokes: cStrokes, highlighterBlendMode: hlBlend)
                         }
                         if infiniteBoard {
                             drawDust(stroke,context:context,opacity: dimmed ? 1.0 : effOpacity, preferSprites: preferSprites, forceVector: !preferSprites)
@@ -230,7 +233,7 @@ enum StrokeRenderer {
                         }
                         return
                     }
-                    draw(stroke, context: context, includeGrain: includeGrain, preferSprites: preferSprites, fillAlphaScale: dimmedFill ? 0.20 : 1.0, contourStrokes: cStrokes)
+                    draw(stroke, context: context, includeGrain: includeGrain, preferSprites: preferSprites, fillAlphaScale: dimmedFill ? 0.20 : 1.0, contourStrokes: cStrokes, highlighterBlendMode: hlBlend)
                     return
                 }
                 let cursor = replay.elapsed - onset
@@ -319,6 +322,7 @@ enum StrokeRenderer {
                 guard let batch = highlightBatches[key], !batch.rects.isEmpty else { continue }
                 let effAlpha = CGFloat(batch.opacity) * (batch.dimmed ? 0.20 : 1.0)
                 context.saveGState()
+                context.setBlendMode(hlBlend)
                 context.setAlpha(effAlpha)
                 context.beginTransparencyLayer(auxiliaryInfo: nil)
                 context.setFillColor(UIColor(hex: batch.colorHex).withAlphaComponent(1.0).cgColor)
@@ -365,7 +369,14 @@ enum StrokeRenderer {
                     case .ink(let v):
                         flushTapeRun()
                         if let visibleRect, !InkGeometry.strokeBounds(v).intersects(visibleRect) { continue }
-                        paint(v)
+                        if v.tool == .highlighter {
+                            context.saveGState()
+                            context.setBlendMode(hlBlend)
+                            paint(v)
+                            context.restoreGState()
+                        } else {
+                            paint(v)
+                        }
                     case .photo(let v):
                         flushTapeRun()
                         if let visibleRect, !rotatedBounds(CGRect(x:v.x,y:v.y,width:v.width,height:v.height),v.rotation).intersects(visibleRect) { continue }
@@ -401,6 +412,7 @@ enum StrokeRenderer {
                 func flushHighlighterRun() {
                     guard !hlRun.isEmpty else { return }
                     context.saveGState()
+                    context.setBlendMode(hlBlend)
                     context.setAlpha(CGFloat(layer.opacity) * CGFloat(hlOp))
                     context.beginTransparencyLayer(auxiliaryInfo: nil)
                     for var hs in hlRun {
@@ -427,16 +439,22 @@ enum StrokeRenderer {
                         hlRun.append(stroke)
                     } else {
                         flushHighlighterRun()
+                        context.saveGState()
+                        context.setBlendMode(hlBlend)
                         paint(stroke)
+                        context.restoreGState()
                     }
                 }
                 flushHighlighterRun()
             } else {
+                context.saveGState()
+                context.setBlendMode(hlBlend)
                 for stroke in strokes
                 where stroke.tool == .highlighter {
                     if let visibleRect, !InkGeometry.strokeBounds(stroke).intersects(visibleRect) { continue }
                     paint(stroke)
                 }
+                context.restoreGState()
             }
             // Batched uniform-ballpoint fast path for dense vectorized ink (20k–50k strokes/page):
             // merges consecutive same-color, same-width strokes into one CGContext path draw.
@@ -1989,10 +2007,10 @@ enum StrokeRenderer {
         ribbons.setObject(ribbon, forKey: stroke.id as NSUUID, cost: 1024 + stroke.points.count * (stroke.inkVersion == 4 ? 1280 : 320))
     }
 
-    static func draw(_ stroke: InkStroke, context: CGContext, includeGrain: Bool = true, cacheGeometry: Bool = true, preferSprites: Bool = false, fillAlphaScale: CGFloat = 1.0, contourStrokes: [InkStroke] = []) {
+    static func draw(_ stroke: InkStroke, context: CGContext, includeGrain: Bool = true, cacheGeometry: Bool = true, preferSprites: Bool = false, fillAlphaScale: CGFloat = 1.0, contourStrokes: [InkStroke] = [], highlighterBlendMode: CGBlendMode = .normal) {
         guard !stroke.points.isEmpty else { return }
         if stroke.shapeFilled == true {
-            drawStrokeFill(stroke, context: context, alphaScale: fillAlphaScale, contourStrokes: contourStrokes)
+            drawStrokeFill(stroke, context: context, alphaScale: fillAlphaScale, contourStrokes: contourStrokes, highlighterBlendMode: highlighterBlendMode)
         }
         if stroke.isFillOnlyRegion == true { return }
         if stroke.tool == .pencil && (stroke.inkVersion == 7 || stroke.inkVersion == 8 || stroke.inkVersion == 9 || stroke.inkVersion == 11) { drawDust(stroke,context:context,preferSprites:preferSprites); return }
@@ -2607,7 +2625,7 @@ enum StrokeRenderer {
         }
     }
 
-    private static func drawStrokeFill(_ stroke: InkStroke, context: CGContext, alphaScale: CGFloat = 1.0, contourStrokes: [InkStroke] = []) {
+    private static func drawStrokeFill(_ stroke: InkStroke, context: CGContext, alphaScale: CGFloat = 1.0, contourStrokes: [InkStroke] = [], highlighterBlendMode: CGBlendMode = .normal) {
         let path = closedFillPath(for: stroke)
         let box = path.boundingBoxOfPath
         guard !box.isNull, !box.isEmpty else { return }
@@ -2623,6 +2641,9 @@ enum StrokeRenderer {
         context.saveGState()
         defer { context.restoreGState() }
 
+        if fillTool == .highlighter && highlighterBlendMode != .normal {
+            context.setBlendMode(highlighterBlendMode)
+        }
         if punchOutline {
             context.beginTransparencyLayer(auxiliaryInfo: nil)
         }

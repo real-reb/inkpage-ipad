@@ -747,9 +747,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         dimmedFillStrokeIDs: Set<UUID> = [],
         dimmedTapeIDs: Set<UUID> = [],
         highlighterStacking: Bool = true,
+        highlighterBlendMode: HighlighterBlendMode = .auto,
         context: CGContext
     ) {
         guard !slices.isEmpty else { return }
+        let hlBlend = highlighterBlendMode.cgBlendMode(darkSurface: night)
         let dimStrokes = dimmedStrokeIDs
         let dimFills = dimmedFillStrokeIDs
         let dimTapes = dimmedTapeIDs
@@ -783,6 +785,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     guard !hlRun.isEmpty else { return }
                     let lyrOp = hlRun[0].1
                     context.saveGState()
+                    context.setBlendMode(hlBlend)
                     context.setAlpha(lyrOp * CGFloat(hlOp))
                     context.beginTransparencyLayer(auxiliaryInfo: nil)
                     for (raw, _) in hlRun {
@@ -810,13 +813,14 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                         flushOverflowHL()
                         let needsLayer = dimmed && s.shapeFilled == true
                         context.saveGState()
+                        context.setBlendMode(hlBlend)
                         context.setAlpha(CGFloat(lyr.opacity) * (dimmed ? 0.20 : 1.0))
                         if needsLayer {
                             let pad: CGFloat = max(12.0, s.baseWidth * 2.0)
                             context.beginTransparencyLayer(in: InkGeometry.strokeBounds(s).insetBy(dx: -pad, dy: -pad), auxiliaryInfo: nil)
                         }
                         let dimmedFill = !dimmed && s.shapeFilled == true && dimFills.contains(s.id)
-                        StrokeRenderer.draw(s, context: context, includeGrain: false, preferSprites: true, fillAlphaScale: dimmedFill ? 0.20 : 1.0)
+                        StrokeRenderer.draw(s, context: context, includeGrain: false, preferSprites: true, fillAlphaScale: dimmedFill ? 0.20 : 1.0, highlighterBlendMode: hlBlend)
                         if needsLayer { context.endTransparencyLayer() }
                         context.restoreGState()
                     }
@@ -829,13 +833,14 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     let dimmed = dimStrokes.contains(s.id)
                     let needsLayer = dimmed && s.shapeFilled == true
                     context.saveGState()
+                    context.setBlendMode(hlBlend)
                     context.setAlpha(CGFloat(lyr.opacity) * (dimmed ? 0.20 : 1.0))
                     if needsLayer {
                         let pad: CGFloat = max(12.0, s.baseWidth * 2.0)
                         context.beginTransparencyLayer(in: InkGeometry.strokeBounds(s).insetBy(dx: -pad, dy: -pad), auxiliaryInfo: nil)
                     }
                     let dimmedFill = !dimmed && s.shapeFilled == true && dimFills.contains(s.id)
-                    StrokeRenderer.draw(s, context: context, includeGrain: false, preferSprites: true, fillAlphaScale: dimmedFill ? 0.20 : 1.0)
+                    StrokeRenderer.draw(s, context: context, includeGrain: false, preferSprites: true, fillAlphaScale: dimmedFill ? 0.20 : 1.0, highlighterBlendMode: hlBlend)
                     if needsLayer { context.endTransparencyLayer() }
                     context.restoreGState()
                 }
@@ -1648,7 +1653,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let dimTapes = effectiveHoveredEraseTapeIDs
         let dimMarkups = hoveredWholeEraseMarkupIDs
         let overflowSlices = crossPageOverflow
-        let hlStack = settingsProvider().highlighterStacking
+        let curSettings = settingsProvider()
+        let hlStack = curSettings.highlighterStacking
+        let hlBlend = curSettings.highlighterBlendMode
         var visible = content
         if inlineText != nil, let id = textModel?.editingText?.id {
             visible.texts = visible.texts.filter { $0.id != id }
@@ -1703,10 +1710,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 paperStyle: pStyle,
                 nightPaper: isNight,
                 preferSprites: true,
-                highlighterStacking: hlStack
+                highlighterStacking: hlStack,
+                highlighterBlendMode: hlBlend
             )
             if !overflowSlices.isEmpty {
-                self.drawCrossPageOverflow(overflowSlices, layers: lyr, night: isNight, dimmedStrokeIDs: dimStrokes, dimmedFillStrokeIDs: dimFills, dimmedTapeIDs: dimTapes, highlighterStacking: hlStack, context: ctx)
+                self.drawCrossPageOverflow(overflowSlices, layers: lyr, night: isNight, dimmedStrokeIDs: dimStrokes, dimmedFillStrokeIDs: dimFills, dimmedTapeIDs: dimTapes, highlighterStacking: hlStack, highlighterBlendMode: hlBlend, context: ctx)
             }
             UIGraphicsPopContext()
             guard self.isPDFRenderGenerationCurrent(gen) else { return }
@@ -1799,7 +1807,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             dimmedFillStrokeIDs: hoveredWholeEraseFillIDs,
             dimmedTapeIDs: hoveredWholeEraseTapeIDs,
             replay: replayFrame,
-            highlighterStacking: settingsProvider().highlighterStacking
+            highlighterStacking: settingsProvider().highlighterStacking,
+            highlighterBlendMode: settingsProvider().highlighterBlendMode
         ), fromDisplayLink: fromDisplayLink, onPresented: onPresented)
     }
 
@@ -1923,7 +1932,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let curPageIdx = pageIndex
         let viewBoundsW = bounds.width
         let viewBoundsH = bounds.height
-        let hlStack = settingsProvider().highlighterStacking
+        let curSettings = settingsProvider()
+        let hlStack = curSettings.highlighterStacking
+        let hlBlend = curSettings.highlighterBlendMode
         pageRenderQueue.async { [weak self] in
             guard let self, self.isPDFRenderGenerationCurrent(gen) else { return }
             let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
@@ -1966,10 +1977,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 paperStyle: pStyle,
                 nightPaper: isNight,
                 preferSprites: true,
-                highlighterStacking: hlStack
+                highlighterStacking: hlStack,
+                highlighterBlendMode: hlBlend
             )
             if !overflowSlices.isEmpty {
-                self.drawCrossPageOverflow(overflowSlices, layers: lyr, night: isNight, dimmedStrokeIDs: dimStrokes, dimmedFillStrokeIDs: dimFills, dimmedTapeIDs: dimTapes, highlighterStacking: hlStack, context: ctx)
+                self.drawCrossPageOverflow(overflowSlices, layers: lyr, night: isNight, dimmedStrokeIDs: dimStrokes, dimmedFillStrokeIDs: dimFills, dimmedTapeIDs: dimTapes, highlighterStacking: hlStack, highlighterBlendMode: hlBlend, context: ctx)
             }
             UIGraphicsPopContext()
             guard self.isPDFRenderGenerationCurrent(gen) else { return }
@@ -2022,11 +2034,12 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                                 paperStyle: PaperStyle(template: .none),
                                 nightPaper: isNight,
                                 preferSprites: true,
-                                highlighterStacking: hlStack
+                                highlighterStacking: hlStack,
+                                highlighterBlendMode: hlBlend
                             )
                         }
                         if !belowOverflow.isEmpty {
-                            self.drawCrossPageOverflow(belowOverflow, layers: lyr, night: isNight, dimmedStrokeIDs: dimStrokes, dimmedFillStrokeIDs: dimFills, dimmedTapeIDs: dimTapes, highlighterStacking: hlStack, context: bCtx)
+                            self.drawCrossPageOverflow(belowOverflow, layers: lyr, night: isNight, dimmedStrokeIDs: dimStrokes, dimmedFillStrokeIDs: dimFills, dimmedTapeIDs: dimTapes, highlighterStacking: hlStack, highlighterBlendMode: hlBlend, context: bCtx)
                         }
                         UIGraphicsPopContext()
                         bridgeImage = bCtx.makeImage()
@@ -8071,10 +8084,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     paperStyle: paperStyle,
                     nightPaper: night,
                     preferSprites: true,
-                    highlighterStacking: settingsProvider().highlighterStacking
+                    highlighterStacking: settingsProvider().highlighterStacking,
+                    highlighterBlendMode: settingsProvider().highlighterBlendMode
                 )
                 if !isInfiniteWhiteboard && !crossPageOverflow.isEmpty {
-                    drawCrossPageOverflow(crossPageOverflow, layers: layers, night: night, dimmedStrokeIDs: effectiveHoveredEraseStrokeIDs, dimmedFillStrokeIDs: effectiveHoveredEraseFillIDs, dimmedTapeIDs: effectiveHoveredEraseTapeIDs, highlighterStacking: settingsProvider().highlighterStacking, context: context)
+                    drawCrossPageOverflow(crossPageOverflow, layers: layers, night: night, dimmedStrokeIDs: effectiveHoveredEraseStrokeIDs, dimmedFillStrokeIDs: effectiveHoveredEraseFillIDs, dimmedTapeIDs: effectiveHoveredEraseTapeIDs, highlighterStacking: settingsProvider().highlighterStacking, highlighterBlendMode: settingsProvider().highlighterBlendMode, context: context)
                 }
             }
             context.restoreGState()

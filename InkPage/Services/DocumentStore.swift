@@ -1384,7 +1384,9 @@ final class DocumentStore: ObservableObject {
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         format.opaque = includeBackground
-        let hlStack = ToolSettings.loadFromDefaults().highlighterStacking
+        let loadedSettings = ToolSettings.loadFromDefaults()
+        let hlStack = loadedSettings.highlighterStacking
+        let hlBlend = loadedSettings.highlighterBlendMode
         let wbStyle = ink.effectivePaperStyle(for: 0)
         return UIGraphicsImageRenderer(size: size, format: format).image { ctx in
             let cg = ctx.cgContext
@@ -1403,7 +1405,8 @@ final class DocumentStore: ObservableObject {
                 context: cg,
                 infiniteBoard: true,
                 paperStyle: includeBackground ? wbStyle : PaperStyle(template: .none),
-                highlighterStacking: hlStack
+                highlighterStacking: hlStack,
+                highlighterBlendMode: hlBlend
             )
         }
     }
@@ -1422,7 +1425,9 @@ final class DocumentStore: ObservableObject {
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         format.opaque = includeBackground
-        let hlStack = ToolSettings.loadFromDefaults().highlighterStacking
+        let loadedSettings = ToolSettings.loadFromDefaults()
+        let hlStack = loadedSettings.highlighterStacking
+        let hlBlend = loadedSettings.highlighterBlendMode
         let wbStyle = ink.effectivePaperStyle(for: 0)
         return UIGraphicsImageRenderer(size: size, format: format).image { ctx in
             let cg = ctx.cgContext
@@ -1444,7 +1449,8 @@ final class DocumentStore: ObservableObject {
                 context: cg,
                 infiniteBoard: true,
                 paperStyle: includeBackground ? wbStyle : PaperStyle(template: .none),
-                highlighterStacking: hlStack
+                highlighterStacking: hlStack,
+                highlighterBlendMode: hlBlend
             )
         }
     }
@@ -1545,7 +1551,8 @@ final class DocumentStore: ObservableObject {
     /// Caller must have the context already scaled to page points.
     private func drawCrossPageOverflowForExport(
         ink: DocumentInkData, document: PDFDocument, index: Int,
-        pageSize: CGSize, highlighterStacking: Bool, context cg: CGContext
+        pageSize: CGSize, highlighterStacking: Bool,
+        highlighterBlendMode: HighlighterBlendMode = .auto, context cg: CGContext
     ) {
         let totalPages = document.pageCount
         guard totalPages > 1 else { return }
@@ -1585,7 +1592,8 @@ final class DocumentStore: ObservableObject {
                 cullRect: shiftedRect,
                 context: cg,
                 paperStyle: PaperStyle(template: .none),
-                highlighterStacking: highlighterStacking
+                highlighterStacking: highlighterStacking,
+                highlighterBlendMode: highlighterBlendMode
             )
             cg.restoreGState()
         }
@@ -1606,7 +1614,9 @@ final class DocumentStore: ObservableObject {
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         format.opaque = includeBackground
-        let hlStack = ToolSettings.loadFromDefaults().highlighterStacking
+        let loadedSettings = ToolSettings.loadFromDefaults()
+        let hlStack = loadedSettings.highlighterStacking
+        let hlBlend = loadedSettings.highlighterBlendMode
         let renderer = UIGraphicsImageRenderer(size: size, format: format)
         return renderer.image { rendererContext in
             let cg = rendererContext.cgContext
@@ -1633,11 +1643,13 @@ final class DocumentStore: ObservableObject {
                 in: CGRect(origin: .zero, size: bounds.size),
                 context: cg,
                 paperStyle: includeBackground ? ink.effectivePaperStyle(for: index) : PaperStyle(template: .none),
-                highlighterStacking: hlStack
+                highlighterStacking: hlStack,
+                highlighterBlendMode: hlBlend
             )
             drawCrossPageOverflowForExport(
                 ink: ink, document: document, index: index,
-                pageSize: bounds.size, highlighterStacking: hlStack, context: cg)
+                pageSize: bounds.size, highlighterStacking: hlStack,
+                highlighterBlendMode: hlBlend, context: cg)
             cg.restoreGState()
         }
     }
@@ -1776,7 +1788,9 @@ final class DocumentStore: ObservableObject {
             filtered.paperStyle = nil
             filtered.pagePaperStyles = [:]
         }
-        let hlStack = ToolSettings.loadFromDefaults().highlighterStacking
+        let loadedSettings = ToolSettings.loadFromDefaults()
+        let hlStack = loadedSettings.highlighterStacking
+        let hlBlend = loadedSettings.highlighterBlendMode
 
         let safeTitle = item.title.replacingOccurrences(of: "/", with: "-")
 
@@ -1813,7 +1827,8 @@ final class DocumentStore: ObservableObject {
                     context: cg,
                     infiniteBoard: true,
                     paperStyle: options.includeBackground ? wbStyle : PaperStyle(template: .none),
-                    highlighterStacking: hlStack
+                    highlighterStacking: hlStack,
+                    highlighterBlendMode: hlBlend
                 )
             }
             let url = fileManager.temporaryDirectory
@@ -1883,12 +1898,14 @@ final class DocumentStore: ObservableObject {
                     in: CGRect(origin: .zero, size: bounds.size),
                     context: cg,
                     paperStyle: options.includeBackground ? filtered.effectivePaperStyle(for: index) : PaperStyle(template: .none),
-                    highlighterStacking: hlStack
+                    highlighterStacking: hlStack,
+                    highlighterBlendMode: hlBlend
                 )
                 if options.includeNotes || options.includeTape {
                     drawCrossPageOverflowForExport(
                         ink: filtered, document: document, index: index,
-                        pageSize: bounds.size, highlighterStacking: hlStack, context: cg)
+                        pageSize: bounds.size, highlighterStacking: hlStack,
+                        highlighterBlendMode: hlBlend, context: cg)
                 }
             }
         }

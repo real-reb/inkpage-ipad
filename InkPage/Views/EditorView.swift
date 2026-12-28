@@ -2064,9 +2064,8 @@ private struct EditorWorkspaceView: View {
             .accessibilityLabel("插入相册图片")
         case .audio:
             Button { showingAudio = true } label: {
-                Image(systemName: activeAudio.isRecording ? "record.circle.fill" : "mic")
-                    .font(.system(size: 18))
-                    .foregroundStyle(activeAudio.isRecording ? Color.red : Color.primary)
+                ToolbarMicIcon(isRecording: activeAudio.isRecording)
+                    .frame(width: 24, height: 24)
                     .frame(width: w, height: h)
             }
             .accessibilityLabel("录音")
@@ -2099,9 +2098,8 @@ private struct EditorWorkspaceView: View {
                     }
                 }
             } label: {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 17))
-                    .foregroundStyle((showingThumbnails && (!sidebarSearchQuery.isEmpty || sidebarSearchFocused)) ? Color.markAccent : Color.primary)
+                ToolbarSearchIcon(isActive: showingThumbnails && (!sidebarSearchQuery.isEmpty || sidebarSearchFocused))
+                    .frame(width: 24, height: 24)
                     .frame(width: w, height: h)
             }
             .accessibilityLabel("搜索手写与文本")
@@ -3061,7 +3059,12 @@ private struct EditorWorkspaceView: View {
                 }
             }
         } label: {
-            MarkTool(tool:kind,hex:settings.colorHex(for:kind)).frame(width:26,height:26)
+            MarkTool(
+                tool: kind,
+                hex: settings.colorHex(for: kind),
+                lineStyle: settings.lineStyle(for: kind)
+            )
+            .frame(width: 26, height: 26)
                 .font(.system(size: 19, weight: .semibold))
                 .frame(width: 35, height: 34)
                 .background {
@@ -6066,7 +6069,8 @@ struct NotabilityBrushPopover: View {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
                         HStack(spacing: 6) {
-                            MarkTool(tool: .aeroPen, hex: viewModel.settings.colorHex(for: .aeroPen))
+                            MarkTool(tool: .aeroPen, hex: viewModel.settings.colorHex(for: .aeroPen),
+                                     lineStyle: viewModel.settings.lineStyle(for: .aeroPen))
                                 .frame(width: 18, height: 18)
                             Text("钢笔手感")
                                 .font(.subheadline.weight(.semibold))
@@ -6135,7 +6139,7 @@ struct NotabilityBrushPopover: View {
                 }
             }
 
-            // 3) Highlighter stacking toggle
+            // 3) Highlighter stacking & blend mode controls
             if tool == .highlighter {
                 Divider()
                 Toggle(isOn: Binding(
@@ -6151,6 +6155,29 @@ struct NotabilityBrushPopover: View {
                     }
                 }
                 .tint(tealAccent)
+
+                Divider()
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("荧光笔混合模式")
+                                .font(.subheadline.weight(.semibold))
+                            Text("自动：浅色正片叠底、深色滤色，避免遮灰/改变底层笔画颜色")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                    }
+                    Picker("荧光笔混合模式", selection: Binding(
+                        get: { viewModel.settings.highlighterBlendMode },
+                        set: { viewModel.settings.highlighterBlendMode = $0 }
+                    )) {
+                        ForEach(HighlighterBlendMode.allCases) { mode in
+                            Text(mode.title).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                }
             }
 
             // 4) Expandable advanced fountain-pen parameters
@@ -6194,7 +6221,8 @@ struct NotabilityBrushPopover: View {
         return VStack(alignment: .leading, spacing: 11) {
             HStack {
                 HStack(spacing: 6) {
-                    MarkTool(tool: .calligraphyBrush, hex: inkHex)
+                    MarkTool(tool: .calligraphyBrush, hex: inkHex,
+                             lineStyle: viewModel.settings.lineStyle(for: .calligraphyBrush))
                         .frame(width: 18, height: 18)
                     Text("书法笔手感")
                         .font(.subheadline.weight(.semibold))
@@ -6370,7 +6398,8 @@ struct NotabilityBrushPopover: View {
         return VStack(alignment: .leading, spacing: 12) {
             HStack {
                 HStack(spacing: 6) {
-                    MarkTool(tool: .pencil, hex: viewModel.settings.colorHex(for: .pencil))
+                    MarkTool(tool: .pencil, hex: viewModel.settings.colorHex(for: .pencil),
+                             lineStyle: viewModel.settings.lineStyle(for: .pencil))
                         .frame(width: 18, height: 18)
                     Text("铅笔手感")
                         .font(.subheadline.weight(.semibold))
@@ -9110,6 +9139,11 @@ private struct WritingPreferences:View {
                 Toggle("手掌防误触",isOn:$settings.palmRejection)
                 Toggle("允许手指书写",isOn:$settings.fingerDrawing)
                 Preference("擦除后切回上一工具","autoReturnPen")
+                Picker("荧光笔混合模式", selection: $settings.highlighterBlendMode) {
+                    ForEach(HighlighterBlendMode.allCases) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
             }
             Section("Apple Pencil") {
                 Preference("触觉反馈","disablePencilHaptics",true)
