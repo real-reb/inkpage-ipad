@@ -779,8 +779,8 @@ final class MetalWhiteboardView: UIView {
             if case .tape = item { return true }
             return false
         }()
-        let capSide: CGFloat = isTapeItem ? 1280.0 : 3072.0
-        let padFactor: CGFloat = isTapeItem ? 0.25 : 0.55
+        let capSide: CGFloat = isTapeItem ? 1792.0 : 3072.0
+        let padFactor: CGFloat = isTapeItem ? 0.20 : 0.55
         if canCrop, max(fullRect.width, fullRect.height) * lodNative > capSide,
            !visibleWorld.isEmpty, visibleWorld.width.isFinite, visibleWorld.height.isFinite {
             let paddedVisible = visibleWorld.insetBy(dx: -visibleWorld.width * padFactor, dy: -visibleWorld.height * padFactor)

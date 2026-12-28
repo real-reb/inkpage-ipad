@@ -918,7 +918,7 @@ enum StrokeRenderer {
         var nodes: [TapeNode] = dedup.map { TapeNode(x: CGFloat($0.x), y: CGFloat($0.y), az: CGFloat($0.azimuth)) }
         // Deterministically fold only completed 128-point prefix blocks when marathon strokes exceed 380 nodes,
         // keeping all recent active segments and prior folded indices completely invariant frame-to-frame.
-        while nodes.count > 380 {
+        while nodes.count > 640 {
             let foldCount = 128
             var folded: [TapeNode] = []
             folded.reserveCapacity(nodes.count - foldCount / 2)
@@ -1536,18 +1536,23 @@ enum StrokeRenderer {
         let stripeOrigin = tape.points.first?.cgPoint ?? stripBounds.origin
         let stripeBounds = (!clipBox.isNull && !clipBox.isEmpty) ? stripBounds.intersection(clipBox.insetBy(dx: -8, dy: -8)) : stripBounds
 
-        // Keep PDF vector contexts purely vector; use fast 1-pass tight mask compositing on bitmap displays.
+        // Crop offscreen buffer tightly to the visible clip rect (+ shadow reach) so live dirty rects and
+        // zoomed viewports render at 100% native pixel density with zero stripe blur or sharpness shift on lift.
         let ctm = context.ctm
         let ctxScale = max(hypot(ctm.a, ctm.b), hypot(ctm.c, ctm.d))
-        let maskRect = stripBounds.insetBy(dx: -1.5, dy: -1.5)
-        let maxSidePx: CGFloat = isLivePreview ? 896.0 : 1280.0
+        let shadowPad = max(6.0, shadowDist + shadowBlur + 3.0)
+        let fullMaskRect = stripBounds.insetBy(dx: -1.5, dy: -1.5)
+        let maskRect: CGRect = (!clipBox.isNull && !clipBox.isEmpty)
+            ? fullMaskRect.intersection(clipBox.insetBy(dx: -shadowPad, dy: -shadowPad))
+            : fullMaskRect
+        let maxSidePx: CGFloat = 1920.0
         let rawPxW = maskRect.width * max(1.0, ctxScale)
         let rawPxH = maskRect.height * max(1.0, ctxScale)
         let downScale = min(1.0, maxSidePx / max(1.0, max(rawPxW, rawPxH)))
         let bmpW = Int(ceil(rawPxW * downScale))
         let bmpH = Int(ceil(rawPxH * downScale))
 
-        if tape.points.count > 6, ctxScale > 0.25, bmpW >= 8, bmpH >= 8, bmpW <= 1400, bmpH <= 1400,
+        if tape.points.count > 6, !maskRect.isEmpty, ctxScale > 0.25, bmpW >= 8, bmpH >= 8, bmpW <= 2048, bmpH <= 2048,
            let space = CGColorSpace(name: CGColorSpace.sRGB),
            let offCtx = CGContext(data: nil, width: bmpW, height: bmpH, bitsPerComponent: 8,
                                   bytesPerRow: bmpW * 4, space: space,
