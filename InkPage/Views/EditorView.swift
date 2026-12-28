@@ -7705,7 +7705,7 @@ struct LayersPanel: View {
                             GeometryReader { geo in
                                 Color.clear.preference(
                                     key: LayerRowFramesKey.self,
-                                    value: [layer.id: geo.frame(in: .named("layerListSpace"))]
+                                    value: [layer.id: geo.frame(in: .global)]
                                 )
                             }
                         )
@@ -7721,9 +7721,9 @@ struct LayersPanel: View {
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
             .environment(\.editMode, .constant(isSelecting ? .active : .inactive))
-            .coordinateSpace(name: "layerListSpace")
             .onPreferenceChange(LayerRowFramesKey.self) { frames in
-                rowFrames = frames
+                let validIDs = Set(reversedLayers.map(\.id))
+                rowFrames = frames.filter { validIDs.contains($0.key) }
             }
             .overlay(alignment: .leading) {
                 if isSelecting {
@@ -7731,7 +7731,7 @@ struct LayersPanel: View {
                         .frame(width: 56)
                         .contentShape(Rectangle())
                         .gesture(
-                            DragGesture(minimumDistance: 0, coordinateSpace: .named("layerListSpace"))
+                            DragGesture(minimumDistance: 10, coordinateSpace: .global)
                                 .onChanged { value in
                                     handleSwipeSelect(atY: value.location.y)
                                 }
@@ -8110,7 +8110,7 @@ private struct LayerThumbnailView: View {
                 Image(uiImage: displayImage)
                     .resizable()
                     .interpolation(.high)
-                    .scaledToFill()
+                    .scaledToFit()
             }
         }
         .task(id: key) {

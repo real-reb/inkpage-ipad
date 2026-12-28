@@ -3730,28 +3730,36 @@ final class EditorViewModel: ObservableObject {
     ) -> UIImage {
         let thumbSize = CGSize(width: 54, height: 42)
         let format = UIGraphicsImageRendererFormat()
-        format.scale = 2
+        format.scale = 3
         format.opaque = true
         return UIGraphicsImageRenderer(size: thumbSize, format: format).image { rc in
             let cg = rc.cgContext
             UIColor.white.setFill()
             cg.fill(CGRect(origin: .zero, size: thumbSize))
 
-            let sourceRect = (viewportRect.width > 1 && viewportRect.height > 1)
+            let baseViewport = (viewportRect.width > 1 && viewportRect.height > 1)
                 ? viewportRect
                 : CGRect(x: 0, y: 0, width: 600, height: 460)
 
-            let visibleImages = images.filter {
-                CGRect(x: $0.x, y: $0.y, width: $0.width, height: $0.height).intersects(sourceRect)
+            var visibleImages: [(ImageAnnotation, CGRect)] = []
+            for im in images {
+                let r = StrokeRenderer.rotatedBounds(CGRect(x: im.x, y: im.y, width: im.width, height: im.height), im.rotation)
+                if r.intersects(baseViewport) { visibleImages.append((im, r)) }
             }
-            let visibleTexts = texts.filter {
-                CGRect(x: $0.x, y: $0.y, width: max(20, $0.width), height: max(18, $0.fontSize * 1.4)).intersects(sourceRect)
+            var visibleTexts: [(TextAnnotation, CGRect)] = []
+            for tx in texts {
+                let r = StrokeRenderer.actualTextRect(tx)
+                if r.intersects(baseViewport) { visibleTexts.append((tx, r)) }
             }
-            let visibleTapes = tapes.filter {
-                $0.points.count >= 2 && InkGeometry.bounds(of: $0.points.map(\.cgPoint)).insetBy(dx: -CGFloat($0.width), dy: -CGFloat($0.width)).intersects(sourceRect)
+            var visibleTapes: [(TapeAnnotation, CGRect)] = []
+            for tp in tapes where tp.points.count >= 2 {
+                let r = InkGeometry.bounds(of: tp.points.map(\.cgPoint)).insetBy(dx: -CGFloat(tp.width) * 0.5, dy: -CGFloat(tp.width) * 0.5)
+                if r.intersects(baseViewport) { visibleTapes.append((tp, r)) }
             }
-            let visibleStrokes = strokes.filter {
-                !$0.points.isEmpty && InkGeometry.strokeBounds($0).intersects(sourceRect)
+            var visibleStrokes: [(InkStroke, CGRect)] = []
+            for s in strokes where !s.points.isEmpty {
+                let r = InkGeometry.strokeBounds(s)
+                if r.intersects(baseViewport) { visibleStrokes.append((s, r)) }
             }
 
             guard !visibleStrokes.isEmpty || !visibleImages.isEmpty || !visibleTexts.isEmpty || !visibleTapes.isEmpty else {
@@ -3764,7 +3772,22 @@ final class EditorViewModel: ObservableObject {
                 return
             }
 
-            let padPx: CGFloat = 2.0
+            // Frame tightly around visible layer items (within viewport) so strokes stay crisp & legible instead of muddying into a blob.
+            var contentBox = CGRect.null
+            for (_, r) in visibleImages { contentBox = contentBox.union(r.intersection(baseViewport)) }
+            for (_, r) in visibleTexts { contentBox = contentBox.union(r.intersection(baseViewport)) }
+            for (_, r) in visibleTapes { contentBox = contentBox.union(r.intersection(baseViewport)) }
+            for (_, r) in visibleStrokes { contentBox = contentBox.union(r.intersection(baseViewport)) }
+            let sourceRect: CGRect = {
+                guard !contentBox.isNull, contentBox.width > 1, contentBox.height > 1 else { return baseViewport }
+                let minSpanW = max(140.0, baseViewport.width * 0.28)
+                let minSpanH = max(110.0, baseViewport.height * 0.28)
+                let w = max(minSpanW, contentBox.width * 1.16)
+                let h = max(minSpanH, contentBox.height * 1.16)
+                return CGRect(x: contentBox.midX - w * 0.5, y: contentBox.midY - h * 0.5, width: w, height: h)
+            }()
+
+            let padPx: CGFloat = 3.0
             let availW = max(1, thumbSize.width - padPx * 2)
             let availH = max(1, thumbSize.height - padPx * 2)
             let scale = min(availW / max(1, sourceRect.width), availH / max(1, sourceRect.height))
@@ -3772,75 +3795,95 @@ final class EditorViewModel: ObservableObject {
             let oy = padPx + (availH - sourceRect.height * scale) * 0.5 - sourceRect.minY * scale
 
             cg.clip(to: CGRect(origin: .zero, size: thumbSize))
+            cg.setAllowsAntialiasing(true)
+            cg.setShouldAntialias(true)
             cg.setLineCap(.round)
             cg.setLineJoin(.round)
 
-            for im in visibleImages {
+            for (im, _) in visibleImages {
                 let r = CGRect(x: ox + CGFloat(im.x) * scale, y: oy + CGFloat(im.y) * scale,
-                               width: max(3, CGFloat(im.width) * scale), height: max(3, CGFloat(im.height) * scale))
+                               width: max(2, CGFloat(im.width) * scale), height: max(2, CGFloat(im.height) * scale))
                 if let raw = Data(base64Encoded: im.imageBase64), let uiImg = UIImage(data: raw) {
                     cg.saveGState()
-                    let clip = UIBezierPath(roundedRect: r, cornerRadius: 1.5).cgPath
+                    let clip = UIBezierPath(roundedRect: r, cornerRadius: 1.2).cgPath
                     cg.addPath(clip)
                     cg.clip()
                     uiImg.draw(in: r)
                     cg.restoreGState()
                 } else {
-                    cg.setFillColor(UIColor.systemBlue.withAlphaComponent(0.24).cgColor)
-                    let path = UIBezierPath(roundedRect: r, cornerRadius: 1.5).cgPath
-                    cg.addPath(path)
-                    cg.fillPath()
+                    cg.setFillColor(UIColor.systemBlue.withAlphaComponent(0.22).cgColor)
+                    cg.fill(r)
                 }
             }
-            for tx in visibleTexts {
-                let r = CGRect(x: ox + CGFloat(tx.x) * scale, y: oy + CGFloat(tx.y) * scale,
-                               width: max(4, CGFloat(max(20, tx.width)) * scale),
-                               height: max(2, CGFloat(max(18, tx.fontSize * 1.4)) * scale))
-                cg.setFillColor(UIColor.label.withAlphaComponent(0.28).cgColor)
-                cg.addPath(UIBezierPath(roundedRect: r, cornerRadius: 1).cgPath)
-                cg.fillPath()
+
+            // Draw highlighters & tapes first so crisp dark ink sits clearly above them.
+            func drawThumbStroke(_ s: InkStroke) {
+                var strokeTransform = CGAffineTransform(translationX: ox, y: oy).scaledBy(x: scale, y: scale)
+                let cgPath: CGPath
+                if s.tool == .shape || s.shapeKind != nil {
+                    let raw = StrokeRenderer.shapeCGPath(for: s)
+                    cgPath = raw.copy(using: &strokeTransform) ?? raw
+                } else {
+                    let step = max(1, s.points.count / 48)
+                    let mut = CGMutablePath()
+                    let first = s.points[0]
+                    mut.move(to: CGPoint(x: ox + CGFloat(first.x) * scale, y: oy + CGFloat(first.y) * scale))
+                    if s.points.count == 1 {
+                        mut.addLine(to: CGPoint(x: ox + CGFloat(first.x) * scale + 0.35, y: oy + CGFloat(first.y) * scale))
+                    } else {
+                        var idx = step
+                        while idx < s.points.count {
+                            let pt = s.points[idx]
+                            mut.addLine(to: CGPoint(x: ox + CGFloat(pt.x) * scale, y: oy + CGFloat(pt.y) * scale))
+                            idx += step
+                        }
+                        if let last = s.points.last {
+                            mut.addLine(to: CGPoint(x: ox + CGFloat(last.x) * scale, y: oy + CGFloat(last.y) * scale))
+                        }
+                    }
+                    if s.isFillOnlyRegion == true { mut.closeSubpath() }
+                    cgPath = mut
+                }
+                if s.shapeFilled == true {
+                    cg.saveGState()
+                    cg.addPath(cgPath)
+                    if s.isFillOnlyRegion != true { cg.closePath() }
+                    cg.setFillColor(UIColor(hex: s.effectiveFillColorHex).withAlphaComponent(0.28).cgColor)
+                    cg.fillPath()
+                    cg.restoreGState()
+                }
+                if s.isFillOnlyRegion == true { return }
+                let alpha: CGFloat = s.tool == .highlighter ? 0.32 : (s.tool == .pencil ? 0.68 : 0.92)
+                cg.setStrokeColor(UIColor(hex: s.colorHex).withAlphaComponent(alpha).cgColor)
+                let minLW: CGFloat = s.tool == .highlighter ? 0.70 : 0.28
+                cg.setLineWidth(max(minLW, min(2.4, CGFloat(s.baseWidth) * scale)))
+                cg.addPath(cgPath)
+                cg.strokePath()
             }
-            for tp in visibleTapes {
+
+            for (s, _) in visibleStrokes where s.tool == .highlighter {
+                drawThumbStroke(s)
+            }
+            for (tp, _) in visibleTapes {
                 cg.beginPath()
                 cg.move(to: CGPoint(x: ox + CGFloat(tp.points[0].x) * scale, y: oy + CGFloat(tp.points[0].y) * scale))
                 for pt in tp.points.dropFirst() {
                     cg.addLine(to: CGPoint(x: ox + CGFloat(pt.x) * scale, y: oy + CGFloat(pt.y) * scale))
                 }
                 cg.setStrokeColor(UIColor(hex: tp.colorHex).withAlphaComponent(0.65).cgColor)
-                cg.setLineWidth(max(1.0, min(3.0, CGFloat(tp.width) * scale)))
+                cg.setLineWidth(max(0.85, min(2.6, CGFloat(tp.width) * scale)))
                 cg.strokePath()
             }
-            for s in visibleStrokes {
-                let step = max(1, s.points.count / 40)
-                let path = CGMutablePath()
-                let first = s.points[0]
-                path.move(to: CGPoint(x: ox + CGFloat(first.x) * scale, y: oy + CGFloat(first.y) * scale))
-                if s.points.count == 1 {
-                    path.addLine(to: CGPoint(x: ox + CGFloat(first.x) * scale + 0.4, y: oy + CGFloat(first.y) * scale))
-                } else {
-                    var idx = step
-                    while idx < s.points.count {
-                        let pt = s.points[idx]
-                        path.addLine(to: CGPoint(x: ox + CGFloat(pt.x) * scale, y: oy + CGFloat(pt.y) * scale))
-                        idx += step
-                    }
-                    if let last = s.points.last {
-                        path.addLine(to: CGPoint(x: ox + CGFloat(last.x) * scale, y: oy + CGFloat(last.y) * scale))
-                    }
-                }
-                if s.shapeFilled == true {
-                    cg.saveGState()
-                    cg.addPath(path)
-                    cg.closePath()
-                    cg.setFillColor(UIColor(hex: s.effectiveFillColorHex).withAlphaComponent(0.32).cgColor)
-                    cg.fillPath()
-                    cg.restoreGState()
-                }
-                let col = UIColor(hex: s.colorHex).withAlphaComponent(s.tool == .highlighter ? 0.38 : 0.90)
-                cg.setStrokeColor(col.cgColor)
-                cg.setLineWidth(max(0.65, min(2.8, CGFloat(s.baseWidth) * scale * 1.15)))
-                cg.addPath(path)
-                cg.strokePath()
+            for (s, _) in visibleStrokes where s.tool != .highlighter {
+                drawThumbStroke(s)
+            }
+            for (tx, tr) in visibleTexts {
+                let r = CGRect(x: ox + tr.minX * scale, y: oy + tr.minY * scale,
+                               width: max(3, tr.width * scale),
+                               height: max(1.6, tr.height * scale))
+                cg.setStrokeColor(UIColor(hex: tx.colorHex).withAlphaComponent(0.55).cgColor)
+                cg.setLineWidth(0.45)
+                cg.stroke(r)
             }
         }
     }
