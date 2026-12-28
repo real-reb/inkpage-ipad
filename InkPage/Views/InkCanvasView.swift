@@ -66,7 +66,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     weak var pdfPage: PDFPage? {
         didSet {
             if pdfPage !== oldValue {
-                cachedVisualLineEnvelopes = nil
+                smartHighlightAnchorTokenRange = nil
+                lastSmartHighlightRange = nil
             }
         }
     }
@@ -2499,8 +2500,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private let alignHaptic = UISelectionFeedbackGenerator()
 
     // Native PDF text smart-highlight & text-tool selection state
-    private var highlightGlyphs:[Int:CGRect] = [:]
-    private var highlightIndex:Int?
+    private var smartHighlightAnchorTokenRange: ClosedRange<Int>?
+    private var lastSmartHighlightRange: ClosedRange<Int>?
     private var smartHighlightTimer: Timer?
     private var smartHighlightStartPoint: CGPoint = .zero
     private var smartHighlightStartView: CGPoint = .zero
@@ -2539,267 +2540,32 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                       height: r.height)
     }
 
-    private func extractPDFSelection(_ sel: PDFSelection?) -> (text: String, rects: [CGRect], startPt: CGPoint, endPt: CGPoint)? {
-        guard let pdfPage, let sel,
-              let raw = sel.string?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !raw.isEmpty else { return nil }
-        let lines = sel.selectionsByLine()
-        let source = lines.isEmpty ? [sel] : lines
-        let rects = source.compactMap { line -> CGRect? in
-            let b = line.bounds(for: pdfPage)
-            guard let pr = pageCoordRect(fromPDF: b), pr.width > 0.5, pr.height > 0.5 else { return nil }
-            return pr
-        }
-        let normalized = rects.map { normalizeRectToFullLineHeight($0, on: pdfPage) }
-        guard let first = normalized.first, let last = normalized.last else { return nil }
-        return (raw, normalized, CGPoint(x: first.minX+min(1,first.width/2), y: first.midY), CGPoint(x: last.maxX-min(1,last.width/2), y: last.midY))
-    }
-
-    private struct VisualLineEnvelope {
-        var top: CGFloat
-        var bottom: CGFloat
-        var maxGlyphH: CGFloat
-        var midY: CGFloat { (top + bottom) * 0.5 }
-        var height: CGFloat { max(1, bottom - top) }
-    }
-
-    private var cachedVisualLineEnvelopes: [VisualLineEnvelope]?
-
-    /// Computes once per PDF page the unified vertical `[top, bottom]` max-height envelope for every
-    /// visual line across its full horizontal width, so highlighting any character, digit, Latin word,
-    /// punctuation, or CJK glyph at any position on the same line ALWAYS produces identical highlight height!
-    private func pdfCharacterRect(at index: Int, on pdfPage: PDFPage) -> CGRect? {
-        if let direct = pageCoordRect(fromPDF: pdfPage.characterBounds(at: index)),
-           direct.width > 0.15, direct.height > 0.15, direct.width.isFinite, direct.height.isFinite {
-            return direct
-        }
-        // Fallback for PDFKit subsetted CJK glyphs / punctuation whose `characterBounds(at:)` returns zero/empty.
-        if let sel = pdfPage.selection(for: NSRange(location: index, length: 1)),
-           let fallback = pageCoordRect(fromPDF: sel.bounds(for: pdfPage)),
-           fallback.width > 0.15, fallback.height > 0.15, fallback.width.isFinite, fallback.height.isFinite {
-            return fallback
-        }
-        return nil
-    }
-
-    private func visualLineEnvelopes(for pdfPage: PDFPage) -> [VisualLineEnvelope] {
-        if let cached = cachedVisualLineEnvelopes { return cached }
-        let count = pdfPage.numberOfCharacters
-        guard count > 0, let string = pdfPage.string as NSString? else {
-            cachedVisualLineEnvelopes = []
-            return []
-        }
-        struct LineAccum {
-            var top: CGFloat
-            var bottom: CGFloat
-            var maxGlyphH: CGFloat
-            var coreTops: [CGFloat]
-            var coreBots: [CGFloat]
-            var coreHeights: [CGFloat]
-            var glyphCount: Int
-            var midY: CGFloat { (top + bottom) * 0.5 }
-        }
-        var accums: [LineAccum] = []
-        let limit = min(count, string.length)
-        for idx in 0..<limit {
-            let ch = string.substring(with: NSRange(location: idx, length: 1))
-            if ch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
-            guard let glyph = pdfCharacterRect(at: idx, on: pdfPage),
-                  glyph.height > 0.5, glyph.height < 72 else { continue }
-            let isPunct = ch.trimmingCharacters(in: .punctuationCharacters.union(.whitespacesAndNewlines)).isEmpty
-            var matchedIndex: Int?
-            var bestScore: CGFloat = -CGFloat.greatestFiniteMagnitude
-            for li in accums.indices {
-                let line = accums[li]
-                let minH = max(2.0, min(line.maxGlyphH, glyph.height))
-                let vOverlap = min(line.bottom, glyph.maxY) - max(line.top, glyph.minY)
-                let midDiff = abs(line.midY - glyph.midY)
-                if vOverlap > minH * 0.25 || midDiff < minH * 0.45 {
-                    let score = vOverlap - midDiff * 0.5
-                    if score > bestScore {
-                        bestScore = score
-                        matchedIndex = li
-                    }
-                }
-            }
-            if let li = matchedIndex {
-                accums[li].top = min(accums[li].top, glyph.minY)
-                accums[li].bottom = max(accums[li].bottom, glyph.maxY)
-                accums[li].maxGlyphH = max(accums[li].maxGlyphH, glyph.height)
-                accums[li].glyphCount += 1
-                if !isPunct {
-                    accums[li].coreTops.append(glyph.minY)
-                    accums[li].coreBots.append(glyph.maxY)
-                    accums[li].coreHeights.append(glyph.height)
-                }
-            } else {
-                accums.append(LineAccum(
-                    top: glyph.minY,
-                    bottom: glyph.maxY,
-                    maxGlyphH: glyph.height,
-                    coreTops: isPunct ? [] : [glyph.minY],
-                    coreBots: isPunct ? [] : [glyph.maxY],
-                    coreHeights: isPunct ? [] : [glyph.height],
-                    glyphCount: 1
-                ))
-            }
-        }
-        // Build robust per-line envelopes using trimmed percentiles so one noisy OCR/Live Text glyph
-        // never bloats an entire line's highlight thickness.
-        func percentile(_ sorted: [CGFloat], _ p: CGFloat) -> CGFloat {
-            guard !sorted.isEmpty else { return 0 }
-            let idx = min(sorted.count - 1, max(0, Int((CGFloat(sorted.count - 1) * p).rounded())))
-            return sorted[idx]
-        }
-        var lines: [VisualLineEnvelope] = []
-        var counts: [Int] = []
-        for acc in accums {
-            if acc.coreHeights.count >= 3 {
-                let sh = acc.coreHeights.sorted()
-                let medH = percentile(sh, 0.50)
-                // Filter out tiny subscripts (< 0.60 * medH) and giant OCR outliers (> 1.45 * medH)
-                var filtTops: [CGFloat] = []
-                var filtBots: [CGFloat] = []
-                for k in acc.coreHeights.indices {
-                    let h = acc.coreHeights[k]
-                    if h >= medH * 0.60 && h <= medH * 1.45 {
-                        filtTops.append(acc.coreTops[k])
-                        filtBots.append(acc.coreBots[k])
-                    }
-                }
-                if filtTops.isEmpty {
-                    filtTops = acc.coreTops
-                    filtBots = acc.coreBots
-                }
-                let st = filtTops.sorted()
-                let sb = filtBots.sorted()
-                var rTop = percentile(st, 0.15)
-                var rBot = percentile(sb, 0.85)
-                if rBot - rTop < medH {
-                    let mid = (rTop + rBot) * 0.5
-                    rTop = mid - medH * 0.5
-                    rBot = mid + medH * 0.5
-                }
-                lines.append(VisualLineEnvelope(top: rTop, bottom: rBot, maxGlyphH: medH))
-                counts.append(acc.glyphCount)
-            } else {
-                lines.append(VisualLineEnvelope(top: acc.top, bottom: acc.bottom, maxGlyphH: acc.maxGlyphH))
-                counts.append(acc.glyphCount)
-            }
-        }
-        let zipped = zip(lines, counts).sorted { $0.0.midY < $1.0.midY }
-        lines = zipped.map { $0.0 }
-        counts = zipped.map { $0.1 }
-
-        // Unify body-text line heights across the page:
-        // - Clamps OCR-bloated lines (too tall/wide) down to consistent body line height.
-        // - Expands OCR-crushed short lines (like "C_s 作用。") upward from baseline so tops are fully covered.
-        let bodyCandidates = lines.indices.compactMap { counts[$0] >= 4 ? lines[$0].height : nil }.sorted()
-        let fallbackCandidates = lines.map { $0.height }.sorted()
-        let refPool = bodyCandidates.count >= 2 ? bodyCandidates : fallbackCandidates
-        if refPool.count >= 2 {
-            let bodyH = percentile(refPool, 0.50)
-            for i in lines.indices {
-                let h = lines[i].height
-                // Only normalize lines in the same body-font range (preserve large headings & tiny footnotes).
-                guard h >= bodyH * 0.50 && h <= bodyH * 1.65 else { continue }
-                if h > bodyH * 1.12 {
-                    let targetH = bodyH * 1.05
-                    let mid = lines[i].midY
-                    lines[i].top = mid - targetH * 0.5
-                    lines[i].bottom = mid + targetH * 0.5
-                } else if h < bodyH * 0.94 {
-                    // Short/low OCR line boxes typically hug the baseline and clip character tops: expand upward.
-                    let bot = lines[i].bottom
-                    lines[i].top = bot - bodyH
-                }
-            }
-        }
-
-        if lines.count > 1 {
-            for i in 1..<lines.count {
-                // Only trim actual vertical overlap (never slice off tight textbook/OCR ascenders or subscripts).
-                let minGap: CGFloat = 0.6
-                let actualGap = lines[i].top - lines[i - 1].bottom
-                if actualGap < minGap {
-                    let trim = (minGap - actualGap) * 0.5
-                    let tPrev = min(trim, max(0, (lines[i - 1].height - 4.0) * 0.15))
-                    let tCur = min(trim, max(0, (lines[i].height - 4.0) * 0.15))
-                    lines[i - 1].bottom = max(lines[i - 1].top + 4.0, lines[i - 1].bottom - tPrev)
-                    lines[i].top = min(lines[i].bottom - 4.0, lines[i].top + tCur)
-                }
-            }
-        }
-        cachedVisualLineEnvelopes = lines
-        return lines
-    }
-
-    private func normalizeRectToFullLineHeight(_ rect: CGRect, on pdfPage: PDFPage) -> CGRect {
-        let lines = visualLineEnvelopes(for: pdfPage)
-        guard !lines.isEmpty else { return rect }
-        var best: VisualLineEnvelope?
-        var bestScore: CGFloat = -CGFloat.greatestFiniteMagnitude
-        for line in lines {
-            let minH = max(2.0, min(line.height, rect.height))
-            let vOverlap = min(line.bottom, rect.maxY) - max(line.top, rect.minY)
-            let midDiff = abs(line.midY - rect.midY)
-            if vOverlap > minH * 0.18 || midDiff < max(line.height, rect.height) * 0.58 {
-                let score = vOverlap - midDiff * 0.5
-                if score > bestScore {
-                    bestScore = score
-                    best = line
-                }
-            }
-        }
-        guard let matched = best else { return rect }
-        // Adopt the robust, body-unified visual line envelope directly so bloated OCR lines shrink
-        // cleanly and crushed short lines expand cleanly to match surrounding text.
-        return CGRect(x: rect.minX, y: matched.top, width: rect.width, height: matched.height)
-    }
-
-    private func pdfWordAt(_ pagePt: CGPoint) -> (text: String, rects: [CGRect], startPt: CGPoint, endPt: CGPoint)? {
-        guard let pdfPage, let p = pdfCoord(fromPage: pagePt) else { return nil }
-        let i = pdfPage.characterIndex(at:p)
-        guard i >= 0, i < pdfPage.numberOfCharacters, let string = pdfPage.string as NSString?,
-              i < string.length, pdfPage.characterBounds(at:i).insetBy(dx:-1,dy:-1).contains(p) else { return nil }
-        let range = string.rangeOfComposedCharacterSequence(at:i)
-        let token = string.substring(with:range)
-        if token.range(of:"^[a-zA-Z0-9]$",options:.regularExpression) != nil,
-           let word = extractPDFSelection(pdfPage.selectionForWord(at:p)), word.rects.count == 1,
-           word.text.range(of:"^[a-zA-Z0-9’'-]+$",options:.regularExpression) != nil { return word }
-        guard let rawRect = pdfCharacterRect(at: i, on: pdfPage),
-              !token.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else { return nil }
-        let rect = normalizeRectToFullLineHeight(rawRect, on: pdfPage)
-        let center = CGPoint(x:rect.midX,y:rect.midY)
-        return (token,[rect],center,center)
+    private func pdfWordAt(_ pagePt: CGPoint) -> (text: String, rects: [CGRect], startPt: CGPoint, endPt: CGPoint, tokenRange: ClosedRange<Int>)? {
+        guard !isInfiniteWhiteboard, let pdfPage,
+              let hit = PDFTextLayoutEngine.shared.wordOrToken(at: pagePt, on: pdfPage) else { return nil }
+        return (hit.text, hit.rects, hit.startPt, hit.endPt, hit.tokenRange)
     }
 
     private func pdfRange(from aPage: CGPoint, to bPage: CGPoint) -> (text: String, rects: [CGRect], startPt: CGPoint, endPt: CGPoint)? {
-        guard let pdfPage, let pa = pdfCoord(fromPage: aPage), let pb = pdfCoord(fromPage: bPage) else { return nil }
-        if hypot(aPage.x - bPage.x, aPage.y - bPage.y) < 4 {
-            return pdfWordAt(aPage)
-        }
-        let i = pdfPage.characterIndex(at:pa)
-        guard i >= 0, i < pdfPage.numberOfCharacters else { return nil }
-        var j = pdfPage.characterIndex(at:pb)
-        if isSmartHighlightingPDF {
-            let anchor = pdfPage.characterBounds(at:i)
-            if abs(anchor.midY-pb.y) < anchor.height*0.62 {
-                j = pdfPage.characterIndex(at:CGPoint(x:pb.x,y:anchor.midY))
+        guard !isInfiniteWhiteboard, let pdfPage else { return nil }
+        if !isSmartHighlightingPDF && hypot(aPage.x - bPage.x, aPage.y - bPage.y) < 4 {
+            if let word = pdfWordAt(aPage) {
+                return (word.text, word.rects, word.startPt, word.endPt)
             }
-            guard j >= 0, j < pdfPage.numberOfCharacters, j != highlightIndex else { return nil }
-            highlightIndex = j
+            return nil
         }
-        if i == j { return pdfWordAt(aPage) }
-        guard i >= 0, j >= 0, max(i,j) < pdfPage.numberOfCharacters else { return nil }
-        let range = NSRange(location:min(i,j),length:abs(i-j)+1)
-        guard range.length <= 2048 else { return extractPDFSelection(pdfPage.selection(for:range)) }
-        // PDFKit line selections can expand into adjacent text runs. Keep the
-        // same glyph boxes as the initial hit and coalesce only on one baseline.
-        guard let string = pdfPage.string as NSString?, NSMaxRange(range) <= string.length else { return nil }
-        let bands = normalizedLineBands(for: range, on: pdfPage, string: string)
-        guard let first = bands.first, let last = bands.last else { return nil }
-        return (string.substring(with: range), bands, CGPoint(x: first.minX, y: first.midY), CGPoint(x: last.maxX, y: last.midY))
+        let anchor = isSmartHighlightingPDF ? smartHighlightAnchorTokenRange : nil
+        guard let res = PDFTextLayoutEngine.shared.rangeSelection(
+            from: aPage,
+            to: bPage,
+            anchorRange: anchor,
+            on: pdfPage
+        ) else { return nil }
+        if isSmartHighlightingPDF {
+            if res.tokenRange == lastSmartHighlightRange { return nil }
+            lastSmartHighlightRange = res.tokenRange
+        }
+        return (res.text, res.rects, res.startPt, res.endPt)
     }
 
     private func globalScreenRect(forPageRect pageRect: CGRect) -> CGRect {
@@ -2807,259 +2573,18 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         return convert(vr, to: nil)
     }
 
-    /// Nearest-character lookup around a PDF coordinate so crossing inter-line whitespace NEVER
-    /// falls back to `0` or `lastIdx` (which previously flashed the entire page in highlight!).
-    private func nearestPDFCharacterIndex(on pdfPage: PDFPage, near pt: CGPoint) -> Int? {
-        let count = pdfPage.numberOfCharacters
-        guard count > 0 else { return nil }
-        let direct = pdfPage.characterIndex(at: pt)
-        if direct >= 0 && direct < count { return direct }
-        let probeOffsets: [(CGFloat, CGFloat)] = [
-            (-3, 0), (3, 0), (0, -2.5), (0, 2.5),
-            (-6, 0), (6, 0), (-4, -3), (4, -3), (-4, 3), (4, 3)
-        ]
-        for (dx, dy) in probeOffsets {
-            let idx = pdfPage.characterIndex(at: CGPoint(x: pt.x + dx, y: pt.y + dy))
-            if idx >= 0 && idx < count { return idx }
-        }
-        return nil
-    }
-
     /// Generalized N-page native PDF character range extractor.
-    /// Pass `startPt = nil` to begin at character 0 of this page, and/or `endPt = nil` to extend to the last character.
+    /// Pass `startPt = nil` to begin at token 0 of this page, and/or `endPt = nil` to extend to the last token.
     func pdfCharacterRange(from startPt: CGPoint?, to endPt: CGPoint?) -> (text: String, rects: [CGRect])? {
-        guard let pdfPage, pdfPage.numberOfCharacters > 0, let string = pdfPage.string as NSString? else { return nil }
-        let lastIdx = pdfPage.numberOfCharacters - 1
-        let i: Int
-        if let startPt {
-            guard let pa = pdfCoord(fromPage: startPt),
-                  let hit = nearestPDFCharacterIndex(on: pdfPage, near: pa) else { return nil }
-            i = min(hit, lastIdx)
-        } else {
-            i = 0
-        }
-        let j: Int
-        if let endPt {
-            guard let pb = pdfCoord(fromPage: endPt) else { return nil }
-            var hit = pdfPage.characterIndex(at: pb)
-            if startPt != nil {
-                let anchor = pdfPage.characterBounds(at: i)
-                if abs(anchor.midY - pb.y) < anchor.height * 0.55 {
-                    let snapped = pdfPage.characterIndex(at: CGPoint(x: pb.x, y: anchor.midY))
-                    if snapped >= 0 && snapped <= lastIdx { hit = snapped }
-                }
-            }
-            if hit < 0 || hit > lastIdx {
-                // Crossing blank inter-line whitespace: probe nearby glyph only; NEVER jump to `lastIdx`!
-                guard let near = nearestPDFCharacterIndex(on: pdfPage, near: pb) else { return nil }
-                hit = near
-            }
-            j = min(hit, lastIdx)
-        } else {
-            j = lastIdx
-        }
-        let lo = min(i, j)
-        let hi = max(i, j)
-        let range = NSRange(location: lo, length: hi - lo + 1)
-        guard range.length > 0, NSMaxRange(range) <= string.length else { return nil }
-        let bands = normalizedLineBands(for: range, on: pdfPage, string: string)
-        guard !bands.isEmpty else { return nil }
-        return (string.substring(with: range), bands)
-    }
-
-    private func normalizedLineBands(for range: NSRange, on pdfPage: PDFPage, string: NSString) -> [CGRect] {
-        struct LineGroup {
-            var rect: CGRect
-            var maxGlyphH: CGFloat
-            var typicalTop: CGFloat
-            var typicalBottom: CGFloat
-            var hasFullGlyph: Bool
-            var lineIdx: Int?
-        }
-        let lineEnvelopes = visualLineEnvelopes(for: pdfPage)
-        func visualLineIndex(for glyph: CGRect) -> Int? {
-            var bestIdx: Int?
-            var bestScore: CGFloat = -CGFloat.greatestFiniteMagnitude
-            for (li, line) in lineEnvelopes.enumerated() {
-                let minH = max(2.0, min(line.height, glyph.height))
-                let vOverlap = min(line.bottom, glyph.maxY) - max(line.top, glyph.minY)
-                let midDiff = abs(line.midY - glyph.midY)
-                if vOverlap > minH * 0.15 || midDiff < max(line.height, glyph.height) * 0.62 {
-                    let score = vOverlap - midDiff * 0.5
-                    if score > bestScore {
-                        bestScore = score
-                        bestIdx = li
-                    }
-                }
-            }
-            return bestIdx
-        }
-        var groups: [LineGroup] = []
-        var forceNewLine = false
-        for index in range.location..<NSMaxRange(range) {
-            let ch = string.substring(with: NSRange(location: index, length: 1))
-            if ch == "\n" || ch == "\r" {
-                forceNewLine = true
-                continue
-            }
-            if ch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
-            guard let glyph = highlightGlyphs[index] ?? pdfCharacterRect(at: index, on: pdfPage),
-                  glyph.width > 0, glyph.height > 0, glyph.width.isFinite, glyph.height.isFinite else { continue }
-            if isSmartHighlightingPDF { highlightGlyphs[index] = glyph }
-            let isPunct = ch.trimmingCharacters(in: .punctuationCharacters.union(.whitespacesAndNewlines)).isEmpty
-            let curLineIdx = visualLineIndex(for: glyph)
-            if !forceNewLine, var last = groups.last {
-                let minH = max(2.0, min(last.maxGlyphH, glyph.height))
-                let refH = max(last.maxGlyphH, glyph.height)
-                let baseTop = last.hasFullGlyph ? last.typicalTop : last.rect.minY
-                let baseBot = last.hasFullGlyph ? last.typicalBottom : last.rect.maxY
-                let baseMid = (baseTop + baseBot) * 0.5
-                let vOverlap = min(baseBot, glyph.maxY) - max(baseTop, glyph.minY)
-                // Keep punctuation (e.g. "、", "，") & mixed Latin/CJK on the same visual line together!
-                let sameVisualLine = (curLineIdx != nil && curLineIdx == last.lineIdx)
-                let sameLineY = sameVisualLine || vOverlap > minH * 0.20 || abs(baseMid - glyph.midY) < (isPunct ? refH * 0.68 : minH * 0.48)
-                let horizClose = glyph.minX <= last.rect.maxX + refH * 3.2 && glyph.maxX >= last.rect.minX - refH * 3.2
-                if sameLineY && horizClose {
-                    last.rect = last.rect.union(glyph)
-                    if !isPunct && glyph.height >= last.maxGlyphH * 0.65 {
-                        if !last.hasFullGlyph {
-                            last.typicalTop = glyph.minY
-                            last.typicalBottom = glyph.maxY
-                            last.hasFullGlyph = true
-                        } else {
-                            last.typicalTop = min(last.typicalTop, glyph.minY)
-                            last.typicalBottom = max(last.typicalBottom, glyph.maxY)
-                        }
-                        last.maxGlyphH = max(last.maxGlyphH, glyph.height)
-                    }
-                    if last.lineIdx == nil { last.lineIdx = curLineIdx }
-                    groups[groups.count - 1] = last
-                    continue
-                }
-            }
-            forceNewLine = false
-            groups.append(LineGroup(
-                rect: glyph,
-                maxGlyphH: glyph.height,
-                typicalTop: glyph.minY,
-                typicalBottom: glyph.maxY,
-                hasFullGlyph: !isPunct,
-                lineIdx: curLineIdx
-            ))
-        }
-        let fallbackH = groups.first(where: { $0.hasFullGlyph }).map { $0.typicalBottom - $0.typicalTop }
-        var bands: [CGRect] = groups.map { g in
-            let rawBand: CGRect
-            if g.hasFullGlyph {
-                // Keep subscripts/descenders from `g.rect` while unifying with full glyph bounds.
-                let top = min(g.rect.minY, g.typicalTop)
-                let bottom = max(g.rect.maxY, g.typicalBottom)
-                rawBand = CGRect(x: g.rect.minX, y: top, width: g.rect.width, height: max(bottom - top, g.maxGlyphH))
-            } else if let h = fallbackH, h > g.rect.height {
-                let bottom = g.rect.maxY
-                rawBand = CGRect(x: g.rect.minX, y: bottom - h, width: g.rect.width, height: h)
-            } else {
-                rawBand = g.rect
-            }
-            // Unify height across the ENTIRE visual line (left to right) so highlighting any position
-            // on the same line ALWAYS uses that line's full maximum glyph height!
-            return normalizeRectToFullLineHeight(rawBand, on: pdfPage)
-        }
-        // Coalesce any fragmented same-line bands (e.g. when PDFKit omits bounds for a subsetted CJK glyph
-        // or punctuation like "、" / "本" mid-line) so NO character inside a highlighted line is ever skipped!
-        if bands.count > 1 {
-            let sorted = bands.sorted { a, b in
-                let tol = min(a.height, b.height) * 0.45
-                if abs(a.midY - b.midY) < tol { return a.minX < b.minX }
-                return a.midY < b.midY
-            }
-            var merged: [CGRect] = []
-            for r in sorted {
-                if var prev = merged.last,
-                   abs(prev.midY - r.midY) < min(prev.height, r.height) * 0.45,
-                   r.minX <= prev.maxX + max(prev.height, r.height) * 3.2 {
-                    let top = min(prev.minY, r.minY)
-                    let bot = max(prev.maxY, r.maxY)
-                    prev = CGRect(x: min(prev.minX, r.minX), y: top, width: max(prev.maxX, r.maxX) - min(prev.minX, r.minX), height: bot - top)
-                    merged[merged.count - 1] = prev
-                } else {
-                    merged.append(r)
-                }
-            }
-            bands = merged
-        }
-        // Unify line heights across multi-line selections so no line is noticeably fatter or thinner than its neighbors.
-        if bands.count >= 2 {
-            let sortedH = bands.map { $0.height }.sorted()
-            let bodyH = sortedH[sortedH.count / 2]
-            for bi in bands.indices {
-                var b = bands[bi]
-                guard b.height >= bodyH * 0.50 && b.height <= bodyH * 1.65 else { continue }
-                if b.height > bodyH * 1.12 {
-                    let targetH = bodyH * 1.05
-                    let mid = b.midY
-                    b.origin.y = mid - targetH * 0.5
-                    b.size.height = targetH
-                } else if b.height < bodyH * 0.94 {
-                    let bot = b.maxY
-                    b.origin.y = bot - bodyH
-                    b.size.height = bodyH
-                }
-                bands[bi] = b
-            }
-        }
-        // Gently cover trailing punctuation (e.g. "、", "。") from PDFKit's line selection without bloating height or left margin.
-        if let sel = pdfPage.selection(for: range) {
-            let selLines = sel.selectionsByLine().compactMap { line -> CGRect? in
-                guard let pr = pageCoordRect(fromPDF: line.bounds(for: pdfPage)),
-                      pr.width > 0.5, pr.height > 0.5, pr.height < 72 else { return nil }
-                return pr
-            }
-            if !selLines.isEmpty {
-                for bi in bands.indices {
-                    var b = bands[bi]
-                    for sr in selLines {
-                        let minH = max(2.0, min(b.height, sr.height))
-                        let vOverlap = min(b.maxY, sr.maxY) - max(b.minY, sr.minY)
-                        let hOverlap = min(b.maxX, sr.maxX) - max(b.minX, sr.minX)
-                        if vOverlap > minH * 0.40 && hOverlap > 0 && sr.height <= b.height * 1.35 {
-                            let maxRightExpand = max(b.height * 0.85, 10.0)
-                            if sr.maxX > b.maxX && (sr.maxX - b.maxX) <= maxRightExpand {
-                                b.size.width = sr.maxX - b.minX
-                            }
-                        }
-                    }
-                    bands[bi] = b
-                }
-            }
-        }
-        // Resolve only actual vertical overlap between adjacent lines (never chop off character tops/subscripts).
-        if bands.count > 1 {
-            let order = bands.indices.sorted { bands[$0].midY < bands[$1].midY }
-            for idx in 1..<order.count {
-                let prevI = order[idx - 1]
-                let curI = order[idx]
-                var a = bands[prevI]
-                var b = bands[curI]
-                let horizOverlap = min(a.maxX, b.maxX) - max(a.minX, b.minX)
-                guard horizOverlap > -4 else { continue }
-                let minGap: CGFloat = 0.4
-                let actualGap = b.minY - a.maxY
-                if actualGap < minGap {
-                    let trim = (minGap - actualGap) * 0.5
-                    let maxTrimA = max(0, (a.height - 4.0) * 0.12)
-                    let maxTrimB = max(0, (b.height - 4.0) * 0.12)
-                    let tA = min(trim, maxTrimA)
-                    let tB = min(trim, maxTrimB)
-                    a.size.height = max(4.0, a.height - tA)
-                    b.origin.y += tB
-                    b.size.height = max(4.0, b.height - tB)
-                    bands[prevI] = a
-                    bands[curI] = b
-                }
-            }
-        }
-        return bands
+        guard !isInfiniteWhiteboard, let pdfPage else { return nil }
+        let anchor: ClosedRange<Int>? = (isSmartHighlightingPDF || smartHighlightAnchorTokenRange != nil)
+            ? smartHighlightAnchorTokenRange : nil
+        return PDFTextLayoutEngine.shared.characterRange(
+            from: startPt,
+            to: endPt,
+            anchorRange: anchor,
+            on: pdfPage
+        )
     }
 
     func deferSmartHighlightPreviewClearUntilStaticRender() {
@@ -3221,7 +2746,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         smartFillTimer?.invalidate()
         smartFillTimer = nil
         didTriggerSmartFill = false
-        guard !isInfiniteWhiteboard, pdfPage != nil, pdfWordAt(point) != nil else { return }
+        guard !isInfiniteWhiteboard, let pdfPage,
+              PDFTextLayoutEngine.shared.shouldArmSmartHighlight(at: point, on: pdfPage) else { return }
         smartHighlightStartPoint = point
         smartHighlightStartView = viewLoc
         let timer = Timer(timeInterval: 0.34, repeats: false) { [weak self] _ in
@@ -3231,14 +2757,13 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                       let hit = self.pdfWordAt(self.smartHighlightStartPoint) else { return }
                 self.smartHighlightTimer = nil
                 self.isSmartHighlightingPDF = true
+                self.smartHighlightAnchorTokenRange = hit.tokenRange
+                self.lastSmartHighlightRange = hit.tokenRange
                 self.livePoints.removeAll()
                 self.predictions.removeAll()
                 if self.usingGPU {
                     self.gpuInk?.cancelActiveStroke()
                     self.usingGPU = false
-                }
-                if let first = hit.rects.first {
-                    self.smartHighlightStartPoint = CGPoint(x:first.midX,y:first.midY)
                 }
                 self.smartHighlightText = hit.text
                 self.smartHighlightRects = hit.rects
@@ -11647,6 +11172,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 }
                 smartHighlightRects = []
                 smartHighlightText = ""
+                smartHighlightAnchorTokenRange = nil
+                lastSmartHighlightRange = nil
                 finishTouchSession()
                 return
             }
@@ -11730,8 +11257,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         onSelectionDragActiveChanged?(false)
         suppressedEmptyLayerErase = false
         eraseBitmapContext = nil
-        highlightGlyphs.removeAll(keepingCapacity:true)
-        highlightIndex = nil
+        smartHighlightAnchorTokenRange = nil
+        lastSmartHighlightRange = nil
         lastPulse = nil
         drawOrigin = nil
         boxGuide.removeFromSuperlayer()

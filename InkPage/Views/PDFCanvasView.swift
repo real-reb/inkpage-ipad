@@ -647,6 +647,9 @@ struct PDFCanvasView: UIViewRepresentable {
                     night: isNight,
                     scale: scale
                 )
+                if offset == 1 {
+                    PDFTextLayoutEngine.shared.prewarm(pdfPage: pdfPage)
+                }
             }
         }
 
@@ -703,6 +706,7 @@ struct PDFCanvasView: UIViewRepresentable {
             }
             canvas.setZoomRenderScale(zoomScale)
             preloadAdjacentPages(around: index)
+            PDFTextLayoutEngine.shared.prewarm(pdfPage: page)
             canvas.replayAudio = viewModel.replayAudio
             canvas.syncTextEditor(viewModel)
             canvas.searchHighlightRects = viewModel.searchHighlights[index] ?? []
