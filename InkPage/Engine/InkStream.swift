@@ -499,8 +499,10 @@ final class InkStream {
         let storeCalAngles = stroke.tool == .calligraphyBrush && calAspect < 0.99
         if points.count < 2 {
             var p = points[0]
-            let w = variable ? BrushMath.width(for: stroke, point: p, direction: 0, velocity: 0) : stroke.baseWidth
-            if storeCalAngles {
+            let calligraphyEntryParam = BrushMath.clamp(stroke.flowEntry ?? ToolSettings.CalligraphyDefaults.entry, 0, 1)
+            let w: Double
+            if variable && storeCalAngles {
+                let effPressure = BrushMath.lerp(p.pressure, max(p.pressure, 0.36), 0.35 + 0.65 * calligraphyEntryParam)
                 let baseAngle = (stroke.nibAngleDegrees ?? 45.0) * .pi / 180.0
                 let calNib: Double
                 if p.altitude > 0.01 && p.altitude < 1.34 {
@@ -514,6 +516,10 @@ final class InkStream {
                 } else {
                     calNib = baseAngle
                 }
+                let exitFloor = stroke.baseWidth * BrushMath.lerp(0.20, 0.035, BrushMath.clamp(stroke.flowTaper ?? ToolSettings.CalligraphyDefaults.taper, 0, 1))
+                let rawW = BrushMath.calligraphyWidth(stroke, pressure: effPressure, speed: 0,
+                                                    direction: calNib, nib: calNib, altitude: p.altitude)
+                w = max(min(0.12, exitFloor), max(exitFloor, rawW))
                 p.azimuth = calNib
                 if let sink { sink([p], [w]); return path }
                 spineOut = [BakedInkNode(x: (p.x * 200.0).rounded() / 200.0,
@@ -522,6 +528,7 @@ final class InkStream {
                                          a: (calNib * 100.0).rounded() / 100.0)]
                 return Self.ribbonPath(from: spineOut, aspect: calAspect)
             }
+            w = variable ? BrushMath.width(for: stroke, point: p, direction: 0, velocity: 0) : stroke.baseWidth
             if let sink { sink(points,[w]); return path }
             path.addEllipse(in: CGRect(x:p.x-w/2, y:p.y-w/2, width:w, height:w))
             return path
@@ -603,18 +610,15 @@ final class InkStream {
             let direction: Double
             if isCalligraphy {
                 // Strictly causal backward arc-length velocity & arc-smoothed tangent for calligraphy:
-                // 1) Eliminates fake chord-velocity collapse at sharp hairpin turns (arcV stays true even on 150° reversals).
-                // 2) Eliminates retroactive 1-frame chisel jump when future samples cross a corner.
+                // zero lookahead so already-drawn ink never changes width or chisel angle as new samples arrive.
                 let rawDir: Double
                 if lo < i {
                     let dt = max(0.002, p.time - a.time)
                     rawV = max(0.0, lengths[i] - lengths[lo]) / dt
                     rawDir = atan2(p.y - a.y, p.x - a.x)
                 } else {
-                    let b = (i + 1 < points.count) ? points[i + 1] : sample(end + 1)
-                    let dt = max(0.002, b.time - p.time)
-                    rawV = hypot(b.x - p.x, b.y - p.y) / dt
-                    rawDir = atan2(b.y - p.y, b.x - p.x)
+                    rawV = 0.0
+                    rawDir = (stroke.nibAngleDegrees ?? 45.0) * .pi / 180.0
                 }
                 if let prevDir = state.direction, segDist > 0 {
                     let alpha = 1.0 - exp(-segDist / calDirTau)
@@ -693,11 +697,11 @@ final class InkStream {
                     var bendMod = 0.0
                     var cLo = i
                     while cLo > 0 && (lengths[i] - lengths[cLo]) < cornerProbe { cLo -= 1 }
-                    var cHi = i
-                    while cHi < points.count - 1 && (lengths[cHi] - lengths[i]) < cornerProbe { cHi += 1 }
-                    if cLo < i && i < cHi {
-                        let u1x = p.x - points[cLo].x, u1y = p.y - points[cLo].y
-                        let u2x = points[cHi].x - p.x, u2y = points[cHi].y - p.y
+                    var cMid = i
+                    while cMid > cLo && (lengths[i] - lengths[cMid]) < cornerProbe * 0.5 { cMid -= 1 }
+                    if cLo < cMid && cMid < i {
+                        let u1x = points[cMid].x - points[cLo].x, u1y = points[cMid].y - points[cLo].y
+                        let u2x = p.x - points[cMid].x, u2y = p.y - points[cMid].y
                         let m1 = hypot(u1x, u1y), m2 = hypot(u2x, u2y)
                         if m1 > 0.12 && m2 > 0.12 {
                             let ang = acos(BrushMath.clamp((u1x * u2x + u1y * u2y) / (m1 * m2), -1, 1))
@@ -759,6 +763,30 @@ final class InkStream {
             } else {
                 w = BrushMath.width(for: stroke, point: p, direction: direction, velocity: v)
             }
+            var calCausalRelease = 0.0
+            if isCalligraphy {
+                let taperStrength = BrushMath.clamp(flowTaperParam, 0, 1)
+                let touchdownGuard = max(0.8, stroke.baseWidth * 0.75)
+                if taperStrength > 0.02 && lengths[i] > touchdownGuard && p.pressure < 0.38 {
+                    var cPrior = p
+                    var cTravel = 0.0
+                    for j in stride(from: i - 1, through: 0, by: -1) {
+                        let cand = points[j]
+                        cTravel += hypot(cPrior.x - cand.x, cPrior.y - cand.y)
+                        cPrior = cand
+                        if cTravel >= max(1.4, stroke.baseWidth * 1.8) || (p.time - cPrior.time) >= 0.04 { break }
+                    }
+                    let cDrop = max(0.0, cPrior.pressure - p.pressure)
+                    let cEndSpd = (cTravel / max(0.004, p.time - cPrior.time)) * (1.8 / max(0.35, stroke.baseWidth))
+                    let cMotion = BrushMath.smoothstep(35.0, 320.0, cEndSpd)
+                    let dropGate = BrushMath.smoothstep(0.025, 0.14, cDrop) * (1.0 - BrushMath.smoothstep(0.10, 0.38, p.pressure))
+                    let lightTip = (1.0 - BrushMath.smoothstep(0.04, 0.18, p.pressure)) * max(0.35, cMotion)
+                    calCausalRelease = max(dropGate, lightTip)
+                    if calCausalRelease > 0.01 {
+                        w *= 1.0 - BrushMath.clamp(0.88 * calCausalRelease * taperStrength, 0, 0.90)
+                    }
+                }
+            }
             if rounded && lengths[i] == 0, let ratio = stroke.landingWidthRatio {
                 w = stroke.baseWidth * ratio
             }
@@ -770,8 +798,9 @@ final class InkStream {
                 if isCalligraphy {
                     // Balanced arc-length damping + non-bulbous slope guard prevents sudden pinching & sausage blobs at bends.
                     let tauUp = BrushMath.lerp(0.64, 0.40, calligraphyFlexParam)
-                    let tauDown = BrushMath.lerp(0.52, 0.30, calligraphyFlexParam)
-                    tau = max(0.42, stroke.baseWidth * (w > old ? tauUp : tauDown))
+                    let baseTauDown = BrushMath.lerp(0.52, 0.30, calligraphyFlexParam)
+                    let tauDown = calCausalRelease > 0.15 ? baseTauDown * BrushMath.lerp(1.0, 0.42, calCausalRelease) : baseTauDown
+                    tau = max(0.30, stroke.baseWidth * (w > old ? tauUp : tauDown))
                 } else if varHighlighter {
                     tau = max(0.30, stroke.baseWidth * 0.32)
                 } else if profiled && !calibrated {
@@ -788,7 +817,8 @@ final class InkStream {
                 if isCalligraphy && dist > 0 {
                     let inEntryFlare = lengths[i] < max(1.2, stroke.baseWidth * 1.25)
                     let maxGrowRate = inEntryFlare ? 1.45 : BrushMath.lerp(0.75, 1.05, calligraphyFlexParam)
-                    let maxShrinkRate = BrushMath.lerp(0.80, 1.12, calligraphyFlexParam)
+                    let baseShrink = BrushMath.lerp(0.80, 1.12, calligraphyFlexParam)
+                    let maxShrinkRate = calCausalRelease > 0.15 ? BrushMath.lerp(baseShrink, 1.85, calCausalRelease) : baseShrink
                     if nextW > old {
                         nextW = min(nextW, old + max(0.015, maxGrowRate * dist))
                     } else {
@@ -843,27 +873,9 @@ final class InkStream {
                 continue
             }
             if isCalligraphy {
-                // Pressure-release-gated compact exit blade (<= 1.65*bw, capped at 4.8pt):
-                // While pressing & writing steadily (low pressureDrop), cut == 0 so ink emerges at 100%
-                // final width the instant the nib touches down (ZERO outward blooming, ZERO retroactive thickening!).
-                // The moment pressure drops or the pen flicks lightly off paper, the very tip sharpens cleanly into 出锋.
+                // Strictly causal exit width floor: because calCausalRelease already shaped the current tip
+                // using only 0...i, already-committed segments NEVER retroactively thin or recover.
                 let taperStrength = BrushMath.clamp(flowTaperParam, 0, 1)
-                let dropGate = BrushMath.smoothstep(0.012, 0.085, pressureDrop)
-                let lightTipGate = 1.0 - BrushMath.smoothstep(0.06, 0.22, last.pressure)
-                let lightFlickGate = max(lightTipGate * (0.45 + 0.55 * motion), (1.0 - BrushMath.smoothstep(0.12, 0.30, last.pressure)) * motion)
-                let exitTrigger = max(dropGate, lightFlickGate)
-                let calDesired = min(14.0, stroke.baseWidth * (1.35 + 1.35 * taperStrength))
-                let calTaper = min(calDesired, min(state.length * 0.26, state.length - phase))
-                let calShort = BrushMath.smoothstep(stroke.baseWidth * 0.85, max(1.8, stroke.baseWidth * 2.0), state.length)
-                let distFromEnd = state.length - lengths[i]
-                let touchdownGuard = max(0.8, stroke.baseWidth * 0.75)
-                if endChunk && stroke.restedAtLift != true && exitTrigger > 0.02 && lengths[i] > touchdownGuard && calTaper > 0.08 && distFromEnd < calTaper && taperStrength > 0.02 {
-                    let u = BrushMath.clamp(distFromEnd / calTaper, 0, 1) // 1 at taper start -> 0 at exit tip
-                    let tip = 1.0 - u
-                    let cut = BrushMath.clamp(0.965 * exitTrigger * taperStrength, 0, 0.965)
-                    let bladeProfile = pow(tip, 0.95)
-                    w *= 1.0 - calShort * cut * bladeProfile
-                }
                 let exitFloor = stroke.baseWidth * BrushMath.lerp(0.20, 0.035, taperStrength)
                 widths.append(max(min(0.12, exitFloor), max(exitFloor, w)))
                 continue

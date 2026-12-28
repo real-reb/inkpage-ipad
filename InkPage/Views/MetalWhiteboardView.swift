@@ -1637,7 +1637,9 @@ static inline float sdUnevenCapsuleWB(float2 p, float h, float r1, float r2) {
 }
 
 fragment float4 wbInkAlphaFragment(InkRaster in [[stage_in]], constant StrokeUniforms &u [[buffer(1)]]) {
-    float d = sdUnevenCapsuleWB(in.uv, in.shape.x, in.shape.y, in.shape.z);
+    float d = (in.shape.w < -0.5f)
+        ? (length(float2(in.uv.x, abs(in.uv.y) + 0.2727f * in.shape.y)) - 1.1527f * in.shape.y)
+        : sdUnevenCapsuleWB(in.uv, in.shape.x, in.shape.y, in.shape.z);
     float fw = max(length(float2(dfdx(d), dfdy(d))), 0.00001f);
     float a = smoothstep(0.75f * fw, -0.75f * fw, d);
     if (a <= 0.001f) { discard_fragment(); }
@@ -1651,7 +1653,9 @@ fragment float4 wbInkAlphaFragment(InkRaster in [[stage_in]], constant StrokeUni
 }
 
 fragment float4 wbInkUnionFragment(InkRaster in [[stage_in]], constant StrokeUniforms &u [[buffer(1)]]) {
-    float d = sdUnevenCapsuleWB(in.uv, in.shape.x, in.shape.y, in.shape.z);
+    float d = (in.shape.w < -0.5f)
+        ? (length(float2(in.uv.x, abs(in.uv.y) + 0.2727f * in.shape.y)) - 1.1527f * in.shape.y)
+        : sdUnevenCapsuleWB(in.uv, in.shape.x, in.shape.y, in.shape.z);
     float fw = max(length(float2(dfdx(d), dfdy(d))), 0.00001f);
     float a = smoothstep(0.75f * fw, -0.75f * fw, d);
     if (a <= 0.001f) { discard_fragment(); }
