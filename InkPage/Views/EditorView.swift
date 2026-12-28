@@ -960,7 +960,6 @@ private struct EditorWorkspaceView: View {
             learnTerm: $learnTerm,
             translateShareText: $translateShareText,
             activeViewModel: activeViewModel,
-            settings: settings,
             onWebSearch: presentWebSearch(for:)
         ))
         .onChange(of:activeViewModel.focusToken) { _ in focused.toggle() }
@@ -9819,7 +9818,6 @@ private struct PDFTextSystemActionsModifier: ViewModifier {
     @Binding var learnTerm: String?
     @Binding var translateShareText: String?
     let activeViewModel: EditorViewModel
-    let settings: ToolSettings
     let onWebSearch: (String) -> Void
 
     private var learnDialogTitle: String {
@@ -9844,24 +9842,10 @@ private struct PDFTextSystemActionsModifier: ViewModifier {
                 WritingToolsSheet(
                     initialText: payload.text,
                     onInsertTextBox: { resultText in
-                        let trimmed = resultText.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !trimmed.isEmpty else { return }
-                        let label = TextAnnotation(
-                            text: trimmed,
-                            x: payload.anchorPoint.x,
-                            y: payload.anchorPoint.y,
-                            width: 320,
-                            fontSize: settings.width(for: .text),
-                            colorHex: settings.colorHex(for: .text),
-                            bold: settings.textBold,
-                            layerID: activeViewModel.ink.activeLayer.id
-                        )
-                        activeViewModel.mutateContent(page: payload.pageIndex) { $0.texts.append(label) }
-                        activeViewModel.selectObjects(
-                            in: PageContent(texts: [label]),
-                            page: payload.pageIndex,
-                            showTools: false,
-                            isFreshlyInserted: true
+                        activeViewModel.insertTextAnnotation(
+                            resultText,
+                            at: payload.anchorPoint,
+                            page: payload.pageIndex
                         )
                     }
                 )

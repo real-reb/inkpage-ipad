@@ -2081,6 +2081,23 @@ final class EditorViewModel: ObservableObject {
         isSelectionToolbarVisible = showTools
     }
 
+    func insertTextAnnotation(_ rawText: String, at point: CGPoint, page: Int) {
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, ink.isEditable(layerID: ink.activeLayer.id) else { return }
+        let label = TextAnnotation(
+            text: trimmed,
+            x: point.x,
+            y: point.y,
+            width: 320,
+            fontSize: settings.width(for: .text),
+            colorHex: settings.colorHex(for: .text),
+            bold: settings.textBold,
+            layerID: ink.activeLayer.id
+        )
+        mutateContent(page: page) { $0.texts.append(label) }
+        selectObjects(in: PageContent(texts: [label]), page: page, showTools: false)
+    }
+
     func pasteInk(at point: CGPoint? = nil, page: Int? = nil) {
         isSelectionToolbarVisible = false
         let finishTrace = traceMutation()
@@ -2131,11 +2148,7 @@ final class EditorViewModel: ObservableObject {
                 mutateContent(page: destination) { $0.images.append(annotation) }
                 selectObjects(in: PageContent(images: [annotation]), page: destination, showTools: false, isFreshlyInserted: true)
             } else if let text = UIPasteboard.general.string, !text.isEmpty {
-                let label = TextAnnotation(text: text,x: target.x,y: target.y,width: 320,
-                    fontSize: settings.width(for: .text),colorHex: settings.colorHex(for: .text),
-                    bold: settings.textBold,layerID: ink.activeLayer.id)
-                mutateContent(page: destination) { $0.texts.append(label) }
-                selectObjects(in: PageContent(texts: [label]),page: destination,showTools: false)
+                insertTextAnnotation(text, at: target, page: destination)
             }
             return
         }
