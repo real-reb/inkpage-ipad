@@ -856,6 +856,16 @@ final class MetalLiveInkView: UIView {
         link = tick
     }
 
+    private var requiresTransactionSync: Bool {
+        guard let win = window else { return false }
+        let screenBounds = win.screen.bounds
+        let winFrame = win.convert(win.bounds, to: win.screen.coordinateSpace)
+        return abs(winFrame.minX - screenBounds.minX) > 0.5
+            || abs(winFrame.minY - screenBounds.minY) > 0.5
+            || abs(winFrame.width - screenBounds.width) > 0.5
+            || abs(winFrame.height - screenBounds.height) > 0.5
+    }
+
     @objc private func handleDisplayLinkTick() {
         presentFrame(allowEmptyClear: needsEmptyClearPass)
     }
@@ -863,6 +873,7 @@ final class MetalLiveInkView: UIView {
     private func presentFrame(allowEmptyClear: Bool = false, syncWithTransaction: Bool = false) {
         link?.invalidate()
         link = nil
+        let effectiveSync = syncWithTransaction || requiresTransactionSync
         let hasActive = (count > 0 || !tail.isEmpty)
         let hasContent = !queuedStrokes.isEmpty || hasActive
         let doEmptyClear = !hasContent && (allowEmptyClear || needsEmptyClearPass)
@@ -892,8 +903,8 @@ final class MetalLiveInkView: UIView {
             scheduleDisplayLink()
             return
         }
-        if metal.presentsWithTransaction != syncWithTransaction {
-            metal.presentsWithTransaction = syncWithTransaction
+        if metal.presentsWithTransaction != effectiveSync {
+            metal.presentsWithTransaction = effectiveSync
         }
         guard let drawable = metal.nextDrawable() else {
             frameSemaphore.signal()
@@ -1140,7 +1151,7 @@ final class MetalLiveInkView: UIView {
                 }
             }
         }
-        if syncWithTransaction {
+        if effectiveSync {
             command.commit()
             command.waitUntilScheduled()
             drawable.present()

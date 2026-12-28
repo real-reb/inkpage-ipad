@@ -876,8 +876,30 @@ final class EditorViewModel: ObservableObject {
         persistInk()
     }
 
+    private func changedPageIndices(from oldInk: DocumentInkData, to newInk: DocumentInkData) -> Set<Int>? {
+        if oldInk.template != newInk.template
+            || oldInk.paperStyle != newInk.paperStyle
+            || oldInk.layers != newInk.layers {
+            return nil
+        }
+        var changed = Set<Int>()
+        func collect<T: Equatable>(_ a: [String: T], _ b: [String: T]) {
+            for k in Set(a.keys).union(b.keys) where a[k] != b[k] {
+                if let idx = Int(k) { changed.insert(idx) }
+            }
+        }
+        collect(oldInk.pages, newInk.pages)
+        collect(oldInk.textPages, newInk.textPages)
+        collect(oldInk.imagePages, newInk.imagePages)
+        collect(oldInk.tapePages, newInk.tapePages)
+        collect(oldInk.markupPages, newInk.markupPages)
+        collect(oldInk.pagePaperStyles, newInk.pagePaperStyles)
+        return changed
+    }
+
     private func restoreSnapshot(_ entry: UndoEntry) {
         if let pdfData = entry.pdfData, !item.isWhiteboard {
+            flushPendingPDFWrites()
             let pdfURL = store.pdfURL(for: item)
             do {
                 try pdfData.write(to: pdfURL, options: .atomic)
@@ -895,14 +917,25 @@ final class EditorViewModel: ObservableObject {
                 errorMessage = "恢复页面失败：\(error.localizedDescription)"
             }
         }
+        let previousInk = ink
         ink = entry.ink
         selection = nil
         isSelectionToolbarVisible = false
         selectionClearToken += 1
-        bumpAllPageRevisions()
+        if entry.pdfData != nil {
+            bumpAllPageRevisions()
+        } else if let changed = changedPageIndices(from: previousInk, to: entry.ink) {
+            for p in changed { _ = bumpPageRevision(p) }
+        } else {
+            bumpAllPageRevisions()
+        }
         inkVersion += 1
         updateUndoFlags()
-        persistInk()
+        if entry.pdfData != nil {
+            persistInk()
+        } else {
+            scheduleSave()
+        }
         if entry.pdfData != nil, let target = entry.targetPage {
             goToPage(min(max(target, 0), max(pageCount - 1, 0)))
         }
@@ -913,11 +946,12 @@ final class EditorViewModel: ObservableObject {
     }
 
     func undo() {
-        flushPendingPDFWrites()
         let finishTrace = traceMutation()
         defer { finishTrace() }
         guard let previous = undoStack.popLast() else { return }
-        let redoPDF = previous.pdfData != nil && !item.isWhiteboard
+        let needsPDFSync = previous.pdfData != nil && !item.isWhiteboard
+        if needsPDFSync { flushPendingPDFWrites() }
+        let redoPDF = needsPDFSync
             ? (try? Data(contentsOf: store.pdfURL(for: item)))
             : nil
         redoStack.append(UndoEntry(
@@ -930,11 +964,12 @@ final class EditorViewModel: ObservableObject {
     }
 
     func redo() {
-        flushPendingPDFWrites()
         let finishTrace = traceMutation()
         defer { finishTrace() }
         guard let next = redoStack.popLast() else { return }
-        let undoPDF = next.pdfData != nil && !item.isWhiteboard
+        let needsPDFSync = next.pdfData != nil && !item.isWhiteboard
+        if needsPDFSync { flushPendingPDFWrites() }
+        let undoPDF = needsPDFSync
             ? (try? Data(contentsOf: store.pdfURL(for: item)))
             : nil
         undoStack.append(UndoEntry(
@@ -2729,6 +2764,7 @@ final class EditorViewModel: ObservableObject {
                 let isViewingTargetPage = isWhiteboard
                     || (self.currentPage == page && (self.selectionCanvas == nil || self.selectionCanvas?.pageIndex == page))
                 if isViewingTargetPage {
+                    let updatedPage = self.ink.content(for: page)
                     let unionBounds = result.strokes.reduce(CGRect.null) { acc, s in
                         acc.union(InkGeometry.strokeBounds(s))
                     }
@@ -2738,8 +2774,11 @@ final class EditorViewModel: ObservableObject {
                         ? StrokeRenderer.rotatedBounds(CGRect(x: snapshot.x, y: snapshot.y, width: snapshot.width, height: snapshot.height), snapshot.rotation)
                         : unionBounds
                     self.selection = newSelection
-                    if self.selectionCanvas?.pageIndex == page {
-                        self.selectionCanvas?.adoptSelection(newSelection)
+                    if let canvas = self.selectionCanvas, canvas.pageIndex == page {
+                        canvas.appliedContentRevision = self.pageRevision(for: page)
+                        canvas.content = updatedPage
+                        canvas.adoptSelection(newSelection)
+                        canvas.refresh()
                     }
                 }
                 self.showGestureToast("已转为 \(result.strokes.count) 条墨水笔迹")

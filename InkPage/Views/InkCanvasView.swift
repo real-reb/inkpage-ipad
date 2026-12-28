@@ -6981,10 +6981,13 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             cursor.setAffineTransform(CGAffineTransform(rotationAngle: CGFloat(calHoverNib)))
         } else if tool == .pencil {
             if #available(iOS 16.4, *) {
-                let az = gesture.azimuthAngle(in: self)
+                var az = gesture.azimuthAngle(in: self)
+                if #available(iOS 17.5, *) {
+                    az += gesture.rollAngle
+                }
                 let alt = Double(gesture.altitudeAngle)
                 let tilt = BrushMath.clamp((Double.pi / 2.0 - alt) / (Double.pi / 2.0), 0.0, 1.0)
-                let t = BrushMath.clamp((tilt - 0.06) / 0.66, 0.0, 1.0)
+                let t = BrushMath.clamp((tilt - 0.03) / 0.65, 0.0, 1.0)
                 let angleEffect = t * t * (3.0 - 2.0 * t)
                 let rxScale = settings.tiltShading ? 0.85 : 0.48
                 let ryScale = settings.tiltShading ? 0.42 : 0.24
@@ -7273,7 +7276,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         updateOutline()
         // Reuse the handed-off dragLayer CGImage immediately so a second drag on this page starts in <0.1ms!
         if !moved.isEmpty, let cg = dragLayer.contents, CFGetTypeID(cg as CFTypeRef) == CGImage.typeID {
-            let area = moved.bounds.insetBy(dx: -48, dy: -48)
+            let area = moved.bounds.insetBy(dx: -18, dy: -18)
             if area.width > 1, area.height > 1 {
                 let snapScale = selectionDragScale(for: area)
                 let scaleKey = Int((snapScale * 100).rounded())
@@ -8846,14 +8849,14 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let liveDensity = isInfiniteWhiteboard
             ? (screenScale * max(scaleX, 0.25))
             : max(surface.contentScaleFactor * scaleX, screenScale * scaleX * zoomRenderScale)
-        return max(0.5, min(liveDensity, 3072.0 / maxEdge))
+        return max(0.5, min(liveDensity, 4096.0 / maxEdge))
     }
 
     /// Background pre-warm of both the dragged selection snapshot and the PDF excluded backdrop
     /// right after lasso completion, so Drag #1 starts in <0.5ms with zero double-vision ghosting.
     private func prewarmSelectionDragCaches(for selected: LassoSelection) {
         guard !selected.isEmpty, window != nil, !bounds.isEmpty else { return }
-        let area = selected.bounds.insetBy(dx: -48, dy: -48)
+        let area = selected.bounds.insetBy(dx: -18, dy: -18)
         guard area.width > 1, area.height > 1 else { return }
         let snapScale = selectionDragScale(for: area)
         let scaleKey = Int((snapScale * 100).rounded())
@@ -8907,8 +8910,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
             var builtSnapshot: CGImage?
             if needSnapshot {
-                let pxW = max(1, min(3072, Int(ceil(area.width * snapScale))))
-                let pxH = max(1, min(3072, Int(ceil(area.height * snapScale))))
+                let pxW = max(1, min(4096, Int(ceil(area.width * snapScale))))
+                let pxH = max(1, min(4096, Int(ceil(area.height * snapScale))))
                 let effSX = CGFloat(pxW) / area.width
                 let effSY = CGFloat(pxH) / area.height
                 let hasPencil = selectedContent.strokes.contains { $0.tool == .pencil }
@@ -9062,7 +9065,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         lastSnapKeyY = nil
         lastSnapAngleDeg = nil
         alignHaptic.prepare()
-        let area = selected.bounds.insetBy(dx: -48, dy: -48)
+        let area = selected.bounds.insetBy(dx: -18, dy: -18)
         let snapScale = selectionDragScale(for: area)
         let scaleKey = Int((snapScale * 100).rounded())
 
@@ -9127,6 +9130,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         pendingDragReveal = shouldDeferReveal
         dragLayer.isHidden = shouldDeferReveal
         dragLayer.setAffineTransform(.identity)
+        dragLayer.magnificationFilter = .trilinear
+        dragLayer.minificationFilter = .trilinear
         dragLayer.frame = viewRect(fromPage: area)
         dragLayer.contents = previewCGImage
         CATransaction.commit()
@@ -11429,12 +11434,16 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     }
                     if acceptLift {
                         let isCal = (lockedTool == .calligraphyBrush)
+                        var tipAz = Double(sample.azimuthAngle(in: self))
+                        if #available(iOS 17.5, *), sample.type == .pencil, lockedTool == .pencil {
+                            tipAz += Double(sample.rollAngle)
+                        }
                         var tip = InkPoint(
                             x: Double(p.x),
                             y: Double(p.y),
                             pressure: isCal ? 0.03 : max(0.03, min(last.pressure, last.pressure * 0.85)),
                             altitude: Double(sample.altitudeAngle),
-                            azimuth: Double(sample.azimuthAngle(in: self)),
+                            azimuth: tipAz,
                             time: sample.timestamp - strokeStartTime
                         )
                         lastRawPoint = tip
@@ -11682,11 +11691,16 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             pressure = filterPressure.filter(pressure, timestamp: touch.timestamp,
                                              minCutoff: 16, beta: 0.45)
         }
+        var azimuth = Double(touch.azimuthAngle(in: self))
+        if #available(iOS 17.5, *), touch.type == .pencil,
+           (lockedTool ?? settings.selectedTool) == .pencil {
+            azimuth += Double(touch.rollAngle)
+        }
         return InkPoint(
             x: x, y: y,
             pressure: BrushMath.clamp(pressure, 0, 1),
             altitude: Double(touch.altitudeAngle),
-            azimuth: Double(touch.azimuthAngle(in: self)),
+            azimuth: azimuth,
             time: touch.timestamp - strokeStartTime
         )
     }

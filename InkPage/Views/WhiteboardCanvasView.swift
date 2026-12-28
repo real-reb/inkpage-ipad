@@ -12,6 +12,8 @@ struct WhiteboardCanvasView: UIViewRepresentable {
     var night: Bool { nightEnabled && paperScheme == .dark }
     @ObservedObject var viewModel: EditorViewModel
     var isActive = true
+    var centerBottomInset: CGFloat = 24
+    var centerTrailingInset: CGFloat = 20
     var onActivate: (() -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
@@ -40,11 +42,15 @@ struct WhiteboardCanvasView: UIViewRepresentable {
         center.addTarget(context.coordinator,action:#selector(Coordinator.recenter),for:.touchUpInside)
         canvas.addSubview(center)
         canvas.centerButton = center
+        let bottomC = center.bottomAnchor.constraint(equalTo: canvas.safeAreaLayoutGuide.bottomAnchor, constant: -max(24, centerBottomInset))
+        let trailingC = center.trailingAnchor.constraint(equalTo: canvas.safeAreaLayoutGuide.trailingAnchor, constant: -max(20, centerTrailingInset))
+        context.coordinator.centerBottomConstraint = bottomC
+        context.coordinator.centerTrailingConstraint = trailingC
         NSLayoutConstraint.activate([
             center.widthAnchor.constraint(equalToConstant:48),
             center.heightAnchor.constraint(equalToConstant:48),
-            center.trailingAnchor.constraint(equalTo:canvas.safeAreaLayoutGuide.trailingAnchor,constant:-20),
-            center.bottomAnchor.constraint(equalTo:canvas.safeAreaLayoutGuide.bottomAnchor,constant:-24)
+            trailingC,
+            bottomC
         ])
         context.coordinator.attachGestures(to: canvas)
         context.coordinator.bindCallbacks(to: canvas)
@@ -55,6 +61,17 @@ struct WhiteboardCanvasView: UIViewRepresentable {
         canvas.applyPaper(night)
         context.coordinator.viewModel = viewModel
         context.coordinator.onActivate = onActivate
+        let targetBottom = -max(24, centerBottomInset)
+        let targetTrailing = -max(20, centerTrailingInset)
+        if let bc = context.coordinator.centerBottomConstraint,
+           let tc = context.coordinator.centerTrailingConstraint,
+           (abs(bc.constant - targetBottom) > 0.5 || abs(tc.constant - targetTrailing) > 0.5) {
+            bc.constant = targetBottom
+            tc.constant = targetTrailing
+            UIView.animate(withDuration: 0.22, delay: 0, options: [.beginFromCurrentState, .allowUserInteraction]) {
+                canvas.layoutIfNeeded()
+            }
+        }
         context.coordinator.initializeCameraIfNeeded(canvas)
         context.coordinator.updateGestureStates()
 
@@ -109,6 +126,8 @@ struct WhiteboardCanvasView: UIViewRepresentable {
         weak var viewModel: EditorViewModel?
         var onActivate: (() -> Void)?
         weak var canvas: InkCanvasView?
+        var centerBottomConstraint: NSLayoutConstraint?
+        var centerTrailingConstraint: NSLayoutConstraint?
 
         private var panGesture: UIPanGestureRecognizer?
         private var pinchGesture: UIPinchGestureRecognizer?

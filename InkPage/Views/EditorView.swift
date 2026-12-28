@@ -425,6 +425,8 @@ private struct EditorWorkspaceView: View {
     @State private var containerWidth: CGFloat = 1200
     @State private var splitVertical: Bool = false
     @State private var topPaletteHeight: CGFloat = 0
+    @State private var bottomPaletteHeight: CGFloat = 0
+    @State private var rightPaletteWidth: CGFloat = 0
 
     private var settings: ToolSettings { activeViewModel.settings }
     private var tool: ToolKind { settings.selectedTool }
@@ -1314,10 +1316,24 @@ private struct EditorWorkspaceView: View {
         isActive: Bool,
         onClosePane: (() -> Void)?
     ) -> some View {
-        ZStack(alignment: .bottomLeading) {
+        let edge = effectiveToolbarDockEdge
+        let bottomToolbarOccupied = !focused && edge == .bottom && (!isSplit || !splitVertical || side == .secondary)
+        let rightToolbarOccupied = !focused && edge == .right && (!isSplit || splitVertical || side == .secondary)
+        let wbCenterBottom: CGFloat = bottomToolbarOccupied
+            ? (max(bottomPaletteHeight, hasVisibleSecondaryOptions ? 92 : 48) + 16 + 12)
+            : 24
+        let wbCenterTrailing: CGFloat = rightToolbarOccupied
+            ? (max(rightPaletteWidth, hasVisibleSecondaryOptions ? 92 : 48) + 12 + 12)
+            : 20
+        return ZStack(alignment: .bottomLeading) {
             Group {
                 if viewModel.item.isWhiteboard {
-                    WhiteboardCanvasView(viewModel: viewModel,isActive:isActive) {
+                    WhiteboardCanvasView(
+                        viewModel: viewModel,
+                        isActive: isActive,
+                        centerBottomInset: wbCenterBottom,
+                        centerTrailingInset: wbCenterTrailing
+                    ) {
                         if activeSide != side { activeSide = side }
                     }
                 } else {
@@ -2153,6 +2169,17 @@ private struct EditorWorkspaceView: View {
                     .transition(.opacity)
             }
         }
+        .background(
+            GeometryReader { geo in
+                Color.clear
+                    .onAppear {
+                        if edge == .right { rightPaletteWidth = geo.size.width }
+                    }
+                    .onChange(of: geo.size.width) { w in
+                        if edge == .right { rightPaletteWidth = w }
+                    }
+            }
+        )
         .background(Color.black.opacity(0.001))
         .contentShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
         .liquidGlass(cornerRadius: 22, interactive: false))
@@ -2972,10 +2999,18 @@ private struct EditorWorkspaceView: View {
             GeometryReader { geo in
                 Color.clear
                     .onAppear {
-                        if !expandUpward { topPaletteHeight = geo.size.height }
+                        if expandUpward {
+                            bottomPaletteHeight = geo.size.height
+                        } else {
+                            topPaletteHeight = geo.size.height
+                        }
                     }
                     .onChange(of: geo.size.height) { h in
-                        if !expandUpward { topPaletteHeight = h }
+                        if expandUpward {
+                            bottomPaletteHeight = h
+                        } else {
+                            topPaletteHeight = h
+                        }
                     }
             }
         )

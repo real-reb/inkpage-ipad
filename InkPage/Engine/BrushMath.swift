@@ -269,9 +269,9 @@ enum BrushMath {
         // Upright Apple Pencil (~pi/2) or finger -> circular core; tilting exposes the elongated side of the lead
         // and rotates along Apple Pencil azimuth even if broad side-shading is disabled.
         let tilt = clamp(1.0 - point.altitude / (Double.pi / 2.0), 0, 1)
-        let angleEffect = smoothstep(0.06, 0.72, tilt)
+        let angleEffect = smoothstep(0.03, 0.68, tilt)
         if angleEffect <= 0.001 {
-            return PencilAngleProfile(rx: baseR, ry: baseR, angle: 0, alphaScale: 1.0)
+            return PencilAngleProfile(rx: baseR, ry: baseR, angle: point.azimuth, alphaScale: 1.0)
         }
         let shadingEnabled = stroke.tiltShading ?? true
         let rxScale = shadingEnabled ? 0.85 : 0.48
