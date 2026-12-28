@@ -137,11 +137,16 @@ enum BrushMath {
     }
 
     static func calligraphyAspect(chisel: Double, tilt: Double = 0.0) -> Double {
-        return 1.0
+        let c = clamp(chisel, 0, 1)
+        let t = clamp(tilt, 0, 1)
+        // Sleek, narrow pointed calligraphic nib footprint (tighter chisel -> slimmer cross-section).
+        return clamp(lerp(0.40, 0.25, c) + 0.06 * t, 0.24, 0.44)
     }
 
     static func calligraphyAspect(for stroke: InkStroke) -> Double {
-        return 1.0
+        guard stroke.tool == .calligraphyBrush else { return 1.0 }
+        let chisel = clamp(stroke.flowChisel ?? ToolSettings.CalligraphyDefaults.chisel, 0, 0.60) / 0.60
+        return calligraphyAspect(chisel: chisel, tilt: 0.0)
     }
 
     static func entryWidth(_ stroke: InkStroke, _ point: InkPoint) -> Double {

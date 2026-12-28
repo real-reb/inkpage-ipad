@@ -592,7 +592,7 @@ struct InkStroke: Codable, Identifiable, Equatable {
             if p.y > maxY { maxY = p.y }
         }
         let w = maxX - minX, h = maxY - minY
-        guard w >= 12, h >= 12 else { return false }
+        guard w >= 8, h >= 8 else { return false }
         // Shoelace enclosed area check (prevents straight back-and-forth scribbles from false-filling).
         var twiceArea: CGFloat = 0
         for i in 0..<cgPts.count {
@@ -600,7 +600,7 @@ struct InkStroke: Codable, Identifiable, Equatable {
             let b = cgPts[(i + 1) % cgPts.count]
             twiceArea += a.x * b.y - b.x * a.y
         }
-        guard abs(twiceArea) * 0.5 >= 180 else { return false }
+        guard abs(twiceArea) * 0.5 >= 60 else { return false }
         let startEndDist = hypot(cgPts.first!.x - cgPts.last!.x, cgPts.first!.y - cgPts.last!.y)
         let closeLimit = max(24.0, min(w, h) * 0.34, CGFloat(baseWidth) * 3.2)
         if startEndDist <= closeLimit { return true }

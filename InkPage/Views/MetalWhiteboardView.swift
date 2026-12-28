@@ -775,16 +775,24 @@ final class MetalWhiteboardView: UIView {
         }
         var rasterRect = fullRect
         var isCropped = false
-        if canCrop, max(fullRect.width, fullRect.height) * lodNative > 3072.0,
+        let isTapeItem: Bool = {
+            if case .tape = item { return true }
+            return false
+        }()
+        let capSide: CGFloat = isTapeItem ? 1280.0 : 3072.0
+        let padFactor: CGFloat = isTapeItem ? 0.25 : 0.55
+        if canCrop, max(fullRect.width, fullRect.height) * lodNative > capSide,
            !visibleWorld.isEmpty, visibleWorld.width.isFinite, visibleWorld.height.isFinite {
-            let paddedVisible = visibleWorld.insetBy(dx: -visibleWorld.width * 0.75, dy: -visibleWorld.height * 0.75)
+            let paddedVisible = visibleWorld.insetBy(dx: -visibleWorld.width * padFactor, dy: -visibleWorld.height * padFactor)
             let clipped = fullRect.intersection(paddedVisible)
             if !clipped.isEmpty, clipped.width > 0.2, clipped.height > 0.2 {
                 rasterRect = clipped
                 isCropped = clipped != fullRect
             }
         }
-        let targetScale = desiredObjectScale(for: rasterRect, screenScale: screenScale, zoom: zoom)
+        let targetScale: CGFloat = isTapeItem
+            ? max(0.25, min(lodNative, capSide / max(rasterRect.width, rasterRect.height, 1)))
+            : desiredObjectScale(for: rasterRect, screenScale: screenScale, zoom: zoom)
 
         let curNightGray = night ? NightPaper.floorByte : -1
         if let hit = objectCache[id], hit.fingerprint == fp, hit.night == night, (!night || hit.nightGray == curNightGray) {

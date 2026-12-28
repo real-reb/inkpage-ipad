@@ -1487,8 +1487,8 @@ private struct PencilIcon: View {
 
             var lead = Path()
             lead.move(to: pt(4.0, 28.0))
-            lead.addLine(to: pt(5.6, 23.4))
-            lead.addLine(to: pt(8.6, 26.4))
+            lead.addLine(to: pt(6.2, 21.8))
+            lead.addLine(to: pt(10.2, 25.8))
             lead.closeSubpath()
 
             var barrel = Path()
@@ -1540,14 +1540,14 @@ private struct PencilIcon: View {
 
             if metrics.isNearWhite && !metrics.isDark {
                 var leadEdge = Path()
-                leadEdge.move(to: pt(5.6, 23.4))
-                leadEdge.addLine(to: pt(8.6, 26.4))
+                leadEdge.move(to: pt(6.2, 21.8))
+                leadEdge.addLine(to: pt(10.2, 25.8))
                 ctx.stroke(leadEdge, with: .color(Color(hex: "#163558").opacity(0.75)),
                            style: StrokeStyle(lineWidth: 1.35 * s, lineCap: .round))
             } else if metrics.inkLuminance < 0.14 && metrics.isDark {
                 var leadEdge = Path()
-                leadEdge.move(to: pt(5.6, 23.4))
-                leadEdge.addLine(to: pt(8.6, 26.4))
+                leadEdge.move(to: pt(6.2, 21.8))
+                leadEdge.addLine(to: pt(10.2, 25.8))
                 ctx.stroke(leadEdge, with: .color(metrics.bodyColor.opacity(0.55)),
                            style: StrokeStyle(lineWidth: 1.35 * s, lineCap: .round))
             }

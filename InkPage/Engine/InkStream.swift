@@ -219,26 +219,38 @@ final class InkStream {
     static func ribbonPath(from spine: [BakedInkNode], aspect: Double = 1.0) -> CGPath {
         let path = CGMutablePath()
         let k = BrushMath.clamp(aspect, 0.18, 1.0)
+        func appendPointedNib(center: CGPoint, rx: Double, angle: Double) {
+            let sub = CGMutablePath()
+            let a = CGFloat(rx * 1.12)
+            let b = CGFloat(rx * 0.88 * k)
+            sub.move(to: CGPoint(x: -a, y: 0))
+            sub.addCurve(to: CGPoint(x: a, y: 0),
+                         control1: CGPoint(x: -a * 0.35, y: -b * 1.25),
+                         control2: CGPoint(x: a * 0.65, y: -b * 1.05))
+            sub.addCurve(to: CGPoint(x: -a, y: 0),
+                         control1: CGPoint(x: a * 0.65, y: b * 1.05),
+                         control2: CGPoint(x: -a * 0.35, y: b * 1.25))
+            sub.closeSubpath()
+            let xf = CGAffineTransform(translationX: center.x, y: center.y).rotated(by: CGFloat(angle))
+            path.addPath(sub, transform: xf)
+        }
         guard spine.count >= 2 else {
             if let p = spine.first {
-                let r = CGFloat(max(0.1, p.w * 0.5))
+                let r = max(0.1, p.w * 0.5)
                 if k < 0.99, let ang = p.a {
-                    let sub = CGMutablePath()
-                    sub.move(to: CGPoint(x: r, y: 0))
-                    sub.addArc(center: .zero, radius: r, startAngle: 0, endAngle: .pi * 2, clockwise: false)
-                    sub.closeSubpath()
-                    let xf = CGAffineTransform(translationX: CGFloat(p.x), y: CGFloat(p.y))
-                        .rotated(by: CGFloat(ang))
-                        .scaledBy(x: 1, y: CGFloat(k))
-                    path.addPath(sub, transform: xf)
+                    appendPointedNib(center: CGPoint(x: p.x, y: p.y), rx: r, angle: ang)
                 } else {
-                    path.move(to: CGPoint(x: CGFloat(p.x) + r, y: CGFloat(p.y)))
-                    path.addArc(center: CGPoint(x: p.x, y: p.y), radius: r,
+                    let cr = CGFloat(r)
+                    path.move(to: CGPoint(x: CGFloat(p.x) + cr, y: CGFloat(p.y)))
+                    path.addArc(center: CGPoint(x: p.x, y: p.y), radius: cr,
                                 startAngle: 0, endAngle: .pi * 2, clockwise: false)
                     path.closeSubpath()
                 }
             }
             return path
+        }
+        if k < 0.99, let first = spine.first, let ang = first.a {
+            appendPointedNib(center: CGPoint(x: first.x, y: first.y), rx: max(0.1, first.w * 0.5), angle: ang)
         }
         for i in 0..<(spine.count - 1) {
             appendCapsule(from: spine[i], to: spine[i + 1], aspect: k, into: path)
@@ -483,9 +495,33 @@ final class InkStream {
             }
         }
         let path = CGMutablePath()
+        let calAspect = BrushMath.calligraphyAspect(for: stroke)
+        let storeCalAngles = stroke.tool == .calligraphyBrush && calAspect < 0.99
         if points.count < 2 {
-            let p = points[0]
+            var p = points[0]
             let w = variable ? BrushMath.width(for: stroke, point: p, direction: 0, velocity: 0) : stroke.baseWidth
+            if storeCalAngles {
+                let baseAngle = (stroke.nibAngleDegrees ?? 45.0) * .pi / 180.0
+                let calNib: Double
+                if p.altitude > 0.01 && p.altitude < 1.34 {
+                    let liveAngle = state.nibDamper.update(
+                        azimuth: p.azimuth + 10.5 * .pi / 180.0,
+                        altitude: p.altitude,
+                        followRoll: true
+                    )
+                    let tiltBlend = BrushMath.smoothstep(1.34, 1.08, p.altitude)
+                    calNib = BrushMath.lerp(baseAngle, liveAngle, tiltBlend)
+                } else {
+                    calNib = baseAngle
+                }
+                p.azimuth = calNib
+                if let sink { sink([p], [w]); return path }
+                spineOut = [BakedInkNode(x: (p.x * 200.0).rounded() / 200.0,
+                                         y: (p.y * 200.0).rounded() / 200.0,
+                                         w: (w * 200.0).rounded() / 200.0,
+                                         a: (calNib * 100.0).rounded() / 100.0)]
+                return Self.ribbonPath(from: spineOut, aspect: calAspect)
+            }
             if let sink { sink(points,[w]); return path }
             path.addEllipse(in: CGRect(x:p.x-w/2, y:p.y-w/2, width:w, height:w))
             return path
@@ -557,6 +593,7 @@ final class InkStream {
         let cornerProbe = max(1.0, stroke.baseWidth * 2.2)
         let calDirTau = max(0.85, stroke.baseWidth * 0.52)
         for (i, p) in points.enumerated() {
+            var currentPointAzimuth = p.azimuth
             // Physical arc-length window for tangent & velocity kills sub-point micro-jitter sawteeth!
             var lo = i
             while lo > 0 && (lengths[i] - lengths[lo]) < tangentSpan { lo -= 1 }
@@ -652,6 +689,7 @@ final class InkStream {
                     } else {
                         calNib = (stroke.nibAngleDegrees ?? 45.0) * .pi / 180.0
                     }
+                    currentPointAzimuth = calNib
                     var bendMod = 0.0
                     var cLo = i
                     while cLo > 0 && (lengths[i] - lengths[cLo]) < cornerProbe { cLo -= 1 }
@@ -770,6 +808,9 @@ final class InkStream {
                 widths.append(max(stroke.baseWidth * 0.62, w))
                 continue
             }
+            if storeCalAngles {
+                points[i].azimuth = currentPointAzimuth
+            }
             if profiled {
                 // Only shape the very tip (never pinch variable highlighter ends). Never feed the taper back into the width filter.
                 var entryFactor = 0.0
@@ -865,8 +906,8 @@ final class InkStream {
             grain = featherDeposits(stroke, points: points, widths: widths)
         }
         if let sink { sink(points,widths); return path }
-        spineOut = compressSpine(points: points, widths: widths, baseWidth: stroke.baseWidth, storeAngles: false)
-        return Self.ribbonPath(from: spineOut)
+        spineOut = compressSpine(points: points, widths: widths, baseWidth: stroke.baseWidth, storeAngles: storeCalAngles)
+        return Self.ribbonPath(from: spineOut, aspect: storeCalAngles ? calAspect : 1.0)
     }
 }
 

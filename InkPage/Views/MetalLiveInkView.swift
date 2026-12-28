@@ -432,16 +432,41 @@ final class MetalLiveInkView: UIView {
     /// so the existing `sdUnevenCapsule` SDF shader renders exact swept oriented-ellipse calligraphy
     /// strokes with 1:1 Apple Pencil Pro barrel roll (`rollAngle`) rotation and exact dfdx/dfdy AA!
     static func appendAnisotropicCapsules(_ points: [InkPoint], _ widths: [Double], aspect: Double,
-                                          padding: Double, into out: inout [InkGPUVertex]) {
+                                          padding: Double, emitStartCap: Bool = true, into out: inout [InkGPUVertex]) {
         let k = BrushMath.clamp(aspect, 0.18, 1.0)
         if k >= 0.99 {
             appendCapsules(points, widths, padding: padding, strokeForPencilWeight: nil, into: &out)
             return
         }
         guard !points.isEmpty else { return }
-        let segCount = max(1, points.count - 1)
-        out.reserveCapacity(out.count + segCount * 6)
         let padStretched = padding / k
+        if emitStartCap, let firstPt = points.first {
+            let r0 = (widths.first ?? 1.0) * 0.5
+            let th0 = firstPt.azimuth
+            let ct = cos(th0), st = sin(th0)
+            let padX = max(padding, r0 * 0.14)
+            let rx = r0 * 1.12 + padX
+            let ry = r0 * 0.90 + padStretched
+            let shape0 = SIMD4<Float>(0, Float(r0), Float(r0), -1.0)
+            @inline(__always)
+            func capVertex(_ lx: Double, _ ly: Double) -> InkGPUVertex {
+                let ny = ly * k
+                let wx = firstPt.x + lx * ct - ny * st
+                let wy = firstPt.y + lx * st + ny * ct
+                return InkGPUVertex(xyuv: SIMD4<Float>(Float(wx), Float(wy), Float(lx), Float(ly)), shape: shape0)
+            }
+            let first = capVertex(-rx, -ry)
+            let last = capVertex(rx, ry)
+            out.append(first)
+            out.append(first)
+            out.append(capVertex(-rx, ry))
+            out.append(capVertex(rx, -ry))
+            out.append(last)
+            out.append(last)
+        }
+        guard points.count >= 2 else { return }
+        let segCount = points.count - 1
+        out.reserveCapacity(out.count + segCount * 6)
         for i in 0..<segCount {
             let j = min(i + 1, points.count - 1)
             let a = points[i], b = points[j]
@@ -653,8 +678,9 @@ final class MetalLiveInkView: UIView {
                     self.lastCommittedPoint = lastPt
                     self.lastCommittedWidth = lastW
                 }
+                let isStart = (self.count == 0 && added.isEmpty)
                 if calAspect < 0.99 {
-                    Self.appendAnisotropicCapsules(sp, sw, aspect: calAspect, padding: padding, into: &added)
+                    Self.appendAnisotropicCapsules(sp, sw, aspect: calAspect, padding: padding, emitStartCap: isStart, into: &added)
                 } else {
                     Self.appendCapsules(sp, sw, padding: padding, strokeForPencilWeight: nil, into: &added)
                 }
@@ -665,8 +691,9 @@ final class MetalLiveInkView: UIView {
                     sp.insert(prevPt, at: 0)
                     sw.insert(prevW, at: 0)
                 }
+                let isStart = (self.count == 0 && added.isEmpty)
                 if calAspect < 0.99 {
-                    Self.appendAnisotropicCapsules(sp, sw, aspect: calAspect, padding: padding, into: &self.tail)
+                    Self.appendAnisotropicCapsules(sp, sw, aspect: calAspect, padding: padding, emitStartCap: isStart, into: &self.tail)
                 } else {
                     Self.appendCapsules(sp, sw, padding: padding, strokeForPencilWeight: nil, into: &self.tail)
                 }
@@ -1153,7 +1180,9 @@ static inline float sdUnevenCapsuleLive(float2 p, float h, float r1, float r2) {
     return dot(q, float2(a, b)) - r1;
 }
 fragment float4 inkFragment(Raster in [[stage_in]], constant Uniforms &u [[buffer(1)]]) {
-    float d = sdUnevenCapsuleLive(in.uv, in.shape.x, in.shape.y, in.shape.z);
+    float d = (in.shape.w < -0.5f)
+        ? (length(float2(in.uv.x, abs(in.uv.y) + 0.2727f * in.shape.y)) - 1.1527f * in.shape.y)
+        : sdUnevenCapsuleLive(in.uv, in.shape.x, in.shape.y, in.shape.z);
     float fw = max(length(float2(dfdx(d), dfdy(d))), 0.00001f);
     float a = smoothstep(0.75f * fw, -0.75f * fw, d);
     if (a <= 0.001f) { discard_fragment(); }
@@ -1165,7 +1194,9 @@ fragment float4 inkFragment(Raster in [[stage_in]], constant Uniforms &u [[buffe
     return float4(u.color.rgb * a, a);
 }
 fragment float4 inkAlphaFragment(Raster in [[stage_in]], constant Uniforms &u [[buffer(1)]]) {
-    float d = sdUnevenCapsuleLive(in.uv, in.shape.x, in.shape.y, in.shape.z);
+    float d = (in.shape.w < -0.5f)
+        ? (length(float2(in.uv.x, abs(in.uv.y) + 0.2727f * in.shape.y)) - 1.1527f * in.shape.y)
+        : sdUnevenCapsuleLive(in.uv, in.shape.x, in.shape.y, in.shape.z);
     float fw = max(length(float2(dfdx(d), dfdy(d))), 0.00001f);
     float a = smoothstep(0.75f * fw, -0.75f * fw, d);
     if (a <= 0.001f) { discard_fragment(); }

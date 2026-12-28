@@ -3372,7 +3372,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
 
     /// Detects an enclosed region around `pagePt` formed by 1 or more separate strokes (even across different tools)
-    /// using local flood fill + contour tracing, and selects the default fill tool/color/opacity by contour perimeter share.
+    /// using local flood fill, automatic smooth open-gap bridging, high-res tight refinement, and vector-snapped contour fitting.
     private func detectMultiStrokeEnclosedRegion(
         at pagePt: CGPoint,
         settings: ToolSettings
@@ -3396,101 +3396,247 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }
         guard !candidates.isEmpty else { return nil }
 
-        // Clamp grid domain to a crisp local window around the candidate strokes (padded so leaks reach border).
+        // Clamp grid domain to a local window around candidate strokes (padded so leaks reach border).
         let clampedUnion = unionRect.intersection(searchBox).insetBy(dx: -16, dy: -16)
-        guard !clampedUnion.isEmpty, clampedUnion.width >= 16, clampedUnion.height >= 16 else { return nil }
+        guard !clampedUnion.isEmpty, clampedUnion.width >= 12, clampedUnion.height >= 12 else { return nil }
 
-        let maxDim: CGFloat = 480
-        let cellSize = max(0.65, max(clampedUnion.width, clampedUnion.height) / maxDim)
-        let cols = min(500, max(16, Int(ceil(clampedUnion.width / cellSize)) + 2))
-        let rows = min(500, max(16, Int(ceil(clampedUnion.height / cellSize)) + 2))
-        let originX = clampedUnion.minX - cellSize
-        let originY = clampedUnion.minY - cellSize
-        let total = cols * rows
+        // Build smooth Hermite bridge polyline between two open endpoints along their local tangents.
+        func hermiteBridge(from a: CGPoint, tangentA: CGPoint, to b: CGPoint, tangentB: CGPoint) -> [CGPoint] {
+            let d = hypot(b.x - a.x, b.y - a.y)
+            let handle = min(d * 0.38, 14.0)
+            let c1 = CGPoint(x: a.x + tangentA.x * handle, y: a.y + tangentA.y * handle)
+            let c2 = CGPoint(x: b.x + tangentB.x * handle, y: b.y + tangentB.y * handle)
+            let steps = max(6, min(14, Int(ceil(d / 2.0))))
+            var pts: [CGPoint] = []
+            pts.reserveCapacity(steps + 1)
+            for s in 0...steps {
+                let t = CGFloat(s) / CGFloat(steps)
+                let mt = 1.0 - t
+                let w0 = mt * mt * mt
+                let w1 = 3.0 * mt * mt * t
+                let w2 = 3.0 * mt * t * t
+                let w3 = t * t * t
+                pts.append(CGPoint(
+                    x: w0 * a.x + w1 * c1.x + w2 * c2.x + w3 * b.x,
+                    y: w0 * a.y + w1 * c1.y + w2 * c2.y + w3 * b.y
+                ))
+            }
+            return pts
+        }
 
-        let startCol = Int(floor((pagePt.x - originX) / cellSize))
-        let startRow = Int(floor((pagePt.y - originY) / cellSize))
-        guard startCol > 0, startCol < cols - 1, startRow > 0, startRow < rows - 1 else { return nil }
+        func endTangent(of poly: [CGPoint], atEnd: Bool) -> CGPoint {
+            let p0 = atEnd ? poly[poly.count - 1] : poly[0]
+            let idx = atEnd ? max(0, poly.count - 5) : min(poly.count - 1, 4)
+            let p1 = poly[idx]
+            let dx = p0.x - p1.x, dy = p0.y - p1.y
+            let len = hypot(dx, dy)
+            return len > 1e-4 ? CGPoint(x: dx / len, y: dy / len) : .zero
+        }
 
-        var ownerGrid = [Int32](repeating: -1, count: total)
-        var centerGrid = [UInt8](repeating: 0, count: total)
-        var maxHalfThickPx = 1
-        // Rasterize every candidate stroke as a barrier (ownerGrid) AND mark its 1px centerline (centerGrid)
-        // so outward dilation can reach deep into acute corners while stopping cleanly at the stroke centerline.
-        for (cIdx, entry) in candidates.enumerated() {
-            let cid = Int32(cIdx)
-            let halfThickPx = max(1, Int(round((CGFloat(entry.stroke.baseWidth) * 0.5 + 0.4) / cellSize)))
-            if halfThickPx > maxHalfThickPx { maxHalfThickPx = halfThickPx }
-            let r2 = halfThickPx * halfThickPx
-            let poly = entry.poly
-            for i in 0..<(poly.count - 1) {
-                let p0 = poly[i], p1 = poly[i + 1]
-                let dist = hypot(p1.x - p0.x, p1.y - p0.y)
-                let steps = max(1, Int(ceil(dist / (cellSize * 0.35))))
-                for s in 0...steps {
-                    let t = CGFloat(s) / CGFloat(steps)
-                    let gx = Int(floor((p0.x + (p1.x - p0.x) * t - originX) / cellSize))
-                    let gy = Int(floor((p0.y + (p1.y - p0.y) * t - originY) / cellSize))
-                    if gx >= 0 && gx < cols && gy >= 0 && gy < rows {
-                        centerGrid[gy * cols + gx] = 1
+        func buildOpenGapBridges() -> [(poly: [CGPoint], width: CGFloat, candidateIdx: Int)] {
+            var bridges: [(poly: [CGPoint], width: CGFloat, candidateIdx: Int)] = []
+            // 1) Bridge small self-closure gaps on open single strokes (e.g. an open triangle).
+            for (cIdx, entry) in candidates.enumerated() where entry.poly.count >= 5 {
+                let pStart = entry.poly.first!
+                let pEnd = entry.poly.last!
+                let gap = hypot(pEnd.x - pStart.x, pEnd.y - pStart.y)
+                let minSpan = min(entry.bounds.width, entry.bounds.height)
+                let selfLimit = max(24.0, min(42.0, max(minSpan * 0.36, CGFloat(entry.stroke.baseWidth) * 4.5)))
+                if gap > 0.5 && gap <= selfLimit {
+                    let tEnd = endTangent(of: entry.poly, atEnd: true)
+                    let tStart = endTangent(of: entry.poly, atEnd: false)
+                    bridges.append((hermiteBridge(from: pEnd, tangentA: tEnd, to: pStart, tangentB: tStart),
+                                    max(1.2, CGFloat(entry.stroke.baseWidth)), cIdx))
+                }
+            }
+            // 2) Bridge closest dangling endpoint gaps across distinct candidate strokes.
+            struct EndTip { let cIdx: Int; let pt: CGPoint; let tan: CGPoint; let w: CGFloat }
+            var tips: [EndTip] = []
+            for (cIdx, entry) in candidates.enumerated() where entry.stroke.shapeKind == nil {
+                tips.append(EndTip(cIdx: cIdx, pt: entry.poly.first!, tan: endTangent(of: entry.poly, atEnd: false), w: CGFloat(entry.stroke.baseWidth)))
+                tips.append(EndTip(cIdx: cIdx, pt: entry.poly.last!, tan: endTangent(of: entry.poly, atEnd: true), w: CGFloat(entry.stroke.baseWidth)))
+            }
+            let crossLimit: CGFloat = max(18.0, min(28.0, max(clampedUnion.width, clampedUnion.height) * 0.08))
+            var usedPairs = Set<Int>()
+            for i in 0..<tips.count {
+                var bestJ = -1
+                var bestD = crossLimit
+                for j in (i + 1)..<tips.count where tips[j].cIdx != tips[i].cIdx {
+                    let d = hypot(tips[j].pt.x - tips[i].pt.x, tips[j].pt.y - tips[i].pt.y)
+                    if d > 0.5 && d < bestD {
+                        bestD = d
+                        bestJ = j
                     }
-                    let minY = max(0, gy - halfThickPx), maxY = min(rows - 1, gy + halfThickPx)
-                    let minX = max(0, gx - halfThickPx), maxX = min(cols - 1, gx + halfThickPx)
-                    if minY > maxY || minX > maxX { continue }
-                    for yy in minY...maxY {
-                        let dy = yy - gy
-                        let dy2 = dy * dy
-                        let rowBase = yy * cols
-                        for xx in minX...maxX {
-                            let dx = xx - gx
-                            if dx * dx + dy2 <= r2 {
-                                ownerGrid[rowBase + xx] = cid
+                }
+                if bestJ >= 0 {
+                    let key = i * 10000 + bestJ
+                    if !usedPairs.contains(key) {
+                        usedPairs.insert(key)
+                        bridges.append((hermiteBridge(from: tips[i].pt, tangentA: tips[i].tan, to: tips[bestJ].pt, tangentB: tips[bestJ].tan),
+                                        max(1.2, (tips[i].w + tips[bestJ].w) * 0.5), tips[i].cIdx))
+                    }
+                }
+            }
+            return bridges
+        }
+
+        struct FloodResult {
+            let touchedBorder: Bool
+            let cols: Int
+            let rows: Int
+            let cellSize: CGFloat
+            let originX: CGFloat
+            let originY: CGFloat
+            let ownerGrid: [Int32]
+            let centerGrid: [UInt8]
+            let visited: [UInt8]
+            let queue: [Int]
+            let boundaryHits: [Int]
+            let maxHalfThickPx: Int
+            let worldBounds: CGRect
+        }
+
+        func runFlood(domain: CGRect, maxDim: CGFloat, bridges: [(poly: [CGPoint], width: CGFloat, candidateIdx: Int)], maxTotalSteps: Int) -> FloodResult? {
+            let cellSize = max(0.05, max(domain.width, domain.height) / maxDim)
+            let cols = min(Int(maxDim) + 20, max(16, Int(ceil(domain.width / cellSize)) + 2))
+            let rows = min(Int(maxDim) + 20, max(16, Int(ceil(domain.height / cellSize)) + 2))
+            let originX = domain.minX - cellSize
+            let originY = domain.minY - cellSize
+            let total = cols * rows
+            let startCol = Int(floor((pagePt.x - originX) / cellSize))
+            let startRow = Int(floor((pagePt.y - originY) / cellSize))
+            guard startCol > 0, startCol < cols - 1, startRow > 0, startRow < rows - 1 else { return nil }
+
+            var ownerGrid = [Int32](repeating: -1, count: total)
+            var centerGrid = [UInt8](repeating: 0, count: total)
+            var maxHalfThickPx = 1
+
+            func rasterizePolyline(_ poly: [CGPoint], cid: Int32, strokeWidth: CGFloat) {
+                guard poly.count >= 2 else { return }
+                let halfThickPx = max(1, Int(round((strokeWidth * 0.5 + 0.35) / cellSize)))
+                if halfThickPx > maxHalfThickPx { maxHalfThickPx = halfThickPx }
+                let r2 = halfThickPx * halfThickPx
+                for i in 0..<(poly.count - 1) {
+                    let p0 = poly[i], p1 = poly[i + 1]
+                    if max(p0.x, p1.x) < domain.minX - strokeWidth || min(p0.x, p1.x) > domain.maxX + strokeWidth ||
+                       max(p0.y, p1.y) < domain.minY - strokeWidth || min(p0.y, p1.y) > domain.maxY + strokeWidth {
+                        continue
+                    }
+                    let dist = hypot(p1.x - p0.x, p1.y - p0.y)
+                    let steps = max(1, Int(ceil(dist / (cellSize * 0.35))))
+                    for s in 0...steps {
+                        let t = CGFloat(s) / CGFloat(steps)
+                        let gx = Int(floor((p0.x + (p1.x - p0.x) * t - originX) / cellSize))
+                        let gy = Int(floor((p0.y + (p1.y - p0.y) * t - originY) / cellSize))
+                        if gx >= 0 && gx < cols && gy >= 0 && gy < rows {
+                            centerGrid[gy * cols + gx] = 1
+                        }
+                        let minY = max(0, gy - halfThickPx), maxY = min(rows - 1, gy + halfThickPx)
+                        let minX = max(0, gx - halfThickPx), maxX = min(cols - 1, gx + halfThickPx)
+                        if minY > maxY || minX > maxX { continue }
+                        for yy in minY...maxY {
+                            let dy = yy - gy
+                            let dy2 = dy * dy
+                            let rowBase = yy * cols
+                            for xx in minX...maxX {
+                                let dx = xx - gx
+                                if dx * dx + dy2 <= r2 {
+                                    ownerGrid[rowBase + xx] = cid
+                                }
                             }
                         }
                     }
                 }
             }
-        }
 
-        // If user pressed directly on top of a barrier stroke, do not fill.
-        if ownerGrid[startRow * cols + startCol] >= 0 { return nil }
-
-        // 4-connected BFS flood fill; touching the grid outer rim means the region is not enclosed.
-        var visited = [UInt8](repeating: 0, count: total)
-        var queue: [Int] = []
-        queue.reserveCapacity(min(total, 8192))
-        let startIdx = startRow * cols + startCol
-        visited[startIdx] = 1
-        queue.append(startIdx)
-
-        var boundaryHits = [Int](repeating: 0, count: candidates.count)
-        var head = 0
-        var touchedBorder = false
-        while head < queue.count {
-            let idx = queue[head]
-            head += 1
-            let cx = idx % cols
-            let cy = idx / cols
-            if cx == 0 || cx == cols - 1 || cy == 0 || cy == rows - 1 {
-                touchedBorder = true
-                break
+            for (cIdx, entry) in candidates.enumerated() {
+                rasterizePolyline(entry.poly, cid: Int32(cIdx), strokeWidth: CGFloat(entry.stroke.baseWidth))
             }
-            let neighbors = [idx - 1, idx + 1, idx - cols, idx + cols]
-            for nIdx in neighbors {
-                let owner = ownerGrid[nIdx]
-                if owner >= 0 {
-                    boundaryHits[Int(owner)] += 1
-                } else if visited[nIdx] == 0 {
-                    visited[nIdx] = 1
-                    queue.append(nIdx)
+            for br in bridges {
+                rasterizePolyline(br.poly, cid: Int32(br.candidateIdx), strokeWidth: br.width)
+            }
+            if ownerGrid[startRow * cols + startCol] >= 0 { return nil }
+
+            var visited = [UInt8](repeating: 0, count: total)
+            var queue: [Int] = []
+            queue.reserveCapacity(min(total, 8192))
+            let startIdx = startRow * cols + startCol
+            visited[startIdx] = 1
+            queue.append(startIdx)
+            var boundaryHits = [Int](repeating: 0, count: candidates.count)
+            var head = 0
+            var touchedBorder = false
+            var minXCell = startCol, maxXCell = startCol, minYCell = startRow, maxYCell = startRow
+            while head < queue.count && head < maxTotalSteps {
+                let idx = queue[head]
+                head += 1
+                let cx = idx % cols
+                let cy = idx / cols
+                if cx == 0 || cx == cols - 1 || cy == 0 || cy == rows - 1 {
+                    touchedBorder = true
+                    break
+                }
+                if cx < minXCell { minXCell = cx } else if cx > maxXCell { maxXCell = cx }
+                if cy < minYCell { minYCell = cy } else if cy > maxYCell { maxYCell = cy }
+                let neighbors = [idx - 1, idx + 1, idx - cols, idx + cols]
+                for nIdx in neighbors {
+                    let owner = ownerGrid[nIdx]
+                    if owner >= 0 {
+                        boundaryHits[Int(owner)] += 1
+                    } else if visited[nIdx] == 0 {
+                        visited[nIdx] = 1
+                        queue.append(nIdx)
+                    }
                 }
             }
+            let wb = CGRect(
+                x: originX + CGFloat(minXCell) * cellSize,
+                y: originY + CGFloat(minYCell) * cellSize,
+                width: CGFloat(max(1, maxXCell - minXCell + 1)) * cellSize,
+                height: CGFloat(max(1, maxYCell - minYCell + 1)) * cellSize
+            )
+            return FloodResult(
+                touchedBorder: touchedBorder, cols: cols, rows: rows, cellSize: cellSize,
+                originX: originX, originY: originY, ownerGrid: ownerGrid, centerGrid: centerGrid,
+                visited: visited, queue: queue, boundaryHits: boundaryHits, maxHalfThickPx: maxHalfThickPx,
+                worldBounds: wb
+            )
         }
-        if touchedBorder { return nil }
+
+        // Pass 1: fast leak & gap-bridging check over candidate union.
+        var activeBridges: [(poly: [CGPoint], width: CGFloat, candidateIdx: Int)] = []
+        var pass1 = runFlood(domain: clampedUnion, maxDim: 220, bridges: [], maxTotalSteps: 60000)
+        if pass1 == nil || pass1!.touchedBorder {
+            let bridges = buildOpenGapBridges()
+            if !bridges.isEmpty {
+                activeBridges = bridges
+                pass1 = runFlood(domain: clampedUnion, maxDim: 220, bridges: bridges, maxTotalSteps: 60000)
+            }
+        }
+        guard let coarse = pass1, !coarse.touchedBorder else { return nil }
+
+        // Pass 2: tight sub-pixel high-resolution grid around ONLY the discovered enclosed region!
+        let maxW = candidates.reduce(CGFloat(2.0)) { max($0, CGFloat($1.stroke.baseWidth)) }
+        let tightPad = max(8.0, maxW * 2.2, max(coarse.worldBounds.width, coarse.worldBounds.height) * 0.14)
+        let tightDomain = coarse.worldBounds.insetBy(dx: -tightPad, dy: -tightPad)
+        guard let fine = runFlood(domain: tightDomain, maxDim: 480, bridges: activeBridges, maxTotalSteps: 260000),
+              !fine.touchedBorder else { return nil }
+
+        let cellSize = fine.cellSize
+        let cols = fine.cols
+        let rows = fine.rows
+        let originX = fine.originX
+        let originY = fine.originY
+        var visited = fine.visited
+        let ownerGrid = fine.ownerGrid
+        let centerGrid = fine.centerGrid
+        let queue = fine.queue
+        let boundaryHits = fine.boundaryHits
+        let maxHalfThickPx = fine.maxHalfThickPx
 
         let interiorCells = queue.count
         let enclosedArea = CGFloat(interiorCells) * cellSize * cellSize
-        guard enclosedArea >= 180 else { return nil }
+        guard enclosedArea >= 48 else { return nil }
 
         // Compute contour share by ToolKind and pick the dominant tool + representative stroke.
         var toolWeights: [ToolKind: Int] = [:]
@@ -3531,8 +3677,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             }
         }()
 
-        // Dilate the flood-filled mask outward using 8-connected steps into adjacent barrier cells
-        // ONLY up to the 1px stroke centerline (`centerGrid`), reaching deep into acute corners without ever crossing outside!
+        // Dilate the flood-filled mask outward into adjacent barrier cells ONLY up to the 1px stroke centerline (`centerGrid`).
         var filledCells = queue
         var frontier = queue
         let dilateRings = max(2, maxHalfThickPx + 2)
@@ -3558,7 +3703,6 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }
 
         // Trace the outer boundary loop of the dilated mask using directed grid edges.
-        // Key each corner vertex (vx, vy) as vx + vy * (cols + 1).
         let strideV = cols + 1
         var outgoing: [Int: [Int]] = [:]
         outgoing.reserveCapacity(filledCells.count)
@@ -3591,7 +3735,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         var loopVerts: [CGPoint] = []
         var curKey = startEdgeKey
         var nextKey = startNextKey
-        var prevDir = (1, 0) // started on a top edge going right
+        var prevDir = (1, 0)
         var steps = 0
         let maxSteps = max(64, outgoing.count * 4)
         while steps < maxSteps {
@@ -3599,7 +3743,6 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             let vy = curKey / strideV
             loopVerts.append(CGPoint(x: originX + CGFloat(vx) * cellSize,
                                      y: originY + CGFloat(vy) * cellSize))
-            // Consume edge curKey -> nextKey
             if var list = outgoing[curKey], let pos = list.firstIndex(of: nextKey) {
                 list.remove(at: pos)
                 outgoing[curKey] = list
@@ -3609,7 +3752,6 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             let ny = nextKey / strideV
             prevDir = (nx - vx, ny - vy)
             guard let nextList = outgoing[nextKey], !nextList.isEmpty else { break }
-            // Prefer rightmost turn on ambiguous figure-8 corners so outer contour stays closed.
             let chosen: Int
             if nextList.count == 1 {
                 chosen = nextList[0]
@@ -3635,29 +3777,65 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }
         guard loopVerts.count >= 3 else { return nil }
 
-        // Light corner-preserving stair-step smoothing (never rounds acute vertices inward!)
-        var smoothed = loopVerts
-        if smoothed.count >= 4 {
-            let n = smoothed.count
+        // 1) Pre-collapse 1-cell Manhattan staircase jitter cleanly into crisp directional chords.
+        var vectorVerts = rdpSimplifyClosed(loopVerts, epsilon: cellSize * 0.95)
+        guard vectorVerts.count >= 3 else { return nil }
+
+        // 2) Project non-corner vertices onto the nearest continuous vector centerline (or smooth bridge curve)
+        //    so diagonal edges, triangle walls, and bridged gaps fit stroke contours cleanly with zero aliasing steps.
+        var barrierPolys: [[CGPoint]] = []
+        for (cIdx, hits) in boundaryHits.enumerated() where hits > 0 {
+            barrierPolys.append(candidates[cIdx].poly)
+        }
+        for br in activeBridges {
+            barrierPolys.append(br.poly)
+        }
+        if !barrierPolys.isEmpty {
+            let maxSnapDist2 = (cellSize * 2.8) * (cellSize * 2.8)
+            for i in 0..<vectorVerts.count {
+                let p = vectorVerts[i]
+                var bestPt = p
+                var bestD2 = maxSnapDist2
+                for poly in barrierPolys where poly.count >= 2 {
+                    for k in 0..<(poly.count - 1) {
+                        let a = poly[k], b = poly[k + 1]
+                        let dx = b.x - a.x, dy = b.y - a.y
+                        let len2 = dx * dx + dy * dy
+                        let t: CGFloat = len2 > 1e-6 ? min(1, max(0, ((p.x - a.x) * dx + (p.y - a.y) * dy) / len2)) : 0
+                        let q = CGPoint(x: a.x + dx * t, y: a.y + dy * t)
+                        let d2 = (p.x - q.x) * (p.x - q.x) + (p.y - q.y) * (p.y - q.y)
+                        if d2 < bestD2 {
+                            bestD2 = d2
+                            bestPt = q
+                        }
+                    }
+                }
+                vectorVerts[i] = bestPt
+            }
+        }
+
+        // 3) Corner-aware non-shrinking smoothing along curves while preserving crisp corners (> 28 deg).
+        if vectorVerts.count >= 4 {
+            let n = vectorVerts.count
             var next = [CGPoint](repeating: .zero, count: n)
             for i in 0..<n {
-                let a = smoothed[(i + n - 1) % n]
-                let b = smoothed[i]
-                let c = smoothed[(i + 1) % n]
+                let a = vectorVerts[(i + n - 1) % n]
+                let b = vectorVerts[i]
+                let c = vectorVerts[(i + 1) % n]
                 let v1x = b.x - a.x, v1y = b.y - a.y
                 let v2x = c.x - b.x, v2y = c.y - b.y
                 let m1 = hypot(v1x, v1y), m2 = hypot(v2x, v2y)
                 let cosA = (m1 > 1e-4 && m2 > 1e-4) ? (v1x * v2x + v1y * v2y) / (m1 * m2) : 1.0
-                if cosA < 0.85 {
+                if cosA < 0.88 {
                     next[i] = b
                 } else {
-                    next[i] = CGPoint(x: a.x * 0.18 + b.x * 0.64 + c.x * 0.18,
-                                      y: a.y * 0.18 + b.y * 0.64 + c.y * 0.18)
+                    next[i] = CGPoint(x: a.x * 0.20 + b.x * 0.60 + c.x * 0.20,
+                                      y: a.y * 0.20 + b.y * 0.60 + c.y * 0.20)
                 }
             }
-            smoothed = next
+            vectorVerts = next
         }
-        let simplified = rdpSimplifyClosed(smoothed, epsilon: cellSize * 0.30)
+        let simplified = rdpSimplifyClosed(vectorVerts, epsilon: max(0.05, cellSize * 0.28))
         guard simplified.count >= 3 else { return nil }
 
         return MultiStrokeEnclosedRegion(
@@ -3675,13 +3853,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private func hasPotentialFillTarget(at point: CGPoint) -> Bool {
         if existingFillOnlyRegion(containing: point) != nil { return true }
         if fillableStroke(containing: point) != nil { return true }
-        // Fast O(N) check: at least 2 editable strokes on the page could bound a multi-stroke enclosed region.
-        var count = 0
-        for s in content.strokes where isEditable(s.layerID) && s.isFillOnlyRegion != true && s.tool != .eraser && s.points.count >= 2 {
-            count += 1
-            if count >= 2 { return true }
+        // Fast O(N) check: even a single near-closed open stroke (e.g. an open triangle) can form an enclosed region.
+        return content.strokes.contains {
+            isEditable($0.layerID) && $0.isFillOnlyRegion != true && $0.tool != .eraser && $0.points.count >= 2
         }
-        return false
     }
 
     private func armSmartFill(at point: CGPoint, viewLoc: CGPoint, tool: ToolKind, settings: ToolSettings) {
@@ -6896,17 +7071,16 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 path.append(UIBezierPath(ovalIn:CGRect(x:d*cos(angle)-grain,y:d*sin(angle)-grain,width:2*grain,height:2*grain)))
             }
         case .calligraphyBrush:
-            // Live calligraphic wolf-hair nib footprint: major axis = writing width along nib edge,
-            // minor axis reflects 切锋 chisel flatness + Pencil tilt, pointed tip shows brush direction.
-            let rx = max(1.6 / zoomRenderScale, r)
+            // Live calligraphic wolf-hair nib footprint: pointed almond ellipse matching real touchdown 1:1.
+            let rx = max(1.6 / zoomRenderScale, r * 1.12)
             let flatRatio = CGFloat(BrushMath.calligraphyAspect(chisel: style.calChisel, tilt: style.calTilt))
-            let ry = max(1.0 / zoomRenderScale, rx * flatRatio)
+            let ry = max(0.8 / zoomRenderScale, rx * 0.88 * flatRatio)
             let nibPath = UIBezierPath()
-            nibPath.move(to: CGPoint(x: -rx * 1.12, y: 0))
+            nibPath.move(to: CGPoint(x: -rx, y: 0))
             nibPath.addCurve(to: CGPoint(x: rx, y: 0),
                              controlPoint1: CGPoint(x: -rx * 0.35, y: -ry * 1.25),
                              controlPoint2: CGPoint(x: rx * 0.65, y: -ry * 1.05))
-            nibPath.addCurve(to: CGPoint(x: -rx * 1.12, y: 0),
+            nibPath.addCurve(to: CGPoint(x: -rx, y: 0),
                              controlPoint1: CGPoint(x: rx * 0.65, y: ry * 1.05),
                              controlPoint2: CGPoint(x: -rx * 0.35, y: ry * 1.25))
             nibPath.close()
@@ -8107,10 +8281,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
 
     private func laserColor(_ settings:ToolSettings) -> UIColor {
-        let c = UIColor(hex:settings.colorHex(for:.laserPointer))
-        var h:CGFloat = 0, s:CGFloat = 0, v:CGFloat = 0, a:CGFloat = 0
-        guard c.getHue(&h,saturation:&s,brightness:&v,alpha:&a), s > 0.1 else { return c }
-        return UIColor(hue:h,saturation:1,brightness:1,alpha:1)
+        UIColor(hex:settings.colorHex(for:.laserPointer))
     }
 
     /// Ensures origin-pinned laser CAShapeLayers cover `neededBox` (in origin-relative local coordinates)

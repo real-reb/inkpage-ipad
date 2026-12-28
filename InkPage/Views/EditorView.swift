@@ -416,7 +416,6 @@ private struct EditorWorkspaceView: View {
     @State private var showingSplitPicker = false
     @State private var conversion: ConversionRequest?
     @State private var sidebarTab = 0
-    @State private var calligraphyPreviewRollAngle: Double = 0
     @State private var showingAddOutline = false
     @State private var newOutlineTitle = ""
     @State private var templatePickerPage: Int? = nil
@@ -5960,7 +5959,7 @@ struct NotabilityWaveShapeView: View {
 
 struct NotabilityBrushPopover: View {
     @ObservedObject var viewModel: EditorViewModel
-    @State private var calligraphyPreviewRollAngle: Double = 0
+    @Environment(\.colorScheme) private var colorScheme
 
 
     private let tealAccent = Color.markAccent
@@ -6172,10 +6171,31 @@ struct NotabilityBrushPopover: View {
             }
 
             // Live 4-stroke calligraphy preview (横 · 竖 · 撇 · 捺) using exact wolf-hair brush math,
-            // with zero artificial wave distortion at 0% stabilization.
+            // with high-contrast paper backing in light & dark mode and zero hover mutation.
+            let cardBgAndGrid: (bg: Color, grid: Color, border: Color) = {
+                var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 1
+                let uiInk = UIColor(hex: inkHex)
+                if !uiInk.getRed(&r, green: &g, blue: &b, alpha: &a) {
+                    var w: CGFloat = 0
+                    if uiInk.getWhite(&w, alpha: &a) { r = w; g = w; b = w }
+                }
+                let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
+                if colorScheme == .dark {
+                    return (Color(white: 0.14).opacity(0.92), Color.white.opacity(0.16), Color.white.opacity(0.14))
+                } else if lum > 0.76 {
+                    // Use a crisp charcoal surface when near-white/bright-yellow ink is selected in light mode.
+                    return (Color(red: 0.14, green: 0.16, blue: 0.20), Color.white.opacity(0.16), Color.black.opacity(0.14))
+                } else {
+                    return (Color.white.opacity(0.96), Color.black.opacity(0.12), Color.black.opacity(0.10))
+                }
+            }()
             ZStack {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(Color.secondary.opacity(0.09))
+                    .fill(cardBgAndGrid.bg)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(cardBgAndGrid.border, lineWidth: 0.75)
+                    )
                 Canvas { ctx, size in
                     struct CalBasicStroke {
                         let pts: [(Double, Double, Double)] // normalized (x, y, pressure) inside its cell
@@ -6214,11 +6234,11 @@ struct NotabilityBrushPopover: View {
                     let gap: CGFloat = 8
                     let cellW = (size.width - padX * 2 - gap * 3) / 4.0
                     let cellH = size.height - padY * 2
-                    let previewBase = min(7.0, max(2.8, baseW * 1.15))
-                    let nibAngle = 45.0 * Double.pi / 180.0 - calligraphyPreviewRollAngle
+                    let previewBase = min(7.6, max(3.6, baseW * 1.25))
+                    let nibAngle = 45.0 * Double.pi / 180.0
                     let smoothPressureBlend = BrushMath.clamp(stability * 0.22, 0, 0.22)
 
-                    let gridColor = Color.secondary.opacity(0.12)
+                    let gridColor = cardBgAndGrid.grid
                     for idx in 0..<4 {
                         let cellX = padX + CGFloat(idx) * (cellW + gap)
                         let rect = CGRect(x: cellX, y: padY, width: cellW, height: cellH)
@@ -6281,9 +6301,6 @@ struct NotabilityBrushPopover: View {
                         let cgPath = InkStream.ribbonPath(from: spineNodes)
                         ctx.fill(Path(cgPath), with: .color(inkColor))
                     }
-                }
-                CalligraphyRollHoverBridge { roll in
-                    calligraphyPreviewRollAngle = roll
                 }
             }
             .frame(height: 82)
@@ -9404,41 +9421,5 @@ private struct ConvertToTextIconView: View {
             text.draw(at: CGPoint(x: size - tSize.width - 0.4 * sx, y: size - tSize.height + 1.2 * sy), withAttributes: attrs)
         }
         return img.withRenderingMode(.alwaysTemplate)
-    }
-}
-
-
-
-/// Transparent UIHoverGestureRecognizer overlay that streams Apple Pencil Pro `rollAngle`
-/// directly into the Calligraphy Brush live preview card so rotating the pencil updates nib angle live.
-private struct CalligraphyRollHoverBridge: UIViewRepresentable {
-    let onRollChanged: (Double) -> Void
-
-    func makeCoordinator() -> Coordinator { Coordinator(onRollChanged: onRollChanged) }
-
-    func makeUIView(context: Context) -> UIView {
-        let view = UIView()
-        view.backgroundColor = .clear
-        view.isUserInteractionEnabled = true
-        let hover = UIHoverGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleHover(_:)))
-        view.addGestureRecognizer(hover)
-        return view
-    }
-
-    func updateUIView(_ uiView: UIView, context: Context) {
-        context.coordinator.onRollChanged = onRollChanged
-    }
-
-    final class Coordinator: NSObject {
-        var onRollChanged: (Double) -> Void
-        init(onRollChanged: @escaping (Double) -> Void) { self.onRollChanged = onRollChanged }
-        @objc func handleHover(_ gesture: UIHoverGestureRecognizer) {
-            if #available(iOS 17.5, *) {
-                let roll = Double(gesture.rollAngle)
-                if roll.isFinite {
-                    onRollChanged(roll)
-                }
-            }
-        }
     }
 }
