@@ -9281,7 +9281,7 @@ struct ExportOptionsView: View {
 
     private func isLikelyLargeExport(pages: [Int]) -> Bool {
         if exportFormat == .mark {
-            let strokeCount = viewModel.ink.pages.values.reduce(0) { $0 + $1.strokes.count }
+            let strokeCount = viewModel.ink.pages.values.reduce(0) { $0 + $1.count }
             let imageCount = viewModel.ink.imagePages.values.reduce(0) { $0 + $1.count }
             let pdfBytes = (try? FileManager.default.attributesOfItem(
                 atPath: viewModel.store.pdfURL(for: viewModel.item).path)[.size] as? NSNumber)?.int64Value ?? 0
