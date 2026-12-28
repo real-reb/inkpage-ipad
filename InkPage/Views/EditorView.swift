@@ -697,21 +697,7 @@ private struct EditorWorkspaceView: View {
                     .transition(.identity).transaction { $0.disablesAnimations = true }
                 }
                 if let pdfSel = activeViewModel.activePDFTextSelection {
-                    GeometryReader { geo in
-                        let origin = geo.frame(in: .global).origin
-                        let x = pdfSel.screenBounds.midX - origin.x
-                        let top = pdfSel.screenBounds.minY - origin.y
-                        let bottom = pdfSel.screenBounds.maxY - origin.y
-                        let y = bottom + 72 < geo.size.height ? bottom + 34 : max(44, top - 34)
-                        let halfW = min(max(120, (geo.size.width - 16) * 0.5), 210)
-                        pdfTextSelectionActionBar(pdfSel, maxWidth: geo.size.width - 16)
-                            .position(x: min(max(halfW + 8, x), max(halfW + 8, geo.size.width - halfW - 8)),
-                                      y: min(max(44, y), geo.size.height - 40))
-                    }
-                    .opacity(isEyedropperActive ? 0 : 1)
-                    .allowsHitTesting(!isEyedropperActive)
-                    .transition(.identity)
-                    .transaction { $0.disablesAnimations = true }
+                    pdfTextSelectionOverlay(pdfSel)
                 }
                 if let markupSel = activeViewModel.selectedPDFMarkup,
                    let markup = activeViewModel.currentSelectedMarkup() {
@@ -967,72 +953,16 @@ private struct EditorWorkspaceView: View {
                 activeViewModel.reloadFromDisk()
             }
         }
-        .sheet(isPresented: Binding(get: { lookupTerm != nil }, set: { if !$0 { lookupTerm = nil } })) {
-            if let term = lookupTerm {
-                DictionaryLookupSheet(term: term)
-            }
-        }
-        .sheet(item: $webSearchPayload) { payload in
-            SafariSearchSheet(url: payload.url)
-                .ignoresSafeArea()
-        }
-        .sheet(item: $writingToolsPayload) { payload in
-            WritingToolsSheet(
-                initialText: payload.text,
-                onInsertTextBox: { resultText in
-                    let trimmed = resultText.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !trimmed.isEmpty else { return }
-                    let label = TextAnnotation(
-                        text: trimmed,
-                        x: payload.anchorPoint.x,
-                        y: payload.anchorPoint.y,
-                        width: 320,
-                        fontSize: settings.width(for: .text),
-                        colorHex: settings.colorHex(for: .text),
-                        bold: settings.textBold,
-                        layerID: activeViewModel.ink.activeLayer.id
-                    )
-                    activeViewModel.mutateContent(page: payload.pageIndex) { $0.texts.append(label) }
-                    activeViewModel.selectObjects(
-                        in: PageContent(texts: [label]),
-                        page: payload.pageIndex,
-                        showTools: false,
-                        isFreshlyInserted: true
-                    )
-                }
-            )
-        }
-        .confirmationDialog(
-            learnTermDialogTitle,
-            isPresented: Binding(get: { learnTerm != nil }, set: { if !$0 { learnTerm = nil } }),
-            titleVisibility: .visible
-        ) {
-            if let term = learnTerm {
-                if UITextChecker.hasLearnedWord(term) {
-                    Button("从系统词典移除") {
-                        UITextChecker.unlearnWord(term)
-                        learnTerm = nil
-                    }
-                } else {
-                    Button("添加到系统词典") {
-                        UITextChecker.learnWord(term)
-                        learnTerm = nil
-                    }
-                }
-                Button("查询词典释义") {
-                    learnTerm = nil
-                    lookupTerm = term
-                }
-                Button("搜索网页") {
-                    learnTerm = nil
-                    presentWebSearch(for: term)
-                }
-            }
-            Button("取消", role: .cancel) {
-                learnTerm = nil
-            }
-        }
-        .modifier(NoteTranslation(text:$translateShareText))
+        .modifier(PDFTextSystemActionsModifier(
+            lookupTerm: $lookupTerm,
+            webSearchPayload: $webSearchPayload,
+            writingToolsPayload: $writingToolsPayload,
+            learnTerm: $learnTerm,
+            translateShareText: $translateShareText,
+            activeViewModel: activeViewModel,
+            settings: settings,
+            onWebSearch: presentWebSearch(for:)
+        ))
         .onChange(of:activeViewModel.focusToken) { _ in focused.toggle() }
         .onChange(of:activeViewModel.switchToken) { _ in
             guard !noSwitcher, !focused else { return }
@@ -1404,6 +1334,25 @@ private struct EditorWorkspaceView: View {
 
     // MARK: - Native PDF Text Floating Action Bars (Screenshots 1 & 2, Notability + Apple System Actions)
 
+    @ViewBuilder
+    private func pdfTextSelectionOverlay(_ pdfSel: ActivePDFTextSelection) -> some View {
+        GeometryReader { geo in
+            let origin = geo.frame(in: .global).origin
+            let x = pdfSel.screenBounds.midX - origin.x
+            let top = pdfSel.screenBounds.minY - origin.y
+            let bottom = pdfSel.screenBounds.maxY - origin.y
+            let y = bottom + 72 < geo.size.height ? bottom + 34 : max(44, top - 34)
+            let halfW = min(max(120, (geo.size.width - 16) * 0.5), 210)
+            pdfTextSelectionActionBar(pdfSel, maxWidth: geo.size.width - 16)
+                .position(x: min(max(halfW + 8, x), max(halfW + 8, geo.size.width - halfW - 8)),
+                          y: min(max(44, y), geo.size.height - 40))
+        }
+        .opacity(isEyedropperActive ? 0 : 1)
+        .allowsHitTesting(!isEyedropperActive)
+        .transition(.identity)
+        .transaction { $0.disablesAnimations = true }
+    }
+
     private static func availableSystemSymbol(_ candidates: [String], fallback: String) -> String {
         for name in candidates where UIImage(systemName: name) != nil {
             return name
@@ -1416,13 +1365,6 @@ private struct EditorWorkspaceView: View {
             return UIWritingToolsCoordinator.isWritingToolsAvailable
         }
         return false
-    }
-
-    private var learnTermDialogTitle: String {
-        let raw = (learnTerm ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !raw.isEmpty else { return "学习词条" }
-        let clipped = raw.count > 24 ? String(raw.prefix(24)) + "…" : raw
-        return "学习「\(clipped)」"
     }
 
     private func presentWebSearch(for rawText: String) {
@@ -9867,6 +9809,94 @@ private struct NotabilityExportProgressOverlay: View {
             .shadow(color: .black.opacity(isDark ? 0.48 : 0.18), radius: 28, y: 14)
             .padding(.horizontal, 24)
         }
+    }
+}
+
+private struct PDFTextSystemActionsModifier: ViewModifier {
+    @Binding var lookupTerm: String?
+    @Binding var webSearchPayload: SafariSearchPayload?
+    @Binding var writingToolsPayload: PDFWritingToolsPayload?
+    @Binding var learnTerm: String?
+    @Binding var translateShareText: String?
+    let activeViewModel: EditorViewModel
+    let settings: ToolSettings
+    let onWebSearch: (String) -> Void
+
+    private var learnDialogTitle: String {
+        let raw = (learnTerm ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return "学习词条" }
+        let clipped = raw.count > 24 ? String(raw.prefix(24)) + "…" : raw
+        return "学习「\(clipped)」"
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .sheet(isPresented: Binding(get: { lookupTerm != nil }, set: { if !$0 { lookupTerm = nil } })) {
+                if let term = lookupTerm {
+                    DictionaryLookupSheet(term: term)
+                }
+            }
+            .sheet(item: $webSearchPayload) { payload in
+                SafariSearchSheet(url: payload.url)
+                    .ignoresSafeArea()
+            }
+            .sheet(item: $writingToolsPayload) { payload in
+                WritingToolsSheet(
+                    initialText: payload.text,
+                    onInsertTextBox: { resultText in
+                        let trimmed = resultText.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !trimmed.isEmpty else { return }
+                        let label = TextAnnotation(
+                            text: trimmed,
+                            x: payload.anchorPoint.x,
+                            y: payload.anchorPoint.y,
+                            width: 320,
+                            fontSize: settings.width(for: .text),
+                            colorHex: settings.colorHex(for: .text),
+                            bold: settings.textBold,
+                            layerID: activeViewModel.ink.activeLayer.id
+                        )
+                        activeViewModel.mutateContent(page: payload.pageIndex) { $0.texts.append(label) }
+                        activeViewModel.selectObjects(
+                            in: PageContent(texts: [label]),
+                            page: payload.pageIndex,
+                            showTools: false,
+                            isFreshlyInserted: true
+                        )
+                    }
+                )
+            }
+            .confirmationDialog(
+                learnDialogTitle,
+                isPresented: Binding(get: { learnTerm != nil }, set: { if !$0 { learnTerm = nil } }),
+                titleVisibility: .visible
+            ) {
+                if let term = learnTerm {
+                    if UITextChecker.hasLearnedWord(term) {
+                        Button("从系统词典移除") {
+                            UITextChecker.unlearnWord(term)
+                            learnTerm = nil
+                        }
+                    } else {
+                        Button("添加到系统词典") {
+                            UITextChecker.learnWord(term)
+                            learnTerm = nil
+                        }
+                    }
+                    Button("查询词典释义") {
+                        learnTerm = nil
+                        lookupTerm = term
+                    }
+                    Button("搜索网页") {
+                        learnTerm = nil
+                        onWebSearch(term)
+                    }
+                }
+                Button("取消", role: .cancel) {
+                    learnTerm = nil
+                }
+            }
+            .modifier(NoteTranslation(text: $translateShareText))
     }
 }
 
