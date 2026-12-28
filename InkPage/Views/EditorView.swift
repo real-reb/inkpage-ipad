@@ -10040,7 +10040,7 @@ private struct EyedropperSession {
     var globalLocation: CGPoint
     var snapshot: EyedropperSnapshot?
     let hadSelectionBar: Bool
-    let savedPDFMarkup: PDFTextMarkup?
+    let savedPDFMarkup: SelectedPDFMarkupState?
 }
 
 private final class EyedropperSnapshot {
