@@ -1970,10 +1970,14 @@ final class EditorViewModel: ObservableObject {
         let sheet = CGRect(origin: .zero, size: pageSize(sel.pageIndex))
         let region = item.isWhiteboard ? sel.bounds : sheet.intersection(sel.bounds)
         if !region.isEmpty, !region.isInfinite {
-            let scale = min(2, 2560 / max(1, region.width, region.height))
+            let dimScale = 4096.0 / max(1.0, region.width, region.height)
+            let areaScale = sqrt(16_000_000.0 / max(1.0, region.width * region.height))
+            let scale = max(2.0, min(4.0, min(dimScale, areaScale)))
             if let image = Self.renderRegion(url: store.pdfURL(for: item), source: ink, page: sel.pageIndex,
                                               region: region, scale: scale, board: item.isWhiteboard,
-                                              sheet: item.isWhiteboard ? nil : sheet) {
+                                              sheet: item.isWhiteboard ? nil : sheet,
+                                              highlighterStacking: settings.highlighterStacking,
+                                              highlighterBlendMode: settings.highlighterBlendMode) {
                 pasteItems.append(["public.png": image])
             }
         }
@@ -1996,27 +2000,32 @@ final class EditorViewModel: ObservableObject {
         if cut && !items.isEmpty { deleteSelection() }
     }
 
-    /// Captures a high-resolution PNG screenshot of the current lasso selection's
+    /// Captures an ultra-high-resolution lossless PNG screenshot of the current lasso selection's
     /// bounding box (including PDF/paper background and all visible ink, text,
     /// images, shapes, and tapes) and copies it to the system pasteboard.
     func screenshotSelection() {
         isSelectionToolbarVisible = false
         guard let sel = selection else { return }
         let sheet = CGRect(origin: .zero, size: pageSize(sel.pageIndex))
-        let region = item.isWhiteboard ? sel.bounds : sheet.intersection(sel.bounds)
+        let padded = sel.bounds.insetBy(dx: -6, dy: -6)
+        let region = item.isWhiteboard ? padded : sheet.intersection(padded)
         guard !region.isEmpty, !region.isInfinite, region.width >= 1, region.height >= 1 else {
             showGestureToast("截图区域为空")
             return
         }
-        let scale = min(3, 3072 / max(1, region.width, region.height))
+        let dimScale = 6000.0 / max(1.0, region.width, region.height)
+        let areaScale = sqrt(24_000_000.0 / max(1.0, region.width * region.height))
+        let scale = max(2.0, min(6.0, min(dimScale, areaScale)))
         guard let image = Self.renderRegion(url: store.pdfURL(for: item), source: ink, page: sel.pageIndex,
                                             region: region, scale: scale, board: item.isWhiteboard,
-                                            sheet: item.isWhiteboard ? nil : sheet) else {
+                                            sheet: item.isWhiteboard ? nil : sheet,
+                                            highlighterStacking: settings.highlighterStacking,
+                                            highlighterBlendMode: settings.highlighterBlendMode) else {
             showGestureToast("截图失败")
             return
         }
         UIPasteboard.general.image = image
-        showGestureToast("已拷贝截图")
+        showGestureToast("已拷贝高清截图")
     }
 
     // A direct object tap expands to its editable group. Clipboard items already
@@ -3387,18 +3396,28 @@ final class EditorViewModel: ObservableObject {
     // Search runs independently of PDFView. Open a worker-local Core Graphics
     // document so page drawing never goes through a live PDFKit view or its delegates.
     private static func renderRegion(url: URL, source: DocumentInkData, page: Int,
-                                         region: CGRect, scale: CGFloat, board: Bool, sheet: CGRect? = nil) -> UIImage? {
+                                         region: CGRect, scale: CGFloat, board: Bool, sheet: CGRect? = nil,
+                                         highlighterStacking: Bool = true,
+                                         highlighterBlendMode: HighlighterBlendMode = .auto) -> UIImage? {
         guard region.width > 0, region.height > 0, scale > 0 else { return nil }
         let document = board ? nil : PDFThumbnailDocumentCache.shared.document(for: url)
         let pdfPage = document?.page(at: page + 1)
         guard board || pdfPage != nil else { return nil }
+        let pStyle = source.effectivePaperStyle(for: page)
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         format.opaque = true
+        format.preferredRange = .standard
         let size = CGSize(width: ceil(region.width * scale), height: ceil(region.height * scale))
         return UIGraphicsImageRenderer(size: size, format: format).image { output in
             let cg = output.cgContext
-            cg.setFillColor(UIColor.white.cgColor)
+            cg.interpolationQuality = .high
+            cg.setAllowsAntialiasing(true)
+            cg.setShouldAntialias(true)
+            let bgColor: UIColor = (pdfPage == nil && !pStyle.isDefaultWhiteBackground)
+                ? UIColor(hex: pStyle.backgroundHex)
+                : .white
+            cg.setFillColor(bgColor.cgColor)
             cg.fill(CGRect(origin: .zero, size: size))
             cg.scaleBy(x: scale, y: scale)
             cg.translateBy(x: -region.minX, y: -region.minY)
@@ -3411,9 +3430,13 @@ final class EditorViewModel: ObservableObject {
                 cg.drawPDFPage(pdfPage)
                 cg.restoreGState()
             }
-            StrokeRenderer.drawPage(template: source.effectivePaperStyle(for: page).template, content: source.content(for: page),
+            StrokeRenderer.drawPage(template: pStyle.template, content: source.content(for: page),
                                     layers: source.layers, in: pageRect, cullRect: region, context: cg,
-                                    paperStyle: source.effectivePaperStyle(for: page))
+                                    infiniteBoard: board,
+                                    paperStyle: pStyle,
+                                    preferSprites: false,
+                                    highlighterStacking: highlighterStacking,
+                                    highlighterBlendMode: highlighterBlendMode)
         }
     }
 
