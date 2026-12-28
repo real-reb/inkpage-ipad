@@ -1,3 +1,4 @@
+import SafariServices
 import Translation
 import UniformTypeIdentifiers
 import CoreTransferable
@@ -411,6 +412,9 @@ private struct EditorWorkspaceView: View {
     @State private var pdfMarkupPopoverArrowEdge: Edge = .bottom
     @State private var lookupTerm: String?
     @State private var translateShareText: String?
+    @State private var webSearchPayload: SafariSearchPayload?
+    @State private var writingToolsPayload: PDFWritingToolsPayload?
+    @State private var learnTerm: String?
 
     @Environment(\.dismiss) private var dismiss
     @State private var showingBoxDefaults = false
@@ -699,8 +703,9 @@ private struct EditorWorkspaceView: View {
                         let top = pdfSel.screenBounds.minY - origin.y
                         let bottom = pdfSel.screenBounds.maxY - origin.y
                         let y = bottom + 72 < geo.size.height ? bottom + 34 : max(44, top - 34)
-                        pdfTextSelectionActionBar(pdfSel)
-                            .position(x: min(max(190, x), max(190, geo.size.width - 190)),
+                        let halfW = min(max(120, (geo.size.width - 16) * 0.5), 210)
+                        pdfTextSelectionActionBar(pdfSel, maxWidth: geo.size.width - 16)
+                            .position(x: min(max(halfW + 8, x), max(halfW + 8, geo.size.width - halfW - 8)),
                                       y: min(max(44, y), geo.size.height - 40))
                     }
                     .opacity(isEyedropperActive ? 0 : 1)
@@ -965,6 +970,66 @@ private struct EditorWorkspaceView: View {
         .sheet(isPresented: Binding(get: { lookupTerm != nil }, set: { if !$0 { lookupTerm = nil } })) {
             if let term = lookupTerm {
                 DictionaryLookupSheet(term: term)
+            }
+        }
+        .sheet(item: $webSearchPayload) { payload in
+            SafariSearchSheet(url: payload.url)
+                .ignoresSafeArea()
+        }
+        .sheet(item: $writingToolsPayload) { payload in
+            WritingToolsSheet(
+                initialText: payload.text,
+                onInsertTextBox: { resultText in
+                    let trimmed = resultText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty else { return }
+                    let label = TextAnnotation(
+                        text: trimmed,
+                        x: payload.anchorPoint.x,
+                        y: payload.anchorPoint.y,
+                        width: 320,
+                        fontSize: settings.width(for: .text),
+                        colorHex: settings.colorHex(for: .text),
+                        bold: settings.textBold,
+                        layerID: activeViewModel.ink.activeLayer.id
+                    )
+                    activeViewModel.mutateContent(page: payload.pageIndex) { $0.texts.append(label) }
+                    activeViewModel.selectObjects(
+                        in: PageContent(texts: [label]),
+                        page: payload.pageIndex,
+                        showTools: false,
+                        isFreshlyInserted: true
+                    )
+                }
+            )
+        }
+        .confirmationDialog(
+            learnTermDialogTitle,
+            isPresented: Binding(get: { learnTerm != nil }, set: { if !$0 { learnTerm = nil } }),
+            titleVisibility: .visible
+        ) {
+            if let term = learnTerm {
+                if UITextChecker.hasLearnedWord(term) {
+                    Button("从系统词典移除") {
+                        UITextChecker.unlearnWord(term)
+                        learnTerm = nil
+                    }
+                } else {
+                    Button("添加到系统词典") {
+                        UITextChecker.learnWord(term)
+                        learnTerm = nil
+                    }
+                }
+                Button("查询词典释义") {
+                    learnTerm = nil
+                    lookupTerm = term
+                }
+                Button("搜索网页") {
+                    learnTerm = nil
+                    presentWebSearch(for: term)
+                }
+            }
+            Button("取消", role: .cancel) {
+                learnTerm = nil
             }
         }
         .modifier(NoteTranslation(text:$translateShareText))
@@ -1337,25 +1402,96 @@ private struct EditorWorkspaceView: View {
         }
     }
 
-    // MARK: - Native PDF Text Floating Action Bars (Screenshots 1 & 2, Notability + Adobe Acrobat style)
+    // MARK: - Native PDF Text Floating Action Bars (Screenshots 1 & 2, Notability + Apple System Actions)
 
-    private func pdfTextSelectionActionBar(_ pdfSel: ActivePDFTextSelection) -> some View {
-        HStack(spacing: 1) {
+    private static func availableSystemSymbol(_ candidates: [String], fallback: String) -> String {
+        for name in candidates where UIImage(systemName: name) != nil {
+            return name
+        }
+        return fallback
+    }
+
+    private static var isAppleIntelligenceWritingToolsAvailable: Bool {
+        if #available(iOS 18.2, *) {
+            return UIWritingToolsCoordinator.isWritingToolsAvailable
+        }
+        return false
+    }
+
+    private var learnTermDialogTitle: String {
+        let raw = (learnTerm ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return "学习词条" }
+        let clipped = raw.count > 24 ? String(raw.prefix(24)) + "…" : raw
+        return "学习「\(clipped)」"
+    }
+
+    private func presentWebSearch(for rawText: String) {
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if let direct = URL(string: trimmed),
+           let scheme = direct.scheme?.lowercased(),
+           (scheme == "http" || scheme == "https"),
+           direct.host != nil {
+            webSearchPayload = SafariSearchPayload(url: direct)
+            return
+        }
+        var comps = URLComponents()
+        comps.scheme = "https"
+        comps.host = "www.bing.com"
+        comps.path = "/search"
+        comps.queryItems = [URLQueryItem(name: "q", value: trimmed)]
+        if let url = comps.url {
+            webSearchPayload = SafariSearchPayload(url: url)
+        }
+    }
+
+    private func openWritingTools(for pdfSel: ActivePDFTextSelection) {
+        let trimmed = pdfSel.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        var minX = CGFloat.greatestFiniteMagnitude
+        var maxY: CGFloat = 120
+        for r in pdfSel.lineRects {
+            minX = min(minX, r.minX)
+            maxY = max(maxY, r.maxY)
+        }
+        let anchor = CGPoint(
+            x: minX.isFinite ? minX : 80,
+            y: maxY + 14
+        )
+        let pageIndex = pdfSel.pageIndex
+        activeViewModel.clearPDFTextOverlays()
+        writingToolsPayload = PDFWritingToolsPayload(
+            text: trimmed,
+            pageIndex: pageIndex,
+            anchorPoint: anchor
+        )
+    }
+
+    private func pdfTextSelectionActionBar(_ pdfSel: ActivePDFTextSelection, maxWidth: CGFloat = 420) -> some View {
+        let hasAppleIntelligence = Self.isAppleIntelligenceWritingToolsAvailable
+        let writingToolsSymbol = Self.availableSystemSymbol(["apple.writing.tools", "apple.intelligence"], fallback: "sparkles")
+        let translateSymbol = Self.availableSystemSymbol(["translate"], fallback: "character.bubble")
+        let learnSymbol = Self.availableSystemSymbol(["character.book.closed"], fallback: "book.closed")
+        let btnCount = 4 + (hasAppleIntelligence ? 1 : 0) + 4 + 1 // highlight, underline, strikethrough, copy + [writingTools] + lookup, translate, search, learn + more
+        let btnW: CGFloat = max(30, min(38, floor((maxWidth - 26) / CGFloat(btnCount))))
+        let iconPt: CGFloat = btnW <= 33 ? 17 : 19
+
+        return HStack(spacing: 1) {
             Button {
                 activeViewModel.addPDFMarkup(page: pdfSel.pageIndex, kind: .highlight, rects: pdfSel.lineRects, text: pdfSel.text)
             } label: {
                 MarkTool(tool: .highlighter, hex: settings.colorHex(for: .highlighter))
                     .frame(width: 21, height: 21)
-                    .frame(width: 40, height: 38)
+                    .frame(width: btnW, height: 38)
             }
-            .accessibilityLabel("添加高亮")
+            .accessibilityLabel("高亮")
 
             Button {
                 activeViewModel.addPDFMarkup(page: pdfSel.pageIndex, kind: .underline, rects: pdfSel.lineRects, text: pdfSel.text)
             } label: {
                 Image(systemName: "underline")
-                    .font(.system(size: 20, weight: .regular))
-                    .frame(width: 40, height: 38)
+                    .font(.system(size: iconPt + 1, weight: .regular))
+                    .frame(width: btnW, height: 38)
             }
             .accessibilityLabel("下划线")
 
@@ -1363,43 +1499,151 @@ private struct EditorWorkspaceView: View {
                 activeViewModel.addPDFMarkup(page: pdfSel.pageIndex, kind: .strikethrough, rects: pdfSel.lineRects, text: pdfSel.text)
             } label: {
                 Image(systemName: "strikethrough")
-                    .font(.system(size: 21, weight: .regular))
-                    .frame(width: 40, height: 38)
+                    .font(.system(size: iconPt + 1, weight: .regular))
+                    .frame(width: btnW, height: 38)
             }
             .accessibilityLabel("删除线")
-
-            Divider().frame(height: 18).padding(.horizontal, 2)
 
             Button {
                 UIPasteboard.general.string = pdfSel.text
                 activeViewModel.clearPDFTextOverlays()
             } label: {
-                MarkActionIcon(kind: .copy, size: 27)
-                    .frame(width: 40, height: 38)
+                MarkActionIcon(kind: .copy, size: btnW <= 33 ? 24 : 26)
+                    .frame(width: btnW, height: 38)
             }
             .accessibilityLabel("拷贝")
 
+            Divider().frame(height: 18).padding(.horizontal, 2)
+
+            if hasAppleIntelligence {
+                Button {
+                    openWritingTools(for: pdfSel)
+                } label: {
+                    Image(systemName: writingToolsSymbol)
+                        .font(.system(size: iconPt, weight: .regular))
+                        .frame(width: btnW, height: 38)
+                }
+                .accessibilityLabel("写作工具")
+            }
+
             Button {
-                let term = pdfSel.text
+                let term = pdfSel.text.trimmingCharacters(in: .whitespacesAndNewlines)
                 activeViewModel.clearPDFTextOverlays()
-                lookupTerm = term
+                if !term.isEmpty { lookupTerm = term }
             } label: {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 19, weight: .regular))
-                    .frame(width: 40, height: 38)
+                Image(systemName: "info.circle")
+                    .font(.system(size: iconPt, weight: .regular))
+                    .frame(width: btnW, height: 38)
             }
             .accessibilityLabel("查询")
 
             Button {
-                let txt = pdfSel.text
+                let txt = pdfSel.text.trimmingCharacters(in: .whitespacesAndNewlines)
                 activeViewModel.clearPDFTextOverlays()
-                translateShareText = txt
+                if !txt.isEmpty { translateShareText = txt }
             } label: {
-                Image(systemName: "character.book.closed")
-                    .font(.system(size: 19, weight: .regular))
-                    .frame(width: 40, height: 38)
+                Image(systemName: translateSymbol)
+                    .font(.system(size: iconPt, weight: .regular))
+                    .frame(width: btnW, height: 38)
             }
             .accessibilityLabel("翻译")
+
+            Button {
+                let query = pdfSel.text
+                activeViewModel.clearPDFTextOverlays()
+                presentWebSearch(for: query)
+            } label: {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: iconPt, weight: .regular))
+                    .frame(width: btnW, height: 38)
+            }
+            .accessibilityLabel("搜索网页")
+
+            Button {
+                let term = pdfSel.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                activeViewModel.clearPDFTextOverlays()
+                if !term.isEmpty { learnTerm = term }
+            } label: {
+                Image(systemName: learnSymbol)
+                    .font(.system(size: iconPt, weight: .regular))
+                    .frame(width: btnW, height: 38)
+            }
+            .accessibilityLabel("学习...")
+
+            Menu {
+                Section {
+                    Button {
+                        activeViewModel.addPDFMarkup(page: pdfSel.pageIndex, kind: .highlight, rects: pdfSel.lineRects, text: pdfSel.text)
+                    } label: {
+                        Label("高亮", systemImage: "highlighter")
+                    }
+                    Button {
+                        activeViewModel.addPDFMarkup(page: pdfSel.pageIndex, kind: .underline, rects: pdfSel.lineRects, text: pdfSel.text)
+                    } label: {
+                        Label("下划线", systemImage: "underline")
+                    }
+                    Button {
+                        activeViewModel.addPDFMarkup(page: pdfSel.pageIndex, kind: .strikethrough, rects: pdfSel.lineRects, text: pdfSel.text)
+                    } label: {
+                        Label("删除线", systemImage: "strikethrough")
+                    }
+                    Button {
+                        UIPasteboard.general.string = pdfSel.text
+                        activeViewModel.clearPDFTextOverlays()
+                    } label: {
+                        Label { Text("拷贝") } icon: { Image(uiImage: MarkActionIcon.templateUIImage(.copy, size: 17)) }
+                    }
+                }
+                if hasAppleIntelligence {
+                    Section {
+                        Button {
+                            openWritingTools(for: pdfSel)
+                        } label: {
+                            Label("写作工具", systemImage: writingToolsSymbol)
+                        }
+                    }
+                }
+                Section {
+                    Button {
+                        let term = pdfSel.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                        activeViewModel.clearPDFTextOverlays()
+                        if !term.isEmpty { lookupTerm = term }
+                    } label: {
+                        Label("查询", systemImage: "info.circle")
+                    }
+                    Button {
+                        let txt = pdfSel.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                        activeViewModel.clearPDFTextOverlays()
+                        if !txt.isEmpty { translateShareText = txt }
+                    } label: {
+                        Label("翻译", systemImage: translateSymbol)
+                    }
+                    Button {
+                        let query = pdfSel.text
+                        activeViewModel.clearPDFTextOverlays()
+                        presentWebSearch(for: query)
+                    } label: {
+                        Label("搜索网页", systemImage: "magnifyingglass")
+                    }
+                }
+                Section {
+                    Button {
+                        let term = pdfSel.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                        activeViewModel.clearPDFTextOverlays()
+                        if !term.isEmpty { learnTerm = term }
+                    } label: {
+                        Label("学习...", systemImage: learnSymbol)
+                    }
+                }
+            } label: {
+                Image(systemName: "ellipsis.circle")
+                    .font(.system(size: iconPt, weight: .regular))
+                    .frame(width: btnW, height: 38)
+            }
+            .contentShape(Capsule())
+            .contentShape(.hoverEffect, Capsule())
+            .hoverEffect(.highlight)
+            .accessibilityLabel("更多")
         }
         .buttonStyle(SelectionIconStyle())
         .foregroundStyle(Color.primary)
@@ -9632,6 +9876,152 @@ struct DictionaryLookupSheet: UIViewControllerRepresentable {
         UIReferenceLibraryViewController(term: term)
     }
     func updateUIViewController(_ uiViewController: UIReferenceLibraryViewController, context: Context) {}
+}
+
+private struct SafariSearchPayload: Identifiable {
+    let id = UUID()
+    let url: URL
+}
+
+private struct SafariSearchSheet: UIViewControllerRepresentable {
+    let url: URL
+    func makeUIViewController(context: Context) -> SFSafariViewController {
+        SFSafariViewController(url: url)
+    }
+    func updateUIViewController(_ uiViewController: SFSafariViewController, context: Context) {}
+}
+
+private struct PDFWritingToolsPayload: Identifiable {
+    let id = UUID()
+    let text: String
+    let pageIndex: Int
+    let anchorPoint: CGPoint
+}
+
+private struct WritingToolsTextViewRepresentable: UIViewRepresentable {
+    @Binding var text: String
+    @Binding var textViewRef: UITextView?
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(self)
+    }
+
+    func makeUIView(context: Context) -> UITextView {
+        let tv = UITextView()
+        tv.delegate = context.coordinator
+        tv.text = text
+        tv.font = .preferredFont(forTextStyle: .body)
+        tv.backgroundColor = .clear
+        tv.isEditable = true
+        tv.isSelectable = true
+        if #available(iOS 18.0, *) {
+            tv.writingToolsBehavior = .complete
+        }
+        tv.textContainerInset = UIEdgeInsets(top: 12, left: 10, bottom: 12, right: 10)
+        DispatchQueue.main.async {
+            textViewRef = tv
+        }
+        return tv
+    }
+
+    func updateUIView(_ uiView: UITextView, context: Context) {
+        if uiView.text != text && !uiView.isFirstResponder {
+            uiView.text = text
+        }
+    }
+
+    final class Coordinator: NSObject, UITextViewDelegate {
+        var parent: WritingToolsTextViewRepresentable
+        init(_ parent: WritingToolsTextViewRepresentable) {
+            self.parent = parent
+        }
+        func textViewDidChange(_ textView: UITextView) {
+            parent.text = textView.text ?? ""
+        }
+    }
+}
+
+private struct WritingToolsSheet: View {
+    let initialText: String
+    var onInsertTextBox: (String) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var text: String
+    @State private var textViewRef: UITextView?
+    @State private var didAutoTrigger = false
+
+    init(initialText: String, onInsertTextBox: @escaping (String) -> Void) {
+        self.initialText = initialText
+        self.onInsertTextBox = onInsertTextBox
+        _text = State(initialValue: initialText)
+    }
+
+    private func invokeAppleWritingTools() {
+        guard let tv = textViewRef else { return }
+        tv.becomeFirstResponder()
+        if tv.selectedRange.length == 0 {
+            tv.selectAll(nil)
+        }
+        if #available(iOS 18.2, *) {
+            tv.showWritingTools(tv)
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 12) {
+                WritingToolsTextViewRepresentable(text: $text, textViewRef: $textViewRef)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .padding(.horizontal, 16)
+
+                HStack(spacing: 10) {
+                    if #available(iOS 18.2, *), UIWritingToolsCoordinator.isWritingToolsAvailable {
+                        Button {
+                            invokeAppleWritingTools()
+                        } label: {
+                            Label("写作工具", systemImage: UIImage(systemName: "apple.writing.tools") != nil ? "apple.writing.tools" : "sparkles")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+
+                    Button {
+                        UIPasteboard.general.string = text
+                        dismiss()
+                    } label: {
+                        Label("拷贝", systemImage: "doc.on.doc")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+
+                    Button {
+                        onInsertTextBox(text)
+                        dismiss()
+                    } label: {
+                        Label("插入文本框", systemImage: "text.badge.plus")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 14)
+            }
+            .navigationTitle("写作工具")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
+                }
+            }
+        }
+        .onAppear {
+            guard !didAutoTrigger else { return }
+            didAutoTrigger = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
+                invokeAppleWritingTools()
+            }
+        }
+    }
 }
 
 private struct NoteTranslation: ViewModifier {
