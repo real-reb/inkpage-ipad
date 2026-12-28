@@ -1761,9 +1761,9 @@ private struct EditorWorkspaceView: View {
                 .font(.subheadline.weight(.semibold))
                 .padding(.horizontal, compactExport ? 10 : 12)
                 .frame(height: 34)
-                .background(Color.markButton.opacity(0.88),
+                .background(Color(hex: appTheme.themeHex).opacity(0.90),
                             in: Capsule())
-                .foregroundStyle(.white)
+                .foregroundStyle(AppTheme.contrastingTextColor(for: appTheme.themeHex))
             }
             .accessibilityLabel("导出")
         }
@@ -6645,6 +6645,7 @@ struct EditorSettingsSheet: View {
     @AppStorage("narrowMargins") private var narrowMargins = false
     @Binding var settings: ToolSettings
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.horizontalSizeClass) private var sizeClass
     private enum Pane: String, CaseIterable {
         case editor = "笔记编辑器", appearance = "外观", toolbar = "工具栏",
@@ -6830,38 +6831,70 @@ struct EditorSettingsSheet: View {
                         .foregroundStyle(.red)
                 }
 
-                HStack(spacing: 12) {
-                    Label("新建", systemImage: "plus")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 6)
-                        .background(Color.markButton, in: Capsule())
+                let previewTint = Color(hex: appTheme.themeHex)
+                let previewAccent = AppTheme.accentColor(for: appTheme.themeHex, isDark: colorScheme == .dark)
+                let previewText = AppTheme.contrastingTextColor(for: appTheme.themeHex)
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 10) {
+                        MarkableLogoView()
+                            .frame(width: 24, height: 26)
 
-                    Label("导出", systemImage: "square.and.arrow.up")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 6)
-                        .background(Color.markButton.opacity(0.90), in: Capsule())
+                        Label("新建", systemImage: "plus")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(previewText)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 6)
+                            .background(previewTint, in: Capsule())
 
-                    HStack(spacing: 5) {
-                        Image(systemName: "folder.fill")
-                            .foregroundStyle(Color.markAccent)
-                        Text("文件夹")
-                            .font(.caption.weight(.medium))
+                        Label("导出", systemImage: "square.and.arrow.up")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(previewText)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 6)
+                            .background(previewTint.opacity(0.90), in: Capsule())
+
+                        HStack(spacing: 5) {
+                            Image(systemName: "folder.fill")
+                                .foregroundStyle(previewAccent)
+                            Text("文件夹")
+                                .font(.caption.weight(.medium))
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color.secondary.opacity(0.10), in: Capsule())
+
+                        Spacer()
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(Color.secondary.opacity(0.10), in: Capsule())
 
-                    Spacer()
+                    HStack(spacing: 10) {
+                        ForEach([ToolKind.text, .lasso, .tape, .hand], id: \.self) { kind in
+                            MarkTool(tool: kind)
+                                .frame(width: 22, height: 22)
+                                .padding(5)
+                                .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        }
+                        Spacer()
+                        HStack(spacing: 6) {
+                            Image(systemName: "icloud.fill")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(previewAccent)
+                            Capsule()
+                                .fill(previewAccent)
+                                .frame(width: 34, height: 20)
+                                .overlay(alignment: .trailing) {
+                                    Circle()
+                                        .fill(Color.white)
+                                        .frame(width: 16, height: 16)
+                                        .padding(2)
+                                }
+                        }
+                    }
                 }
                 .padding(.top, 2)
             }
             .padding(.vertical, 4)
         } header: { Text("主题颜色") } footer: {
-            Text("切换后实时作用于首页「新建」、笔记「导出」按钮、默认文件夹图标与全局强调色。")
+            Text("切换后实时作用于首页「新建」、App 徽标、工具栏图标强调色（如 T、套索、胶带、手型）、导出按钮、文件夹与 iCloud 等开关样式。")
         }
     }
 
@@ -7196,6 +7229,7 @@ struct EditorSettingsSheet: View {
             }
             .background(Color(uiColor: .systemGroupedBackground))
         }
+        .tint(AppTheme.accentColor(for: appTheme.themeHex, isDark: colorScheme == .dark))
     }
 
     private var version: String {

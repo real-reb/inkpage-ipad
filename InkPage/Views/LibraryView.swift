@@ -320,7 +320,11 @@ struct LibraryView: View {
                             .foregroundStyle(option == tab ? Color.primary : Color.secondary)
                             .frame(minHeight: 44)
                             .overlay(alignment: .bottom) {
-                                if tab == option { Capsule().fill(Color.teal).frame(height: 3) }
+                                if tab == option {
+                                    Capsule()
+                                        .fill(AppTheme.accentColor(for: appTheme.themeHex, isDark: colorScheme == .dark))
+                                        .frame(height: 3)
+                                }
                             }
                     }.buttonStyle(.plain).accessibilityAddTraits(tab == option ? .isSelected : [])
                 }
@@ -858,9 +862,7 @@ struct LibraryView: View {
         let _ = appTheme.themeHex
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 10) {
-                Image("HomeMark")
-                    .resizable()
-                    .scaledToFit()
+                MarkableLogoView()
                     .frame(width: 24, height: 26)
                     .accessibilityHidden(true)
 
@@ -1152,7 +1154,7 @@ struct LibraryView: View {
                 HStack(spacing:0) {
                     Circle().frame(width:11,height:11)
                     Capsule().frame(height:2)
-                }.foregroundStyle(.teal).padding(.leading,CGFloat(depth)*24+5)
+                }.foregroundStyle(Color.markAccent).padding(.leading,CGFloat(depth)*24+5)
                     .frame(maxHeight:.infinity,alignment:above ? .top : .bottom)
                     .offset(y:above ? -5 : 5).allowsHitTesting(false)
             }
@@ -1606,9 +1608,7 @@ struct LibraryView: View {
                     VStack(alignment: .leading, spacing: isUltraNarrow ? 16 : 22) {
                         // Original Markable workspace greeting banner
                         HStack(alignment: .center, spacing: 14) {
-                            Image("HomeMark")
-                                .resizable()
-                                .scaledToFit()
+                            MarkableLogoView()
                                 .frame(width: isUltraNarrow ? 44 : 52, height: isUltraNarrow ? 48 : 56)
                                 .accessibilityHidden(true)
                             VStack(alignment: .leading, spacing: 3) {
@@ -1899,7 +1899,7 @@ struct LibraryView: View {
                         .stroke(colorfulFolders ? tint.opacity(0.35) : Color.secondary.opacity(0.25))
                 )
             }.buttonStyle(.plain).padding(.vertical, 4)
-            .background(hover?.target == path ? Color.teal.opacity(0.16) : Color.clear,in:RoundedRectangle(cornerRadius:12))
+            .background(hover?.target == path ? Color.markAccent.opacity(0.16) : Color.clear,in:RoundedRectangle(cornerRadius:12))
             .contextMenu {
                 folderColorMenu(for: path)
             }
@@ -1979,7 +1979,7 @@ struct LibraryView: View {
                 } label: {
                     label().contentShape(Rectangle()).overlay(alignment:.topLeading) {
                         Image(systemName:selectedItemIDs.contains(item.id) ? "checkmark.circle.fill" : "circle")
-                            .font(.title2).foregroundStyle(.teal).background(.white,in:Circle()).padding(6).allowsHitTesting(false)
+                            .font(.title2).foregroundStyle(Color.markAccent).background(.white,in:Circle()).padding(6).allowsHitTesting(false)
                     }
                 }.buttonStyle(.plain)
             } else {
@@ -2002,7 +2002,7 @@ struct LibraryView: View {
                         if ids.count > 1 && isFront {
                             Image(systemName: "checkmark.circle.fill")
                                 .font(.system(size: 18))
-                                .foregroundStyle(.teal)
+                                .foregroundStyle(Color.markAccent)
                                 .background(.white, in: Circle())
                                 .padding(7)
                         }
@@ -2130,6 +2130,7 @@ struct LibraryView: View {
     }
 
     private var newMenu: some View {
+        let _ = appTheme.themeHex
         let iconOnly = (layoutWidth - (windowControlsLeading > 0 ? windowControlsLeading : 0)) < 270
         let targetWidth: CGFloat = iconOnly ? 38 : (isCompactHeader ? 84 : 96)
         let targetHeight: CGFloat = iconOnly ? 38 : (isCompactHeader ? 36 : 40)
@@ -2163,7 +2164,8 @@ struct LibraryView: View {
             }
         )
         .frame(width: targetWidth, height: targetHeight)
-        .modifier(LibraryNewButtonGlassModifier())
+        .modifier(LibraryNewButtonGlassModifier(themeHex: appTheme.themeHex, isDark: colorScheme == .dark))
+        .id("new-btn-\(appTheme.themeHex)-\(colorScheme == .dark ? 1 : 0)-\(iconOnly ? 1 : 0)-\(isCompactHeader ? 1 : 0)")
         .accessibilityLabel("新建")
     }
 
@@ -2358,7 +2360,7 @@ private struct DocumentCard: View {
         .overlay(alignment:.topLeading) {
             if let selectionState {
                 Image(systemName:selectionState ? "checkmark.circle.fill" : "circle")
-                    .font(.title2).foregroundStyle(.teal).background(.white,in:Circle()).padding(8)
+                    .font(.title2).foregroundStyle(Color.markAccent).background(.white,in:Circle()).padding(8)
             }
         }
         .shadow(color: .black.opacity(0.08), radius: 10, y: 4)
@@ -2640,11 +2642,15 @@ private final class CreationMenuOverlayView: UIView {
 }
 
 private struct LibraryNewButtonGlassModifier: ViewModifier {
+    let themeHex: String
+    let isDark: Bool
+
     func body(content: Content) -> some View {
         #if compiler(>=6.2)
         if #available(iOS 26.0, *) {
+            let glassTint = isDark ? AppTheme.accentColor(for: themeHex, isDark: true) : Color(hex: themeHex)
             content
-                .glassEffect(.regular.tint(Color.markAccent).interactive(), in: Capsule())
+                .glassEffect(.regular.tint(glassTint).interactive(), in: Capsule())
         } else {
             content
         }
@@ -2748,8 +2754,12 @@ private final class NewCreationUIButton: UIView {
             backgroundColor = .clear
             layer.shadowOpacity = 0
         } else {
-            backgroundColor = AppTheme.buttonUIColor
+            backgroundColor = themeHex.isEmpty ? AppTheme.buttonUIColor : UIColor(hex: themeHex)
         }
+        let fgHex = themeHex.isEmpty ? AppTheme.currentHex : themeHex
+        let fgColor = UIColor(AppTheme.contrastingTextColor(for: fgHex))
+        iconView.tintColor = fgColor
+        titleLabel.textColor = fgColor
 
         if iconOnly {
             titleLabel.isHidden = true

@@ -282,6 +282,7 @@ final class MetalWhiteboardView: UIView {
         if let res = Self.resources {
             metal.device = res.device
             metal.isOpaque = true
+            metal.contentsGravity = .resize
             metal.maximumDrawableCount = 3
             // Bind drawable presentation to CoreAnimation transactions so translucent pencil & highlighter
             // handoff with MetalLiveInkView swaps atomically in the exact same Vsync (zero 2x dark flash!).
@@ -290,6 +291,25 @@ final class MetalWhiteboardView: UIView {
             metal.pixelFormat = .bgra8Unorm
             metal.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
         }
+    }
+
+    private var lastDebugWorldTransform = SIMD4<Float>.zero
+
+    func debugGeometrySummary() -> (frame: CGRect, bounds: CGRect, drawable: CGSize, scale: CGFloat, opaque: Bool, fbOnly: Bool, tx: SIMD4<Float>) {
+        (frame, bounds, metal.drawableSize, metal.contentsScale, metal.isOpaque, metal.framebufferOnly, lastDebugWorldTransform)
+    }
+
+    /// Disables hardware overlay-plane promotion when hosted in an offset window (e.g. Split View Right)
+    /// or non-integer physical-pixel bounds so MetalWhiteboardView and MetalLiveInkView pass through
+    /// the identical unified CoreAnimation GPU compositor (eliminating 1-2px handoff shifts).
+    private func wantsUnifiedCompositing(screenScale: CGFloat) -> Bool {
+        guard let win = window else { return false }
+        let screenBounds = win.screen.bounds
+        let winFrame = win.convert(win.bounds, to: win.screen.coordinateSpace)
+        let offsetOrigin = abs(winFrame.minX - screenBounds.minX) > 0.5 || abs(winFrame.minY - screenBounds.minY) > 0.5
+        let subpixelBounds = abs(bounds.width * screenScale - round(bounds.width * screenScale)) > 0.02
+            || abs(bounds.height * screenScale - round(bounds.height * screenScale)) > 0.02
+        return offsetOrigin || subpixelBounds
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -927,6 +947,9 @@ final class MetalWhiteboardView: UIView {
         }
 
         let screenScale = window?.screen.scale ?? UIScreen.main.scale
+        let desiredOpaque = !wantsUnifiedCompositing(screenScale: screenScale)
+        if metal.isOpaque != desiredOpaque { metal.isOpaque = desiredOpaque }
+        if isOpaque != desiredOpaque { isOpaque = desiredOpaque }
         if metal.contentsScale != screenScale {
             metal.contentsScale = screenScale
         }
@@ -951,6 +974,7 @@ final class MetalWhiteboardView: UIView {
         let tz = Float(2 * ox / mapW - 1)
         let tw = Float(1 - 2 * oy / mapH)
         let worldTransform = SIMD4<Float>(tx, ty, tz, tw)
+        lastDebugWorldTransform = worldTransform
 
         let tlX = -ox / zoom
         let tlY = -oy / zoom

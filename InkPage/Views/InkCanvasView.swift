@@ -9285,6 +9285,46 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }.insetBy(dx: -pad, dy: -pad)
     }
 
+    private struct StrokePathTrace {
+        var tool: String = ""
+        var captured: Bool = false
+        var winInScreen: CGRect = .zero
+        var screenBounds: CGRect = .zero
+        var screenScale: CGFloat = 1
+        var cvsInWin: CGRect = .zero
+        var bounds: CGRect = .zero
+        var zoom: CGFloat = 1
+        var cam: CGPoint = .zero
+        var raw0View: CGPoint = .zero
+        var raw0World: CGPoint = .zero
+        var filt0World: CGPoint?
+        var moveCount: Int = 0
+        var maxPredCount: Int = 0
+        var liftAction: String = "none"
+        var downGPUFrame: CGRect = .zero
+        var downGPUDraw: CGSize = .zero
+        var downGPUOpaque: Bool = false
+        var downGPUSync: Bool = false
+        var downGPUTx: SIMD4<Float> = .zero
+        var lastMoveRawWorld: CGPoint?
+        var lastMoveFiltWorld: CGPoint?
+        var liftStartAt: CFTimeInterval = 0
+    }
+    private var activePathTrace: StrokePathTrace?
+
+    private static func fmtRect(_ r: CGRect) -> String {
+        String(format: "(%.2f,%.2f,%.2f,%.2f)", r.minX, r.minY, r.width, r.height)
+    }
+    private static func fmtSize(_ s: CGSize) -> String {
+        String(format: "(%.0f,%.0f)", s.width, s.height)
+    }
+    private static func fmtPt(_ p: CGPoint) -> String {
+        String(format: "(%.3f,%.3f)", p.x, p.y)
+    }
+    private static func fmtTx(_ t: SIMD4<Float>) -> String {
+        String(format: "(%.6f,%.6f,%.6f,%.6f)", t.x, t.y, t.z, t.w)
+    }
+
     private func commitStrokeLocally(_ stroke: InkStroke) {
         if let grid = viewportIndex {
             grid.append(stroke)
@@ -9309,6 +9349,28 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             usingGPU = false
         }
         if usesMetalWhiteboard {
+            var pathTrace = activePathTrace
+            activePathTrace = nil
+            if var tr = pathTrace {
+                let sealSummary = gpuInk?.debugGeometrySummary()
+                let firstPt = stroke.points.first?.cgPoint ?? .zero
+                let lastPt = stroke.points.last?.cgPoint ?? .zero
+                let rawLast = lastRawPoint?.cgPoint ?? lastPt
+                let sp0 = stroke.bakedSpine?.first
+                let spN = stroke.bakedSpine?.last
+                let sp0Str = sp0.map { String(format: "(%.3f,%.3f,w=%.2f)", $0.x, $0.y, $0.w) } ?? "nil"
+                let spNStr = spN.map { String(format: "(%.3f,%.3f,w=%.2f)", $0.x, $0.y, $0.w) } ?? "nil"
+                let sealTx = sealSummary.map { Self.fmtTx($0.tx) } ?? "nil"
+                let sealDraw = sealSummary.map { Self.fmtSize($0.drawable) } ?? "nil"
+                InkDiagnostics.shared.record(
+                    "wb_path_down tool=\(tr.tool) cap=\(tr.captured ? 1 : 0) win=\(Self.fmtRect(tr.winInScreen)) scr=\(Self.fmtSize(tr.screenBounds.size))@\(String(format: "%.1f", tr.screenScale)) cvsWin=\(Self.fmtRect(tr.cvsInWin)) b=\(Self.fmtSize(tr.bounds.size)) zoom=\(String(format: "%.3f", tr.zoom)) cam=\(Self.fmtPt(tr.cam)) raw0=\(Self.fmtPt(tr.raw0View))->\(Self.fmtPt(tr.raw0World)) filt0=\(tr.filt0World.map(Self.fmtPt) ?? "nil") gpuF=\(Self.fmtRect(tr.downGPUFrame)) gpuD=\(Self.fmtSize(tr.downGPUDraw)) op=\(tr.downGPUOpaque ? 1 : 0) sync=\(tr.downGPUSync ? 1 : 0) gpuTx=\(Self.fmtTx(tr.downGPUTx))"
+                )
+                InkDiagnostics.shared.record(
+                    "wb_path_lift tool=\(tr.tool) moves=\(tr.moveCount) n=\(stroke.points.count) maxPred=\(tr.maxPredCount) lift=\(tr.liftAction) moveFiltLast=\(tr.lastMoveFiltWorld.map(Self.fmtPt) ?? "nil") rawLast=\(Self.fmtPt(rawLast)) pt0=\(Self.fmtPt(firstPt)) ptN=\(Self.fmtPt(lastPt)) spine0=\(sp0Str) spineN=\(spNStr) sealed=\(sealedOnGPU ? 1 : 0) sealD=\(sealDraw) sealTx=\(sealTx)"
+                )
+                tr.liftStartAt = CACurrentMediaTime()
+                pathTrace = tr
+            }
             appendingInk = true
             content.strokes.append(stroke)
             appendingInk = false
@@ -9318,8 +9380,21 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 awaitingMetalHandoff = true
                 awaitingSurfaceHandoff = false
                 handoffCPUStroke = nil
+                let sealTxVec = gpuInk?.currentTransformVec ?? .zero
+                let sealDrawSize = gpuInk?.debugGeometrySummary().drawable ?? .zero
+                let sealFrame = gpuInk?.frame ?? .zero
                 renderMetalWhiteboard { [weak self] in
                     guard let self else { return }
+                    if let tr = pathTrace, let wb = self.metalBoard?.debugGeometrySummary() {
+                        let dtMs = (CACurrentMediaTime() - tr.liftStartAt) * 1000.0
+                        let txDiff = max(
+                            max(abs(sealTxVec.x - wb.tx.x), abs(sealTxVec.y - wb.tx.y)),
+                            max(abs(sealTxVec.z - wb.tx.z), abs(sealTxVec.w - wb.tx.w))
+                        )
+                        InkDiagnostics.shared.record(
+                            "wb_path_handoff tool=\(tr.tool) dt_ms=\(String(format: "%.2f", dtMs)) wbF=\(Self.fmtRect(wb.frame)) wbD=\(Self.fmtSize(wb.drawable)) wbOp=\(wb.opaque ? 1 : 0) wbFB=\(wb.fbOnly ? 1 : 0) wbTx=\(Self.fmtTx(wb.tx)) txDiff=\(String(format: "%.6f", txDiff)) drawDelta=(\(Int(wb.drawable.width - sealDrawSize.width)),\(Int(wb.drawable.height - sealDrawSize.height))) frameDelta=(\(String(format: "%.2f", wb.frame.minX - sealFrame.minX)),\(String(format: "%.2f", wb.frame.minY - sealFrame.minY)))"
+                        )
+                    }
                     self.gpuInk?.retireStrokes([committedID])
                     if self.gpuInk?.hasQueuedOrActiveStrokes != true {
                         self.awaitingMetalHandoff = false
@@ -10116,12 +10191,35 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             textModel?.clearPDFTextOverlays()
             clearPDFSelectionOverlay()
             let viewLoc = touch.location(in: self)
+            let preciseViewLoc = touch.preciseLocation(in: self)
+            let rawWorld0 = pagePoint(from: preciseViewLoc)
+            if isInfiniteWhiteboard, let win = window {
+                var tr = StrokePathTrace()
+                tr.tool = currentTool.rawValue
+                tr.captured = win.screen.isCaptured
+                tr.winInScreen = win.convert(win.bounds, to: win.screen.coordinateSpace)
+                tr.screenBounds = win.screen.bounds
+                tr.screenScale = win.screen.scale
+                tr.cvsInWin = convert(bounds, to: win)
+                tr.bounds = bounds
+                tr.zoom = scaleX
+                tr.cam = CGPoint(x: offsetX, y: offsetY)
+                tr.raw0View = preciseViewLoc
+                tr.raw0World = rawWorld0
+                activePathTrace = tr
+            } else {
+                activePathTrace = nil
+            }
             if currentTool == .highlighter {
                 armSmartHighlight(at: point, viewLoc: viewLoc)
             }
             armSmartFill(at: point, viewLoc: viewLoc, tool: currentTool, settings: settings)
             let start = max(0, livePoints.count - (currentTool == .pencil ? 1 : 20))
             append(touch: touch, event: event, settings: settings)
+            if var tr = activePathTrace {
+                tr.filt0World = livePoints.first?.cgPoint
+                activePathTrace = tr
+            }
             let previous = previewDamage
             let width = settings.width(for: currentTool)
             previewDamage = damage(predictions[...], width: width)
@@ -10130,6 +10228,13 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             if !showLiveInk(currentTool,settings:settings), !area.isNull {
                 if usesMetalWhiteboard && surface.isHidden { surface.isHidden = false }
                 requestInkDisplay(area)
+            } else if var tr = activePathTrace, let g = gpuInk?.debugGeometrySummary() {
+                tr.downGPUFrame = g.frame
+                tr.downGPUDraw = g.drawable
+                tr.downGPUOpaque = g.opaque
+                tr.downGPUSync = g.sync
+                tr.downGPUTx = g.tx
+                activePathTrace = tr
             }
             return
         }
@@ -10562,6 +10667,13 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             if !showLiveInk(currentTool,settings:settings), !area.isNull {
                 if usesMetalWhiteboard && surface.isHidden { surface.isHidden = false }
                 requestInkDisplay(area)
+            }
+            if var tr = activePathTrace {
+                tr.moveCount += 1
+                tr.maxPredCount = max(tr.maxPredCount, predictions.count)
+                tr.lastMoveRawWorld = lastRawPoint?.cgPoint
+                tr.lastMoveFiltWorld = livePoints.last?.cgPoint
+                activePathTrace = tr
             }
             return
         }
@@ -11066,6 +11178,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         lockedTool = nil
         if usingGPU { gpuInk?.stopScheduling() }
         let wasInk = !livePoints.isEmpty
+        activePathTrace = nil
         lastRawPoint = nil
         livePoints = []
         inkStream = InkStream()
@@ -11482,9 +11595,17 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                         }
                         tip.time = max(tip.time, (livePoints.last?.time ?? 0) + 0.0005)
                         livePoints.append(tip)
+                        if var tr = activePathTrace {
+                            tr.liftAction = String(format: "coalesced_accept(%.2fpt)", stepPt)
+                            activePathTrace = tr
+                        }
                         continue
                     }
                     let gap = hypot(p.x-last.x,p.y-last.y) * scaleX * zoomRenderScale
+                    if var tr = activePathTrace {
+                        tr.liftAction = String(format: "coalesced_ignore(%.2fpt)", gap)
+                        activePathTrace = tr
+                    }
                     InkDiagnostics.shared.record("lift ignored_pt=\(gap) force=\(sample.force) dt_ms=\((sample.timestamp-strokeStartTime-last.time)*1000)")
                 } else if let last = livePoints.last {
                     let p = pagePoint(from: sample.preciseLocation(in: self))
@@ -11539,6 +11660,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                         azimuth: raw.azimuth,
                         time: endTime
                     ))
+                    if var tr = activePathTrace {
+                        tr.liftAction = String(format: "residual_bridge(%.2fpt)", lagPt)
+                        activePathTrace = tr
+                    }
                 }
             }
         }

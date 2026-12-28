@@ -545,6 +545,12 @@ final class MetalLiveInkView: UIView {
         return (Float(r), Float(g), Float(b), strokeAlpha * baseA * layerOpacity)
     }
 
+    var currentTransformVec: SIMD4<Float> { transformVec }
+
+    func debugGeometrySummary() -> (frame: CGRect, bounds: CGRect, drawable: CGSize, scale: CGFloat, opaque: Bool, sync: Bool, tx: SIMD4<Float>) {
+        (frame, bounds, metal.drawableSize, metal.contentsScale, metal.isOpaque, metal.presentsWithTransaction, transformVec)
+    }
+
     private func configureGeometry(area: CGRect, density: CGFloat, origin: CGPoint, sx: CGFloat, sy: CGFloat, device: MTLDevice) -> Bool {
         guard !area.isEmpty, area.width > 0.5, area.height > 0.5 else { return false }
         let clampedDensity = min(density, 4096.0 / max(area.width, area.height, 1.0))
@@ -553,6 +559,7 @@ final class MetalLiveInkView: UIView {
         if metal.device == nil {
             metal.device = device
             metal.isOpaque = false
+            metal.contentsGravity = .resize
             metal.maximumDrawableCount = 3
             metal.presentsWithTransaction = false
             metal.framebufferOnly = true

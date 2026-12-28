@@ -272,6 +272,50 @@ final class AppTheme: ObservableObject {
         return AppThemePreset.defaultHex
     }
 
+    static func accentColor(for hex: String, isDark: Bool) -> Color {
+        let base = UIColor(hex: hex)
+        guard isDark else { return Color(hex: hex) }
+        var h: CGFloat = 0, s: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 1
+        if base.getHue(&h, saturation: &s, brightness: &b, alpha: &a) {
+            let liftedB = max(0.76, min(1.0, b + 0.34))
+            let tunedS = s > 0.08 ? max(0.42, min(0.88, s * 0.85)) : 0.0
+            return Color(hue: Double(h), saturation: Double(tunedS), brightness: Double(liftedB))
+        }
+        return Color(hex: hex)
+    }
+
+    static func contrastingTextColor(for hex: String) -> Color {
+        let ui = UIColor(hex: hex)
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 1
+        if !ui.getRed(&r, green: &g, blue: &b, alpha: &a) {
+            var w: CGFloat = 0
+            if ui.getWhite(&w, alpha: &a) { r = w; g = w; b = w }
+        }
+        func linear(_ c: CGFloat) -> Double {
+            let v = Double(c)
+            return v <= 0.03928 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4)
+        }
+        let lum = 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+        return lum > 0.68 ? Color(hex: "#163558") : .white
+    }
+
+    static func blend(_ c1: UIColor, with c2: UIColor, ratio: CGFloat) -> Color {
+        let t = max(0, min(1, ratio))
+        var r1: CGFloat = 0, g1: CGFloat = 0, b1: CGFloat = 0, a1: CGFloat = 1
+        var r2: CGFloat = 0, g2: CGFloat = 0, b2: CGFloat = 0, a2: CGFloat = 1
+        if !c1.getRed(&r1, green: &g1, blue: &b1, alpha: &a1) {
+            var w: CGFloat = 0; if c1.getWhite(&w, alpha: &a1) { r1 = w; g1 = w; b1 = w }
+        }
+        if !c2.getRed(&r2, green: &g2, blue: &b2, alpha: &a2) {
+            var w: CGFloat = 0; if c2.getWhite(&w, alpha: &a2) { r2 = w; g2 = w; b2 = w }
+        }
+        return Color(
+            red: Double(r1 * (1 - t) + r2 * t),
+            green: Double(g1 * (1 - t) + g2 * t),
+            blue: Double(b1 * (1 - t) + b2 * t)
+        )
+    }
+
     static var buttonUIColor: UIColor {
         UIColor(hex: currentHex)
     }
@@ -988,12 +1032,14 @@ struct MarkTool: View {
     var hex: String? = nil
     var lineStyle: StrokeLineStyle? = nil
     @Environment(\.colorScheme) private var scheme
+    @ObservedObject private var appTheme = AppTheme.shared
     @AppStorage(NightPaper.enabledKey) private var nightPaper = true
     @AppStorage(NightPaper.grayKey) private var nightPaperGray = NightPaper.defaultGray
     var body: some View {
         let _ = nightPaperGray
         let isDark = scheme == .dark
         let bodyColor = Color(hex: isDark ? "#DFEBFE" : "#163558")
+        let themeAccent = AppTheme.accentColor(for: appTheme.themeHex, isDark: isDark)
         let name = (tool == .fountainPen || tool == .inkFeather) ? "aeroPen" : tool.rawValue
 
         if ["aeroPen", "ballpoint", "highlighter", "calligraphyBrush", "laserPointer", "pencil"].contains(name) {
@@ -1025,15 +1071,21 @@ struct MarkTool: View {
             }
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(tool.title)
-        } else if ["eraser", "text", "shape"].contains(name) {
+        } else if ["eraser", "text", "shape", "lasso", "tape", "hand"].contains(name) {
             Group {
                 switch name {
                 case "eraser":
-                    EraserIcon(bodyColor: bodyColor, isDark: isDark)
+                    EraserIcon(bodyColor: bodyColor, accentColor: themeAccent, isDark: isDark)
                 case "text":
-                    TextToolIcon(bodyColor: bodyColor, isDark: isDark)
+                    TextToolIcon(bodyColor: bodyColor, accentColor: themeAccent, isDark: isDark)
+                case "shape":
+                    ShapeToolIcon(bodyColor: bodyColor, accentColor: themeAccent, isDark: isDark)
+                case "lasso":
+                    LassoToolIcon(bodyColor: bodyColor, accentColor: themeAccent)
+                case "tape":
+                    TapeToolIcon(bodyColor: bodyColor, accentColor: themeAccent, isDark: isDark)
                 default:
-                    ShapeToolIcon(bodyColor: bodyColor, isDark: isDark)
+                    HandToolIcon(bodyColor: bodyColor, accentColor: themeAccent)
                 }
             }
             .accessibilityElement(children: .ignore)
@@ -1042,6 +1094,111 @@ struct MarkTool: View {
             Image("Tool" + name + (isDark ? "Night" : ""))
                 .renderingMode(.original).resizable().scaledToFit().accessibilityLabel(tool.title)
         }
+    }
+}
+
+/// 自适应主题色与深浅模式的 Markable 品牌徽标（首页侧栏、欢迎横幅与设置预览共用）
+struct MarkableLogoView: View {
+    @Environment(\.colorScheme) private var scheme
+    @ObservedObject private var appTheme = AppTheme.shared
+
+    var body: some View {
+        let isDark = scheme == .dark
+        let themeHex = appTheme.themeHex
+        let baseThemeUI = UIColor(hex: themeHex)
+        let darkAccent = AppTheme.accentColor(for: themeHex, isDark: true)
+        let darkAccentUI = UIColor(darkAccent)
+
+        let barrelLight = isDark
+            ? AppTheme.blend(UIColor(hex: "#DCE9FA"), with: darkAccentUI, ratio: 0.16)
+            : AppTheme.blend(UIColor(hex: "#9EB8DA"), with: baseThemeUI, ratio: 0.16)
+        let barrelDark = isDark
+            ? AppTheme.blend(UIColor(hex: "#324D73"), with: darkAccentUI, ratio: 0.24)
+            : AppTheme.blend(UIColor(hex: "#12396F"), with: baseThemeUI, ratio: 0.22)
+        let coneColor = isDark
+            ? Color(hex: "#EEF4FD")
+            : AppTheme.blend(UIColor(hex: "#CBDBEB"), with: baseThemeUI, ratio: 0.08)
+        let tipColor = isDark
+            ? AppTheme.blend(UIColor.white, with: darkAccentUI, ratio: 0.22)
+            : AppTheme.blend(UIColor(hex: "#091F3C"), with: baseThemeUI, ratio: 0.18)
+        let ribbonStart = isDark ? darkAccent : Color(hex: themeHex)
+        let ribbonEnd = isDark
+            ? AppTheme.blend(darkAccentUI, with: UIColor.white, ratio: 0.28)
+            : AppTheme.blend(baseThemeUI, with: UIColor.white, ratio: 0.20)
+
+        Canvas { ctx, size in
+            // Preserve HomeMark.svg exact viewBox (360, 260, 1440, 1550)
+            let vbX: CGFloat = 360, vbY: CGFloat = 260, vbW: CGFloat = 1440, vbH: CGFloat = 1550
+            let s = min(size.width / vbW, size.height / vbH)
+            let ox = (size.width - vbW * s) * 0.5 - vbX * s
+            let oy = (size.height - vbH * s) * 0.5 - vbY * s
+            let pt = { (x: CGFloat, y: CGFloat) in CGPoint(x: ox + x * s, y: oy + y * s) }
+
+            var barrel = Path()
+            barrel.move(to: pt(1320, 435))
+            barrel.addLine(to: pt(1434, 321))
+            barrel.addQuadCurve(to: pt(1531, 321), control: pt(1483, 280))
+            barrel.addLine(to: pt(1658, 449))
+            barrel.addQuadCurve(to: pt(1658, 544), control: pt(1698, 497))
+            barrel.addLine(to: pt(1544, 659))
+            barrel.closeSubpath()
+            barrel.move(to: pt(654, 1101))
+            barrel.addLine(to: pt(1258, 497))
+            barrel.addLine(to: pt(1482, 721))
+            barrel.addLine(to: pt(878, 1325))
+            barrel.closeSubpath()
+
+            var barrelShadow = Path()
+            barrelShadow.move(to: pt(1320, 435))
+            barrelShadow.addLine(to: pt(1434, 321))
+            barrelShadow.addQuadCurve(to: pt(1531, 321), control: pt(1483, 280))
+            barrelShadow.addLine(to: pt(1627, 417))
+            barrelShadow.addLine(to: pt(1465, 580))
+            barrelShadow.closeSubpath()
+            barrelShadow.move(to: pt(654, 1101))
+            barrelShadow.addLine(to: pt(1258, 497))
+            barrelShadow.addLine(to: pt(1403, 642))
+            barrelShadow.addLine(to: pt(799, 1246))
+            barrelShadow.closeSubpath()
+
+            var cone = Path()
+            cone.move(to: pt(654, 1101))
+            cone.addLine(to: pt(878, 1325))
+            cone.addLine(to: pt(544, 1432))
+            cone.closeSubpath()
+
+            var tip = Path()
+            tip.move(to: pt(593, 1286))
+            tip.addLine(to: pt(691, 1384))
+            tip.addLine(to: pt(544, 1432))
+            tip.closeSubpath()
+
+            var ribbon = Path()
+            ribbon.move(to: pt(530, 1433))
+            ribbon.addQuadCurve(to: pt(537, 1444), control: pt(546, 1429))
+            ribbon.addCurve(to: pt(936, 1575), control1: pt(318, 1692), control2: pt(647, 1707))
+            ribbon.addCurve(to: pt(1398, 1426), control1: pt(1110, 1496), control2: pt(1256, 1426))
+            ribbon.addCurve(to: pt(1704, 1630), control1: pt(1552, 1426), control2: pt(1684, 1506))
+            ribbon.addCurve(to: pt(1030, 1667), control1: pt(1571, 1454), control2: pt(1332, 1536))
+            ribbon.addCurve(to: pt(441, 1695), control1: pt(757, 1788), control2: pt(539, 1804))
+            ribbon.addCurve(to: pt(530, 1433), control1: pt(362, 1607), control2: pt(421, 1490))
+            ribbon.closeSubpath()
+
+            ctx.fill(barrel, with: .color(barrelLight))
+            ctx.fill(barrelShadow, with: .color(barrelDark))
+            ctx.fill(cone, with: .color(coneColor))
+            ctx.fill(tip, with: .color(tipColor))
+            if isDark {
+                ctx.stroke(cone, with: .color(Color.white.opacity(0.28)),
+                           style: StrokeStyle(lineWidth: 28 * s, lineJoin: .round))
+            }
+            ctx.fill(ribbon, with: .linearGradient(
+                Gradient(colors: [ribbonStart, ribbonEnd]),
+                startPoint: pt(440, 1700),
+                endPoint: pt(1680, 1450)
+            ))
+        }
+        .aspectRatio(144.0 / 155.0, contentMode: .fit)
     }
 }
 
@@ -1668,9 +1825,10 @@ private struct PencilIcon: View {
     }
 }
 
-/// 橡皮擦工具图标（固定双色斜切胶套 + 底部擦除短线，延续 AeroPen 线条规范）
+/// 橡皮擦工具图标（珊瑚粉橡皮头 + 主题色胶套衬底 + 底部擦除短线）
 private struct EraserIcon: View {
     let bodyColor: Color
+    let accentColor: Color
     let isDark: Bool
 
     var body: some View {
@@ -1695,7 +1853,7 @@ private struct EraserIcon: View {
                 let sleeve = Path(CGRect(x: -11.0 * s, y: -7.0 * s, width: 10.8 * s, height: 14.0 * s))
                     .applying(transform)
                 inner.fill(topRubber, with: .color(Color(hex: "#FF6482").opacity(isDark ? 0.36 : 0.28)))
-                inner.fill(sleeve, with: .color(Color(hex: "#328EFA").opacity(isDark ? 0.16 : 0.13)))
+                inner.fill(sleeve, with: .color(accentColor.opacity(isDark ? 0.20 : 0.14)))
             }
 
             var divider = Path()
@@ -1723,9 +1881,10 @@ private struct EraserIcon: View {
     }
 }
 
-/// 文本框工具图标（固定样式：圆角边框 + 衬线几何字母 T）
+/// 文本框工具图标（圆角边框 + 主题色衬线字母 T）
 private struct TextToolIcon: View {
     let bodyColor: Color
+    let accentColor: Color
     let isDark: Bool
 
     var body: some View {
@@ -1737,7 +1896,7 @@ private struct TextToolIcon: View {
 
             let box = Path(roundedRect: CGRect(x: ox + 4.6 * s, y: oy + 4.6 * s, width: 22.8 * s, height: 22.8 * s),
                            cornerRadius: 4.5 * s)
-            ctx.fill(box, with: .color(Color(hex: "#328EFA").opacity(isDark ? 0.12 : 0.09)))
+            ctx.fill(box, with: .color(accentColor.opacity(isDark ? 0.14 : 0.10)))
             ctx.stroke(box, with: .color(bodyColor),
                        style: StrokeStyle(lineWidth: 2.0 * s, lineCap: .round, lineJoin: .round))
 
@@ -1750,16 +1909,17 @@ private struct TextToolIcon: View {
             glyph.addLine(to: pt(16.0, 22.0))
             glyph.move(to: pt(13.2, 22.0))
             glyph.addLine(to: pt(18.8, 22.0))
-            ctx.stroke(glyph, with: .color(bodyColor),
-                       style: StrokeStyle(lineWidth: 2.0 * s, lineCap: .round, lineJoin: .round))
+            ctx.stroke(glyph, with: .color(accentColor),
+                       style: StrokeStyle(lineWidth: 2.1 * s, lineCap: .round, lineJoin: .round))
         }
         .aspectRatio(1, contentMode: .fit)
     }
 }
 
-/// 形状工具图标（固定样式：前圆后方叠加 + 间隙切割）
+/// 形状工具图标（前圆后方叠加 + 主题色填充 + 间隙切割）
 private struct ShapeToolIcon: View {
     let bodyColor: Color
+    let accentColor: Color
     let isDark: Bool
 
     var body: some View {
@@ -1774,7 +1934,7 @@ private struct ShapeToolIcon: View {
             let circleCenter = pt(20.0, 20.0)
 
             ctx.drawLayer { inner in
-                inner.fill(sqPath, with: .color(Color(hex: "#328EFA").opacity(isDark ? 0.16 : 0.12)))
+                inner.fill(sqPath, with: .color(accentColor.opacity(isDark ? 0.18 : 0.13)))
                 inner.stroke(sqPath, with: .color(bodyColor),
                              style: StrokeStyle(lineWidth: 2.0 * s, lineCap: .round, lineJoin: .round))
                 let halo = Path(ellipseIn: CGRect(x: circleCenter.x - 9.0 * s, y: circleCenter.y - 9.0 * s, width: 18.0 * s, height: 18.0 * s))
@@ -1783,7 +1943,7 @@ private struct ShapeToolIcon: View {
             }
 
             let circlePath = Path(ellipseIn: CGRect(x: circleCenter.x - 7.6 * s, y: circleCenter.y - 7.6 * s, width: 15.2 * s, height: 15.2 * s))
-            ctx.fill(circlePath, with: .color(Color(hex: "#328EFA").opacity(isDark ? 0.28 : 0.22)))
+            ctx.fill(circlePath, with: .color(accentColor.opacity(isDark ? 0.30 : 0.22)))
             ctx.stroke(circlePath, with: .color(bodyColor),
                        style: StrokeStyle(lineWidth: 2.0 * s, lineCap: .round, lineJoin: .round))
         }
@@ -1791,13 +1951,134 @@ private struct ShapeToolIcon: View {
     }
 }
 
-/// 工具栏麦克风图标（支持录音中红色状态与常规 AeroPen 线条样式）
+/// 套索工具图标（保持原虚线套索轮廓，内圈绳结线跟随主题色切换）
+private struct LassoToolIcon: View {
+    let bodyColor: Color
+    let accentColor: Color
+
+    var body: some View {
+        Canvas { ctx, size in
+            let s = min(size.width, size.height) / 32.0
+            let ox = (size.width - 32.0 * s) * 0.5
+            let oy = (size.height - 32.0 * s) * 0.5
+            let pt = { (x: CGFloat, y: CGFloat) in CGPoint(x: ox + x * s, y: oy + y * s) }
+
+            var outerLoop = Path()
+            outerLoop.move(to: pt(12, 23))
+            outerLoop.addCurve(to: pt(15, 5), control1: pt(-3, 21), control2: pt(3, 6))
+            outerLoop.addCurve(to: pt(19, 23), control1: pt(30, 3), control2: pt(34, 20))
+            ctx.stroke(outerLoop, with: .color(bodyColor),
+                       style: StrokeStyle(lineWidth: 2.1 * s, lineCap: .round, lineJoin: .round,
+                                          dash: [3.0 * s, 3.0 * s]))
+
+            var knotCord = Path()
+            knotCord.move(to: pt(13, 23))
+            knotCord.addCurve(to: pt(17, 23), control1: pt(10, 17), control2: pt(19, 17))
+            knotCord.addCurve(to: pt(7, 27), control1: pt(16, 27), control2: pt(10, 29))
+            ctx.stroke(knotCord, with: .color(accentColor),
+                       style: StrokeStyle(lineWidth: 2.4 * s, lineCap: .round, lineJoin: .round))
+        }
+        .aspectRatio(1, contentMode: .fit)
+    }
+}
+
+/// 胶带工具图标（保持原胶带座外框，内部滚芯圆环与拉出条带跟随主题色切换）
+private struct TapeToolIcon: View {
+    let bodyColor: Color
+    let accentColor: Color
+    let isDark: Bool
+
+    var body: some View {
+        Canvas { ctx, size in
+            let s = min(size.width, size.height) / 32.0
+            let ox = (size.width - 32.0 * s) * 0.5
+            let oy = (size.height - 32.0 * s) * 0.5
+            let pt = { (x: CGFloat, y: CGFloat) in CGPoint(x: ox + x * s, y: oy + y * s) }
+
+            let coreCenter = pt(13, 15)
+            let coreDisk = Path(ellipseIn: CGRect(x: coreCenter.x - 4.0 * s, y: coreCenter.y - 4.0 * s,
+                                                  width: 8.0 * s, height: 8.0 * s))
+            ctx.fill(coreDisk, with: .color(accentColor.opacity(isDark ? 0.16 : 0.11)))
+
+            // Match Tooltape.svg arc M13 25 A10 10 0 1 1 22 19 -> L29 19 L27 22 L29 25 Z
+            let dispenser = UIBezierPath()
+            dispenser.move(to: pt(13, 25))
+            dispenser.addArc(withCenter: pt(12.834, 15.001), radius: 10.0 * s,
+                             startAngle: 1.5542, endAngle: 0.4114, clockwise: true)
+            dispenser.addLine(to: pt(29, 19))
+            dispenser.addLine(to: pt(27, 22))
+            dispenser.addLine(to: pt(29, 25))
+            dispenser.close()
+            ctx.stroke(Path(dispenser.cgPath), with: .color(bodyColor),
+                       style: StrokeStyle(lineWidth: 2.1 * s, lineCap: .round, lineJoin: .round))
+
+            ctx.stroke(coreDisk, with: .color(accentColor),
+                       style: StrokeStyle(lineWidth: 2.4 * s, lineCap: .round, lineJoin: .round))
+
+            var strip = Path()
+            strip.move(to: pt(17, 19))
+            strip.addLine(to: pt(22, 19))
+            ctx.stroke(strip, with: .color(accentColor),
+                       style: StrokeStyle(lineWidth: 2.4 * s, lineCap: .round, lineJoin: .round))
+        }
+        .aspectRatio(1, contentMode: .fit)
+    }
+}
+
+/// 手型浏览工具图标（保持原五指轮廓，掌心弧线跟随主题色切换）
+private struct HandToolIcon: View {
+    let bodyColor: Color
+    let accentColor: Color
+
+    var body: some View {
+        Canvas { ctx, size in
+            let s = min(size.width, size.height) / 32.0
+            let ox = (size.width - 32.0 * s) * 0.5
+            let oy = (size.height - 32.0 * s) * 0.5
+            let pt = { (x: CGFloat, y: CGFloat) in CGPoint(x: ox + x * s, y: oy + y * s) }
+
+            var hand = Path()
+            hand.move(to: pt(10, 17))
+            hand.addLine(to: pt(10, 8))
+            hand.addQuadCurve(to: pt(14, 8), control: pt(12, 4))
+            hand.addLine(to: pt(14, 14))
+            hand.addLine(to: pt(14, 5))
+            hand.addQuadCurve(to: pt(18, 5), control: pt(16, 1))
+            hand.addLine(to: pt(18, 14))
+            hand.addLine(to: pt(18, 7))
+            hand.addQuadCurve(to: pt(22, 7), control: pt(20, 3))
+            hand.addLine(to: pt(22, 16))
+            hand.addLine(to: pt(22, 11))
+            hand.addQuadCurve(to: pt(26, 12), control: pt(26, 7))
+            hand.addLine(to: pt(26, 21))
+            hand.addQuadCurve(to: pt(18, 29), control: pt(26, 29))
+            hand.addLine(to: pt(15, 29))
+            hand.addQuadCurve(to: pt(8, 23), control: pt(11, 29))
+            hand.addLine(to: pt(4, 16))
+            hand.addQuadCurve(to: pt(10, 17), control: pt(5, 12))
+            hand.closeSubpath()
+            ctx.stroke(hand, with: .color(bodyColor),
+                       style: StrokeStyle(lineWidth: 2.1 * s, lineCap: .round, lineJoin: .round))
+
+            var palmArc = Path()
+            palmArc.move(to: pt(13, 20))
+            palmArc.addQuadCurve(to: pt(19, 24), control: pt(18, 19))
+            ctx.stroke(palmArc, with: .color(accentColor),
+                       style: StrokeStyle(lineWidth: 2.4 * s, lineCap: .round, lineJoin: .round))
+        }
+        .aspectRatio(1, contentMode: .fit)
+    }
+}
+
+/// 工具栏麦克风图标（支持录音中红色状态与跟随主题色衬底的 AeroPen 线条样式）
 struct ToolbarMicIcon: View {
     var isRecording: Bool = false
     @Environment(\.colorScheme) private var scheme
+    @ObservedObject private var appTheme = AppTheme.shared
 
     var body: some View {
         let isDark = scheme == .dark
+        let themeAccent = AppTheme.accentColor(for: appTheme.themeHex, isDark: isDark)
         let bodyColor = isRecording ? Color.red : Color(hex: isDark ? "#DFEBFE" : "#163558")
         Canvas { ctx, size in
             let s = min(size.width, size.height) / 32.0
@@ -1809,7 +2090,7 @@ struct ToolbarMicIcon: View {
                                 cornerRadius: 4.4 * s)
             let pillFill = isRecording
                 ? Color.red.opacity(0.28)
-                : Color(hex: "#328EFA").opacity(isDark ? 0.22 : 0.16)
+                : themeAccent.opacity(isDark ? 0.24 : 0.16)
             ctx.fill(pillPath, with: .color(pillFill))
 
             if isRecording {
@@ -1846,14 +2127,16 @@ struct ToolbarMicIcon: View {
     }
 }
 
-/// 工具栏搜索图标（光学镜面 + 反光弧 + 领环粗手柄）
+/// 工具栏搜索图标（光学镜面 + 反光弧 + 主题色镜片高光与领环粗手柄）
 struct ToolbarSearchIcon: View {
     var isActive: Bool = false
     @Environment(\.colorScheme) private var scheme
+    @ObservedObject private var appTheme = AppTheme.shared
 
     var body: some View {
         let isDark = scheme == .dark
-        let bodyColor = isActive ? Color.markAccent : Color(hex: isDark ? "#DFEBFE" : "#163558")
+        let themeAccent = AppTheme.accentColor(for: appTheme.themeHex, isDark: isDark)
+        let bodyColor = isActive ? themeAccent : Color(hex: isDark ? "#DFEBFE" : "#163558")
         Canvas { ctx, size in
             let s = min(size.width, size.height) / 32.0
             let ox = (size.width - 32.0 * s) * 0.5
@@ -1863,8 +2146,8 @@ struct ToolbarSearchIcon: View {
             let lensCenter = pt(13.6, 13.6)
             let lensPath = Path(ellipseIn: CGRect(x: lensCenter.x - 8.4 * s, y: lensCenter.y - 8.4 * s,
                                                   width: 16.8 * s, height: 16.8 * s))
-            let lensTint = (isActive ? Color.markAccent : Color(hex: "#328EFA"))
-                .opacity(isDark ? (isActive ? 0.24 : 0.14) : (isActive ? 0.18 : 0.10))
+            let lensTint = themeAccent
+                .opacity(isDark ? (isActive ? 0.26 : 0.16) : (isActive ? 0.18 : 0.11))
             ctx.fill(lensPath, with: .color(lensTint))
 
             let sheenBezier = UIBezierPath(arcCenter: lensCenter, radius: 5.2 * s,

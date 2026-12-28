@@ -40,24 +40,32 @@ struct BackupSettingsPane: View {
     @EnvironmentObject private var library: DocumentStore
     @EnvironmentObject private var cloudSync: CloudSyncService
     @EnvironmentObject private var subscription: SubscriptionManager
+    @ObservedObject private var appTheme = AppTheme.shared
+    @Environment(\.colorScheme) private var colorScheme
     @Binding var backupExportPayload: ExportActivityPayload?
     @Binding var showingRestoreImporter: Bool
     @Binding var backupAlertTitle: String?
     @Binding var backupAlertMessage: String?
     @State private var isExportingBackup = false
 
+    private var themeAccent: Color {
+        AppTheme.accentColor(for: appTheme.themeHex, isDark: colorScheme == .dark)
+    }
+
     var body: some View {
+        let _ = appTheme.themeHex
+        let accent = themeAccent
         Group {
             // Top iCloud + Plus Entitlement Header Card
             Section {
                 HStack(spacing: 14) {
                     ZStack {
                         RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .fill(Color.blue.opacity(0.12))
+                            .fill(accent.opacity(0.13))
                             .frame(width: 44, height: 44)
                         Image(systemName: cloudSync.isEnabled ? "icloud.and.arrow.up.fill" : "icloud")
                             .font(.system(size: 20, weight: .semibold))
-                            .foregroundStyle(.blue)
+                            .foregroundStyle(accent)
                     }
                     VStack(alignment: .leading, spacing: 3) {
                         HStack(spacing: 6) {
@@ -83,7 +91,7 @@ struct BackupSettingsPane: View {
                 .padding(.vertical, 4)
 
                 Toggle("开启 iCloud 云同步", isOn: $cloudSync.isEnabled)
-                    .tint(.teal)
+                    .tint(accent)
 
                 Picker("备份格式", selection: $cloudSync.backupFormat) {
                     ForEach(MarkBackupFormat.allCases) { fmt in
@@ -92,7 +100,7 @@ struct BackupSettingsPane: View {
                 }
 
                 Toggle("备份包含录音（与笔记同文件夹保存）", isOn: $cloudSync.syncAudio)
-                    .tint(.teal)
+                    .tint(accent)
 
                 if cloudSync.isEnabled {
                     Button {
@@ -125,7 +133,7 @@ struct BackupSettingsPane: View {
             Section("同步状态") {
                 LabeledContent("会员权益") {
                     Text(subscription.isPlusActive ? "Markable Plus（已解锁）" : "基础版")
-                        .foregroundStyle(subscription.isPlusActive ? Color.teal : .secondary)
+                        .foregroundStyle(subscription.isPlusActive ? accent : .secondary)
                 }
                 LabeledContent("iCloud 账户") {
                     Text(cloudSync.iCloudAccountSignedIn ? "已登录" : "未登录")
@@ -168,8 +176,7 @@ struct BackupSettingsPane: View {
 
     private var statusColor: Color {
         switch cloudSync.state {
-        case .synced: return .teal
-        case .syncing: return .blue
+        case .synced, .syncing: return themeAccent
         case .failed: return .red
         case .unavailable: return .orange
         case .idle, .disabled: return .secondary
@@ -323,6 +330,12 @@ struct SubscriptionManagementPane: View {
 
 struct PlusPlanDetailView: View {
     @EnvironmentObject private var subscription: SubscriptionManager
+    @ObservedObject private var appTheme = AppTheme.shared
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var themeAccent: Color {
+        AppTheme.accentColor(for: appTheme.themeHex, isDark: colorScheme == .dark)
+    }
 
     private let benefits: [(icon: String, color: Color, title: String, desc: String)] = [
         ("icloud.fill", .blue, "iCloud 多端云同步", "自动通过 iCloud 同步笔记、文件夹、矢量批注与会员权益"),
@@ -334,6 +347,8 @@ struct PlusPlanDetailView: View {
     ]
 
     var body: some View {
+        let _ = appTheme.themeHex
+        let accent = themeAccent
         List {
             Section {
                 VStack(spacing: 12) {
@@ -342,10 +357,10 @@ struct PlusPlanDetailView: View {
                         .font(.title2.weight(.bold))
                     Text(subscription.isPlusActive ? "当前已激活 Plus 全部权益" : "升级解锁全部高级功能")
                         .font(.subheadline)
-                        .foregroundStyle(.teal)
+                        .foregroundStyle(accent)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 5)
-                        .background(Color.teal.opacity(0.12), in: Capsule())
+                        .background(accent.opacity(0.12), in: Capsule())
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 12)
@@ -388,10 +403,10 @@ struct PlusPlanDetailView: View {
                                 Spacer()
                                 Text(product.displayPrice)
                                     .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(.white)
+                                    .foregroundStyle(AppTheme.contrastingTextColor(for: appTheme.themeHex))
                                     .padding(.horizontal, 12)
                                     .padding(.vertical, 6)
-                                    .background(Color.teal, in: Capsule())
+                                    .background(Color(hex: appTheme.themeHex), in: Capsule())
                             }
                         }
                     }
