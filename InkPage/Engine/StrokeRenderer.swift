@@ -2013,13 +2013,33 @@ enum StrokeRenderer {
             drawStrokeFill(stroke, context: context, alphaScale: fillAlphaScale, contourStrokes: contourStrokes, highlighterBlendMode: highlighterBlendMode)
         }
         if stroke.isFillOnlyRegion == true { return }
-        if stroke.tool == .pencil && (stroke.inkVersion == 7 || stroke.inkVersion == 8 || stroke.inkVersion == 9 || stroke.inkVersion == 11) { drawDust(stroke,context:context,preferSprites:preferSprites); return }
 
         // 1) Crisp geometric rendering for shapes (no Catmull-Rom spline distortion!).
         if stroke.tool == .shape || stroke.shapeKind != nil {
             drawShape(stroke, context: context)
             return
         }
+
+        // 1b) Dashed, dotted, or uniform style overrides must execute before pencil/calligraphy/bakedSpine branches
+        // so lasso-restyling calligraphy, aeroPen, ballpoint, or pencil strokes always renders cleanly.
+        if let style = stroke.lineStyle,
+           (style == .dashed || style == .dotted || (style == .uniform && stroke.tool != .pencil && stroke.tool != .inkFeather)) {
+            let alpha: CGFloat
+            switch stroke.tool {
+            case .highlighter:
+                alpha = stroke.highlighterOpacity ?? 0.38
+            case .ballpoint:
+                alpha = 0.96
+            case .pencil:
+                alpha = CGFloat(BrushMath.clamp(stroke.pencilOpacity ?? 0.72, 0.15, 1.0))
+            default:
+                alpha = 1.0
+            }
+            drawStyledPath(stroke, alpha: alpha, style: style, context: context)
+            return
+        }
+
+        if stroke.tool == .pencil && (stroke.inkVersion == 7 || stroke.inkVersion == 8 || stroke.inkVersion == 9 || stroke.inkVersion == 11) { drawDust(stroke,context:context,preferSprites:preferSprites); return }
 
         if stroke.inkVersion == 12 && stroke.tool == .ballpoint && stroke.lineStyle == .uniform && !stroke.points.isEmpty {
             context.saveGState()
