@@ -1802,7 +1802,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             cameraOffset: cameraOffset,
             zoom: scaleX,
             night: night,
-            isNavigating: isNavigatingWhiteboard,
+            isNavigating: isNavigatingWhiteboard || SplitResizeCoordinator.shared.isResizing,
             editingTextID: editingID,
             excludedSelection: excluded,
             searchHighlights: searchHighlightRects,
@@ -7348,6 +7348,15 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         super.layoutSubviews()
         let sizeChanged = bounds.size != lastLayoutBoundsSize
         if sizeChanged { lastLayoutBoundsSize = bounds.size }
+        if SplitResizeCoordinator.shared.isResizing {
+            if usesMetalWhiteboard {
+                if metalBoard?.frame != bounds { metalBoard?.frame = bounds }
+                if sizeChanged { renderMetalWhiteboard() }
+            } else {
+                if paperView?.frame != bounds { paperView?.frame = bounds }
+            }
+            return
+        }
         updateSeamHairlineLayer()
         if paperView?.frame != bounds { paperView?.frame = bounds }
         updateCenterButton()
@@ -8388,8 +8397,14 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             }
         } else if snapPreview == nil, !usingGPU, !livePoints.isEmpty, currentTool.isDrawingTool {
             let stroke = NightPaper.stroke(makeStroke(points: livePoints, tool: currentTool, settings: settings),night)
-            if currentTool == .pencil {
-                StrokeRenderer.drawDust(stroke,context:context,opacity:CGFloat(layers.first(where: { $0.id == activeLayerID })?.opacity ?? 1),stream:dustStream)
+            let activeAlpha = CGFloat(layers.first(where: { $0.id == activeLayerID })?.opacity ?? 1)
+            if currentTool == .pencil && stroke.lineStyle != .dashed && stroke.lineStyle != .dotted {
+                StrokeRenderer.drawDust(stroke,context:context,opacity:activeAlpha,stream:dustStream)
+            } else if stroke.lineStyle == .dashed || stroke.lineStyle == .dotted {
+                context.saveGState()
+                context.setAlpha(activeAlpha)
+                StrokeRenderer.draw(stroke, context: context, cacheGeometry: false)
+                context.restoreGState()
             } else if livePoints.count + predictions.count > 1 {
                 let path = inkStream.path(stroke, predictions: predictions, finished: false,
                                           clip: context.boundingBoxOfClipPath.insetBy(dx: -2, dy: -2))

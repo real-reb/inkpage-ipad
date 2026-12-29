@@ -1555,7 +1555,6 @@ struct ToolSettings: Codable, Equatable {
     }
 
     static func availableStyles(for tool: ToolKind) -> [StrokeLineStyle] {
-        if tool == .highlighter { return [.uniform, .variable] }
         return StrokeLineStyle.allCases.filter { tool != .ballpoint || $0 != .variable }
     }
 

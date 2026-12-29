@@ -1083,6 +1083,7 @@
 "自动" = "Auto";
 "自动识别链接和电话" = "Auto-Detect Links & Phone Numbers";
 "自动通过 iCloud 同步笔记、文件夹、矢量批注与会员权益" = "Automatically syncs notes, folders, vector annotations, and membership benefits via iCloud";
+"自动：浅色正片叠底、深色滤色" = "Auto: Multiply in Light Mode, Screen in Dark Mode";
 "自动：浅色正片叠底、深色滤色，避免遮灰/改变底层笔画颜色" = "Auto: Multiply on light, Screen on dark, so underlying strokes aren't grayed or recolored";
 "自定义" = "Custom";
 "自定义填充颜色" = "Custom Fill Color";

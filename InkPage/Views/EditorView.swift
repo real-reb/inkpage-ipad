@@ -92,16 +92,19 @@ struct EditorView: View {
     @State private var beginRecording = false
     private let initialPage: Int?
     private let initialSearchQuery: String?
+    private let initialSearchHits: [GlobalSearchService.SearchHit]
     init(
         item: LibraryItem,
         store: DocumentStore,
         startRecording: Bool = false,
         initialPage: Int? = nil,
-        initialSearchQuery: String? = nil
+        initialSearchQuery: String? = nil,
+        initialSearchHits: [GlobalSearchService.SearchHit] = []
     ) {
         _beginRecording = State(initialValue: startRecording)
         self.initialPage = initialPage
         self.initialSearchQuery = initialSearchQuery
+        self.initialSearchHits = initialSearchHits
         self.store = store
         _initialModel = StateObject(wrappedValue: EditorViewModel(item: item, store: store))
         _initialAudio = StateObject(wrappedValue: AudioService(folder: store.audioFolderURL(for: item)))
@@ -195,7 +198,8 @@ struct EditorView: View {
             reversed: $splitReversed,
             splitVertical: $splitVertical,
             initialPage: initialPage,
-            initialSearchQuery: initialSearchQuery
+            initialSearchQuery: initialSearchQuery,
+            initialSearchHits: initialSearchHits
         )
         .id(primaryViewModel.item.id)
         .onAppear {
@@ -408,10 +412,6 @@ private struct EditorWorkspaceView: View {
     let onCloseSplit: () -> Void
     let onClosePrimary: () -> Void
     @Binding var ratio: CGFloat
-    @State private var dragOrigin:CGFloat?
-    @State private var isDraggingSplitDivider = false
-    @State private var isClosingSplitViaDrag = false
-    @State private var didDragSwapButton = false
     @Binding var reversed: Bool
 
     private let minHorizontalSplitPane: CGFloat = 320
@@ -497,10 +497,12 @@ private struct EditorWorkspaceView: View {
     @State private var showingSearch = false
     @State private var sidebarSearchQuery = ""
     @State private var sidebarSearchHits: [EditorViewModel.SearchHit] = []
+    @State private var selectedSidebarHitID: UUID? = nil
     @State private var sidebarSearchScope = 0
     @State private var sidebarSearchingOCR = false
     @State private var sidebarSearched = false
     @State private var sidebarSearchTask: Task<Void, Never>?
+    @State private var sidebarHitResolveTask: Task<Void, Never>?
     @State private var didTriggerInitialSearch = false
     @State private var suppressNextSidebarSearchOnChange = false
     @FocusState private var sidebarSearchFocused: Bool
@@ -531,6 +533,7 @@ private struct EditorWorkspaceView: View {
     @Binding var splitVertical: Bool
     let initialPage: Int?
     let initialSearchQuery: String?
+    let initialSearchHits: [GlobalSearchService.SearchHit]
     @State private var topPaletteHeight: CGFloat = 0
     @State private var bottomPaletteHeight: CGFloat = 0
     @State private var rightPaletteWidth: CGFloat = 0
@@ -571,7 +574,7 @@ private struct EditorWorkspaceView: View {
                     }
                 }
                 .onChange(of:secondarySession?.id) { _ in
-                    dragOrigin = nil
+                    SplitResizeCoordinator.shared.endResize()
                 }
                 .ignoresSafeArea()
 
@@ -1168,196 +1171,33 @@ private struct EditorWorkspaceView: View {
     // MARK: - Note Pane (Single or Split Half)
 
     @ViewBuilder
-    private func splitCanvas(_ secondary:SecondaryNoteSession) -> some View {
-        GeometryReader { proxy in
-            let w = proxy.size.width, h = proxy.size.height
-            let allowHoriz = w >= minHorizontalSplitTotal
-            let vertical = splitVertical || !allowHoriz
-            let length = max(1, vertical ? h : w)
-            let minPane = min(length * 0.42, vertical ? minVerticalSplitPane : minHorizontalSplitPane)
-            let closeEdge = min(minPane * 0.65, splitCloseEdgeThreshold)
-            let clampedRatio = max(0, min(1, ratio))
-            let cut = length * clampedRatio
-            let firstSize = cut
-            let secondSize = length - cut
-            let shrinkingFirst = firstSize < minPane
-            let shrinkingSecond = secondSize < minPane
-            let closeReady = (shrinkingFirst && firstSize < closeEdge) || (shrinkingSecond && secondSize < closeEdge)
-
-            let dividerDrag = DragGesture(minimumDistance: 4, coordinateSpace: .global)
-                .onChanged { value in
-                    guard !isClosingSplitViaDrag else { return }
-                    let initial = dragOrigin ?? ratio
-                    dragOrigin = initial
-                    isDraggingSplitDivider = true
-                    let delta = vertical ? value.translation.height : value.translation.width
-                    ratio = max(0, min(1, initial + delta / length))
-                }
-                .onEnded { value in
-                    guard !isClosingSplitViaDrag else { return }
-                    let initial = dragOrigin ?? ratio
-                    let delta = vertical ? value.translation.height : value.translation.width
-                    let predictedDelta = vertical ? value.predictedEndTranslation.height : value.predictedEndTranslation.width
-                    let proposedPx = max(0, min(length, (initial + delta / length) * length))
-                    let predictedPx = (initial + predictedDelta / length) * length
-                    dragOrigin = nil
-                    isDraggingSplitDivider = false
-
-                    let closeFirst = proposedPx < closeEdge || (proposedPx < minPane && predictedPx < closeEdge * 0.4)
-                    let closeSecond = (length - proposedPx) < closeEdge || ((length - proposedPx) < minPane && (length - predictedPx) < closeEdge * 0.4)
-
-                    if closeFirst || closeSecond {
-                        isClosingSplitViaDrag = true
-                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                        withAnimation(.spring(response: 0.30, dampingFraction: 0.90)) {
-                            ratio = closeFirst ? 0 : 1
-                        }
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) {
-                            let closingLeading = closeFirst
-                            isClosingSplitViaDrag = false
-                            if closingLeading == reversed {
-                                onCloseSplit()
-                            } else {
-                                onClosePrimary()
-                            }
-                            ratio = 0.5
-                        }
-                    } else if proposedPx < minPane {
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                        withAnimation(.spring(response: 0.42, dampingFraction: 0.72)) {
-                            ratio = minPane / length
-                        }
-                    } else if (length - proposedPx) < minPane {
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                        withAnimation(.spring(response: 0.42, dampingFraction: 0.72)) {
-                            ratio = (length - minPane) / length
-                        }
-                    }
-                }
-
-            ZStack(alignment:.topLeading) {
-                ForEach([false,true],id:\.self) { second in
-                    let leading = second == reversed
-                    let size = max(0, leading ? cut : length - cut)
-                    let side:SplitPaneSide = second ? .secondary : .primary
-                    let t: CGFloat = size >= minPane ? 1.0 : max(0, min(1, size / max(1, minPane)))
-                    let paneOpacity: Double = size >= minPane ? 1.0 : (0.08 + 0.92 * pow(Double(t), 1.35))
-                    let paneScale: CGFloat = size >= minPane ? 1.0 : (0.955 + 0.045 * t)
-
-                    notePane(viewModel:second ? secondary.viewModel : primaryViewModel,
-                             side:side,isSplit:true,isActive:activeSide == side,
-                             onClosePane:second ? onCloseSplit : onClosePrimary)
-                        .frame(width:vertical ? w : size,height:vertical ? size : h)
-                        .clipped()
-                        .opacity(paneOpacity)
-                        .scaleEffect(paneScale)
-                        .offset(x:vertical || leading ? 0 : cut,y:vertical && !leading ? cut : 0)
-                }
-
-                // Divider line + Notability-style teal pill handle
-                ZStack {
-                    Rectangle()
-                        .fill(closeReady ? Color.red.opacity(0.45) : Color.secondary.opacity(0.36))
-                        .frame(width: vertical ? w : 2, height: vertical ? 2 : h)
-                    Capsule()
-                        .fill(closeReady ? Color.red : Color.markAccent)
-                        .frame(width: vertical ? 54 : 5, height: vertical ? 5 : 54)
-                        .opacity(isDraggingSplitDivider ? 1.0 : 0.0)
-                }
-                .frame(width:vertical ? w : 28,height:vertical ? 28 : h)
-                .contentShape(Rectangle())
-                .gesture(dividerDrag)
-                .position(x:vertical ? w/2 : cut,y:vertical ? cut : h/2)
-
-                // Center Swap button: dragging adjusts divider ratio without ever triggering swap; only a clean tap (<6pt) swaps panes.
-                Image(systemName: vertical ? "arrow.up.arrow.down" : "arrow.left.arrow.right")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(closeReady ? Color.white : Color.primary)
-                    .frame(width: 38, height: 38)
-                    .background(closeReady ? AnyShapeStyle(Color.red) : AnyShapeStyle(.regularMaterial), in: Circle())
-                    .overlay(Circle().strokeBorder(Color.primary.opacity(0.14), lineWidth: 1))
-                    .shadow(color: .black.opacity(0.14), radius: 5, y: 2)
-                    .contentShape(Circle())
-                    .gesture(
-                        DragGesture(minimumDistance: 0, coordinateSpace: .global)
-                            .onChanged { value in
-                                guard !isClosingSplitViaDrag else { return }
-                                if !didDragSwapButton && hypot(value.translation.width, value.translation.height) >= 6 {
-                                    didDragSwapButton = true
-                                }
-                                guard didDragSwapButton else { return }
-                                let initial = dragOrigin ?? ratio
-                                dragOrigin = initial
-                                isDraggingSplitDivider = true
-                                let delta = vertical ? value.translation.height : value.translation.width
-                                ratio = max(0, min(1, initial + delta / length))
-                            }
-                            .onEnded { value in
-                                guard !isClosingSplitViaDrag else {
-                                    didDragSwapButton = false
-                                    return
-                                }
-                                if didDragSwapButton {
-                                    didDragSwapButton = false
-                                    let initial = dragOrigin ?? ratio
-                                    let delta = vertical ? value.translation.height : value.translation.width
-                                    let predictedDelta = vertical ? value.predictedEndTranslation.height : value.predictedEndTranslation.width
-                                    let proposedPx = max(0, min(length, (initial + delta / length) * length))
-                                    let predictedPx = (initial + predictedDelta / length) * length
-                                    dragOrigin = nil
-                                    isDraggingSplitDivider = false
-
-                                    let closeFirst = proposedPx < closeEdge || (proposedPx < minPane && predictedPx < closeEdge * 0.4)
-                                    let closeSecond = (length - proposedPx) < closeEdge || ((length - proposedPx) < minPane && (length - predictedPx) < closeEdge * 0.4)
-                                    if closeFirst || closeSecond {
-                                        isClosingSplitViaDrag = true
-                                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                                        withAnimation(.spring(response: 0.30, dampingFraction: 0.90)) {
-                                            ratio = closeFirst ? 0 : 1
-                                        }
-                                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) {
-                                            let closingLeading = closeFirst
-                                            isClosingSplitViaDrag = false
-                                            if closingLeading == reversed {
-                                                onCloseSplit()
-                                            } else {
-                                                onClosePrimary()
-                                            }
-                                        }
-                                    } else if proposedPx < minPane {
-                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                        withAnimation(.spring(response: 0.42, dampingFraction: 0.72)) {
-                                            ratio = minPane / length
-                                        }
-                                    } else if (length - proposedPx) < minPane {
-                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                        withAnimation(.spring(response: 0.42, dampingFraction: 0.72)) {
-                                            ratio = (length - minPane) / length
-                                        }
-                                    }
-                                } else {
-                                    dragOrigin = nil
-                                    isDraggingSplitDivider = false
-                                    withAnimation(.easeInOut(duration: 0.18)) {
-                                        reversed.toggle()
-                                        ratio = 1 - ratio
-                                    }
-                                }
-                            }
-                    )
-                    .accessibilityLabel("交换两侧笔记（仅单击生效，拖拽调节分屏比例）")
-                    .position(x: vertical ? w / 2 : cut, y: vertical ? cut : h / 2)
-
-            }
-            .onChange(of: allowHoriz) { canH in
-                if !canH && !splitVertical {
-                    withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
-                        splitVertical = true
-                        ratio = 0.5
-                    }
-                }
-            }
-        }
+    private func splitCanvas(_ secondary: SecondaryNoteSession) -> some View {
+        SplitCanvasContainer(
+            secondarySessionID: secondary.id,
+            ratio: $ratio,
+            reversed: $reversed,
+            splitVertical: $splitVertical,
+            minHorizontalSplitTotal: minHorizontalSplitTotal,
+            minHorizontalSplitPane: minHorizontalSplitPane,
+            minVerticalSplitPane: minVerticalSplitPane,
+            splitCloseEdgeThreshold: splitCloseEdgeThreshold,
+            onClosePrimary: onClosePrimary,
+            onCloseSplit: onCloseSplit,
+            primaryPane: notePane(
+                viewModel: primaryViewModel,
+                side: .primary,
+                isSplit: true,
+                isActive: activeSide == .primary,
+                onClosePane: onClosePrimary
+            ),
+            secondaryPane: notePane(
+                viewModel: secondary.viewModel,
+                side: .secondary,
+                isSplit: true,
+                isActive: activeSide == .secondary,
+                onClosePane: onCloseSplit
+            )
+        )
     }
 
     // MARK: - Native PDF Text Floating Action Bars (Screenshots 1 & 2, Notability + Apple System Actions)
@@ -4949,6 +4789,28 @@ private struct EditorWorkspaceView: View {
         return sidebarSearchHits.filter { bookmarked.contains($0.page) }
     }
 
+    private func selectSidebarSearchHit(_ hit: EditorViewModel.SearchHit) {
+        sidebarSearchFocused = false
+        selectedSidebarHitID = hit.id
+        sidebarHitResolveTask?.cancel()
+        activeViewModel.showSearchHit(hit)
+        guard hit.rects.isEmpty else { return }
+        let model = activeViewModel
+        let keyword = sidebarSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !keyword.isEmpty else { return }
+        let hitID = hit.id
+        sidebarHitResolveTask = Task { @MainActor in
+            let resolved = await model.resolveSearchHitRects(hit, keyword: keyword)
+            guard !Task.isCancelled, !resolved.rects.isEmpty else { return }
+            if let idx = sidebarSearchHits.firstIndex(where: { $0.id == hitID }) {
+                sidebarSearchHits[idx] = resolved
+            }
+            if selectedSidebarHitID == hitID {
+                model.showSearchHit(resolved)
+            }
+        }
+    }
+
     private func triggerInitialSearchIfNeeded() {
         guard !didTriggerInitialSearch,
               let rawQuery = initialSearchQuery?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -4964,6 +4826,36 @@ private struct EditorWorkspaceView: View {
             showingThumbnails = true
         }
         let targetPage = initialPage
+        if !initialSearchHits.isEmpty {
+            // Directly reuse Home search results without re-running a slow full-document search.
+            let reused = initialSearchHits
+                .sorted { $0.pageIndex < $1.pageIndex }
+                .map { hit in
+                    EditorViewModel.SearchHit(
+                        page: hit.pageIndex,
+                        snippet: hit.snippet,
+                        source: L10n(hit.kind.rawValue),
+                        rects: []
+                    )
+                }
+            sidebarSearchTask?.cancel()
+            sidebarSearchHits = reused
+            sidebarSearched = true
+            sidebarSearchingOCR = false
+            let firstHit: EditorViewModel.SearchHit? = {
+                if let targetPage, let match = reused.first(where: { $0.page == targetPage }) {
+                    return match
+                }
+                return reused.first
+            }()
+            if let firstHit {
+                selectedSidebarHitID = firstHit.id
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                    selectSidebarSearchHit(firstHit)
+                }
+            }
+            return
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
             runInlineSidebarSearch(
                 keepingHighlight: false,
@@ -4980,7 +4872,11 @@ private struct EditorWorkspaceView: View {
     ) {
         let keyword = sidebarSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         sidebarSearchTask?.cancel()
-        if !keepingHighlight { activeViewModel.clearSearchHighlights() }
+        sidebarHitResolveTask?.cancel()
+        if !keepingHighlight {
+            activeViewModel.clearSearchHighlights()
+            selectedSidebarHitID = nil
+        }
         sidebarSearchHits = []
         sidebarSearched = false
         sidebarSearchingOCR = false
@@ -5016,6 +4912,7 @@ private struct EditorWorkspaceView: View {
             }()
             if let chosen {
                 didAutoFocus = true
+                selectedSidebarHitID = chosen.id
                 model.showSearchHit(chosen)
             }
         }
@@ -5095,7 +4992,10 @@ private struct EditorWorkspaceView: View {
                     if !sidebarSearchQuery.isEmpty {
                         Button {
                             sidebarSearchQuery = ""
+                            sidebarSearchTask?.cancel()
+                            sidebarHitResolveTask?.cancel()
                             sidebarSearchHits = []
+                            selectedSidebarHitID = nil
                             sidebarSearched = false
                             sidebarSearchingOCR = false
                             activeViewModel.clearSearchHighlights()
@@ -5182,11 +5082,17 @@ private struct EditorWorkspaceView: View {
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(Color.markAccent)
                     }
-                    .onChange(of: sidebarSearchScope) { _ in activeViewModel.clearSearchHighlights() }
+                    .onChange(of: sidebarSearchScope) { _ in
+                        selectedSidebarHitID = nil
+                        activeViewModel.clearSearchHighlights()
+                    }
                 }
                 Spacer()
                 if !activeViewModel.searchHighlights.isEmpty {
-                    Button("清除高亮") { activeViewModel.clearSearchHighlights() }
+                    Button("清除高亮") {
+                        selectedSidebarHitID = nil
+                        activeViewModel.clearSearchHighlights()
+                    }
                         .font(.caption)
                         .foregroundStyle(Color.markAccent)
                 }
@@ -5215,18 +5121,21 @@ private struct EditorWorkspaceView: View {
                 ScrollView {
                     LazyVStack(spacing: 14) {
                         ForEach(visible) { hit in
+                            let isSelected = (selectedSidebarHitID == hit.id)
+                                || (selectedSidebarHitID == nil && !hit.rects.isEmpty && activeViewModel.searchHighlights[hit.page] == hit.rects)
                             Button {
-                                sidebarSearchFocused = false
-                                activeViewModel.showSearchHit(hit)
+                                selectSidebarSearchHit(hit)
                             } label: {
                                 VStack(spacing: 3) {
-                                    SearchPreview(viewModel: activeViewModel, hit: hit)
+                                    SearchPreview(viewModel: activeViewModel, hit: hit, isSelected: isSelected)
                                     if activeViewModel.item.isWhiteboard {
                                         Text("白板 · \(hit.source)")
-                                            .font(.caption.weight(.medium))
+                                            .font(.caption.weight(isSelected ? .semibold : .medium))
+                                            .foregroundStyle(isSelected ? Color.markAccent : Color.primary)
                                     } else {
                                         Text("第 \(hit.page + 1) 页 · \(hit.source)")
-                                            .font(.caption.weight(.medium))
+                                            .font(.caption.weight(isSelected ? .semibold : .medium))
+                                            .foregroundStyle(isSelected ? Color.markAccent : Color.primary)
                                     }
                                     Text(hit.snippet)
                                         .lineLimit(1)
@@ -6210,6 +6119,7 @@ private struct EditorWorkspaceView: View {
                     .padding(.top, 10)
                     .padding(.bottom, max(16, bottomInset + 10))
                 }
+                .scrollDisabled(switcherDraggedNote != nil)
             }
 
             // Dimmed scrim inside noteSwitcherSidebar when nested folder drawer is open
@@ -6438,114 +6348,48 @@ private struct EditorWorkspaceView: View {
     private func switcherNoteRow(_ note: LibraryItem, sidebarWidth: CGFloat, chrome: GeometryProxy) -> some View {
         let isPrimary = note.id == primaryViewModel.item.id
         let isSecondary = secondarySession?.viewModel.item.id == note.id
-        let isCurrent = isPrimary || isSecondary
-        let cardDragGesture = DragGesture(minimumDistance: 16, coordinateSpace: .named("editorChrome"))
-            .onChanged { value in
-                if switcherDraggedNote == nil {
-                    guard value.translation.width > 18,
-                          abs(value.translation.width) > abs(value.translation.height) * 1.45 else { return }
-                    switcherDraggedNote = note
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        let folderLabel = switcherDisplayFolder(note.folder).components(separatedBy: "/").last ?? L10n("未归档")
+        let folderTint = switcherFolderTint(note.folder)
+        return SwitcherNoteRow(
+            note: note,
+            store: store,
+            isPrimary: isPrimary,
+            isSecondary: isSecondary,
+            folderLabel: folderLabel,
+            folderTint: folderTint,
+            isBeingDragged: switcherDraggedNote?.id == note.id,
+            onTap: {
+                if noteSwitcherSplitMode {
+                    openSplit(note, zone: (splitVertical || !canHorizontalSplit) ? .bottom : .right)
+                } else {
+                    if !isPrimary {
+                        if isSplit { onCloseSplit() }
+                        onSwitch(note)
+                    }
+                    closeNoteSwitcher()
                 }
+            },
+            onDragStart: { startPoint in
+                switcherDragPoint = startPoint
+                switcherDraggedNote = note
+            },
+            onDragMove: { point in
                 if switcherDraggedNote?.id == note.id {
-                    switcherDragPoint = value.location
+                    switcherDragPoint = point
                 }
-            }
-            .onEnded { value in
+            },
+            onDragEnd: { endPoint in
                 guard switcherDraggedNote?.id == note.id else { return }
-                let dropZone = computeDropZone(for: value.location, in: chrome.size, sidebarWidth: sidebarWidth)
+                let dropZone = endPoint.flatMap { computeDropZone(for: $0, in: chrome.size, sidebarWidth: sidebarWidth) }
                 switcherDraggedNote = nil
                 if let dropZone {
                     openSplit(note, zone: dropZone)
                 }
-            }
-
-        return HStack(spacing: 12) {
-            SwitcherNoteThumb(item: note, store: store)
-                .frame(width: 76, height: 60)
-                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-                .shadow(color: .black.opacity(0.09), radius: 5, y: 2)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .strokeBorder(isCurrent ? Color.markAccent : Color.primary.opacity(0.08),
-                                      lineWidth: isCurrent ? 1.5 : 0.6)
-                )
-
-            VStack(alignment: .leading, spacing: 5) {
-                Text(note.title)
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(2)
-                HStack(spacing: 6) {
-                    if isPrimary {
-                        Text("主屏")
-                            .font(.caption2.weight(.semibold))
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(Color.markAccent.opacity(0.16), in: Capsule())
-                            .foregroundStyle(Color.markAccent)
-                    } else if isSecondary {
-                        Text("副屏")
-                            .font(.caption2.weight(.semibold))
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(Color.blue.opacity(0.16), in: Capsule())
-                            .foregroundStyle(.blue)
-                    } else {
-                        Text(switcherDisplayFolder(note.folder).components(separatedBy: "/").last ?? L10n("未归档"))
-                            .font(.caption.weight(.medium))
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(switcherFolderTint(note.folder).opacity(0.12), in: Capsule())
-                            .foregroundStyle(switcherFolderTint(note.folder))
-                            .lineLimit(1)
-                    }
-                    Text(note.modifiedAt.formatted(.dateTime.month().day().locale(AppLanguageManager.shared.resolvedLocale)))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            Spacer(minLength: 4)
-
-            // Trailing Notability 3-dots menu for 1-tap Multi-Note placement
-            Menu {
+            },
+            menuContent: {
                 switcherRowMenuItems(note, isPrimary: isPrimary, isSecondary: isSecondary)
-            } label: {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 28, height: 34)
-                    .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("更多分屏选项")
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 9)
-        .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(isCurrent ? Color(uiColor: .systemBackground).opacity(0.92) : Color(uiColor: .systemBackground).opacity(0.55))
         )
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(isCurrent ? Color.markAccent.opacity(0.45) : Color.primary.opacity(0.06), lineWidth: 1)
-        )
-        .contentShape(Rectangle())
-        .onTapGesture {
-            if noteSwitcherSplitMode {
-                openSplit(note, zone: (splitVertical || !canHorizontalSplit) ? .bottom : .right)
-            } else {
-                if !isPrimary {
-                    if isSplit { onCloseSplit() }
-                    onSwitch(note)
-                }
-                closeNoteSwitcher()
-            }
-        }
-        .contextMenu {
-            switcherRowMenuItems(note, isPrimary: isPrimary, isSecondary: isSecondary)
-        }
-        .simultaneousGesture(cardDragGesture)
     }
 
     @ViewBuilder
@@ -6747,6 +6591,503 @@ private struct EditorWorkspaceView: View {
         }
     }
 
+}
+
+/// Coordinates high-FPS (120Hz) split-view divider dragging across SwiftUI, PDFKit, and Metal views
+/// so heavy re-tiling, ink bitmap rebuilds, and main-thread GPU sync stalls pause while dragging
+/// and refit crisply once when the finger lifts.
+final class SplitResizeCoordinator {
+    static let shared = SplitResizeCoordinator()
+    static let didBeginNotification = Notification.Name("InkPageSplitDividerResizeDidBegin")
+    static let didEndNotification = Notification.Name("InkPageSplitDividerResizeDidEnd")
+
+    private(set) var isResizing = false
+    private var deferredEndWork: DispatchWorkItem?
+
+    func beginResize() {
+        deferredEndWork?.cancel()
+        deferredEndWork = nil
+        guard !isResizing else { return }
+        isResizing = true
+        NotificationCenter.default.post(name: Self.didBeginNotification, object: nil)
+    }
+
+    func endResize(afterDelay delay: TimeInterval = 0) {
+        deferredEndWork?.cancel()
+        deferredEndWork = nil
+        guard isResizing else { return }
+        if delay <= 0 {
+            isResizing = false
+            NotificationCenter.default.post(name: Self.didEndNotification, object: nil)
+        } else {
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, self.isResizing else { return }
+                self.isResizing = false
+                NotificationCenter.default.post(name: Self.didEndNotification, object: nil)
+            }
+            deferredEndWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        }
+    }
+}
+
+/// Dedicated child container isolating live divider drag state (`liveRatio`) from `EditorView`
+/// and `EditorWorkspaceView` so dragging runs at 120fps without triggering top-level SwiftUI
+/// re-evaluations, `updateUIView`, or per-frame `UserDefaults` writes.
+private struct SplitCanvasContainer<PrimaryPane: View, SecondaryPane: View>: View {
+    let secondarySessionID: UUID
+    @Binding var ratio: CGFloat
+    @Binding var reversed: Bool
+    @Binding var splitVertical: Bool
+    let minHorizontalSplitTotal: CGFloat
+    let minHorizontalSplitPane: CGFloat
+    let minVerticalSplitPane: CGFloat
+    let splitCloseEdgeThreshold: CGFloat
+    let onClosePrimary: () -> Void
+    let onCloseSplit: () -> Void
+    let primaryPane: PrimaryPane
+    let secondaryPane: SecondaryPane
+
+    @State private var liveRatio: CGFloat? = nil
+    @State private var dragOrigin: CGFloat? = nil
+    @State private var isDraggingDivider = false
+    @State private var isClosingSplitViaDrag = false
+    @State private var didDragSwapButton = false
+    @GestureState private var dividerGestureActive = false
+
+    private func finishDividerDrag(
+        initial: CGFloat,
+        delta: CGFloat,
+        predictedDelta: CGFloat,
+        length: CGFloat,
+        minPane: CGFloat,
+        closeEdge: CGFloat
+    ) {
+        let proposedPx = max(0, min(length, (initial + delta / length) * length))
+        let predictedPx = (initial + predictedDelta / length) * length
+        dragOrigin = nil
+        isDraggingDivider = false
+
+        let closeFirst = proposedPx < closeEdge || (proposedPx < minPane && predictedPx < closeEdge * 0.4)
+        let closeSecond = (length - proposedPx) < closeEdge || ((length - proposedPx) < minPane && (length - predictedPx) < closeEdge * 0.4)
+
+        if closeFirst || closeSecond {
+            isClosingSplitViaDrag = true
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.90)) {
+                liveRatio = closeFirst ? 0 : 1
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) {
+                let closingLeading = closeFirst
+                isClosingSplitViaDrag = false
+                liveRatio = nil
+                if closingLeading == reversed {
+                    onCloseSplit()
+                } else {
+                    onClosePrimary()
+                }
+                ratio = 0.5
+                SplitResizeCoordinator.shared.endResize()
+            }
+        } else if proposedPx < minPane {
+            let target = minPane / length
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            withAnimation(.spring(response: 0.36, dampingFraction: 0.78)) {
+                liveRatio = target
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.30) {
+                guard !isDraggingDivider && !isClosingSplitViaDrag else { return }
+                ratio = target
+                liveRatio = nil
+                SplitResizeCoordinator.shared.endResize()
+            }
+        } else if (length - proposedPx) < minPane {
+            let target = (length - minPane) / length
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            withAnimation(.spring(response: 0.36, dampingFraction: 0.78)) {
+                liveRatio = target
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.30) {
+                guard !isDraggingDivider && !isClosingSplitViaDrag else { return }
+                ratio = target
+                liveRatio = nil
+                SplitResizeCoordinator.shared.endResize()
+            }
+        } else {
+            let finalRatio = max(0, min(1, proposedPx / length))
+            ratio = finalRatio
+            liveRatio = nil
+            SplitResizeCoordinator.shared.endResize()
+        }
+    }
+
+    var body: some View {
+        GeometryReader { proxy in
+            let w = proxy.size.width, h = proxy.size.height
+            let allowHoriz = w >= minHorizontalSplitTotal
+            let vertical = splitVertical || !allowHoriz
+            let length = max(1, vertical ? h : w)
+            let minPane = min(length * 0.42, vertical ? minVerticalSplitPane : minHorizontalSplitPane)
+            let closeEdge = min(minPane * 0.65, splitCloseEdgeThreshold)
+            let activeRatio = max(0, min(1, liveRatio ?? ratio))
+            let cut = length * activeRatio
+            let firstSize = cut
+            let secondSize = length - cut
+            let shrinkingFirst = firstSize < minPane
+            let shrinkingSecond = secondSize < minPane
+            let closeReady = (shrinkingFirst && firstSize < closeEdge) || (shrinkingSecond && secondSize < closeEdge)
+
+            let dividerDrag = DragGesture(minimumDistance: 4, coordinateSpace: .global)
+                .updating($dividerGestureActive) { _, state, _ in
+                    state = true
+                }
+                .onChanged { value in
+                    guard !isClosingSplitViaDrag else { return }
+                    let initial = dragOrigin ?? (liveRatio ?? ratio)
+                    if dragOrigin == nil {
+                        dragOrigin = initial
+                        isDraggingDivider = true
+                        SplitResizeCoordinator.shared.beginResize()
+                    }
+                    let delta = vertical ? value.translation.height : value.translation.width
+                    liveRatio = max(0, min(1, initial + delta / length))
+                }
+                .onEnded { value in
+                    guard !isClosingSplitViaDrag else { return }
+                    let initial = dragOrigin ?? (liveRatio ?? ratio)
+                    let delta = vertical ? value.translation.height : value.translation.width
+                    let predictedDelta = vertical ? value.predictedEndTranslation.height : value.predictedEndTranslation.width
+                    finishDividerDrag(
+                        initial: initial,
+                        delta: delta,
+                        predictedDelta: predictedDelta,
+                        length: length,
+                        minPane: minPane,
+                        closeEdge: closeEdge
+                    )
+                }
+
+            ZStack(alignment: .topLeading) {
+                ForEach([false, true], id: \.self) { second in
+                    let leading = second == reversed
+                    let size = max(0, leading ? cut : length - cut)
+                    let t: CGFloat = size >= minPane ? 1.0 : max(0, min(1, size / max(1, minPane)))
+                    let paneOpacity: Double = size >= minPane ? 1.0 : (0.08 + 0.92 * pow(Double(t), 1.35))
+                    let paneScale: CGFloat = size >= minPane ? 1.0 : (0.955 + 0.045 * t)
+
+                    Group {
+                        if second {
+                            secondaryPane
+                        } else {
+                            primaryPane
+                        }
+                    }
+                    .frame(width: vertical ? w : size, height: vertical ? size : h)
+                    .clipped()
+                    .opacity(paneOpacity)
+                    .scaleEffect(paneScale)
+                    .offset(x: vertical || leading ? 0 : cut, y: vertical && !leading ? cut : 0)
+                }
+
+                // Divider line + Notability-style accent pill handle
+                ZStack {
+                    Rectangle()
+                        .fill(closeReady ? Color.red.opacity(0.45) : Color.secondary.opacity(0.36))
+                        .frame(width: vertical ? w : 2, height: vertical ? 2 : h)
+                    Capsule()
+                        .fill(closeReady ? Color.red : Color.markAccent)
+                        .frame(width: vertical ? 54 : 5, height: vertical ? 5 : 54)
+                        .opacity(isDraggingDivider ? 1.0 : 0.0)
+                }
+                .frame(width: vertical ? w : 28, height: vertical ? 28 : h)
+                .contentShape(Rectangle())
+                .gesture(dividerDrag)
+                .position(x: vertical ? w / 2 : cut, y: vertical ? cut : h / 2)
+
+                // Center Swap button: dragging adjusts divider ratio without ever triggering swap; only a clean tap (<6pt) swaps panes.
+                Image(systemName: vertical ? "arrow.up.arrow.down" : "arrow.left.arrow.right")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(closeReady ? Color.white : Color.primary)
+                    .frame(width: 38, height: 38)
+                    .background(closeReady ? AnyShapeStyle(Color.red) : AnyShapeStyle(.regularMaterial), in: Circle())
+                    .overlay(Circle().strokeBorder(Color.primary.opacity(0.14), lineWidth: 1))
+                    .shadow(color: .black.opacity(0.14), radius: 5, y: 2)
+                    .contentShape(Circle())
+                    .gesture(
+                        DragGesture(minimumDistance: 0, coordinateSpace: .global)
+                            .updating($dividerGestureActive) { _, state, _ in
+                                state = true
+                            }
+                            .onChanged { value in
+                                guard !isClosingSplitViaDrag else { return }
+                                if !didDragSwapButton && hypot(value.translation.width, value.translation.height) >= 6 {
+                                    didDragSwapButton = true
+                                }
+                                guard didDragSwapButton else { return }
+                                let initial = dragOrigin ?? (liveRatio ?? ratio)
+                                if dragOrigin == nil {
+                                    dragOrigin = initial
+                                    isDraggingDivider = true
+                                    SplitResizeCoordinator.shared.beginResize()
+                                }
+                                let delta = vertical ? value.translation.height : value.translation.width
+                                liveRatio = max(0, min(1, initial + delta / length))
+                            }
+                            .onEnded { value in
+                                guard !isClosingSplitViaDrag else {
+                                    didDragSwapButton = false
+                                    return
+                                }
+                                if didDragSwapButton {
+                                    didDragSwapButton = false
+                                    let initial = dragOrigin ?? (liveRatio ?? ratio)
+                                    let delta = vertical ? value.translation.height : value.translation.width
+                                    let predictedDelta = vertical ? value.predictedEndTranslation.height : value.predictedEndTranslation.width
+                                    finishDividerDrag(
+                                        initial: initial,
+                                        delta: delta,
+                                        predictedDelta: predictedDelta,
+                                        length: length,
+                                        minPane: minPane,
+                                        closeEdge: closeEdge
+                                    )
+                                } else {
+                                    dragOrigin = nil
+                                    isDraggingDivider = false
+                                    liveRatio = nil
+                                    SplitResizeCoordinator.shared.endResize()
+                                    withAnimation(.easeInOut(duration: 0.18)) {
+                                        reversed.toggle()
+                                        ratio = 1 - ratio
+                                    }
+                                }
+                            }
+                    )
+                    .accessibilityLabel("交换两侧笔记（仅单击生效，拖拽调节分屏比例）")
+                    .position(x: vertical ? w / 2 : cut, y: vertical ? cut : h / 2)
+            }
+            .onChange(of: allowHoriz) { canH in
+                if !canH && !splitVertical {
+                    withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
+                        splitVertical = true
+                        ratio = 0.5
+                        liveRatio = nil
+                    }
+                }
+            }
+            .onChange(of: secondarySessionID) { _ in
+                dragOrigin = nil
+                isDraggingDivider = false
+                isClosingSplitViaDrag = false
+                didDragSwapButton = false
+                liveRatio = nil
+                SplitResizeCoordinator.shared.endResize()
+            }
+            .onChange(of: dividerGestureActive) { active in
+                if !active {
+                    DispatchQueue.main.async {
+                        if isDraggingDivider && !isClosingSplitViaDrag {
+                            let committed = liveRatio ?? ratio
+                            dragOrigin = nil
+                            isDraggingDivider = false
+                            didDragSwapButton = false
+                            ratio = max(0, min(1, committed))
+                            liveRatio = nil
+                            SplitResizeCoordinator.shared.endResize()
+                        }
+                    }
+                }
+            }
+            .onDisappear {
+                SplitResizeCoordinator.shared.endResize()
+            }
+        }
+    }
+}
+
+private struct SwitcherNoteRow<MenuContent: View>: View {
+    let note: LibraryItem
+    let store: DocumentStore
+    let isPrimary: Bool
+    let isSecondary: Bool
+    let folderLabel: String
+    let folderTint: Color
+    let isBeingDragged: Bool
+    let onTap: () -> Void
+    let onDragStart: (CGPoint) -> Void
+    let onDragMove: (CGPoint) -> Void
+    let onDragEnd: (CGPoint?) -> Void
+    @ViewBuilder let menuContent: () -> MenuContent
+
+    @State private var rowCenter: CGPoint = .zero
+    @State private var longPressClaimed = false
+    @State private var swipeClaimed = false
+    @GestureState private var longPressEngaged = false
+
+    private var isCurrent: Bool { isPrimary || isSecondary }
+
+    var body: some View {
+        let longPressDrag = LongPressGesture(minimumDuration: 0.22)
+            .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .named("editorSwitcher")))
+            .updating($longPressEngaged) { value, state, _ in
+                if case .second(true, _) = value {
+                    state = true
+                }
+            }
+            .onChanged { value in
+                switch value {
+                case .first:
+                    break
+                case .second(true, nil):
+                    if !longPressClaimed && !swipeClaimed {
+                        longPressClaimed = true
+                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                        onDragStart(rowCenter)
+                    }
+                case .second(true, let drag?):
+                    if !longPressClaimed && !swipeClaimed {
+                        longPressClaimed = true
+                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                        onDragStart(drag.location)
+                    }
+                    if longPressClaimed {
+                        onDragMove(drag.location)
+                    }
+                case .second(false, _):
+                    break
+                }
+            }
+            .onEnded { value in
+                guard longPressClaimed else { return }
+                longPressClaimed = false
+                if case .second(true, let drag?) = value {
+                    onDragEnd(drag.location)
+                } else {
+                    onDragEnd(nil)
+                }
+            }
+
+        let quickSwipeDrag = DragGesture(minimumDistance: 14, coordinateSpace: .named("editorSwitcher"))
+            .onChanged { value in
+                guard !longPressClaimed else { return }
+                if !swipeClaimed {
+                    guard value.translation.width > 16,
+                          abs(value.translation.width) > abs(value.translation.height) * 1.35 else { return }
+                    swipeClaimed = true
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    onDragStart(value.location)
+                }
+                if swipeClaimed {
+                    onDragMove(value.location)
+                }
+            }
+            .onEnded { value in
+                guard swipeClaimed else { return }
+                swipeClaimed = false
+                onDragEnd(value.location)
+            }
+
+        return HStack(spacing: 12) {
+            SwitcherNoteThumb(item: note, store: store)
+                .frame(width: 76, height: 60)
+                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .shadow(color: .black.opacity(0.09), radius: 5, y: 2)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .strokeBorder(isCurrent ? Color.markAccent : Color.primary.opacity(0.08),
+                                      lineWidth: isCurrent ? 1.5 : 0.6)
+                )
+
+            VStack(alignment: .leading, spacing: 5) {
+                Text(note.title)
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(2)
+                HStack(spacing: 6) {
+                    if isPrimary {
+                        Text("主屏")
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Color.markAccent.opacity(0.16), in: Capsule())
+                            .foregroundStyle(Color.markAccent)
+                    } else if isSecondary {
+                        Text("副屏")
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Color.blue.opacity(0.16), in: Capsule())
+                            .foregroundStyle(.blue)
+                    } else {
+                        Text(folderLabel)
+                            .font(.caption.weight(.medium))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(folderTint.opacity(0.12), in: Capsule())
+                            .foregroundStyle(folderTint)
+                            .lineLimit(1)
+                    }
+                    Text(note.modifiedAt.formatted(.dateTime.month().day().locale(AppLanguageManager.shared.resolvedLocale)))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Spacer(minLength: 4)
+
+            Menu {
+                menuContent()
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 28, height: 34)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("更多分屏选项")
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 9)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(isCurrent ? Color(uiColor: .systemBackground).opacity(0.92) : Color(uiColor: .systemBackground).opacity(0.55))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(isCurrent ? Color.markAccent.opacity(0.45) : Color.primary.opacity(0.06), lineWidth: 1)
+        )
+        .background(
+            GeometryReader { geo in
+                let frame = geo.frame(in: .named("editorSwitcher"))
+                Color.clear
+                    .onAppear {
+                        rowCenter = CGPoint(x: frame.midX, y: frame.midY)
+                    }
+                    .onChange(of: frame) { newFrame in
+                        rowCenter = CGPoint(x: newFrame.midX, y: newFrame.midY)
+                    }
+            }
+        )
+        .opacity(isBeingDragged ? 0.35 : 1.0)
+        .scaleEffect(isBeingDragged ? 0.98 : 1.0)
+        .animation(.easeOut(duration: 0.14), value: isBeingDragged)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            onTap()
+        }
+        .simultaneousGesture(longPressDrag)
+        .simultaneousGesture(quickSwipeDrag)
+        .onChange(of: longPressEngaged) { engaged in
+            if !engaged {
+                DispatchQueue.main.async {
+                    if longPressClaimed {
+                        longPressClaimed = false
+                        onDragEnd(nil)
+                    }
+                }
+            }
+        }
+    }
 }
 
 private struct SwitcherNoteThumb: View {
@@ -7027,7 +7368,7 @@ struct NotabilityBrushPopover: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("荧光笔混合模式")
                                 .font(.subheadline.weight(.semibold))
-                            Text("自动：浅色正片叠底、深色滤色，避免遮灰/改变底层笔画颜色")
+                            Text("自动：浅色正片叠底、深色滤色")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -8287,7 +8628,7 @@ struct SearchPageImage: View {
         .frame(width: area.width * scale, height: area.height * scale)
         .clipShape(RoundedRectangle(cornerRadius: 6))
         .overlay(RoundedRectangle(cornerRadius: 6)
-            .strokeBorder(selected ? Color.teal : Color.gray.opacity(0.36), lineWidth: selected ? 2.5 : 1))
+            .strokeBorder(selected ? Color.markAccent : Color.gray.opacity(0.36), lineWidth: selected ? 2.5 : 1))
         .shadow(color: .black.opacity(0.10), radius: 2, y: 1)
         .frame(maxWidth: .infinity).padding(.vertical, 6)
     }
@@ -8304,6 +8645,7 @@ struct SearchPageImage: View {
 private struct SearchPreview: View {
     let viewModel: EditorViewModel
     let hit: EditorViewModel.SearchHit
+    var isSelected: Bool? = nil
     @State private var image: UIImage?
     private var region: CGRect {
         guard viewModel.item.isWhiteboard else { return CGRect(origin: .zero, size: viewModel.pageSize(hit.page)) }
@@ -8314,8 +8656,9 @@ private struct SearchPreview: View {
 
     var body: some View {
         let area = region
+        let selected = isSelected ?? (!hit.rects.isEmpty && viewModel.searchHighlights[hit.page] == hit.rects)
         SearchPageImage(image: image, area: area, rects: hit.rects,
-                        selected: !hit.rects.isEmpty && viewModel.searchHighlights[hit.page] == hit.rects)
+                        selected: selected)
         .task(id: hit.id) {
             guard !Task.isCancelled, !area.isEmpty else { return }
             let preview = await viewModel.searchPreview(page: hit.page, region: area)
@@ -8335,6 +8678,7 @@ struct SearchView: View {
     @Binding var showing: Bool
     @State private var query = ""
     @State private var hits: [EditorViewModel.SearchHit] = []
+    @State private var selectedHitID: UUID? = nil
     @FocusState private var searchFocused: Bool
     @State private var searchingOCR = false
     @State private var searched = false
@@ -8418,18 +8762,23 @@ struct SearchView: View {
             ScrollView {
                 LazyVStack(spacing: 16) {
                     ForEach(visible) { hit in
+                        let isSelected = (selectedHitID == hit.id)
+                            || (selectedHitID == nil && !hit.rects.isEmpty && viewModel.searchHighlights[hit.page] == hit.rects)
                         Button {
                             searchFocused = false
+                            selectedHitID = hit.id
                             viewModel.showSearchHit(hit)
                         } label: {
                             VStack(spacing: 2) {
-                                SearchPreview(viewModel: viewModel, hit: hit)
+                                SearchPreview(viewModel: viewModel, hit: hit, isSelected: isSelected)
                                 if viewModel.item.isWhiteboard {
                                     Text("白板 · \(hit.source)")
-                                        .font(.caption.weight(.medium))
+                                        .font(.caption.weight(isSelected ? .semibold : .medium))
+                                        .foregroundStyle(isSelected ? Color.markAccent : Color.primary)
                                 } else {
                                     Text("第 \(hit.page + 1) 页 · \(hit.source)")
-                                        .font(.caption.weight(.medium))
+                                        .font(.caption.weight(isSelected ? .semibold : .medium))
+                                        .foregroundStyle(isSelected ? Color.markAccent : Color.primary)
                                 }
                                 Text(hit.snippet).lineLimit(1).font(.caption2).foregroundStyle(.secondary)
                             }.padding(.horizontal, 12).contentShape(Rectangle())
@@ -8530,12 +8879,12 @@ struct SearchView: View {
         }
     }
 
-    private struct OCRObservation {
+    struct OCRObservation {
         var text: String
         var boundingBox: CGRect
     }
 
-    private static func recognizeObservations(in cgImage: CGImage) async -> [OCRObservation] {
+    static func recognizeObservations(in cgImage: CGImage) async -> [OCRObservation] {
         await withCheckedContinuation { continuation in
             var resumed = false
             let lock = NSLock()

@@ -244,6 +244,7 @@ struct PDFCanvasView: UIViewRepresentable {
         }
         var positionFirstPage = (savedReader == nil) && (viewModel.requestedPage ?? 0) == 0
         pdfView.updateWritingInset = { [weak pdfView, weak coordinator = context.coordinator] in
+            guard !SplitResizeCoordinator.shared.isResizing else { return }
             guard let view = pdfView, let scroll = coordinator?.configuredScroll,
                   coordinator?.viewModel?.showTextEditor != true,
                   !scroll.isZooming, !scroll.isDragging, !scroll.isDecelerating,
@@ -395,6 +396,9 @@ struct PDFCanvasView: UIViewRepresentable {
         var activeCanvases: [InkCanvasView] { Array(canvases.values) }
         private var pageObserver: NSObjectProtocol?
         private var scaleObserver: NSObjectProtocol?
+        private var splitBeginObserver: NSObjectProtocol?
+        private var splitEndObserver: NSObjectProtocol?
+        private var wasAutoScalingBeforeSplitResize = false
         private var palmGuardWorkItem: DispatchWorkItem?
         private var baselineScaleFactor: CGFloat = 0
         private var isProgrammaticZoom = false
@@ -411,6 +415,8 @@ struct PDFCanvasView: UIViewRepresentable {
         deinit {
             if let pageObserver { NotificationCenter.default.removeObserver(pageObserver) }
             if let scaleObserver { NotificationCenter.default.removeObserver(scaleObserver) }
+            if let splitBeginObserver { NotificationCenter.default.removeObserver(splitBeginObserver) }
+            if let splitEndObserver { NotificationCenter.default.removeObserver(splitEndObserver) }
             if let resignObserver { NotificationCenter.default.removeObserver(resignObserver) }
             palmGuardWorkItem?.cancel()
         }
@@ -564,9 +570,46 @@ struct PDFCanvasView: UIViewRepresentable {
         }
 
         func startObserving(_ pdfView: PDFView) {
+            splitBeginObserver = NotificationCenter.default.addObserver(
+                forName: SplitResizeCoordinator.didBeginNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                guard let self, let pdfView = self.pdfView else { return }
+                self.sharpness?.cancel()
+                self.wasAutoScalingBeforeSplitResize = pdfView.autoScales
+                if pdfView.autoScales {
+                    pdfView.autoScales = false
+                }
+            }
+
+            splitEndObserver = NotificationCenter.default.addObserver(
+                forName: SplitResizeCoordinator.didEndNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                guard let self, let pdfView = self.pdfView else { return }
+                (pdfView as? InkPDFView)?.updateWritingInset?()
+                if self.wasAutoScalingBeforeSplitResize {
+                    self.wasAutoScalingBeforeSplitResize = false
+                    self.isProgrammaticZoom = true
+                    pdfView.autoScales = true
+                    let fit = pdfView.scaleFactorForSizeToFit
+                    if fit > 0.05 {
+                        self.baselineScaleFactor = fit
+                        UIView.animate(withDuration: 0.18, delay: 0, options: [.curveEaseOut, .allowUserInteraction]) {
+                            pdfView.scaleFactor = fit
+                        }
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.20) { [weak self] in
+                        self?.isProgrammaticZoom = false
+                        self?.updateCanvasZoomScales()
+                    }
+                } else {
+                    self.scheduleViewportSettle(delay: 0.08)
+                }
+            }
+
             pageObserver = NotificationCenter.default.addObserver(
                 forName: .PDFViewPageChanged, object: pdfView, queue: .main
             ) { [weak self] _ in
+                guard !SplitResizeCoordinator.shared.isResizing else { return }
                 guard let self, let pdfView = self.pdfView,
                       let document = pdfView.document else { return }
                 let index: Int = {
@@ -594,6 +637,7 @@ struct PDFCanvasView: UIViewRepresentable {
             scaleObserver = NotificationCenter.default.addObserver(
                 forName: .PDFViewScaleChanged, object: pdfView, queue: .main
             ) { [weak self] _ in
+                guard !SplitResizeCoordinator.shared.isResizing else { return }
                 guard let self, let pdfView = self.pdfView else { return }
                 self.captureBaselineScaleIfNeeded(pdfView)
                 let base = max(self.baselineScaleFactor, 0.1)

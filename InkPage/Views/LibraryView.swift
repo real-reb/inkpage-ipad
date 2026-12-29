@@ -217,10 +217,11 @@ struct LibraryView: View {
     @State private var quickItem: LibraryItem?
     @State private var quickInitialPage: Int? = nil
     @State private var quickSearchQuery: String? = nil
+    @State private var quickSearchHits: [GlobalSearchService.SearchHit] = []
     @State private var openQuickItem = false
     @State private var wantsRecording = false
 
-    private func openNew(_ item: LibraryItem?, record: Bool = false, page: Int? = nil, searchQuery: String? = nil) {
+    private func openNew(_ item: LibraryItem?, record: Bool = false, page: Int? = nil, searchQuery: String? = nil, searchHits: [GlobalSearchService.SearchHit] = []) {
         guard let item else { return }
         InkDiagnostics.shared.recordAction(
             item.isWhiteboard ? "open_new_whiteboard" : "open_new_note",
@@ -230,6 +231,7 @@ struct LibraryView: View {
         quickItem = item
         quickInitialPage = page
         quickSearchQuery = searchQuery
+        quickSearchHits = searchHits
         wantsRecording = record
         openQuickItem = true
     }
@@ -588,7 +590,8 @@ struct LibraryView: View {
                         store: store,
                         startRecording: wantsRecording,
                         initialPage: quickInitialPage,
-                        initialSearchQuery: quickSearchQuery
+                        initialSearchQuery: quickSearchQuery,
+                        initialSearchHits: quickSearchHits
                     )
                     .onAppear { remember(quickItem) }
                 }
@@ -1707,6 +1710,7 @@ struct LibraryView: View {
     private struct DeduplicatedSearchNote: Identifiable {
         let item: LibraryItem
         let firstHit: GlobalSearchService.SearchHit?
+        let hits: [GlobalSearchService.SearchHit]
         let matchCount: Int
         var id: UUID { item.id }
     }
@@ -1726,6 +1730,7 @@ struct LibraryView: View {
             results.append(DeduplicatedSearchNote(
                 item: item,
                 firstHit: itemHits.first,
+                hits: itemHits,
                 matchCount: itemHits.count
             ))
         }
@@ -1736,6 +1741,7 @@ struct LibraryView: View {
             results.append(DeduplicatedSearchNote(
                 item: hit.item,
                 firstHit: itemHits.first,
+                hits: itemHits,
                 matchCount: itemHits.count
             ))
         }
@@ -1782,7 +1788,7 @@ struct LibraryView: View {
                         ForEach(notes) { entry in
                             Button {
                                 remember(entry.item)
-                                openNew(entry.item, page: entry.firstHit?.pageIndex, searchQuery: trimmed)
+                                openNew(entry.item, page: entry.firstHit?.pageIndex, searchQuery: trimmed, searchHits: entry.hits)
                             } label: {
                                 HStack(spacing: isUltraNarrow ? 14 : 18) {
                                     LibraryCover(item: entry.item, store: store)
@@ -1839,7 +1845,7 @@ struct LibraryView: View {
                         ForEach(notes) { entry in
                             Button {
                                 remember(entry.item)
-                                openNew(entry.item, page: entry.firstHit?.pageIndex, searchQuery: trimmed)
+                                openNew(entry.item, page: entry.firstHit?.pageIndex, searchQuery: trimmed, searchHits: entry.hits)
                             } label: {
                                 VStack(alignment: .leading, spacing: 6) {
                                     DocumentCard(item: entry.item, selectionState: nil, store: store)

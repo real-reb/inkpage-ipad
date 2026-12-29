@@ -3522,6 +3522,117 @@ final class EditorViewModel: ObservableObject {
         return await withTaskCancellationHandler(operation: { await worker.value }, onCancel: { worker.cancel() })
     }
 
+    /// Resolves highlight bounding rects for a single search hit on-demand (e.g. hits reused from
+    /// Home global search) without re-running a full-document search across all pages.
+    @MainActor func resolveSearchHitRects(_ hit: SearchHit, keyword: String) async -> SearchHit {
+        if !hit.rects.isEmpty { return hit }
+        let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return hit }
+
+        // 1) Instant single-page text box / LaTeX match (< 0.5 ms).
+        let textRects = searchText(trimmed)
+            .filter { $0.page == hit.page && !$0.rects.isEmpty }
+            .flatMap(\.rects)
+        if !textRects.isEmpty {
+            var resolved = hit
+            resolved.rects = textRects
+            return resolved
+        }
+
+        // 2) Single-page PDF layout / OCR / native PDFKit match (only touches `hit.page`).
+        if !item.isWhiteboard, document != nil {
+            let url = store.pdfURL(for: item)
+            let targetPage = hit.page
+            let worker = Task.detached(priority: .userInitiated) { () -> [CGRect] in
+                guard let doc = PDFDocument(url: url),
+                      targetPage >= 0, targetPage < doc.pageCount,
+                      let page = doc.page(at: targetPage) else { return [] }
+                let engineMatches: [PDFTextLayoutEngine.SearchMatch] = autoreleasepool {
+                    PDFTextLayoutEngine.shared.searchMatches(query: trimmed, on: page, allowVisionIfNeeded: true)
+                }
+                if !engineMatches.isEmpty {
+                    return engineMatches.flatMap(\.rects)
+                }
+                guard let string = page.string else { return [] }
+                let text = string as NSString
+                let pageBounds = page.bounds(for: .cropBox)
+                var rects: [CGRect] = []
+                var start = 0
+                while start < text.length && !Task.isCancelled {
+                    let range = text.range(of: trimmed, options: .caseInsensitive, range: NSRange(location: start, length: text.length - start))
+                    guard range.location != NSNotFound, range.length > 0 else { break }
+                    start = NSMaxRange(range)
+                    guard let selection = page.selection(for: range) else { continue }
+                    let rect = selection.bounds(for: page)
+                    rects.append(CGRect(
+                        x: rect.minX - pageBounds.minX,
+                        y: pageBounds.height - (rect.maxY - pageBounds.minY),
+                        width: rect.width,
+                        height: rect.height
+                    ))
+                }
+                return rects
+            }
+            let pdfRects = await withTaskCancellationHandler(operation: { await worker.value }, onCancel: { worker.cancel() })
+            if !pdfRects.isEmpty {
+                var resolved = hit
+                resolved.rects = pdfRects
+                return resolved
+            }
+        }
+
+        // 3) Single-page cached handwriting / Vision OCR match, or single-page OCR fallback.
+        if let cachedML = recognizedPages[hit.page] {
+            let rects = cachedML
+                .filter { $0.snippet.localizedCaseInsensitiveContains(trimmed) }
+                .flatMap(\.rects)
+            if !rects.isEmpty {
+                var resolved = hit
+                resolved.rects = rects
+                return resolved
+            }
+        }
+        if let cachedVision = visionPages[hit.page] {
+            let rects = cachedVision
+                .filter { $0.snippet.localizedCaseInsensitiveContains(trimmed) }
+                .flatMap(\.rects)
+            if !rects.isEmpty {
+                var resolved = hit
+                resolved.rects = rects
+                return resolved
+            }
+        }
+        if !ink.strokes(for: hit.page).isEmpty || !ink.images(for: hit.page).isEmpty {
+            if let (image, worldRect) = await renderRegionForOCR(page: hit.page),
+               let cgImage = image.cgImage,
+               !Task.isCancelled {
+                let observations = await SearchView.recognizeObservations(in: cgImage)
+                if !Task.isCancelled {
+                    let ocrHits = observations.map { obs -> SearchHit in
+                        let box = obs.boundingBox
+                        let rect = CGRect(
+                            x: worldRect.minX + box.minX * worldRect.width,
+                            y: worldRect.minY + (1 - box.maxY) * worldRect.height,
+                            width: box.width * worldRect.width,
+                            height: box.height * worldRect.height
+                        )
+                        return SearchHit(page: hit.page, snippet: obs.text, source: L10n("手写识别"), rects: [rect])
+                    }
+                    visionPages[hit.page] = ocrHits
+                    let rects = ocrHits
+                        .filter { $0.snippet.localizedCaseInsensitiveContains(trimmed) }
+                        .flatMap(\.rects)
+                    if !rects.isEmpty {
+                        var resolved = hit
+                        resolved.rects = rects
+                        return resolved
+                    }
+                }
+            }
+        }
+        return hit
+    }
+
     /// Search handwriting with ML Kit Digital Ink, line/cluster by line/cluster.
     @MainActor func searchHandwritingMLKit(_ keyword: String) async -> [SearchHit] {
         let generation = searchGeneration

@@ -273,6 +273,7 @@ final class MetalWhiteboardView: UIView {
     private var pendingPresentedCallbacks: [() -> Void] = []
     private var needsRedraw = false
     private var link: CADisplayLink?
+    private var splitResizeEndObserver: NSObjectProtocol?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -290,6 +291,19 @@ final class MetalWhiteboardView: UIView {
             metal.framebufferOnly = true
             metal.pixelFormat = .bgra8Unorm
             metal.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
+        }
+        splitResizeEndObserver = NotificationCenter.default.addObserver(
+            forName: SplitResizeCoordinator.didEndNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.metal.presentsWithTransaction = true
+            self.metal.contentsGravity = .resize
+            if var scene = self.latestScene {
+                scene.isNavigating = false
+                self.latestScene = scene
+                self.needsRedraw = true
+                self.drawIfPossible(fromDisplayLink: false)
+            }
         }
     }
 
@@ -316,6 +330,9 @@ final class MetalWhiteboardView: UIView {
 
     deinit {
         link?.invalidate()
+        if let splitResizeEndObserver {
+            NotificationCenter.default.removeObserver(splitResizeEndObserver)
+        }
     }
 
     func clearCaches() {
@@ -948,6 +965,15 @@ final class MetalWhiteboardView: UIView {
         }
 
         let screenScale = window?.screen.scale ?? UIScreen.main.scale
+        let resizingSplit = SplitResizeCoordinator.shared.isResizing
+        let desiredPresentsWithTx = !resizingSplit || handoff
+        if metal.presentsWithTransaction != desiredPresentsWithTx {
+            metal.presentsWithTransaction = desiredPresentsWithTx
+        }
+        let desiredGravity: CALayerContentsGravity = resizingSplit ? .topLeft : .resize
+        if metal.contentsGravity != desiredGravity {
+            metal.contentsGravity = desiredGravity
+        }
         let desiredOpaque = !wantsUnifiedCompositing(screenScale: screenScale)
         if metal.isOpaque != desiredOpaque { metal.isOpaque = desiredOpaque }
         if isOpaque != desiredOpaque { isOpaque = desiredOpaque }
