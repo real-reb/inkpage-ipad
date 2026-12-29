@@ -47,6 +47,7 @@ enum ImportCompletionResult {
 
 struct ImportSheetView: View {
     @ObservedObject var store: DocumentStore
+    @ObservedObject private var appTheme = AppTheme.shared
     let request: ImportRequest
     var onCompleted: (ImportCompletionResult) -> Void
 
@@ -90,7 +91,8 @@ struct ImportSheetView: View {
     }
 
     var body: some View {
-        NavigationStack {
+        let _ = appTheme.themeHex
+        return NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     filePreviewCard
@@ -208,31 +210,17 @@ struct ImportSheetView: View {
                             Text("添加留白")
                                 .foregroundStyle(.primary)
                             Spacer()
-                            Menu {
+                            Picker("添加留白", selection: $marginPreset) {
                                 ForEach(ImportMarginPreset.allCases) { preset in
-                                    Button {
-                                        marginPreset = preset
-                                    } label: {
-                                        if preset == marginPreset {
-                                            Label(LocalizedStringKey(preset.rawValue), systemImage: "checkmark")
-                                        } else {
-                                            Text(LocalizedStringKey(preset.rawValue))
-                                        }
-                                    }
+                                    Text(LocalizedStringKey(preset.rawValue)).tag(preset)
                                 }
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Text(LocalizedStringKey(marginPreset.rawValue))
-                                        .foregroundStyle(.secondary)
-                                    Image(systemName: "chevron.up.chevron.down")
-                                        .font(.caption2.weight(.semibold))
-                                        .foregroundStyle(.secondary)
-                                }
-                                .padding(.vertical, 4)
                             }
+                            .pickerStyle(.menu)
+                            .labelsHidden()
+                            .tint(Color.markAccent)
                         }
                         .padding(.horizontal, 16)
-                        .padding(.vertical, 12)
+                        .padding(.vertical, 8)
                         .background(Color(uiColor: .secondarySystemGroupedBackground),
                                     in: RoundedRectangle(cornerRadius: 14, style: .continuous))
 
@@ -386,6 +374,7 @@ struct ImportSheetView: View {
                 }
             }
         }
+        .tint(Color.markAccent)
         .onAppear(perform: loadInitialMetadata)
         .appLocaleScope()
     }
@@ -394,8 +383,7 @@ struct ImportSheetView: View {
         HStack(spacing: 14) {
             ZStack {
                 if let img = previewImage {
-                    Image(uiImage: img)
-                        .resizable()
+                    PaperPreview(source: img)
                         .scaledToFill()
                         .frame(width: 48, height: 62)
                         .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))

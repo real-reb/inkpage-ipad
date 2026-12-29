@@ -182,8 +182,10 @@ struct PDFCanvasView: UIViewRepresentable {
         for sub in pdfView.subviews {
             if let sv = sub as? UIScrollView {
                 sv.contentInsetAdjustmentBehavior = .never
+                sv.isDirectionalLockEnabled = false
             }
         }
+        Coordinator.disableDirectionalLockRecursively(in: pdfView)
         context.coordinator.pdfView = pdfView
         context.coordinator.captureBaselineScaleIfNeeded(pdfView)
         context.coordinator.startObserving(pdfView)
@@ -1396,11 +1398,13 @@ struct PDFCanvasView: UIViewRepresentable {
             if let scroll = Self.findScrollView(in: pdfView) {
                 scroll.alwaysBounceHorizontal = singlePage
                 scroll.alwaysBounceVertical = !singlePage
+                scroll.isDirectionalLockEnabled = false
                 if !pdfView.isUsingPageViewController {
                     scroll.isPagingEnabled = false
                 }
             }
             pdfView.layoutDocumentView()
+            Self.disableDirectionalLockRecursively(in: pdfView)
             if let preservedPage, modeChanged {
                 pdfView.go(to: preservedPage)
             }
@@ -1509,9 +1513,31 @@ struct PDFCanvasView: UIViewRepresentable {
         @objc private func updateGlide(_ pan: UIPanGestureRecognizer) {
             trackPull(pan)
             guard let scroll = configuredScroll, pan.state == .changed || pan.state == .began else { return }
+            if pan.state == .began {
+                if scroll.isDirectionalLockEnabled {
+                    scroll.isDirectionalLockEnabled = false
+                }
+                if let pdfView {
+                    Self.disableDirectionalLockRecursively(in: pdfView)
+                }
+            }
             let velocity = pan.velocity(in: scroll)
             let drag = InkCanvasView.scrollDrag(hypot(velocity.x,velocity.y))
             scroll.decelerationRate = UIScrollView.DecelerationRate(rawValue: exp(-drag/1000))
+        }
+
+        /// PDFKit's internal `PDFScrollView` (and UIPageViewController inner scroll views) defaults to
+        /// `isDirectionalLockEnabled = true` and can re-enable it across layout/zoom passes, causing zoomed
+        /// panning to lock strictly to horizontal or vertical movement. Always keep free 2D panning enabled.
+        static func disableDirectionalLockRecursively(in view: UIView) {
+            if let sv = view as? UIScrollView, !(sv is UITextView) {
+                if sv.isDirectionalLockEnabled {
+                    sv.isDirectionalLockEnabled = false
+                }
+            }
+            for sub in view.subviews where !(sub is InkCanvasView) && !(sub is UITextView) {
+                disableDirectionalLockRecursively(in: sub)
+            }
         }
 
         private func resolvedScrollPageIndex(scrollView: UIScrollView, pdfView: PDFView, document: PDFDocument) -> Int? {
@@ -1572,6 +1598,7 @@ struct PDFCanvasView: UIViewRepresentable {
                 let isHorizontal = pdfView.displayDirection == .horizontal
                 scroll?.alwaysBounceVertical = !isHorizontal
                 scroll?.alwaysBounceHorizontal = isHorizontal
+                scroll?.isDirectionalLockEnabled = false
                 configuredScroll?.panGestureRecognizer.removeTarget(self,action: #selector(updateGlide(_:)))
                 scroll?.panGestureRecognizer.addTarget(self,action: #selector(updateGlide(_:)))
                 if let guardRec = selectionDragGuard, let scroll {
@@ -1582,6 +1609,9 @@ struct PDFCanvasView: UIViewRepresentable {
                 }
                 viewportObservation = scroll?.observe(\.bounds, options: [.new]) { [weak self] scrollView, _ in
                     guard let self else { return }
+                    if scrollView.isDirectionalLockEnabled {
+                        scrollView.isDirectionalLockEnabled = false
+                    }
                     let isScrolling = scrollView.isDragging || scrollView.isDecelerating
                     if isScrolling {
                         self.viewModel?.noteDidScroll(isActivelyScrolling: true)
@@ -1612,6 +1642,7 @@ struct PDFCanvasView: UIViewRepresentable {
             configuredScroll = scroll
             gestureState = state
             if let scrollView = scroll {
+                scrollView.isDirectionalLockEnabled = false
                 scrollView.delaysContentTouches = false
                 scrollView.canCancelContentTouches = !(drawingMode && settings.fingerDrawing)
                 if (drawingMode && settings.fingerDrawing) || palmBlocking {

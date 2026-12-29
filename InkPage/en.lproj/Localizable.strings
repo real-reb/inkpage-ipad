@@ -13,6 +13,7 @@
 "%d 页" = "%d pages";
 "%lld 份" = "%lld items";
 "%lld 处匹配" = "%lld matches";
+"%lld 字" = "%lld chars";
 "%lld 条" = "%lld items";
 "%lld 条 · %@ MB" = "%lld items · %@ MB";
 "%lld 结果" = "%lld results";
@@ -35,6 +36,7 @@
 "App Store 订阅方案" = "App Store Subscription Plans";
 "App Store 订阅有效" = "App Store Subscription Active";
 "Apple Pencil 快捷橡皮" = "Apple Pencil Quick Eraser";
+"LaTeX 源码" = "LaTeX Source";
 "MP3 编码器初始化失败。" = "MP3 encoder initialization failed.";
 "Markable Plus 套餐" = "Markable Plus Plans";
 "Markable Plus（已解锁）" = "Markable Plus (Unlocked)";
@@ -118,6 +120,7 @@
 "从相册导入图片" = "Import Image from Photos";
 "从系统词典移除" = "Remove from System Dictionary";
 "代码" = "Code";
+"代码格式" = "Code Format";
 "以后不再弹出" = "Don't Show Again";
 "会员权益" = "Membership Benefits";
 "会员计划" = "Membership Plans";
@@ -159,6 +162,7 @@
 "全部遮盖" = "Cover All";
 "全部遮盖胶带" = "Cover All Tape";
 "公式" = "Formulas";
+"公式排版预览" = "Formula Preview";
 "六边形" = "Hexagon";
 "共 %lld 篇笔记与白板" = "%lld notes & whiteboards";
 "关" = "Off";
@@ -435,6 +439,7 @@
 "已恢复副本到笔记库：%@" = "Restored a copy to Library: %@";
 "已成功恢复到 %@ 的版本。" = "Successfully restored to the version from %@.";
 "已成功恢复导入 %d 份笔记/白板%@。" = "Restored and imported %d notes/whiteboards%@.";
+"已拷贝" = "Copied";
 "已拷贝截图" = "Screenshot copied";
 "已拷贝高清截图" = "HD Screenshot Copied";
 "已撤销" = "Undone";
@@ -568,7 +573,9 @@
 "拍纸簿" = "Notepad";
 "拖动文本框" = "Drag Text Box";
 "拖拽工具栏可停靠顶部、底部或左右两侧，自动避让系统窗口按键" = "Drag the toolbox to dock Top, Bottom, Left, or Right—automatically clearing window controls";
+"拖拽排序" = "Drag to Reorder";
 "拷贝" = "Copy";
+"拷贝 LaTeX" = "Copy LaTeX";
 "拷贝原文" = "Copy Original Text";
 "拷贝纯文本" = "Copy Plain Text";
 "拼写检查" = "Spell Check";
@@ -685,6 +692,7 @@
 "无限白板（可向任意方向自由拖动扩展）" = "Infinite whiteboard (drag to extend in any direction)";
 "无限笔记与无限白板" = "Unlimited Notes & Whiteboards";
 "无高亮" = "No Highlight";
+"日本語" = "Japanese";
 "日落光晕" = "Sunset Glow";
 "星轨坐标" = "Star Trail Coordinates";
 "显示" = "Show";
@@ -692,6 +700,7 @@
 "晴蓝" = "Sky Blue";
 "晴蓝便签" = "Sky Blue Note";
 "智能对齐参考线" = "Smart Alignment Guides";
+"智能检测" = "Auto Detect";
 "暂无匹配内容" = "No Matches";
 "暂无历史版本" = "No Version History Yet";
 "暂无字幕" = "No Captions Yet";
@@ -738,6 +747,7 @@
 "未找到包含「%@」的字幕" = "No transcript segments containing \"%@\"";
 "未检测到已登录的 iCloud 账户。请在 iPad「系统设置 → Apple ID → iCloud」中登录并开启 iCloud 云盘。" = "No signed-in iCloud account detected. Sign in under iPad Settings → Apple ID → iCloud and turn on iCloud Drive.";
 "未登录" = "Not Signed In";
+"未能识别到公式，可直接在下方输入 LaTeX" = "No formula detected. You can enter LaTeX below.";
 "未获语音识别授权，录音仍在继续。" = "Speech recognition isn't authorized; recording continues.";
 "未识别到可转换的笔迹" = "No convertible strokes recognized";
 "未识别到语音，请检查设备端语言包。" = "No speech recognized. Check the on-device language pack.";
@@ -806,6 +816,7 @@
 "正在排版…" = "Typesetting…";
 "正在排版生成 PDF…" = "Typesetting and generating PDF…";
 "正在整理矢量笔迹与图层结构..." = "Organizing vector strokes and layers...";
+"正在智能解析公式结构…" = "Analyzing formula structure…";
 "正在渲染白板矢量笔迹与媒体内容..." = "Rendering whiteboard vector ink & media...";
 "正在渲染第 %d 页内容（%d/%d）..." = "Rendering page %d (%d/%d)...";
 "正在渲染第 %d 页高清图像（%d/%d）..." = "Rendering HD image for page %d (%d/%d)...";
@@ -815,6 +826,7 @@
 "正在解析 Word 文档…" = "Parsing Word document…";
 "正在计算白板画布尺寸..." = "Calculating whiteboard canvas bounds...";
 "正在识别手写内容" = "Recognizing handwriting";
+"正在识别手写内容…" = "Recognizing handwriting…";
 "正在转为墨水 %d%%" = "Converting to Ink %d%%";
 "正在转为墨水…" = "Converting to ink…";
 "正在转录…" = "Transcribing…";
@@ -1124,6 +1136,7 @@
 "设为新建文本框默认样式" = "Set as Default for New Text Boxes";
 "设置" = "Settings";
 "识别" = "Recognition";
+"识别结果" = "Recognition Result";
 "识别语言" = "Recognition Language";
 "诊断数据" = "Diagnostics";
 "试一试：切换胶带或荧光笔工具" = "Try it: Switch to Tape or Highlighter";
@@ -1141,6 +1154,7 @@
 "请圈选可编辑的手写笔迹" = "Circle editable handwriting";
 "请在系统设置中允许语音识别。" = "Allow speech recognition in system Settings.";
 "请检查 LaTeX 公式，最多 256 个字符" = "Check the LaTeX formula; up to 256 characters";
+"请检查 LaTeX 语法（最多 512 个字符）" = "Check LaTeX syntax (up to 512 characters)";
 "请输入 6 位十六进制色值（如 0F57AD）" = "Enter a 6-digit hex color (e.g. 0F57AD)";
 "请输入 6 位十六进制颜色代码，例如 3B82F6" = "Enter a 6-digit hex color code, e.g. 3B82F6";
 "请选择" = "Please Select";
@@ -1221,6 +1235,7 @@
 "重命名模板" = "Rename Template";
 "重命名笔记标题" = "Rename Note";
 "重命名重点书签" = "Rename Highlight Bookmark";
+"重新识别" = "Re-recognize";
 "重新转写" = "Transcribe Again";
 "重点" = "Key Points";
 "重点 %d" = "Bookmark %d";

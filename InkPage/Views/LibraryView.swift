@@ -22,12 +22,31 @@ private struct FolderDragHandle: ViewModifier {
     let make:(LibraryLift)->NSItemProvider
     let types:[String]
     let receiver:(String)->FolderReceiver
+    @Environment(\.colorScheme) private var colorScheme
     @ViewBuilder func body(content:Content) -> some View {
         if let path {
+            let isDark = colorScheme == .dark
             content.onDrag { make(.folder(path)) } preview: {
-                Label(title,systemImage:"folder.fill").foregroundStyle(color)
-                    .padding(.horizontal,16).frame(width:220,height:40,alignment:.leading)
-                    .background(.regularMaterial,in:RoundedRectangle(cornerRadius:12))
+                HStack(spacing: 10) {
+                    Image(systemName: "folder.fill")
+                        .foregroundStyle(color)
+                    Text(title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(isDark ? Color.white : Color(uiColor: .label))
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 16)
+                .frame(width: 220, height: 42, alignment: .leading)
+                .background(
+                    isDark ? Color(white: 0.16) : Color(uiColor: .systemBackground),
+                    in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(isDark ? Color.white.opacity(0.14) : Color.black.opacity(0.08), lineWidth: 0.8)
+                )
+                .environment(\.colorScheme, colorScheme)
+                .preferredColorScheme(colorScheme)
             }.onDrop(of:types,delegate:receiver(path))
         } else { content }
     }
@@ -2097,6 +2116,9 @@ struct LibraryView: View {
                     .buttonStyle(.plain).contextMenu { itemContextMenu(item) }
             }
         }.sweepItem(item.id,enabled:isSelecting).onDrag { provider(.notes(ids)) } preview: {
+            let isDark = colorScheme == .dark
+            let cardBG = isDark ? Color(white: 0.14) : Color(uiColor: .systemBackground)
+            let coverBG = isDark ? Color(white: 0.11) : Color(uiColor: .secondarySystemBackground)
             let ordered = [item] + visibleItems.filter { $0.id != item.id && ids.contains($0.id) }
             StackedDragDeck(items: Array(ordered.prefix(3)), totalCount: ids.count, cardSize: CGSize(width: 158, height: 192)) { entry, isFront in
                 VStack(alignment: .leading, spacing: 0) {
@@ -2108,26 +2130,28 @@ struct LibraryView: View {
                             Image(systemName: "checkmark.circle.fill")
                                 .font(.system(size: 18))
                                 .foregroundStyle(Color.markAccent)
-                                .background(.white, in: Circle())
+                                .background(isDark ? Color(white: 0.16) : .white, in: Circle())
                                 .padding(7)
                         }
                     }
                     VStack(alignment: .leading, spacing: 2) {
                         Text(entry.title)
                             .font(.caption.weight(.bold))
-                            .foregroundStyle(.primary)
+                            .foregroundStyle(isDark ? Color.white : Color.primary)
                             .lineLimit(1)
                         Text(entry.modifiedAt.formatted(.dateTime.year().month().day()))
                             .font(.caption2)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(isDark ? Color.white.opacity(0.65) : Color.secondary)
                     }
                     .padding(.horizontal, 9)
                     .padding(.vertical, 7)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color(uiColor: .systemBackground))
+                    .background(cardBG)
                 }
-                .background(Color(uiColor: .secondarySystemBackground))
+                .background(coverBG)
             }
+            .environment(\.colorScheme, colorScheme)
+            .preferredColorScheme(colorScheme)
         }
     }
 

@@ -172,16 +172,26 @@ final class DigitalInkService {
         guard !inkStrokes.isEmpty else { return nil }
         let ink = Ink(strokes: inkStrokes)
         let context = DigitalInkRecognitionContext(
-            preContext: math ? "0123456789+-=()xy" : "",
+            preContext: "",
             writingArea: WritingArea(width: Float(max(40, bounds.width) + 40),
                                      height: Float(max(40, bounds.height) + 40)))
         return await withCheckedContinuation { continuation in
             recognizer.recognize(ink: ink, context: context) { result, _ in
-                let options = result?.candidates.prefix(5).map(\.text) ?? []
-                let formula = math ? options.first {
-                    !$0.isEmpty && $0.range(of: "[一-鿿]",options:.regularExpression) == nil
-                } : nil
-                continuation.resume(returning: formula ?? options.first)
+                let options = result?.candidates.prefix(8).map(\.text) ?? []
+                if math {
+                    // Prefer clean ASCII/math-symbol candidates free of CJK hallucinations.
+                    let cleanMath = options.first { cand in
+                        !cand.isEmpty
+                            && cand.range(of: "[\\u4E00-\\u9FFF]", options: .regularExpression) == nil
+                            && cand.range(of: "^[A-Za-z0-9+\\-*/=()\\[\\]{}.,^_×÷±√ππα-ωΑ-Ω\\s]+$", options: .regularExpression) != nil
+                    }
+                    let nonCJK = options.first {
+                        !$0.isEmpty && $0.range(of: "[一-鿿]", options: .regularExpression) == nil
+                    }
+                    continuation.resume(returning: cleanMath ?? nonCJK ?? options.first)
+                } else {
+                    continuation.resume(returning: options.first)
+                }
             }
         }
     }

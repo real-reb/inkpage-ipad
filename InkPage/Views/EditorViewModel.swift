@@ -2558,6 +2558,56 @@ final class EditorViewModel: ObservableObject {
     }
 
     @discardableResult
+    func toggleTextCheckbox(page: Int, textID: UUID, checkboxLocation: Int) -> Bool {
+        let texts = ink.texts(for: page)
+        guard let target = texts.first(where: { $0.id == textID }),
+              ink.isEditable(layerID: target.layerID),
+              target.locked != true else { return false }
+        let styled = NSMutableAttributedString(attributedString: StrokeRenderer.styledText(target))
+        let ns = styled.string as NSString
+        guard checkboxLocation >= 0, checkboxLocation + 2 <= ns.length else { return false }
+        let prefix = ns.substring(with: NSRange(location: checkboxLocation, length: 2))
+        guard prefix == "☐ " || prefix == "☑ " else { return false }
+        let willCheck = (prefix == "☐ ")
+        let para = ns.paragraphRange(for: NSRange(location: checkboxLocation, length: 0))
+
+        var glyphAttrs = styled.attributes(at: checkboxLocation, effectiveRange: nil)
+        glyphAttrs.removeValue(forKey: .strikethroughStyle)
+        styled.replaceCharacters(
+            in: NSRange(location: checkboxLocation, length: 1),
+            with: NSAttributedString(string: willCheck ? "☑" : "☐", attributes: glyphAttrs)
+        )
+        let bodyStart = checkboxLocation + 2
+        let rawPara = (styled.string as NSString).substring(with: para)
+        let bodyEnd = NSMaxRange(para) - (rawPara.hasSuffix("\n") ? 1 : 0)
+        if bodyEnd > bodyStart {
+            let bodyRange = NSRange(location: bodyStart, length: bodyEnd - bodyStart)
+            let snap = NSAttributedString(attributedString: styled.attributedSubstring(from: bodyRange))
+            snap.enumerateAttributes(in: NSRange(location: 0, length: snap.length)) { attrs, sub, _ in
+                var next = attrs
+                let absRange = NSRange(location: bodyStart + sub.location, length: sub.length)
+                let curColor = (attrs[.foregroundColor] as? UIColor) ?? (target.paper?.isDarkBackground == true ? .white : UIColor(hex: target.colorHex))
+                if willCheck {
+                    next[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
+                    next[.foregroundColor] = curColor.withAlphaComponent(0.48)
+                } else {
+                    next.removeValue(forKey: .strikethroughStyle)
+                    next[.foregroundColor] = curColor.withAlphaComponent(1.0)
+                }
+                styled.setAttributes(next, range: absRange)
+            }
+        }
+        let updatedRuns = BoxRun.capture(styled, base: target.fontSize)
+        let updatedText = styled.string
+        mutateContent(page: page) { content in
+            guard let idx = content.texts.firstIndex(where: { $0.id == textID }) else { return }
+            content.texts[idx].text = updatedText
+            content.texts[idx].runs = updatedRuns
+        }
+        return true
+    }
+
+    @discardableResult
     func saveText(_ text: String, origin: CGPoint? = nil, width: Double? = nil, rotation: Double? = nil,
                   runs: [BoxRun], paper: BoxPaper?, minimumHeight: Double,
                   locked: Bool = false, preserveEmpty: Bool = false) -> UUID? {
@@ -4112,20 +4162,27 @@ final class EditorViewModel: ObservableObject {
         return true
     }
 
-    static func recognizeWriting(_ strokes: [InkStroke], english: Bool = false, math: Bool = false) async -> String {
-        let useEnglishModel = english || math
-        let service = useEnglishModel ? DigitalInkService.english : DigitalInkService.shared
-        // If offline and the English MLKit model isn't downloaded yet, kick off background download
-        // and immediately use Apple's on-device Neural Engine Vision recognizer with zero delay!
-        if service.isModelReady {
-            let value: String?
-            if math { value = await service.recognizeLine(strokes, math: true) }
-            else { value = await service.recognize(strokes: strokes) }
-            if let value, !value.isEmpty { return value }
-        } else if useEnglishModel {
-            Task { @MainActor in _ = await service.ensureModelDownloaded() }
-        } else {
-            if let value = await service.recognize(strokes: strokes), !value.isEmpty { return value }
+    static func recognizeWriting(
+        _ strokes: [InkStroke],
+        language: InkRecognitionLanguage = .auto,
+        math: Bool = false
+    ) async -> String {
+        let useEnglishModel = math || language == .english
+        let useChineseModel = !math && (language == .auto || language == .zhHans)
+        if useEnglishModel || useChineseModel {
+            let service = useEnglishModel ? DigitalInkService.english : DigitalInkService.shared
+            // If offline and the English MLKit model isn't downloaded yet, kick off background download
+            // and immediately use Apple's on-device Neural Engine Vision recognizer with zero delay!
+            if service.isModelReady {
+                let value: String?
+                if math { value = await service.recognizeLine(strokes, math: true) }
+                else { value = await service.recognize(strokes: strokes) }
+                if let value, !value.isEmpty { return value }
+            } else if useEnglishModel {
+                Task { @MainActor in _ = await service.ensureModelDownloaded() }
+            } else if language == .auto || language == .zhHans {
+                if let value = await service.recognize(strokes: strokes), !value.isEmpty { return value }
+            }
         }
         guard !Task.isCancelled else { return "" }
         let bounds = MathInk.bounds(strokes).insetBy(dx: -24, dy: -24)
@@ -4153,10 +4210,14 @@ final class EditorViewModel: ObservableObject {
             }
         }
         guard let cgImage = image.cgImage else { return "" }
-        return await Self.recognizeHandwriting(in: cgImage, english: english, math: math)
+        return await Self.recognizeHandwriting(in: cgImage, language: language, math: math)
     }
 
-    static func recognizeHandwriting(in cgImage: CGImage, english:Bool = false, math:Bool = false) async -> String {
+    static func recognizeHandwriting(
+        in cgImage: CGImage,
+        language: InkRecognitionLanguage = .auto,
+        math: Bool = false
+    ) async -> String {
         await withCheckedContinuation { continuation in
             var resumed = false
             let lock = NSLock()
@@ -4176,8 +4237,19 @@ final class EditorViewModel: ObservableObject {
                     .joined(separator: "\n"))
             }
             request.recognitionLevel = .accurate
-            request.recognitionLanguages = english || math ? ["en-US"] : ["zh-Hans", "en-US"]
-            request.usesLanguageCorrection = !math
+            if math {
+                request.recognitionLanguages = ["en-US"]
+                request.usesLanguageCorrection = false
+                if #available(iOS 16.0, *) {
+                    request.automaticallyDetectsLanguage = false
+                }
+            } else {
+                request.recognitionLanguages = language.visionLanguages
+                request.usesLanguageCorrection = true
+                if #available(iOS 16.0, *) {
+                    request.automaticallyDetectsLanguage = (language == .auto)
+                }
+            }
             request.minimumTextHeight = 0.01
             let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
             DispatchQueue.global(qos: .userInitiated).async {

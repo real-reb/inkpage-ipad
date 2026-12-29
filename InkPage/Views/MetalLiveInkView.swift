@@ -1414,7 +1414,7 @@ final class MetalLaserView: UIView {
     private var hasPresented = false
     private let frameSemaphore = DispatchSemaphore(value: 3)
     private var fadeGeneration = 0
-    private var expires: CFTimeInterval = 0
+    private var expires: CFTimeInterval = .greatestFiniteMagnitude
     private var isFading = false
     var onDidClear: (() -> Void)?
 
@@ -1442,7 +1442,7 @@ final class MetalLaserView: UIView {
         layer.removeAnimation(forKey: "laserFade")
         layer.opacity = 1
         isFading = false
-        expires = 0
+        expires = .greatestFiniteMagnitude
         isHidden = true
         hasPresented = false
         committedStrokes.removeAll(keepingCapacity: false)
@@ -1500,13 +1500,14 @@ final class MetalLaserView: UIView {
         fadeGeneration &+= 1
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        if !isTrail || CACurrentMediaTime() >= expires {
+        if !isTrail || (isFading && CACurrentMediaTime() >= expires) {
             committedStrokes.removeAll(keepingCapacity: true)
         }
         activeVertices.removeAll(keepingCapacity: true)
         layer.removeAnimation(forKey: "laserFade")
         layer.opacity = 1
         isFading = false
+        expires = .greatestFiniteMagnitude
         CATransaction.commit()
         setColor(color)
     }
@@ -1584,7 +1585,7 @@ final class MetalLaserView: UIView {
         guard !committedStrokes.isEmpty || !activeVertices.isEmpty else { return }
         fadeGeneration &+= 1
         isFading = false
-        expires = 0
+        expires = .greatestFiniteMagnitude
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         layer.removeAnimation(forKey: "laserFade")
@@ -1614,8 +1615,9 @@ final class MetalLaserView: UIView {
                 vertices: bakedBuf == nil ? activeVertices : []
             ))
             activeVertices.removeAll(keepingCapacity: true)
-            // Cap retained trail vertices to keep GPU fragment overdraw locked at 120fps.
-            let maxVerts = 12_000
+            // High safety ceiling (~400-600 continuous characters) so multi-word laser writing
+            // NEVER abruptly deletes earlier words on pen-up while still bounding extreme memory use.
+            let maxVerts = 240_000
             var totalVerts = committedStrokes.reduce(0) { $0 + $1.vertexCount }
             while totalVerts > maxVerts && committedStrokes.count > 1 {
                 totalVerts -= committedStrokes.removeFirst().vertexCount
@@ -1624,9 +1626,23 @@ final class MetalLaserView: UIView {
         guard !committedStrokes.isEmpty else { clear(); return }
         scheduleDisplayLink()
 
+        // Always bump generation and remove any prior fade animation BEFORE opening the new
+        // transaction so replacing an existing animation can never fire a stale completion block
+        // that immediately calls `clear()` on pen-up.
+        fadeGeneration &+= 1
+        let gen = fadeGeneration
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        let gen = fadeGeneration
+        layer.removeAnimation(forKey: "laserFade")
+        layer.opacity = 1
+        CATransaction.commit()
+
+        let now = CACurrentMediaTime()
+        let targetBegin = max(now, fadeBeginTime ?? (now + 0.45))
+        let duration: CFTimeInterval = 1.10
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
         isFading = true
         CATransaction.setCompletionBlock { [weak self] in
             guard let self, self.fadeGeneration == gen else { return }
@@ -1635,10 +1651,10 @@ final class MetalLaserView: UIView {
         let fade = CABasicAnimation(keyPath: "opacity")
         fade.fromValue = 1.0
         fade.toValue = 0.0
-        fade.beginTime = fadeBeginTime ?? (CACurrentMediaTime() + 0.35)
+        fade.beginTime = layer.convertTime(targetBegin, from: nil)
         fade.fillMode = .backwards
-        fade.duration = 1.05
-        expires = fade.beginTime + fade.duration
+        fade.duration = duration
+        expires = targetBegin + duration
         layer.opacity = 0
         layer.add(fade, forKey: "laserFade")
         CATransaction.commit()

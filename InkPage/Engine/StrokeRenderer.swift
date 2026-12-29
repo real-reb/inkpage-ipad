@@ -985,9 +985,14 @@ enum StrokeRenderer {
         let insets = annotation.paper?.contentInsets ?? BoxPaper.baseContentInsets
         let textRect = rect.inset(by: insets)
         if !annotation.text.isEmpty {
-            styledText(annotation).draw(with: textRect,
-                                        options: [.usesLineFragmentOrigin, .usesFontLeading],
-                                        context: nil)
+            BoxTextDecorationDrawer.drawStyledText(
+                styledText(annotation),
+                in: textRect,
+                context: context,
+                scale: 1,
+                isDarkPaper: annotation.paper?.isDarkBackground == true,
+                accentColor: AppTheme.buttonUIColor
+            )
         }
         UIGraphicsPopContext()
     }
@@ -2597,7 +2602,7 @@ enum StrokeRenderer {
         let opBucket = Int((BrushMath.clamp(opacity, 0.05, 1.0) * 20.0).rounded())
         let wBucket = Int((BrushMath.clamp(contourWidth, 1.5, 14.0) * 2.0).rounded())
         let seedBucket = seed & 0x1F
-        let key = "v60_dust_\(hex)_\(seedBucket)_\(wBucket)_\(opBucket)" as NSString
+        let key = "v61_dust_\(hex)_\(seedBucket)_\(wBucket)_\(opBucket)" as NSString
         if let cached = graphiteFillImages.object(forKey: key) {
             return cached
         }
@@ -2613,13 +2618,14 @@ enum StrokeRenderer {
         }
         ctx.clear(CGRect(x: 0, y: 0, width: pxSide, height: pxSide))
         ctx.scaleBy(x: CGFloat(pxPerPt), y: CGFloat(pxPerPt))
-        ctx.setFillColor(baseColor.cgColor)
 
         let dusts = dustPaths(level: 3)
-        let effW = BrushMath.clamp(contourWidth, 2.0, 9.0)
-        let rBase = effW * 0.60
-        let pitch = max(1.35, effW * 0.56)
-        let cells = max(24, Int(round(worldSide / pitch)))
+        let effW = BrushMath.clamp(contourWidth, 2.2, 8.5)
+        let rBase = effW * 0.64
+        // Dense multi-pass graphite spacing simulating back-and-forth hand pencil shading (~50-70% tooth coverage)
+        // while keeping crisp micro paper pores visible across the whole fill.
+        let pitch = max(1.15, effW * 0.36)
+        let cells = max(32, min(140, Int(round(worldSide / pitch))))
         let cellSize = worldSide / Double(cells)
         let wrapOffsets: [(Double, Double)] = [
             (0, 0), (-worldSide, 0), (worldSide, 0),
@@ -2632,36 +2638,62 @@ enum StrokeRenderer {
         let densityScale = BrushMath.clamp(opacity, 0.08, 1.0)
         let twoPi = Double.pi * 2.0
 
+        // Subtle porous graphite under-veil so dense shading has rich continuous body without losing paper grain.
+        ctx.setFillColor(baseColor.withAlphaComponent(CGFloat(0.085 * densityScale)).cgColor)
+        ctx.fill(CGRect(x: 0, y: 0, width: worldSide, height: worldSide))
+        ctx.setFillColor(baseColor.cgColor)
+
+        @inline(__always)
+        func stampWrapped(px: Double, py: Double, r: Double, angle: Double, glyphIdx: Int, alpha: Double) {
+            ctx.setAlpha(CGFloat(alpha))
+            for (wx, wy) in wrapOffsets {
+                let tx = px + wx
+                let ty = py + wy
+                if tx < -r * 1.6 || tx > worldSide + r * 1.6 || ty < -r * 1.6 || ty > worldSide + r * 1.6 {
+                    continue
+                }
+                ctx.saveGState()
+                ctx.translateBy(x: tx, y: ty)
+                ctx.rotate(by: angle)
+                ctx.scaleBy(x: r / 0.64, y: r / 0.64)
+                ctx.addPath(dusts[glyphIdx])
+                ctx.fillPath()
+                ctx.restoreGState()
+            }
+        }
+
         for row in 0..<cells {
             for col in 0..<cells {
-                // Organic paper-tooth modulation so paper pores remain visible just like normal pencil strokes.
+                // Organic multi-frequency paper-tooth + gentle diagonal hand-shading variation
                 let nx = Double(col) / Double(cells) * twoPi
                 let ny = Double(row) / Double(cells) * twoPi
-                let cloud = 0.5 + 0.25 * sin(nx * 2.0 + ny) + 0.25 * cos(nx * 3.0 - ny * 2.0)
-                if rng.nextDouble() > (0.58 + 0.34 * cloud) { continue }
+                let cloud = BrushMath.clamp(
+                    0.54 + 0.18 * sin(nx * 2.0 + ny) + 0.16 * cos(nx * 3.0 - ny * 2.0) + 0.12 * sin(nx * 4.0 + ny * 3.0),
+                    0.12, 1.0
+                )
 
-                let px = (Double(col) + 0.15 + 0.70 * rng.nextDouble()) * cellSize
-                let py = (Double(row) + 0.15 + 0.70 * rng.nextDouble()) * cellSize
-                let band = min(4, max(0, Int((0.25 + 0.75 * cloud) * 4.6 * (0.4 + 0.6 * rng.nextDouble()))))
-                let glyphIdx = min(63, max(0, band * 8 + Int(rng.nextDouble() * 8.0)))
-                let r = rBase * (0.82 + 0.36 * rng.nextDouble())
-                let angle = rng.nextDouble() * twoPi
-                let alpha = BrushMath.clamp((0.14 + 0.38 * pow(cloud, 1.2)) * densityScale, 0.04, 0.78)
-                ctx.setAlpha(CGFloat(alpha))
+                // Pass 1: primary rich graphite tooth stamp
+                if rng.nextDouble() <= (0.82 + 0.16 * cloud) {
+                    let px = (Double(col) + 0.10 + 0.80 * rng.nextDouble()) * cellSize
+                    let py = (Double(row) + 0.10 + 0.80 * rng.nextDouble()) * cellSize
+                    let band = min(6, max(2, Int(2.0 + cloud * 4.5 * (0.55 + 0.45 * rng.nextDouble()))))
+                    let glyphIdx = min(63, max(0, band * 8 + Int(rng.nextDouble() * 8.0)))
+                    let r = rBase * (0.85 + 0.34 * rng.nextDouble())
+                    let angle = rng.nextDouble() * twoPi
+                    let alpha = BrushMath.clamp((0.28 + 0.44 * pow(cloud, 0.90)) * densityScale, 0.10, 0.88)
+                    stampWrapped(px: px, py: py, r: r, angle: angle, glyphIdx: glyphIdx, alpha: alpha)
+                }
 
-                for (wx, wy) in wrapOffsets {
-                    let tx = px + wx
-                    let ty = py + wy
-                    if tx < -r * 1.6 || tx > worldSide + r * 1.6 || ty < -r * 1.6 || ty > worldSide + r * 1.6 {
-                        continue
-                    }
-                    ctx.saveGState()
-                    ctx.translateBy(x: tx, y: ty)
-                    ctx.rotate(by: angle)
-                    ctx.scaleBy(x: r / 0.64, y: r / 0.64)
-                    ctx.addPath(dusts[glyphIdx])
-                    ctx.fillPath()
-                    ctx.restoreGState()
+                // Pass 2: secondary cross-grain overlap stamp (mimics overlapping pencil shading passes)
+                if rng.nextDouble() <= (0.68 + 0.24 * cloud) {
+                    let px = (Double(col) + 0.08 + 0.84 * rng.nextDouble()) * cellSize
+                    let py = (Double(row) + 0.08 + 0.84 * rng.nextDouble()) * cellSize
+                    let band = min(6, max(2, Int(1.8 + cloud * 4.2 * (0.5 + 0.5 * rng.nextDouble()))))
+                    let glyphIdx = min(63, max(0, band * 8 + Int(rng.nextDouble() * 8.0)))
+                    let r = rBase * (0.76 + 0.30 * rng.nextDouble())
+                    let angle = rng.nextDouble() * twoPi
+                    let alpha = BrushMath.clamp((0.22 + 0.36 * cloud) * densityScale, 0.08, 0.74)
+                    stampWrapped(px: px, py: py, r: r, angle: angle, glyphIdx: glyphIdx, alpha: alpha)
                 }
             }
         }
@@ -2764,10 +2796,10 @@ enum StrokeRenderer {
                 if cs.tool == .pencil {
                     let f = BrushMath.pencilPressureFactor(for: cs, pressure: pt.pressure)
                     let tilt = (cs.tiltShading ?? true) ? BrushMath.clamp(1.0 - pt.altitude / (Double.pi / 2), 0, 1) : 0
-                    let tiltAir = 1.0 - 0.22 * tilt
-                    edgeD = BrushMath.clamp((0.14 + 0.86 * pow(f, 0.90)) * tiltAir, 0.10, 1.0)
+                    let tiltAir = 1.0 - 0.18 * tilt
+                    edgeD = BrushMath.clamp((0.36 + 0.64 * pow(f, 0.72)) * tiltAir, 0.28, 1.0)
                 } else {
-                    edgeD = BrushMath.clamp(0.42 + 0.50 * pt.pressure, 0.25, 0.95)
+                    edgeD = BrushMath.clamp(0.54 + 0.42 * pt.pressure, 0.38, 0.96)
                 }
                 samples.append(ContourDensitySample(x: pt.x, y: pt.y, density: edgeD))
             }
@@ -2802,7 +2834,7 @@ enum StrokeRenderer {
                     let u = Double(col) / Double(gridDim - 1)
                     let wx = Double(box.minX) + u * Double(box.width)
                     let edgeD = localEdgeDensity(x: wx, y: wy)
-                    let alpha = BrushMath.clamp(fillOpacity * (0.20 + 0.80 * pow(edgeD, 1.05)), 0.05, 0.96)
+                    let alpha = BrushMath.clamp(fillOpacity * (0.46 + 0.54 * pow(edgeD, 0.85)), 0.18, 1.0)
                     let idx = (row * gridDim + col) * 4
                     rgba[idx] = 255
                     rgba[idx + 1] = 255
@@ -2928,9 +2960,9 @@ enum StrokeRenderer {
                     let px = Double(a.x) + dx * t + nx * jitterN
                     let py = Double(a.y) + dy * t + ny * jitterN
                     let edgeD = localEdgeDensity(x: px, y: py)
-                    let bandIdx = min(4, max(0, Int(BrushMath.clamp(edgeD, 0.12, 1.0) * 4.5)))
+                    let bandIdx = min(6, max(2, Int(BrushMath.clamp(edgeD, 0.28, 1.0) * 6.0)))
                     let key = min(63, max(0, bandIdx * 8 + Int(rng.nextDouble() * 8.0)))
-                    let alpha = BrushMath.clamp(fillOpacity * (0.12 + 0.88 * edgeD) * (0.20 + 0.32 * rng.nextDouble()), 0.03, 0.72)
+                    let alpha = BrushMath.clamp(fillOpacity * (0.28 + 0.72 * edgeD) * (0.26 + 0.36 * rng.nextDouble()), 0.08, 0.80)
                     context.setAlpha(CGFloat(alpha))
                     context.saveGState()
                     context.translateBy(x: px, y: py)

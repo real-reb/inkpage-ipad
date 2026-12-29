@@ -2517,10 +2517,19 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private var smartHighlightClearFallback: DispatchWorkItem?
     private var smartHighlightRects: [CGRect] = []
     private var smartHighlightText: String = ""
+    private static let smartFillMaxRadiusPt: CGFloat = 2.6
+    private static let smartFillMaxTravelPt: CGFloat = 4.0
     private var smartFillTimer: Timer?
     private var smartFillStartView: CGPoint = .zero
+    private var smartFillStartScreen: CGPoint = .zero
+    private var smartFillLastScreen: CGPoint = .zero
+    private var smartFillMaxRadiusScreen: CGFloat = 0
+    private var smartFillTravelScreen: CGFloat = 0
     private var smartFillStartPage: CGPoint = .zero
     private var didTriggerSmartFill = false
+    private var recentHandwritingEndTimes: [CFTimeInterval] = []
+    private var lastHandwritingLiftTime: CFTimeInterval = 0
+    private var lastHandwritingSpanScreen: CGFloat = 0
 
     private var pdfSelAnchorStart: CGPoint = .zero
     private var pdfSelAnchorEnd: CGPoint = .zero
@@ -3562,22 +3571,137 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }
     }
 
-    private func armSmartFill(at point: CGPoint, viewLoc: CGPoint, tool: ToolKind, settings: ToolSettings) {
+    private func screenPoint(for touch: UITouch) -> CGPoint {
+        if let win = window {
+            return touch.preciseLocation(in: win)
+        }
+        let loc = touch.preciseLocation(in: self)
+        let z = max(zoomRenderScale, 0.25)
+        return CGPoint(x: loc.x * z, y: loc.y * z)
+    }
+
+    private func recordCommittedStrokeForSmartFillGuard(_ stroke: InkStroke, isExplicitShape: Bool) {
+        let now = CACurrentMediaTime()
+        if isExplicitShape || stroke.shapeKind != nil || stroke.isFillOnlyRegion == true {
+            recentHandwritingEndTimes.removeAll(keepingCapacity: true)
+            lastHandwritingLiftTime = 0
+            lastHandwritingSpanScreen = 0
+            return
+        }
+        guard stroke.points.count >= 2 else { return }
+        var minX = stroke.points[0].x, maxX = minX
+        var minY = stroke.points[0].y, maxY = minY
+        for p in stroke.points {
+            if p.x < minX { minX = p.x }
+            if p.x > maxX { maxX = p.x }
+            if p.y < minY { minY = p.y }
+            if p.y > maxY { maxY = p.y }
+        }
+        let screenScale = scaleX * max(zoomRenderScale, 0.25)
+        let spanScreen = hypot(maxX - minX, maxY - minY) * screenScale
+        // If user just drew a closed loop (e.g. circle/box), clear writing-burst suppression
+        // so they can immediately long-press inside the shape they just drew to fill it.
+        if let first = stroke.points.first, let last = stroke.points.last {
+            let gapScreen = hypot(last.x - first.x, last.y - first.y) * screenScale
+            if spanScreen >= 26 && gapScreen <= max(14, spanScreen * 0.22) {
+                recentHandwritingEndTimes.removeAll(keepingCapacity: true)
+                lastHandwritingLiftTime = 0
+                lastHandwritingSpanScreen = 0
+                return
+            }
+        }
+        recentHandwritingEndTimes.removeAll { now - $0 > 1.8 }
+        if spanScreen < 72 || recentHandwritingEndTimes.count >= 2 {
+            recentHandwritingEndTimes.append(now)
+        }
+        lastHandwritingLiftTime = now
+        lastHandwritingSpanScreen = spanScreen
+    }
+
+    private func updateSmartFillMotion(for touch: UITouch, event: UIEvent?) {
+        guard smartFillTimer != nil else { return }
+        let samples = event?.coalescedTouches(for: touch) ?? [touch]
+        for sample in samples {
+            let pt = screenPoint(for: sample)
+            smartFillTravelScreen += hypot(pt.x - smartFillLastScreen.x, pt.y - smartFillLastScreen.y)
+            smartFillLastScreen = pt
+            let radius = hypot(pt.x - smartFillStartScreen.x, pt.y - smartFillStartScreen.y)
+            if radius > smartFillMaxRadiusScreen {
+                smartFillMaxRadiusScreen = radius
+            }
+            if smartFillMaxRadiusScreen > Self.smartFillMaxRadiusPt
+                || smartFillTravelScreen > Self.smartFillMaxTravelPt {
+                smartFillTimer?.invalidate()
+                smartFillTimer = nil
+                return
+            }
+        }
+    }
+
+    private func liveStrokeScreenTravelAndSpan() -> (travel: CGFloat, span: CGFloat) {
+        guard livePoints.count >= 2 else { return (0, 0) }
+        let screenScale = scaleX * max(zoomRenderScale, 0.25)
+        var travel: Double = 0
+        var minX = livePoints[0].x, maxX = minX
+        var minY = livePoints[0].y, maxY = minY
+        for i in 1..<livePoints.count {
+            let a = livePoints[i - 1], b = livePoints[i]
+            travel += hypot(b.x - a.x, b.y - a.y)
+            if b.x < minX { minX = b.x }
+            if b.x > maxX { maxX = b.x }
+            if b.y < minY { minY = b.y }
+            if b.y > maxY { maxY = b.y }
+        }
+        return (CGFloat(travel) * screenScale, CGFloat(hypot(maxX - minX, maxY - minY)) * screenScale)
+    }
+
+    private func armSmartFill(at point: CGPoint, touch: UITouch, tool: ToolKind, settings: ToolSettings) {
         smartFillTimer?.invalidate()
         smartFillTimer = nil
         didTriggerSmartFill = false
         guard !UserDefaults.standard.bool(forKey: "noFill"),
               hasPotentialFillTarget(at: point) else { return }
+
+        let now = CACurrentMediaTime()
+        recentHandwritingEndTimes.removeAll { now - $0 > 1.8 }
+        let sinceLastLift = now - lastHandwritingLiftTime
+        if tool != .shape {
+            // Suppress smart-fill arming completely during continuous handwriting bursts
+            // so rapid multi-stroke writing can never accidentally trigger color fill.
+            if sinceLastLift < 0.34 && lastHandwritingSpanScreen < 72 {
+                return
+            }
+            if recentHandwritingEndTimes.count >= 3 && sinceLastLift < 0.85 {
+                return
+            }
+        }
+
+        let startScreen = screenPoint(for: touch)
         smartFillStartPage = point
-        smartFillStartView = viewLoc
+        smartFillStartView = touch.location(in: self)
+        smartFillStartScreen = startScreen
+        smartFillLastScreen = startScreen
+        smartFillMaxRadiusScreen = 0
+        smartFillTravelScreen = 0
         let selectedTool = tool
         let selectedHex = settings.colorHex(for: tool)
         let selectedHlOpacity = settings.highlighterOpacity
         let selectedPencilOpacity = settings.pencilOpacity
-        let timer = Timer(timeInterval: 0.42, repeats: false) { [weak self] _ in
+        let holdDuration: TimeInterval = (tool != .shape && recentHandwritingEndTimes.count >= 2 && sinceLastLift < 1.2) ? 0.72 : 0.55
+        let timer = Timer(timeInterval: holdDuration, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, self.activeTouch != nil, !self.isSmartHighlightingPDF,
                       self.snapPreview == nil else { return }
+                guard self.smartFillMaxRadiusScreen <= Self.smartFillMaxRadiusPt,
+                      self.smartFillTravelScreen <= Self.smartFillMaxTravelPt else {
+                    self.smartFillTimer = nil
+                    return
+                }
+                let liveMetrics = self.liveStrokeScreenTravelAndSpan()
+                guard liveMetrics.travel <= 4.5, liveMetrics.span <= 3.2 else {
+                    self.smartFillTimer = nil
+                    return
+                }
 
                 // 1) If long-pressing inside an existing standalone multi-stroke fill region, toggle it OFF.
                 if let existingRegion = self.existingFillOnlyRegion(containing: self.smartFillStartPage) {
@@ -4609,6 +4733,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private var kbItalicButton: UIButton?
     private var kbUnderlineButton: UIButton?
     private var kbStrikeButton: UIButton?
+    private var kbCodeButton: UIButton?
+    private var kbChecklistButton: UIButton?
     private var kbHighlightButton: UIButton?
     private var kbAlignButton: UIButton?
 
@@ -4752,6 +4878,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             lockBtn.accessibilityLabel = L10n(textLocked ? "解锁文本框" : "锁定文本框")
         }
         editor.layer.borderColor = (textLocked ? UIColor.systemOrange : selectionTint).cgColor
+        (editor as? BoxEditor)?.isEditingLocked = textLocked
         for control in editorControls {
             control.isHidden = textLocked
             control.isUserInteractionEnabled = !textLocked
@@ -5378,6 +5505,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         markToggle(kbItalicButton, glyph: .italic, active: box.isItalic)
         markToggle(kbUnderlineButton, glyph: .underline, active: box.isUnderlined)
         markToggle(kbStrikeButton, glyph: .strikethrough, active: box.isStrikethrough)
+        markToggle(kbCodeButton, glyph: .code, active: box.isCode)
+        markToggle(kbChecklistButton, glyph: .checklist, active: box.isChecklistLine)
         if let hlBtn = kbHighlightButton {
             let hasHL = box.currentHighlightHex != nil
             var cfg = hlBtn.configuration ?? .plain()
@@ -5504,6 +5633,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         strikeBtn.addTarget(self, action: #selector(strikeType), for: .touchUpInside)
         kbStrikeButton = strikeBtn
 
+        let codeBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.code, size: 22, weight: 1.35), minWidth: 34)
+        codeBtn.accessibilityLabel = L10n("代码格式")
+        codeBtn.addTarget(self, action: #selector(codeType), for: .touchUpInside)
+        kbCodeButton = codeBtn
+
         // Text background highlight menu
         let hlBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.textHighlight, size: 22, weight: 1.35), minWidth: 34)
         hlBtn.accessibilityLabel = L10n("文字高亮")
@@ -5534,7 +5668,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         checkBtn.addAction(UIAction { [weak self] _ in
             guard let self, let ed = self.inlineText as? BoxEditor, !self.textLocked else { return }
             ed.toggleListPrefix("check")
+            self.syncTextFormattingBar()
         }, for: .touchUpInside)
+        kbChecklistButton = checkBtn
 
         let bulletBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.bulletList, size: 22, weight: 1.35), minWidth: 34)
         bulletBtn.accessibilityLabel = L10n("无序列表")
@@ -5603,7 +5739,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         for view: UIView in [
             presetBtn, fontBtn, makeAccessoryDivider(),
             minusBtn, sizeBtn, plusBtn, makeAccessoryDivider(),
-            colorBtn, boldBtn, italicBtn, underlineBtn, strikeBtn, makeAccessoryDivider(),
+            colorBtn, boldBtn, italicBtn, underlineBtn, strikeBtn, codeBtn, makeAccessoryDivider(),
             hlBtn, linkBtn, makeAccessoryDivider(),
             checkBtn, bulletBtn, numBtn, makeAccessoryDivider(),
             outdentBtn, indentBtn, alignBtn, speakBtn
@@ -5830,6 +5966,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     @objc private func italicType() { guard !textLocked else { return }; (inlineText as? BoxEditor)?.toggle(.traitItalic); syncTextFormattingBar() }
     @objc private func underlineType() { guard !textLocked else { return }; (inlineText as? BoxEditor)?.toggleUnderline(); syncTextFormattingBar() }
     @objc private func strikeType() { guard !textLocked else { return }; (inlineText as? BoxEditor)?.toggleStrikethrough(); syncTextFormattingBar() }
+    @objc private func codeType() { guard !textLocked else { return }; (inlineText as? BoxEditor)?.toggleCode(); syncTextFormattingBar() }
     private func changeSize(_ delta: Double) {
         guard let editor = inlineText as? BoxEditor else { return }
         editor.fontChange { font in
@@ -6181,8 +6318,13 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         editor.contentInsetAdjustmentBehavior = .never
         if let existing {
             editor.attributedText = StrokeRenderer.styledText(existing)
+            editor.normalizeCheckboxGlyphAttributes()
             if editor.attributedText.length > 0 {
-                editor.typingAttributes = editor.attributedText.attributes(at: 0, effectiveRange: nil)
+                let probe = (existing.text.hasPrefix("☐ ") || existing.text.hasPrefix("☑ "))
+                    ? min(2, editor.attributedText.length - 1)
+                    : 0
+                editor.typingAttributes = editor.attributedText.attributes(at: probe, effectiveRange: nil)
+                editor.sanitizeSelectionAndTypingAttributes()
             } else {
                 let fallbackFont = StrokeRenderer.annotationFont(size: existing.fontSize, bold: existing.bold, italic: existing.italic == true)
                 editor.font = fallbackFont
@@ -6692,7 +6834,16 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
 
     func textView(_ textView: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String) -> Bool {
-        !textLocked
+        guard !textLocked else { return false }
+        if let box = textView as? BoxEditor {
+            if text == "\n" {
+                return box.handleReturnKey(in: range)
+            }
+            if text.isEmpty && range.length == 1 {
+                return box.handleBackspaceKey(in: range)
+            }
+        }
+        return true
     }
 
     func textViewDidBeginEditing(_ textView: UITextView) {
@@ -6714,6 +6865,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
 
     func textViewDidChangeSelection(_ textView: UITextView) {
+        (textView as? BoxEditor)?.sanitizeSelectionAndTypingAttributes()
         syncTextFormattingBar()
         if let kbFrame = lastKnownKeyboardScreenFrame, kbFrame.height > 20 {
             smoothScrollTextBoxIntoView(keyboardEndFrameInScreen: kbFrame, duration: 0.20)
@@ -6779,6 +6931,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         kbItalicButton = nil
         kbUnderlineButton = nil
         kbStrikeButton = nil
+        kbCodeButton = nil
+        kbChecklistButton = nil
         kbHighlightButton = nil
         kbAlignButton = nil
     }
@@ -7529,6 +7683,21 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         if let text = content.texts.last(where: {
             isEditable($0.layerID) && StrokeRenderer.actualTextRect($0).insetBy(dx: -8, dy: -6).contains(point)
         }) {
+            if text.locked != true, text.groupID == nil,
+               !(pencil && settingsProvider().selectedTool == .lasso),
+               let checkLoc = BoxTextDecorationDrawer.hitTestCheckbox(
+                   at: point,
+                   in: text,
+                   hitSlop: max(8.0, 10.0 / max(scaleX * zoomRenderScale, 0.35))
+               ) {
+                if model.toggleTextCheckbox(page: pageIndex, textID: text.id, checkboxLocation: checkLoc) {
+                    model.clearSelection()
+                    content = model.ink.content(for: pageIndex)
+                    invalidateCache()
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    return
+                }
+            }
             if text.groupID != nil || (pencil && settingsProvider().selectedTool == .lasso) {
                 model.selectionCanvas = self
                 model.selectObjects(in: content, page: pageIndex, id: text.id, group: text.groupID)
@@ -7566,6 +7735,20 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             if let text = slice.texts.last(where: {
                 isEditable($0.layerID) && StrokeRenderer.actualTextRect($0).insetBy(dx: -8, dy: -6).contains(np)
             }) {
+                if text.locked != true, text.groupID == nil,
+                   !(pencil && settingsProvider().selectedTool == .lasso),
+                   let checkLoc = BoxTextDecorationDrawer.hitTestCheckbox(
+                       at: np,
+                       in: text,
+                       hitSlop: max(8.0, 10.0 / max(scaleX * zoomRenderScale, 0.35))
+                   ) {
+                    if model.toggleTextCheckbox(page: slice.sourcePage, textID: text.id, checkboxLocation: checkLoc) {
+                        model.clearSelection()
+                        invalidateCache()
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        return
+                    }
+                }
                 if text.groupID != nil || (pencil && settingsProvider().selectedTool == .lasso) {
                     model.selectObjects(in: neighborContent, page: slice.sourcePage, id: text.id, group: text.groupID)
                     model.revealSelectionToolbar()
@@ -8275,7 +8458,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private let trailsRimLayer = CALayer()
     private let trailsCoreLayer = CALayer()
     private var fadeGeneration = 0
-    private var expires: CFTimeInterval = 0
+    private var expires: CFTimeInterval = .greatestFiniteMagnitude
+    private var isTrailFading = false
 
     private var trailTiers: [CALayer] {
         [trailsRimLayer, trailsCoreLayer]
@@ -8318,9 +8502,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         fadeGeneration &+= 1
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        if CACurrentMediaTime() >= expires {
+        if isTrailFading && CACurrentMediaTime() >= expires {
             for tier in trailTiers { tier.sublayers = nil }
         }
+        isTrailFading = false
+        expires = .greatestFiniteMagnitude
         trails.removeAnimation(forKey:"fade")
         trails.opacity = 1
         if trailsRimLayer.superlayer !== trails {
@@ -8396,7 +8582,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         gpuLaser?.holdFade()
         if trails.superlayer != nil {
             fadeGeneration &+= 1
-            expires = 0
+            isTrailFading = false
+            expires = .greatestFiniteMagnitude
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             trails.removeAnimation(forKey: "fade")
@@ -8741,7 +8928,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
 
     private func endLaserTouch(fadeBeginTime: CFTimeInterval? = nil) {
-        let sharedBegin = fadeBeginTime ?? (CACurrentMediaTime() + 0.35)
+        let now = CACurrentMediaTime()
+        let sharedBegin = max(now, fadeBeginTime ?? (now + 0.45))
         let isTrailBeam = beam?.isTrail ?? true
         if !crossPageLaserCanvases.isEmpty || !fadingCrossPageLaserCanvases.isEmpty {
             var allPeers = fadingCrossPageLaserCanvases
@@ -8771,11 +8959,22 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             current.root.removeFromSuperlayer()
             return
         }
+        fadeGeneration &+= 1
+        let generation = fadeGeneration
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        let generation = fadeGeneration
+        trails.removeAnimation(forKey: "fade")
+        trails.opacity = 1
+        CATransaction.commit()
+
+        let duration: CFTimeInterval = 1.10
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        isTrailFading = true
         CATransaction.setCompletionBlock { [weak self] in
             guard let self, self.fadeGeneration == generation else { return }
+            self.isTrailFading = false
+            self.expires = .greatestFiniteMagnitude
             for tier in self.trailTiers { tier.sublayers = nil }
             self.trails.removeFromSuperlayer()
             self.fadingCrossPageLaserCanvases.removeAll()
@@ -8783,10 +8982,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let fade = CABasicAnimation(keyPath:"opacity")
         fade.fromValue = 1
         fade.toValue = 0
-        fade.beginTime = sharedBegin
+        fade.beginTime = trails.convertTime(sharedBegin, from: nil)
         fade.fillMode = .backwards
-        fade.duration = 1.05
-        expires = fade.beginTime + fade.duration
+        fade.duration = duration
+        expires = sharedBegin + duration
         trails.opacity = 0
         trails.add(fade,forKey:"fade")
         CATransaction.commit()
@@ -10275,7 +10474,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             }
             shapeStart = startPoint
             shapeCurrent = startPoint
-            armSmartFill(at: point, viewLoc: touch.location(in: self), tool: .shape, settings: settings)
+            armSmartFill(at: point, touch: touch, tool: .shape, settings: settings)
             let previewPts = InkGeometry.shapePoints(kind: settings.shapeKind, from: startPoint, to: startPoint, roundedCorners: settings.shapeRoundedCorners)
             renderShapePreviewLayer(stroke: makeShapeStroke(points: previewPts, kind: settings.shapeKind, rounded: settings.shapeRoundedCorners, settings: settings))
             return
@@ -10335,7 +10534,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             if currentTool == .highlighter {
                 armSmartHighlight(at: point, viewLoc: viewLoc)
             }
-            armSmartFill(at: point, viewLoc: viewLoc, tool: currentTool, settings: settings)
+            armSmartFill(at: point, touch: touch, tool: currentTool, settings: settings)
             let start = max(0, livePoints.count - (currentTool == .pencil ? 1 : 20))
             append(touch: touch, event: event, settings: settings)
             if var tr = activePathTrace {
@@ -10431,11 +10630,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 CATransaction.setDisableActions(true)
                 let r = 5.5 / zoomRenderScale
                 let dots = CGMutablePath()
-                for p in shapeHandlePoints(for: base).map({ viewPoint(fromPage: $0) }) {
+                for p in shapeHandlePoints(for: nextStroke).map({ viewPoint(fromPage: $0) }) {
                     dots.addEllipse(in: CGRect(x: p.x - r, y: p.y - r, width: 2 * r, height: 2 * r))
                 }
                 knobs.path = dots
-                let corners = shapeCorners(base)
+                let corners = shapeCorners(nextStroke)
                 let viewCorners = corners.map { viewPoint(fromPage: $0) }
                 selectionFrame.isHidden = true
                 selectionFrame.path = nil
@@ -10571,13 +10770,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             return
         case .shape:
             if didTriggerSmartFill { return }
-            if smartFillTimer != nil {
-                let viewLoc = active.location(in: self)
-                if hypot(viewLoc.x - smartFillStartView.x, viewLoc.y - smartFillStartView.y) > 7 {
-                    smartFillTimer?.invalidate()
-                    smartFillTimer = nil
-                }
-            }
+            updateSmartFillMotion(for: active, event: event)
             var targetPoint = point
             if let start = shapeStart {
                 connectorEndBinding = nil
@@ -10736,13 +10929,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             break
         default:
             if didTriggerSmartFill { return }
-            if smartFillTimer != nil {
-                let viewLoc = active.location(in: self)
-                if hypot(viewLoc.x - smartFillStartView.x, viewLoc.y - smartFillStartView.y) > 7 {
-                    smartFillTimer?.invalidate()
-                    smartFillTimer = nil
-                }
-            }
+            updateSmartFillMotion(for: active, event: event)
             if isSmartHighlightingPDF {
                 let viewLoc = active.location(in: self)
                 if !isInfiniteWhiteboard, let onCrossPageSmartHighlightChanged {
@@ -11201,6 +11388,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                         }
                     }
                     commitStrokeLocally(stroke)
+                    recordCommittedStrokeForSmartFillGuard(stroke, isExplicitShape: true)
                     onStrokeFinished?(pageIndex, stroke)
                 }
             }
@@ -11348,6 +11536,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     activeCrossPage = nil
                 }
                 commitStrokeLocally(stroke)
+                recordCommittedStrokeForSmartFillGuard(stroke, isExplicitShape: snapPreview != nil)
                 onStrokeFinished?(pageIndex, stroke)
             }
         }

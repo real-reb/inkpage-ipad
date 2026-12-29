@@ -6761,8 +6761,7 @@ private struct SwitcherNoteThumb: View {
         Color(uiColor: .tertiarySystemGroupedBackground)
             .overlay {
                 if let displayed {
-                    Image(uiImage: displayed)
-                        .resizable()
+                    PaperPreview(source: displayed)
                         .scaledToFill()
                 } else {
                     Image(systemName: item.isWhiteboard ? "rectangle.dashed" : (item.isNotebook ? "note.text" : "doc.richtext"))
@@ -7726,35 +7725,18 @@ struct EditorSettingsSheet: View {
     @ViewBuilder
     private var languageSettingsSection: some View {
         Section {
-            ForEach(AppLanguage.allCases) { option in
-                let isSelected = appLanguage.selectedLanguage == option
-                Button {
-                    appLanguage.selectedLanguage = option
-                } label: {
-                    HStack(spacing: 12) {
-                        if option == .system {
-                            Text("跟随系统")
-                                .foregroundStyle(.primary)
-                        } else {
-                            Text(verbatim: option.nativeDisplayName)
-                                .foregroundStyle(.primary)
-                        }
-                        Spacer()
-                        if option == .system {
-                            Text(verbatim: Self.systemResolvedLanguageName())
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        if isSelected {
-                            Image(systemName: "checkmark")
-                                .font(.body.weight(.semibold))
-                                .foregroundStyle(Color.markAccent)
-                        }
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
+            Picker("语言", selection: $appLanguage.selectedLanguage) {
+                Text(verbatim: "\(L10n("跟随系统"))（\(Self.systemResolvedLanguageName())）")
+                    .tag(AppLanguage.system)
+                Text(verbatim: AppLanguage.zhHans.nativeDisplayName)
+                    .tag(AppLanguage.zhHans)
+                Text(verbatim: AppLanguage.zhHant.nativeDisplayName)
+                    .tag(AppLanguage.zhHant)
+                Text(verbatim: AppLanguage.en.nativeDisplayName)
+                    .tag(AppLanguage.en)
             }
+            .pickerStyle(.menu)
+            .tint(Color.markAccent)
         } header: {
             Text("语言")
         } footer: {
@@ -8602,11 +8584,9 @@ struct LayersPanel: View {
     @State private var isSelecting = false
     @State private var selectedLayerIDs: Set<UUID> = []
     @State private var confirmingBatchDelete = false
-    @State private var frameTracker = LayerFrameTracker()
-    @State private var swipeAnchorID: UUID?
-    @State private var swipeTargetState: Bool?
-    @State private var preSwipeSelection: Set<UUID>?
-    @State private var isSwipeSelecting = false
+    @State private var rowFrames: [UUID: CGRect] = [:]
+    @State private var draggingLayerID: UUID?
+    @State private var draggingLayerOffsetY: CGFloat = 0
 
     private var reversedLayers: [InkLayer] {
         Array(viewModel.ink.layers.reversed())
@@ -8621,59 +8601,103 @@ struct LayersPanel: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
+        let ordered = reversedLayers
+        let orderedIDs = ordered.map(\.id)
+        return VStack(spacing: 0) {
             headerBar
                 .padding(.horizontal, 14)
                 .padding(.vertical, 12)
             Divider()
-            List {
-                ForEach(reversedLayers) { layer in
-                    layerRow(layer)
-                        .background(
-                            GeometryReader { geo in
-                                let frame = geo.frame(in: .named("layersPanelList"))
-                                Color.clear
-                                    .onAppear { frameTracker.frames[layer.id] = frame }
-                                    .onChange(of: frame) { frameTracker.frames[layer.id] = $0 }
-                                    .onDisappear { frameTracker.frames.removeValue(forKey: layer.id) }
+            ScrollView(.vertical, showsIndicators: true) {
+                VStack(spacing: 10) {
+                    ForEach(ordered) { layer in
+                        let isDragging = draggingLayerID == layer.id
+                        layerRow(layer)
+                            .background(
+                                GeometryReader { geo in
+                                    Color.clear.preference(
+                                        key: LayerRowBoundsKey.self,
+                                        value: [layer.id: geo.frame(in: .named("layersPanelContent"))]
+                                    )
+                                }
+                            )
+                            .scaleEffect(isDragging ? 1.025 : 1.0)
+                            .shadow(color: .black.opacity(isDragging ? 0.18 : 0), radius: isDragging ? 10 : 0, y: isDragging ? 4 : 0)
+                            .offset(y: isDragging ? draggingLayerOffsetY : 0)
+                            .zIndex(isDragging ? 20 : 0)
+                            .animation(.spring(response: 0.24, dampingFraction: 0.86), value: isDragging)
+                    }
+                }
+                .padding(.horizontal, isSelecting ? 8 : 12)
+                .padding(.vertical, 10)
+                .coordinateSpace(name: "layersPanelContent")
+                .onPreferenceChange(LayerRowBoundsKey.self) { next in
+                    rowFrames = next
+                }
+                .background {
+                    LayerPanelGestureHost(
+                        enabled: isSelecting,
+                        orderedIDs: orderedIDs,
+                        frames: rowFrames,
+                        selection: $selectedLayerIDs,
+                        onReorderBegan: { id in
+                            draggingLayerID = id
+                            draggingLayerOffsetY = 0
+                        },
+                        onReorderChanged: { id, visualMidY, deltaY in
+                            draggingLayerOffsetY = deltaY
+                            guard let currentIdx = orderedIDs.firstIndex(of: id) else { return false }
+                            if currentIdx > 0 {
+                                let prevID = orderedIDs[currentIdx - 1]
+                                if let prevFrame = rowFrames[prevID], visualMidY < prevFrame.midY {
+                                    withAnimation(.spring(response: 0.22, dampingFraction: 0.86)) {
+                                        draggingLayerOffsetY = 0
+                                        viewModel.moveLayers(
+                                            fromReversedOffsets: IndexSet(integer: currentIdx),
+                                            toReversedOffset: currentIdx - 1
+                                        )
+                                    }
+                                    UISelectionFeedbackGenerator().selectionChanged()
+                                    return true
+                                }
                             }
-                        )
-                        .listRowInsets(EdgeInsets(top: 5, leading: isSelecting ? 8 : 12, bottom: 5, trailing: isSelecting ? 8 : 12))
-                        .listRowSeparator(.hidden)
-                        .listRowBackground(Color.clear)
-                }
-                .onMove { source, destination in
-                    viewModel.moveLayers(fromReversedOffsets: source, toReversedOffset: destination)
-                }
-                .deleteDisabled(true)
-            }
-            .listStyle(.plain)
-            .scrollContentBackground(.hidden)
-            .coordinateSpace(name: "layersPanelList")
-            .environment(\.editMode, .constant(isSelecting ? .active : .inactive))
-            .simultaneousGesture(
-                DragGesture(minimumDistance: 12, coordinateSpace: .named("layersPanelList"))
-                    .onChanged { value in
-                        guard isSelecting else { return }
-                        if !isSwipeSelecting {
-                            guard value.startLocation.x <= 58,
-                                  abs(value.translation.height) > abs(value.translation.width) * 1.15 else { return }
-                            isSwipeSelecting = true
+                            if currentIdx + 1 < orderedIDs.count {
+                                let nextID = orderedIDs[currentIdx + 1]
+                                if let nextFrame = rowFrames[nextID], visualMidY > nextFrame.midY {
+                                    withAnimation(.spring(response: 0.22, dampingFraction: 0.86)) {
+                                        draggingLayerOffsetY = 0
+                                        viewModel.moveLayers(
+                                            fromReversedOffsets: IndexSet(integer: currentIdx),
+                                            toReversedOffset: currentIdx + 2
+                                        )
+                                    }
+                                    UISelectionFeedbackGenerator().selectionChanged()
+                                    return true
+                                }
+                            }
+                            return false
+                        },
+                        onReorderEnded: {
+                            withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                                draggingLayerID = nil
+                                draggingLayerOffsetY = 0
+                            }
                         }
-                        handleSwipeSelect(atY: value.location.y)
-                    }
-                    .onEnded { _ in
-                        isSwipeSelecting = false
-                        swipeAnchorID = nil
-                        swipeTargetState = nil
-                        preSwipeSelection = nil
-                    }
-            )
+                    )
+                    .allowsHitTesting(false)
+                }
+            }
             Divider()
             Text(LocalizedStringKey(isSelecting ? "点击或在左侧勾选栏上下滑动快速多选，点击右上角合并，拖拽右侧三条杠排序。" : "仅当前选中且未锁定的图层可编辑。长按或点右上角选择按钮可拖拽排序与合并。"))
                 .font(.footnote)
                 .foregroundStyle(.secondary)
                 .padding(12)
+        }
+        .onChange(of: isSelecting) { selecting in
+            if !selecting {
+                draggingLayerID = nil
+                draggingLayerOffsetY = 0
+            }
         }
         .alert("重命名图层", isPresented: Binding(
             get: { renamingLayer != nil },
@@ -8749,43 +8773,6 @@ struct LayersPanel: View {
             selectedLayerIDs.insert(layerID)
         }
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-    }
-
-    private func handleSwipeSelect(atY y: CGFloat) {
-        let ordered = reversedLayers
-        guard !ordered.isEmpty else { return }
-        let validIDs = Set(ordered.map(\.id))
-        let activeFrames = frameTracker.frames.filter { validIDs.contains($0.key) }
-        let hitID: UUID? = activeFrames.first(where: { y >= $0.value.minY - 4 && y <= $0.value.maxY + 4 })?.key
-            ?? activeFrames.min(by: { abs($0.value.midY - y) < abs($1.value.midY - y) })?.key
-        guard let hitID else { return }
-
-        if swipeAnchorID == nil {
-            swipeAnchorID = hitID
-            preSwipeSelection = selectedLayerIDs
-            swipeTargetState = !selectedLayerIDs.contains(hitID)
-        }
-        guard let anchorID = swipeAnchorID,
-              let target = swipeTargetState,
-              let base = preSwipeSelection,
-              let anchorIdx = ordered.firstIndex(where: { $0.id == anchorID }),
-              let hitIdx = ordered.firstIndex(where: { $0.id == hitID }) else { return }
-
-        let lo = min(anchorIdx, hitIdx)
-        let hi = max(anchorIdx, hitIdx)
-        var next = base
-        for idx in lo...hi {
-            let id = ordered[idx].id
-            if target {
-                next.insert(id)
-            } else {
-                next.remove(id)
-            }
-        }
-        if next != selectedLayerIDs {
-            selectedLayerIDs = next
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        }
     }
 
     private var headerBar: some View {
@@ -8904,7 +8891,7 @@ struct LayersPanel: View {
                     .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder(active ? Color.white.opacity(0.35) : Color.black.opacity(0.12), lineWidth: 0.8)
+                            .strokeBorder(active ? Color.white.opacity(0.35) : Color.primary.opacity(0.14), lineWidth: 0.8)
                     )
                     .shadow(color: .black.opacity(0.07), radius: 2, y: 1)
 
@@ -8989,6 +8976,13 @@ struct LayersPanel: View {
                                 .frame(width: 26, height: 28)
                         }
                         .buttonStyle(.plain)
+                    } else {
+                        Image(systemName: "line.3.horizontal")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 32, height: 34)
+                            .contentShape(Rectangle())
+                            .accessibilityLabel("拖拽排序")
                     }
                 }
             }
@@ -9030,13 +9024,291 @@ struct LayersPanel: View {
     }
 }
 
+private struct LayerRowBoundsKey: PreferenceKey {
+    static var defaultValue: [UUID: CGRect] { [:] }
+    static func reduce(value: inout [UUID: CGRect], nextValue: () -> [UUID: CGRect]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, new in new })
+    }
+}
+
+/// Pure local UIKit gesture host for LayersPanel:
+/// - Left checkbox column vertical slide -> batch multi-select (blocks ScrollView scrolling via `require(toFail:)`)
+/// - Right 3-bar handle vertical drag -> pure local in-panel layer reorder (NEVER creates a UIDragInteraction / system Split View!)
+/// - Single tap anywhere on circle/row -> passes through cleanly to SwiftUI Button/onTapGesture.
+private struct LayerPanelGestureHost: UIViewRepresentable {
+    let enabled: Bool
+    let orderedIDs: [UUID]
+    let frames: [UUID: CGRect]
+    let selection: Binding<Set<UUID>>
+    let onReorderBegan: (UUID) -> Void
+    let onReorderChanged: (UUID, CGFloat, CGFloat) -> Bool
+    let onReorderEnded: () -> Void
+
+    func makeUIView(context: Context) -> LayerPanelGestureView { LayerPanelGestureView() }
+
+    func updateUIView(_ view: LayerPanelGestureView, context: Context) {
+        view.isActiveMode = enabled
+        view.orderedIDs = orderedIDs
+        view.frames = frames
+        view.readSelection = { selection.wrappedValue }
+        view.writeSelection = { selection.wrappedValue = $0 }
+        view.onReorderBegan = onReorderBegan
+        view.onReorderChanged = onReorderChanged
+        view.onReorderEnded = onReorderEnded
+        if !enabled { view.cancelActiveGesture() }
+    }
+
+    static func dismantleUIView(_ view: LayerPanelGestureView, coordinator: ()) {
+        view.detach()
+    }
+}
+
+private final class LayerPanelGestureView: UIView, UIGestureRecognizerDelegate {
+    private enum Mode { case none, sweepSelect, reorder }
+
+    var isActiveMode = false
+    var orderedIDs: [UUID] = []
+    var frames: [UUID: CGRect] = [:]
+    var readSelection: (() -> Set<UUID>)?
+    var writeSelection: ((Set<UUID>) -> Void)?
+    var onReorderBegan: ((UUID) -> Void)?
+    var onReorderChanged: ((UUID, CGFloat, CGFloat) -> Bool)?
+    var onReorderEnded: (() -> Void)?
+
+    private weak var scroll: UIScrollView?
+    private lazy var pan = UIPanGestureRecognizer(target: self, action: #selector(handlePan))
+    private var mode: Mode = .none
+
+    // Sweep-select state
+    private var sweepAnchorIdx = 0
+    private var sweepLastIdx: Int?
+    private var sweepBaseSelection: Set<UUID> = []
+    private var sweepTargetSelect = true
+
+    // Local reorder state
+    private var reorderID: UUID?
+    private var reorderAnchorY: CGFloat = 0
+    private var reorderRowInitialMidY: CGFloat = 0
+
+    private var edgeScrollLink: CADisplayLink?
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        detach()
+        guard window != nil else { return }
+        var parent = superview
+        while let v = parent {
+            if let s = v as? UIScrollView {
+                scroll = s
+                pan.maximumNumberOfTouches = 1
+                pan.delegate = self
+                s.addGestureRecognizer(pan)
+                s.panGestureRecognizer.require(toFail: pan)
+                break
+            }
+            parent = v.superview
+        }
+    }
+
+    func detach() {
+        cancelActiveGesture()
+        scroll?.removeGestureRecognizer(pan)
+        scroll = nil
+    }
+
+    func cancelActiveGesture() {
+        stopEdgeScroll()
+        if mode == .reorder { onReorderEnded?() }
+        mode = .none
+        reorderID = nil
+        sweepLastIdx = nil
+    }
+
+    private func hitRow(at point: CGPoint) -> (index: Int, id: UUID, rect: CGRect)? {
+        for (idx, id) in orderedIDs.enumerated() {
+            if let rect = frames[id], rect.insetBy(dx: -4, dy: -5).contains(point) {
+                return (idx, id, rect)
+            }
+        }
+        return nil
+    }
+
+    private func nearestRowIndex(atY y: CGFloat) -> Int? {
+        var bestIdx: Int?
+        var bestDist = CGFloat.greatestFiniteMagnitude
+        for (idx, id) in orderedIDs.enumerated() {
+            guard let rect = frames[id] else { continue }
+            if y >= rect.minY - 5 && y <= rect.maxY + 5 { return idx }
+            let d = abs(rect.midY - y)
+            if d < bestDist {
+                bestDist = d
+                bestIdx = idx
+            }
+        }
+        return bestIdx
+    }
+
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard gestureRecognizer === pan else { return super.gestureRecognizerShouldBegin(gestureRecognizer) }
+        guard isActiveMode, !orderedIDs.isEmpty else { return false }
+        let delta = pan.translation(in: self)
+        let current = pan.location(in: self)
+        let origin = CGPoint(x: current.x - delta.x, y: current.y - delta.y)
+        guard let hit = hitRow(at: origin) else { return false }
+
+        // Left checkbox column -> claim for vertical sweep multi-selection (never scrolls list)
+        if origin.x - hit.rect.minX <= 54 {
+            mode = .sweepSelect
+            sweepAnchorIdx = hit.index
+            return true
+        }
+        // Right 3-bar handle -> claim for pure local layer reorder (never triggers Split View)
+        if hit.rect.maxX - origin.x <= 48 {
+            mode = .reorder
+            reorderID = hit.id
+            reorderAnchorY = origin.y
+            reorderRowInitialMidY = hit.rect.midY
+            return true
+        }
+        return false
+    }
+
+    @objc private func handlePan() {
+        switch mode {
+        case .sweepSelect:
+            handleSweepPan()
+        case .reorder:
+            handleReorderPan()
+        case .none:
+            break
+        }
+    }
+
+    private func handleSweepPan() {
+        switch pan.state {
+        case .began:
+            let base = readSelection?() ?? []
+            sweepBaseSelection = base
+            if orderedIDs.indices.contains(sweepAnchorIdx) {
+                sweepTargetSelect = !base.contains(orderedIDs[sweepAnchorIdx])
+            }
+            sweepLastIdx = nil
+            startEdgeScroll()
+            applySweep(atY: pan.location(in: self).y)
+        case .changed:
+            applySweep(atY: pan.location(in: self).y)
+        case .ended:
+            applySweep(atY: pan.location(in: self).y)
+            stopEdgeScroll()
+            mode = .none
+            sweepLastIdx = nil
+        default:
+            writeSelection?(sweepBaseSelection)
+            stopEdgeScroll()
+            mode = .none
+            sweepLastIdx = nil
+        }
+    }
+
+    private func applySweep(atY y: CGFloat) {
+        guard let hitIdx = nearestRowIndex(atY: y), hitIdx != sweepLastIdx else { return }
+        sweepLastIdx = hitIdx
+        let lo = min(sweepAnchorIdx, hitIdx)
+        let hi = max(sweepAnchorIdx, hitIdx)
+        var next = sweepBaseSelection
+        for i in lo...hi where orderedIDs.indices.contains(i) {
+            if sweepTargetSelect {
+                next.insert(orderedIDs[i])
+            } else {
+                next.remove(orderedIDs[i])
+            }
+        }
+        writeSelection?(next)
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
+
+    private func handleReorderPan() {
+        guard let id = reorderID else { cancelActiveGesture(); return }
+        switch pan.state {
+        case .began:
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            onReorderBegan?(id)
+            startEdgeScroll()
+            updateReorderPosition()
+        case .changed:
+            updateReorderPosition()
+        default:
+            stopEdgeScroll()
+            onReorderEnded?()
+            mode = .none
+            reorderID = nil
+        }
+    }
+
+    private func updateReorderPosition() {
+        guard let id = reorderID else { return }
+        let curY = pan.location(in: self).y
+        let deltaY = curY - reorderAnchorY
+        let currentFrameMidY = frames[id]?.midY ?? reorderRowInitialMidY
+        let visualMidY = currentFrameMidY + deltaY
+        let swapped = onReorderChanged?(id, visualMidY, deltaY) ?? false
+        if swapped {
+            reorderAnchorY = curY
+            if let updatedRect = frames[id] {
+                reorderRowInitialMidY = updatedRect.midY
+            }
+        }
+    }
+
+    private func startEdgeScroll() {
+        guard edgeScrollLink == nil else { return }
+        let link = CADisplayLink(target: self, selector: #selector(edgeScrollTick))
+        link.add(to: .main, forMode: .common)
+        edgeScrollLink = link
+    }
+
+    private func stopEdgeScroll() {
+        edgeScrollLink?.invalidate()
+        edgeScrollLink = nil
+    }
+
+    @objc private func edgeScrollTick() {
+        guard let scroll, let link = edgeScrollLink, mode != .none else { return }
+        let yInScroll = pan.location(in: scroll).y - scroll.bounds.minY
+        let edgeZone: CGFloat = 42
+        var speed: CGFloat = 0
+        if yInScroll < edgeZone {
+            speed = -min(1, max(0, (edgeZone - yInScroll) / edgeZone))
+        } else if yInScroll > scroll.bounds.height - edgeZone {
+            speed = min(1, max(0, (yInScroll - (scroll.bounds.height - edgeZone)) / edgeZone))
+        }
+        guard abs(speed) > 0.01 else { return }
+        let dt = CGFloat(min(0.05, max(0.004, link.targetTimestamp - link.timestamp)))
+        let lower = -scroll.adjustedContentInset.top
+        let upper = max(lower, scroll.contentSize.height - scroll.bounds.height + scroll.adjustedContentInset.bottom)
+        let nextY = min(upper, max(lower, scroll.contentOffset.y + speed * 420 * dt))
+        guard abs(nextY - scroll.contentOffset.y) > 0.2 else { return }
+        scroll.contentOffset.y = nextY
+        if mode == .sweepSelect {
+            applySweep(atY: pan.location(in: self).y)
+        } else if mode == .reorder {
+            updateReorderPosition()
+        }
+    }
+}
+
 private struct LayerThumbnailView: View {
     @ObservedObject var viewModel: EditorViewModel
+    @Environment(\.colorScheme) private var colorScheme
+    @AppStorage(NightPaper.enabledKey) private var nightPaperEnabled = true
+    @AppStorage(NightPaper.grayKey) private var nightPaperGray = NightPaper.defaultGray
     let page: Int
     let layer: InkLayer
     @State private var rendered: (key: String, image: UIImage)?
 
     var body: some View {
+        let _ = nightPaperGray
+        let useNight = (colorScheme == .dark) && nightPaperEnabled
         let viewport = viewModel.currentVisibleRect(for: page)
         let vpSig = viewModel.layerViewportSignature(for: viewport)
         let key = "\(viewModel.pageID(for: page).uuidString)-\(layer.id.uuidString)-\(viewModel.previewRevision(for: page))-\(vpSig)"
@@ -9046,9 +9318,9 @@ private struct LayerThumbnailView: View {
             ?? rendered?.image
             ?? viewModel.latestLayerThumbnail(page: page, layerID: layer.id)
         return ZStack {
-            Color.white
+            useNight ? NightPaper.backgroundColor : Color.white
             if let displayImage {
-                Image(uiImage: displayImage)
+                Image(uiImage: useNight ? NightPaper.image(displayImage) : displayImage)
                     .resizable()
                     .interpolation(.high)
                     .scaledToFit()
@@ -9510,8 +9782,16 @@ private struct PageDragItemModifier: ViewModifier {
     let page: Int
     let chosen: Set<Int>
     let coordinateSpaceName: String
+    @Environment(\.colorScheme) private var colorScheme
+    @AppStorage(NightPaper.enabledKey) private var nightPaperEnabled = true
+    @AppStorage(NightPaper.grayKey) private var nightPaperGray = NightPaper.defaultGray
 
     func body(content: Content) -> some View {
+        let _ = nightPaperGray
+        let useNight = (colorScheme == .dark) && nightPaperEnabled
+        let cardBG = useNight
+            ? NightPaper.backgroundColor
+            : (colorScheme == .dark ? Color(uiColor: .secondarySystemBackground) : Color.white)
         let group = chosen.contains(page) ? chosen.sorted() : [page]
         return content
             .background {
@@ -9536,24 +9816,26 @@ private struct PageDragItemModifier: ViewModifier {
                     ZStack(alignment: .topLeading) {
                         Group {
                             if let cached = model.cachedPreview(entry.id, maxDimension: 260) {
-                                Image(uiImage: cached)
+                                Image(uiImage: useNight ? NightPaper.image(cached) : cached)
                                     .resizable()
                                     .scaledToFit()
                             } else {
-                                Color(uiColor: .secondarySystemBackground)
+                                cardBG
                             }
                         }
                         .frame(width: 124, height: 162)
-                        .background(Color(uiColor: .secondarySystemBackground))
+                        .background(cardBG)
                         if group.count > 1 && isFront {
                             Image(systemName: "checkmark.circle.fill")
                                 .font(.system(size: 16))
                                 .foregroundStyle(.teal)
-                                .background(.white, in: Circle())
+                                .background(colorScheme == .dark ? Color(uiColor: .systemBackground) : .white, in: Circle())
                                 .padding(6)
                         }
                     }
                 }
+                .environment(\.colorScheme, colorScheme)
+                .preferredColorScheme(colorScheme)
             }
     }
 }

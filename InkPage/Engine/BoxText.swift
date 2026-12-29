@@ -25,6 +25,7 @@ enum InkBoxIcons {
         case italic
         case underline
         case strikethrough
+        case code
         case textHighlight
         case link
         case checklist
@@ -315,6 +316,20 @@ enum InkBoxIcons {
                 p.lineWidth = weight / s
                 p.stroke()
 
+            case .code:
+                // Geometric editorial < / > code icon
+                let p = UIBezierPath()
+                p.move(to: CGPoint(x: 8.2, y: 7.4))
+                p.addLine(to: CGPoint(x: 3.6, y: 12.0))
+                p.addLine(to: CGPoint(x: 8.2, y: 16.6))
+                p.move(to: CGPoint(x: 15.8, y: 7.4))
+                p.addLine(to: CGPoint(x: 20.4, y: 12.0))
+                p.addLine(to: CGPoint(x: 15.8, y: 16.6))
+                p.move(to: CGPoint(x: 13.6, y: 5.8))
+                p.addLine(to: CGPoint(x: 10.4, y: 18.2))
+                p.lineWidth = weight / s
+                p.stroke()
+
             case .textHighlight:
                 // Chisel marker nib over solid highlight bar
                 let nib = UIBezierPath()
@@ -527,6 +542,11 @@ enum InkBoxIcons {
 
 // MARK: - Rich Text Runs & Paper/Border Model
 
+extension NSAttributedString.Key {
+    static let inkCode = NSAttributedString.Key("com.lou.inkpage.code")
+    static let inkCheckboxGlyph = NSAttributedString.Key("com.lou.inkpage.checkboxGlyph")
+}
+
 enum BoxTextPreset: String, CaseIterable {
     case body = "正文"
     case title = "标题"
@@ -574,6 +594,7 @@ struct BoxRun: Codable, Hashable {
     var lineHeightMultiple: Double? = nil
     var highlight: String?
     var link: String?
+    var isCode: Bool? = nil
 
     init(_ attrs: [NSAttributedString.Key:Any], range: NSRange, base: CGFloat) {
         let font = attrs[.font] as? UIFont ?? UIFont.systemFont(ofSize: base)
@@ -595,13 +616,21 @@ struct BoxRun: Codable, Hashable {
         } else {
             lineHeightMultiple = nil
         }
-        highlight = (attrs[.backgroundColor] as? UIColor)?.hexString
+        let codeActive = (attrs[.inkCode] as? Bool) == true
+        isCode = codeActive ? true : nil
+        highlight = codeActive ? nil : (attrs[.backgroundColor] as? UIColor)?.hexString
         link = (attrs[.link] as? URL)?.absoluteString ?? (attrs[.link] as? String)
     }
 
     func attributes(_ base: CGFloat) -> [NSAttributedString.Key:Any] {
         let size = max(0.1, ratio * base)
-        let font = UIFont(name: face, size: size) ?? StrokeRenderer.annotationFont(size: size, bold: bold, italic: italic)
+        let font: UIFont
+        if isCode == true {
+            font = UIFont(name: face, size: size)
+                ?? UIFont.monospacedSystemFont(ofSize: size, weight: bold ? .semibold : .regular)
+        } else {
+            font = UIFont(name: face, size: size) ?? StrokeRenderer.annotationFont(size: size, bold: bold, italic: italic)
+        }
         let style = NSMutableParagraphStyle()
         style.alignment = NSTextAlignment(rawValue: alignment) ?? .natural
         style.headIndent = indent * base
@@ -612,7 +641,11 @@ struct BoxRun: Codable, Hashable {
         var attrs: [NSAttributedString.Key:Any] = [.font: font, .foregroundColor: UIColor(hex: color), .paragraphStyle: style]
         if underline { attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue }
         if strikethrough == true { attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }
-        if let highlight { attrs[.backgroundColor] = UIColor(hex: highlight) }
+        if isCode == true {
+            attrs[.inkCode] = true
+        } else if let highlight {
+            attrs[.backgroundColor] = UIColor(hex: highlight)
+        }
         if let link, let url = URL(string: link) { attrs[.link] = url }
         return attrs
     }
@@ -763,17 +796,363 @@ struct BoxPaper: Codable, Equatable {
     }
 }
 
+// MARK: - Code Block & Interactive Checkbox Decoration Engine
+
+enum BoxTextDecorationDrawer {
+    struct CheckboxItem {
+        let glyphRange: NSRange
+        let checked: Bool
+        let paragraphRange: NSRange
+    }
+
+    static func checkboxItems(in text: NSString) -> [CheckboxItem] {
+        let len = text.length
+        guard len > 0 else { return [] }
+        var items: [CheckboxItem] = []
+        var loc = 0
+        while loc < len {
+            let para = text.paragraphRange(for: NSRange(location: loc, length: 0))
+            if para.length >= 2 {
+                let prefix = text.substring(with: NSRange(location: para.location, length: 2))
+                if prefix == "☐ " {
+                    items.append(CheckboxItem(
+                        glyphRange: NSRange(location: para.location, length: 1),
+                        checked: false,
+                        paragraphRange: para
+                    ))
+                } else if prefix == "☑ " {
+                    items.append(CheckboxItem(
+                        glyphRange: NSRange(location: para.location, length: 1),
+                        checked: true,
+                        paragraphRange: para
+                    ))
+                }
+            }
+            let nextLoc = NSMaxRange(para)
+            if nextLoc <= loc { break }
+            loc = nextLoc
+        }
+        return items
+    }
+
+    /// Makes raw Unicode "☐" / "☑" glyphs transparent while keeping their exact layout width so
+    /// crisp vector interactive checkboxes render in their place without double-glyph overlap,
+    /// and ensures checked ("☑ ") items consistently render with subtle muted completion styling.
+    static func maskingCheckboxGlyphs(in attributed: NSAttributedString) -> NSAttributedString {
+        let items = checkboxItems(in: attributed.string as NSString)
+        guard !items.isEmpty else { return attributed }
+        let mutable = NSMutableAttributedString(attributedString: attributed)
+        let ns = mutable.string as NSString
+        for item in items {
+            mutable.addAttribute(.foregroundColor, value: UIColor.clear, range: item.glyphRange)
+            mutable.addAttribute(.inkCheckboxGlyph, value: true, range: item.glyphRange)
+            if item.checked {
+                let bodyStart = item.paragraphRange.location + 2
+                let rawPara = ns.substring(with: item.paragraphRange)
+                let bodyEnd = NSMaxRange(item.paragraphRange) - (rawPara.hasSuffix("\n") ? 1 : 0)
+                if bodyEnd > bodyStart {
+                    let bodyRange = NSRange(location: bodyStart, length: bodyEnd - bodyStart)
+                    mutable.enumerateAttributes(in: bodyRange) { attrs, sub, _ in
+                        let col = (attrs[.foregroundColor] as? UIColor) ?? UIColor(hex: "#1C1C1E")
+                        if col.cgColor.alpha > 0.55 {
+                            mutable.addAttribute(.foregroundColor, value: col.withAlphaComponent(0.48), range: sub)
+                        }
+                        if (attrs[.strikethroughStyle] as? Int ?? 0) == 0 {
+                            mutable.addAttribute(.strikethroughStyle, value: NSUnderlineStyle.single.rawValue, range: sub)
+                        }
+                    }
+                }
+            }
+        }
+        return mutable
+    }
+
+    static func drawCodeBackgrounds(
+        layoutManager: NSLayoutManager,
+        textContainer: NSTextContainer,
+        textOrigin: CGPoint,
+        attributed: NSAttributedString,
+        scale: CGFloat,
+        isDarkPaper: Bool,
+        in context: CGContext
+    ) {
+        let fullLen = attributed.length
+        guard fullLen > 0 else { return }
+        let ns = attributed.string as NSString
+        let fillColor = isDarkPaper
+            ? UIColor.white.withAlphaComponent(0.11)
+            : UIColor(hex: "#EEF2F7")
+        let borderColor = isDarkPaper
+            ? UIColor.white.withAlphaComponent(0.18)
+            : UIColor(hex: "#D5DDE8")
+
+        // Group contiguous full-paragraph code runs into unified Notability-style code cards,
+        // and draw inline code spans as crisp rounded pills.
+        var codeRuns: [NSRange] = []
+        attributed.enumerateAttribute(.inkCode, in: NSRange(location: 0, length: fullLen)) { val, range, _ in
+            guard (val as? Bool) == true, range.length > 0 else { return }
+            codeRuns.append(range)
+        }
+        guard !codeRuns.isEmpty else { return }
+
+        context.saveGState()
+        defer { context.restoreGState() }
+
+        for runRange in codeRuns {
+            let paraRange = ns.paragraphRange(for: runRange)
+            let isBlock = (runRange.location <= paraRange.location && NSMaxRange(runRange) >= max(paraRange.location, NSMaxRange(paraRange) - 1))
+                && (ns.substring(with: runRange).contains("\n") || NSMaxRange(runRange) >= NSMaxRange(paraRange) - 1)
+            let glyphRange = layoutManager.glyphRange(forCharacterRange: runRange, actualCharacterRange: nil)
+            guard glyphRange.length > 0 else { continue }
+
+            if isBlock {
+                var unionRect = CGRect.null
+                layoutManager.enumerateLineFragments(forGlyphRange: glyphRange) { lineRect, _, _, _, _ in
+                    unionRect = unionRect.isNull ? lineRect : unionRect.union(lineRect)
+                }
+                guard !unionRect.isNull else { continue }
+                let blockRect = CGRect(
+                    x: textOrigin.x - 3 * scale,
+                    y: textOrigin.y + unionRect.minY - 2 * scale,
+                    width: max(unionRect.width + 6 * scale, textContainer.size.width + 6 * scale),
+                    height: unionRect.height + 4 * scale
+                )
+                let path = UIBezierPath(roundedRect: blockRect, cornerRadius: 6 * scale).cgPath
+                context.setFillColor(fillColor.cgColor)
+                context.addPath(path)
+                context.fillPath()
+                context.setStrokeColor(borderColor.cgColor)
+                context.setLineWidth(0.8 * scale)
+                context.addPath(path)
+                context.strokePath()
+            } else {
+                var rects: [CGRect] = []
+                layoutManager.enumerateEnclosingRects(forGlyphRange: glyphRange, withinSelectedGlyphRange: NSRange(location: NSNotFound, length: 0), in: textContainer) { rect, _ in
+                    guard !rect.isEmpty else { return }
+                    rects.append(rect.offsetBy(dx: textOrigin.x, dy: textOrigin.y))
+                }
+                for raw in rects {
+                    let pill = raw.insetBy(dx: -2.2 * scale, dy: -0.8 * scale)
+                    let path = UIBezierPath(roundedRect: pill, cornerRadius: 4 * scale).cgPath
+                    context.setFillColor(fillColor.cgColor)
+                    context.addPath(path)
+                    context.fillPath()
+                    context.setStrokeColor(borderColor.cgColor)
+                    context.setLineWidth(0.65 * scale)
+                    context.addPath(path)
+                    context.strokePath()
+                }
+            }
+        }
+    }
+
+    static func checkboxRect(
+        for item: CheckboxItem,
+        layoutManager: NSLayoutManager,
+        textContainer: NSTextContainer,
+        textOrigin: CGPoint,
+        attributed: NSAttributedString,
+        scale: CGFloat
+    ) -> CGRect? {
+        guard NSMaxRange(item.glyphRange) <= attributed.length else { return nil }
+        let gRange = layoutManager.glyphRange(forCharacterRange: item.glyphRange, actualCharacterRange: nil)
+        guard gRange.length > 0 else { return nil }
+        let raw = layoutManager.boundingRect(forGlyphRange: gRange, in: textContainer)
+        guard !raw.isEmpty else { return nil }
+        let font = attributed.attribute(.font, at: item.glyphRange.location, effectiveRange: nil) as? UIFont
+        let capH = font?.capHeight ?? (raw.height * 0.68)
+        let boxSize = max(9.5 * scale, min(raw.height * 0.78, capH * 1.18))
+        let cx = textOrigin.x + raw.midX
+        let cy = textOrigin.y + raw.midY
+        return CGRect(x: cx - boxSize * 0.5, y: cy - boxSize * 0.5, width: boxSize, height: boxSize)
+    }
+
+    static func drawCheckboxes(
+        layoutManager: NSLayoutManager,
+        textContainer: NSTextContainer,
+        textOrigin: CGPoint,
+        attributed: NSAttributedString,
+        scale: CGFloat,
+        isDarkPaper: Bool,
+        accentColor: UIColor,
+        in context: CGContext
+    ) {
+        let items = checkboxItems(in: attributed.string as NSString)
+        guard !items.isEmpty else { return }
+        context.saveGState()
+        defer { context.restoreGState() }
+
+        for item in items {
+            guard let boxRect = checkboxRect(
+                for: item,
+                layoutManager: layoutManager,
+                textContainer: textContainer,
+                textOrigin: textOrigin,
+                attributed: attributed,
+                scale: scale
+            ) else { continue }
+            let cornerR = boxRect.width * 0.27
+            let boxPath = UIBezierPath(roundedRect: boxRect, cornerRadius: cornerR).cgPath
+            if item.checked {
+                context.setFillColor(accentColor.cgColor)
+                context.addPath(boxPath)
+                context.fillPath()
+
+                // Crisp white checkmark inside filled rounded checkbox
+                let check = UIBezierPath()
+                check.move(to: CGPoint(x: boxRect.minX + boxRect.width * 0.25, y: boxRect.minY + boxRect.height * 0.53))
+                check.addLine(to: CGPoint(x: boxRect.minX + boxRect.width * 0.44, y: boxRect.minY + boxRect.height * 0.72))
+                check.addLine(to: CGPoint(x: boxRect.minX + boxRect.width * 0.77, y: boxRect.minY + boxRect.height * 0.30))
+                context.setStrokeColor(UIColor.white.cgColor)
+                context.setLineWidth(max(1.25 * scale, boxRect.width * 0.135))
+                context.setLineCap(.round)
+                context.setLineJoin(.round)
+                context.addPath(check.cgPath)
+                context.strokePath()
+            } else {
+                let strokeCol = isDarkPaper
+                    ? UIColor.white.withAlphaComponent(0.68)
+                    : accentColor.withAlphaComponent(0.72)
+                context.setFillColor(accentColor.withAlphaComponent(isDarkPaper ? 0.10 : 0.05).cgColor)
+                context.addPath(boxPath)
+                context.fillPath()
+                context.setStrokeColor(strokeCol.cgColor)
+                context.setLineWidth(max(1.1 * scale, boxRect.width * 0.105))
+                context.addPath(boxPath)
+                context.strokePath()
+            }
+        }
+    }
+
+    /// Unified TextKit 1 renderer for static canvas & PDF export: draws rounded code backgrounds,
+    /// text glyphs, and crisp vector interactive checkboxes with pixel parity to `BoxEditor`.
+    static func drawStyledText(
+        _ attributed: NSAttributedString,
+        in textRect: CGRect,
+        context: CGContext,
+        scale: CGFloat = 1,
+        isDarkPaper: Bool = false,
+        accentColor: UIColor = AppTheme.buttonUIColor
+    ) {
+        guard attributed.length > 0, textRect.width > 1, textRect.height > 1 else { return }
+        let prepared = maskingCheckboxGlyphs(in: attributed)
+        let storage = NSTextStorage(attributedString: prepared)
+        let lm = NSLayoutManager()
+        let tc = NSTextContainer(size: CGSize(width: textRect.width, height: max(textRect.height, 4096)))
+        tc.lineFragmentPadding = 0
+        lm.addTextContainer(tc)
+        storage.addLayoutManager(lm)
+        lm.ensureLayout(for: tc)
+
+        drawCodeBackgrounds(
+            layoutManager: lm,
+            textContainer: tc,
+            textOrigin: textRect.origin,
+            attributed: prepared,
+            scale: scale,
+            isDarkPaper: isDarkPaper,
+            in: context
+        )
+
+        let glyphRange = lm.glyphRange(for: tc)
+        if glyphRange.length > 0 {
+            lm.drawBackground(forGlyphRange: glyphRange, at: textRect.origin)
+            lm.drawGlyphs(forGlyphRange: glyphRange, at: textRect.origin)
+        }
+
+        drawCheckboxes(
+            layoutManager: lm,
+            textContainer: tc,
+            textOrigin: textRect.origin,
+            attributed: prepared,
+            scale: scale,
+            isDarkPaper: isDarkPaper,
+            accentColor: accentColor,
+            in: context
+        )
+    }
+
+    /// Hit-tests a page-space point against all checkboxes in a rendered `TextAnnotation`.
+    /// Returns the UTF-16 character location of the tapped checkbox ("☐"/"☑"), or nil.
+    static func hitTestCheckbox(at pagePoint: CGPoint, in annotation: TextAnnotation, hitSlop: CGFloat = 8) -> Int? {
+        let items = checkboxItems(in: annotation.text as NSString)
+        guard !items.isEmpty else { return nil }
+        let local = CGPoint(x: pagePoint.x - annotation.x, y: pagePoint.y - annotation.y)
+            .applying(CGAffineTransform(rotationAngle: -(annotation.rotation ?? 0)))
+        let insets = annotation.paper?.contentInsets ?? BoxPaper.baseContentInsets
+        let innerW = max(12, annotation.width - insets.left - insets.right)
+        let textOrigin = CGPoint(x: insets.left, y: insets.top)
+
+        let styled = StrokeRenderer.styledText(annotation)
+        let storage = NSTextStorage(attributedString: styled)
+        let lm = NSLayoutManager()
+        let tc = NSTextContainer(size: CGSize(width: innerW, height: .greatestFiniteMagnitude))
+        tc.lineFragmentPadding = 0
+        lm.addTextContainer(tc)
+        storage.addLayoutManager(lm)
+        lm.ensureLayout(for: tc)
+
+        for item in items {
+            if let rect = checkboxRect(
+                for: item,
+                layoutManager: lm,
+                textContainer: tc,
+                textOrigin: textOrigin,
+                attributed: styled,
+                scale: 1
+            ), rect.insetBy(dx: -hitSlop, dy: -hitSlop).contains(local) {
+                return item.glyphRange.location
+            }
+        }
+        return nil
+    }
+}
+
 // MARK: - Rich Inline Text Box Editor
 
+private final class CheckboxTapDelegate: NSObject, UIGestureRecognizerDelegate {
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        true
+    }
+}
+
 final class BoxEditor: UITextView {
+    var isEditingLocked = false
+    private let checkboxHaptic = UIImpactFeedbackGenerator(style: .light)
+    private let checkboxTapDelegate = CheckboxTapDelegate()
+    private var checkboxTapRecognizer: UITapGestureRecognizer?
+
+    convenience init() {
+        let storage = NSTextStorage()
+        let lm = NSLayoutManager()
+        let tc = NSTextContainer(size: .zero)
+        tc.widthTracksTextView = true
+        lm.addTextContainer(tc)
+        storage.addLayoutManager(lm)
+        self.init(frame: .zero, textContainer: tc)
+    }
+
     override init(frame: CGRect, textContainer: NSTextContainer?) {
         super.init(frame: frame, textContainer: textContainer)
         contentMode = .redraw
+        installCheckboxTapGesture()
     }
 
     required init?(coder: NSCoder) {
         super.init(coder: coder)
         contentMode = .redraw
+        installCheckboxTapGesture()
+    }
+
+    private func installCheckboxTapGesture() {
+        let tap = UITapGestureRecognizer(target: self, action: #selector(handleCheckboxTap(_:)))
+        tap.cancelsTouchesInView = false
+        tap.delegate = checkboxTapDelegate
+        addGestureRecognizer(tap)
+        checkboxTapRecognizer = tap
     }
 
     override var bounds: CGRect {
@@ -785,8 +1164,165 @@ final class BoxEditor: UITextView {
     }
 
     override func draw(_ rect: CGRect) {
-        if let c = UIGraphicsGetCurrentContext() { paper.draw(bounds, in: c, scale: unitScale) }
+        if let c = UIGraphicsGetCurrentContext() {
+            paper.draw(bounds, in: c, scale: unitScale)
+            let origin = CGPoint(x: textContainerInset.left, y: textContainerInset.top)
+            BoxTextDecorationDrawer.drawCodeBackgrounds(
+                layoutManager: layoutManager,
+                textContainer: textContainer,
+                textOrigin: origin,
+                attributed: textStorage,
+                scale: unitScale,
+                isDarkPaper: paper.isDarkBackground,
+                in: c
+            )
+        }
         super.draw(rect)
+        if let c = UIGraphicsGetCurrentContext() {
+            let origin = CGPoint(x: textContainerInset.left, y: textContainerInset.top)
+            BoxTextDecorationDrawer.drawCheckboxes(
+                layoutManager: layoutManager,
+                textContainer: textContainer,
+                textOrigin: origin,
+                attributed: textStorage,
+                scale: unitScale,
+                isDarkPaper: paper.isDarkBackground,
+                accentColor: AppTheme.buttonUIColor,
+                in: c
+            )
+        }
+    }
+
+    /// Ensures every "☐ "/"☑ " prefix glyph in `textStorage` stays transparent so vector checkboxes draw cleanly,
+    /// and restores subtle completion styling on checked ("☑ ") rows when reopening an existing note.
+    func normalizeCheckboxGlyphAttributes() {
+        let ns = textStorage.string as NSString
+        let items = BoxTextDecorationDrawer.checkboxItems(in: ns)
+        guard !items.isEmpty else { return }
+        textStorage.beginEditing()
+        for item in items {
+            textStorage.addAttribute(.foregroundColor, value: UIColor.clear, range: item.glyphRange)
+            textStorage.addAttribute(.inkCheckboxGlyph, value: true, range: item.glyphRange)
+            if item.checked {
+                let bodyStart = item.paragraphRange.location + 2
+                let rawPara = ns.substring(with: item.paragraphRange)
+                let bodyEnd = NSMaxRange(item.paragraphRange) - (rawPara.hasSuffix("\n") ? 1 : 0)
+                if bodyEnd > bodyStart {
+                    let bodyRange = NSRange(location: bodyStart, length: bodyEnd - bodyStart)
+                    let snap = NSAttributedString(attributedString: textStorage.attributedSubstring(from: bodyRange))
+                    snap.enumerateAttributes(in: NSRange(location: 0, length: snap.length)) { attrs, sub, _ in
+                        var next = attrs
+                        let absRange = NSRange(location: bodyStart + sub.location, length: sub.length)
+                        let col = (attrs[.foregroundColor] as? UIColor) ?? (paper.isDarkBackground ? .white : UIColor(hex: "#1C1C1E"))
+                        if col.cgColor.alpha > 0.55 {
+                            next[.foregroundColor] = col.withAlphaComponent(0.48)
+                        }
+                        if (attrs[.strikethroughStyle] as? Int ?? 0) == 0 {
+                            next[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
+                        }
+                        self.textStorage.setAttributes(next, range: absRange)
+                    }
+                }
+            }
+        }
+        textStorage.endEditing()
+        setNeedsDisplay()
+    }
+
+    /// Keeps zero-length caret cleanly to the right of any checklist prefix ("☐ "/"☑ ")
+    /// and guarantees `typingAttributes` never inherits the hidden checkbox glyph's clear color.
+    func sanitizeSelectionAndTypingAttributes() {
+        let ns = textStorage.string as NSString
+        guard ns.length > 0 else { return }
+        if selectedRange.length == 0 && selectedRange.location <= ns.length {
+            let loc = min(selectedRange.location, max(0, ns.length - 1))
+            let para = ns.paragraphRange(for: NSRange(location: loc, length: 0))
+            if para.length >= 2 {
+                let prefix = ns.substring(with: NSRange(location: para.location, length: 2))
+                if (prefix == "☐ " || prefix == "☑ ")
+                    && selectedRange.location >= para.location
+                    && selectedRange.location < para.location + 2 {
+                    selectedRange = NSRange(location: min(ns.length, para.location + 2), length: 0)
+                }
+            }
+        }
+        if (typingAttributes[.inkCheckboxGlyph] as? Bool) == true
+            || ((typingAttributes[.foregroundColor] as? UIColor)?.cgColor.alpha ?? 1) < 0.05 {
+            typingAttributes = cleanUncheckedTypingAttributes(from: typingAttributes)
+        }
+    }
+
+    @objc private func handleCheckboxTap(_ gesture: UITapGestureRecognizer) {
+        guard !isEditingLocked else { return }
+        let pt = gesture.location(in: self)
+        let origin = CGPoint(x: textContainerInset.left, y: textContainerInset.top)
+        let hitSlop = max(8 * unitScale, 8)
+        let items = BoxTextDecorationDrawer.checkboxItems(in: textStorage.string as NSString)
+        for item in items {
+            if let rect = BoxTextDecorationDrawer.checkboxRect(
+                for: item,
+                layoutManager: layoutManager,
+                textContainer: textContainer,
+                textOrigin: origin,
+                attributed: textStorage,
+                scale: unitScale
+            ), rect.insetBy(dx: -hitSlop, dy: -hitSlop).contains(pt) {
+                toggleCheckbox(atParagraphLocation: item.paragraphRange.location)
+                return
+            }
+        }
+    }
+
+    func toggleCheckbox(atParagraphLocation paraLoc: Int) {
+        let ns = textStorage.string as NSString
+        guard paraLoc >= 0, paraLoc + 2 <= ns.length else { return }
+        let prefix = ns.substring(with: NSRange(location: paraLoc, length: 2))
+        guard prefix == "☐ " || prefix == "☑ " else { return }
+        let willCheck = (prefix == "☐ ")
+        let para = ns.paragraphRange(for: NSRange(location: paraLoc, length: 0))
+        let savedSelection = selectedRange
+
+        unmarkText()
+        textStorage.beginEditing()
+        var glyphAttrs = textStorage.attributes(at: paraLoc, effectiveRange: nil)
+        glyphAttrs[.foregroundColor] = UIColor.clear
+        glyphAttrs[.inkCheckboxGlyph] = true
+        glyphAttrs.removeValue(forKey: .strikethroughStyle)
+        textStorage.replaceCharacters(
+            in: NSRange(location: paraLoc, length: 1),
+            with: NSAttributedString(string: willCheck ? "☑" : "☐", attributes: glyphAttrs)
+        )
+        // Update completion styling (strikethrough + subtle muted opacity) on the task item's body text.
+        let bodyStart = paraLoc + 2
+        let bodyEnd = NSMaxRange(para) - (ns.substring(with: para).hasSuffix("\n") ? 1 : 0)
+        if bodyEnd > bodyStart {
+            let bodyRange = NSRange(location: bodyStart, length: bodyEnd - bodyStart)
+            let snapshot = NSAttributedString(attributedString: textStorage.attributedSubstring(from: bodyRange))
+            snapshot.enumerateAttributes(in: NSRange(location: 0, length: snapshot.length)) { attrs, sub, _ in
+                var next = attrs
+                let absRange = NSRange(location: bodyStart + sub.location, length: sub.length)
+                let curColor = (attrs[.foregroundColor] as? UIColor) ?? (paper.isDarkBackground ? .white : UIColor(hex: "#1C1C1E"))
+                if willCheck {
+                    next[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
+                    next[.foregroundColor] = curColor.withAlphaComponent(0.48)
+                } else {
+                    next.removeValue(forKey: .strikethroughStyle)
+                    next[.foregroundColor] = curColor.withAlphaComponent(1.0)
+                }
+                self.textStorage.setAttributes(next, range: absRange)
+            }
+        }
+        textStorage.endEditing()
+
+        // Keep caret out of the checkbox prefix glyph
+        if savedSelection.location < paraLoc + 2 && savedSelection.location >= paraLoc {
+            selectedRange = NSRange(location: min(textStorage.length, paraLoc + 2), length: 0)
+        } else {
+            selectedRange = savedSelection
+        }
+        checkboxHaptic.impactOccurred()
+        setNeedsDisplay()
+        refresh?()
     }
 
     var paper = BoxPaper.current {
@@ -875,6 +1411,18 @@ final class BoxEditor: UITextView {
     var isItalic: Bool { currentFont.fontDescriptor.symbolicTraits.contains(.traitItalic) }
     var isUnderlined: Bool { (activeAttributes[.underlineStyle] as? Int ?? 0) != 0 }
     var isStrikethrough: Bool { (activeAttributes[.strikethroughStyle] as? Int ?? 0) != 0 }
+    var isCode: Bool {
+        if (activeAttributes[.inkCode] as? Bool) == true { return true }
+        let name = currentFont.fontName
+        return name.contains("Menlo") || name.contains("Courier") || name.contains("Mono")
+    }
+    var isChecklistLine: Bool {
+        let ns = (text ?? "") as NSString
+        guard selectedRange.location <= ns.length else { return false }
+        let para = ns.paragraphRange(for: NSRange(location: selectedRange.location, length: 0))
+        let line = ns.substring(with: para)
+        return line.hasPrefix("☐ ") || line.hasPrefix("☑ ")
+    }
 
     var currentAlignment: NSTextAlignment {
         (activeAttributes[.paragraphStyle] as? NSParagraphStyle)?.alignment ?? .natural
@@ -898,7 +1446,7 @@ final class BoxEditor: UITextView {
 
     var currentPresetTitle: String {
         let pt = currentFont.pointSize / max(0.01, unitScale)
-        if currentFont.fontName.contains("Menlo") || currentFont.fontName.contains("Courier") { return "代码" }
+        if isCode { return "代码" }
         if isItalic && ((activeAttributes[.paragraphStyle] as? NSParagraphStyle)?.headIndent ?? 0) > 2 { return "引用" }
         if isBold && pt >= 23 { return "标题" }
         if isBold && pt >= 19 { return "副标题" }
@@ -965,10 +1513,18 @@ final class BoxEditor: UITextView {
         apply({ attrs in
             let sz = preset.pointSize * unitScale
             let baseFont: UIFont
-            if let face = preset.fontFace, let f = UIFont(name: face, size: sz) {
-                baseFont = f
+            if preset == .code {
+                baseFont = UIFont(name: "Menlo-Regular", size: sz)
+                    ?? UIFont.monospacedSystemFont(ofSize: sz, weight: .regular)
+                attrs[.inkCode] = true
+                attrs.removeValue(forKey: .backgroundColor)
             } else {
-                baseFont = StrokeRenderer.annotationFont(size: sz, bold: preset.isBold, italic: preset.isItalic)
+                attrs.removeValue(forKey: .inkCode)
+                if let face = preset.fontFace, let f = UIFont(name: face, size: sz) {
+                    baseFont = f
+                } else {
+                    baseFont = StrokeRenderer.annotationFont(size: sz, bold: preset.isBold, italic: preset.isItalic)
+                }
             }
             attrs[.font] = baseFont
             if let hex = preset.colorHex {
@@ -979,6 +1535,29 @@ final class BoxEditor: UITextView {
             style.firstLineHeadIndent = style.headIndent
             attrs[.paragraphStyle] = style
         }, paragraph: true)
+        setNeedsDisplay()
+    }
+
+    /// Notability-style inline / block code toggle (Menlo / SF Mono + subtle rounded code container).
+    func toggleCode() {
+        let enable = !isCode
+        apply { attrs in
+            let oldFont = attrs[.font] as? UIFont ?? UIFont.systemFont(ofSize: 16 * unitScale)
+            let isBoldTrait = oldFont.fontDescriptor.symbolicTraits.contains(.traitBold)
+            if enable {
+                let codeSize = max(11 * unitScale, oldFont.pointSize * 0.92)
+                attrs[.font] = UIFont(name: isBoldTrait ? "Menlo-Bold" : "Menlo-Regular", size: codeSize)
+                    ?? UIFont.monospacedSystemFont(ofSize: codeSize, weight: isBoldTrait ? .semibold : .regular)
+                attrs[.inkCode] = true
+                attrs.removeValue(forKey: .backgroundColor)
+            } else {
+                let restoredSize = min(72 * unitScale, oldFont.pointSize / 0.92)
+                let isItalicTrait = oldFont.fontDescriptor.symbolicTraits.contains(.traitItalic)
+                attrs[.font] = StrokeRenderer.annotationFont(size: restoredSize, bold: isBoldTrait, italic: isItalicTrait)
+                attrs.removeValue(forKey: .inkCode)
+            }
+        }
+        setNeedsDisplay()
     }
 
     func toggle(_ trait: UIFontDescriptor.SymbolicTraits) {
@@ -1025,17 +1604,43 @@ final class BoxEditor: UITextView {
         }, paragraph: true)
     }
 
+    private func cleanUncheckedTypingAttributes(from base: [NSAttributedString.Key: Any]) -> [NSAttributedString.Key: Any] {
+        var next = base
+        next.removeValue(forKey: .strikethroughStyle)
+        next.removeValue(forKey: .inkCheckboxGlyph)
+        if let col = next[.foregroundColor] as? UIColor {
+            let alpha = col.cgColor.alpha
+            if alpha < 0.05 {
+                next[.foregroundColor] = paper.isDarkBackground ? UIColor.white : UIColor(hex: "#1C1C1E")
+            } else if alpha < 0.95 {
+                next[.foregroundColor] = col.withAlphaComponent(1.0)
+            }
+        } else {
+            next[.foregroundColor] = paper.isDarkBackground ? UIColor.white : UIColor(hex: "#1C1C1E")
+        }
+        return next
+    }
+
+    private func makeCheckboxPrefixAttributedString(checked: Bool, baseAttrs: [NSAttributedString.Key: Any]) -> NSAttributedString {
+        let normal = cleanUncheckedTypingAttributes(from: baseAttrs)
+        var glyphAttrs = normal
+        glyphAttrs[.foregroundColor] = UIColor.clear
+        glyphAttrs[.inkCheckboxGlyph] = true
+        let result = NSMutableAttributedString(string: checked ? "☑" : "☐", attributes: glyphAttrs)
+        result.append(NSAttributedString(string: " ", attributes: normal))
+        return result
+    }
+
     func toggleListPrefix(_ kind: String) {
+        unmarkText()
         let ns = text as NSString
         let para = ns.paragraphRange(for: selectedRange)
         let line = ns.substring(with: para)
         let savedOffset = max(0, selectedRange.location - para.location)
 
         if kind == "check" {
-            if line.hasPrefix("☐ ") {
-                replaceParagraphPrefix(para: para, oldLen: 2, newPrefix: "☑ ", offset: savedOffset)
-            } else if line.hasPrefix("☑ ") {
-                replaceParagraphPrefix(para: para, oldLen: 2, newPrefix: "", offset: savedOffset)
+            if line.hasPrefix("☐ ") || line.hasPrefix("☑ ") {
+                replaceParagraphPrefix(para: para, oldLen: 2, newPrefix: "", offset: savedOffset, restoreUncheckedBody: true)
             } else {
                 let stripped = stripKnownPrefixLength(line)
                 replaceParagraphPrefix(para: para, oldLen: stripped, newPrefix: "☐ ", offset: savedOffset)
@@ -1068,6 +1673,89 @@ final class BoxEditor: UITextView {
         }
     }
 
+    /// Handles pressing Return inside a checklist, bullet, or numbered list:
+    /// - Empty list item -> removes prefix cleanly to exit the list.
+    /// - Non-empty list item -> inserts newline + next list prefix (unchecked "☐ " for checklists!).
+    /// Returns `false` if handled (so UIKit skips default newline insertion), `true` otherwise.
+    func handleReturnKey(in range: NSRange) -> Bool {
+        let ns = textStorage.string as NSString
+        guard range.location <= ns.length else { return true }
+        let para = ns.paragraphRange(for: NSRange(location: range.location, length: 0))
+        let rawLine = ns.substring(with: para)
+        let lineNoNewline = rawLine.hasSuffix("\n") ? String(rawLine.dropLast()) : rawLine
+
+        let listKind: (prefixLen: Int, nextPrefix: String, isChecklist: Bool)? = {
+            if lineNoNewline.hasPrefix("☐ ") || lineNoNewline.hasPrefix("☑ ") {
+                return (2, "☐ ", true)
+            }
+            if lineNoNewline.hasPrefix("• ") {
+                return (2, "• ", false)
+            }
+            if let numLen = numberedPrefixLength(lineNoNewline), let curNum = leadingNumber(lineNoNewline) {
+                return (numLen, "\(curNum + 1). ", false)
+            }
+            return nil
+        }()
+        guard let list = listKind else { return true }
+
+        // Caret before prefix -> allow normal newline
+        if range.location < para.location + list.prefixLen {
+            return true
+        }
+
+        let remainder = String(lineNoNewline.dropFirst(list.prefixLen)).trimmingCharacters(in: .whitespacesAndNewlines)
+        let baseAttrs = cleanUncheckedTypingAttributes(
+            from: range.location > para.location && range.location - 1 < textStorage.length
+                ? textStorage.attributes(at: range.location - 1, effectiveRange: nil)
+                : typingAttributes
+        )
+
+        if remainder.isEmpty && range.length == 0 {
+            // Pressing Return on an empty list item exits the list cleanly.
+            let delRange = NSRange(location: para.location, length: min(list.prefixLen, textStorage.length - para.location))
+            textStorage.beginEditing()
+            textStorage.deleteCharacters(in: delRange)
+            textStorage.endEditing()
+            typingAttributes = baseAttrs
+            selectedRange = NSRange(location: para.location, length: 0)
+            setNeedsDisplay()
+            refresh?()
+            return false
+        }
+
+        // Insert newline + next list item prefix
+        let insertion = NSMutableAttributedString(string: "\n", attributes: baseAttrs)
+        if list.isChecklist {
+            insertion.append(makeCheckboxPrefixAttributedString(checked: false, baseAttrs: baseAttrs))
+        } else {
+            insertion.append(NSAttributedString(string: list.nextPrefix, attributes: baseAttrs))
+        }
+        textStorage.beginEditing()
+        textStorage.replaceCharacters(in: range, with: insertion)
+        textStorage.endEditing()
+        let nextCaret = min(textStorage.length, range.location + insertion.length)
+        typingAttributes = baseAttrs
+        selectedRange = NSRange(location: nextCaret, length: 0)
+        setNeedsDisplay()
+        refresh?()
+        return false
+    }
+
+    /// Cleanly removes an entire 2-char checklist prefix ("☐ " / "☑ ") on single Backspace instead of leaving an orphan glyph.
+    func handleBackspaceKey(in range: NSRange) -> Bool {
+        guard range.length == 1 else { return true }
+        let ns = textStorage.string as NSString
+        guard range.location < ns.length else { return true }
+        let para = ns.paragraphRange(for: NSRange(location: range.location, length: 0))
+        guard para.length >= 2 else { return true }
+        let prefix = ns.substring(with: NSRange(location: para.location, length: 2))
+        guard prefix == "☐ " || prefix == "☑ " else { return true }
+        guard range.location == para.location || range.location == para.location + 1 else { return true }
+
+        replaceParagraphPrefix(para: para, oldLen: 2, newPrefix: "", offset: 0, restoreUncheckedBody: true)
+        return false
+    }
+
     private func numberedPrefixLength(_ line: String) -> Int? {
         var idx = line.startIndex
         while idx < line.endIndex && line[idx].isNumber { idx = line.index(after: idx) }
@@ -1090,15 +1778,36 @@ final class BoxEditor: UITextView {
         return numberedPrefixLength(line) ?? 0
     }
 
-    private func replaceParagraphPrefix(para: NSRange, oldLen: Int, newPrefix: String, offset: Int) {
+    private func replaceParagraphPrefix(para: NSRange, oldLen: Int, newPrefix: String, offset: Int, restoreUncheckedBody: Bool = false) {
         let replaceRange = NSRange(location: para.location, length: min(oldLen, para.length))
-        let attrs = typingAttributes
+        let baseAttrs = cleanUncheckedTypingAttributes(
+            from: para.location < textStorage.length
+                ? textStorage.attributes(at: min(para.location + oldLen, max(para.location, textStorage.length - 1)), effectiveRange: nil)
+                : typingAttributes
+        )
+        let replacement: NSAttributedString = (newPrefix == "☐ " || newPrefix == "☑ ")
+            ? makeCheckboxPrefixAttributedString(checked: newPrefix == "☑ ", baseAttrs: baseAttrs)
+            : NSAttributedString(string: newPrefix, attributes: baseAttrs)
         textStorage.beginEditing()
-        textStorage.replaceCharacters(in: replaceRange, with: NSAttributedString(string: newPrefix, attributes: attrs))
+        textStorage.replaceCharacters(in: replaceRange, with: replacement)
+        if restoreUncheckedBody {
+            let nsAfter = textStorage.string as NSString
+            if para.location < nsAfter.length {
+                let updatedPara = nsAfter.paragraphRange(for: NSRange(location: para.location, length: 0))
+                let snap = NSAttributedString(attributedString: textStorage.attributedSubstring(from: updatedPara))
+                snap.enumerateAttributes(in: NSRange(location: 0, length: snap.length)) { attrs, sub, _ in
+                    let absRange = NSRange(location: updatedPara.location + sub.location, length: sub.length)
+                    self.textStorage.setAttributes(self.cleanUncheckedTypingAttributes(from: attrs), range: absRange)
+                }
+            }
+        }
         textStorage.endEditing()
-        let delta = newPrefix.utf16.count - replaceRange.length
-        let newLoc = max(para.location, min(textStorage.length, para.location + offset + delta))
+        let delta = replacement.length - replaceRange.length
+        let minLoc = para.location + ((newPrefix == "☐ " || newPrefix == "☑ ") ? 2 : 0)
+        let newLoc = max(minLoc, min(textStorage.length, para.location + offset + delta))
+        typingAttributes = baseAttrs
         selectedRange = NSRange(location: newLoc, length: 0)
+        setNeedsDisplay()
         refresh?()
     }
 
@@ -1148,6 +1857,7 @@ final class BoxEditor: UITextView {
             textStorage.setAttributes(run.attributes(scale), range: NSRange(location: run.start, length: run.count))
         }
         textStorage.endEditing()
+        normalizeCheckboxGlyphAttributes()
         unitScale = scale
         applyPaperInsets()
         let scaledTyping = attrs.attributes(scale)

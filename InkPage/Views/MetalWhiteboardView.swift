@@ -1010,6 +1010,7 @@ final class MetalWhiteboardView: UIView {
             batchChunkCache = batchChunkCache.filter { liveSet.contains($0.key) }
         }
 
+        var syncFillRastersThisFrame = 0
         func appendStroke(_ rawStroke: InkStroke, layerOpacity: CGFloat) {
             if let excluded, excluded.strokeIDs.contains(rawStroke.id) { return }
             var effOpacity = scene.dimmedStrokeIDs.contains(rawStroke.id) ? layerOpacity * 0.20 : layerOpacity
@@ -1076,13 +1077,29 @@ final class MetalWhiteboardView: UIView {
                 let contours = (strokeForRaster.fillContourStrokeIDs ?? []).compactMap { activeStrokesByID[$0] }
                 let item = RasterItem.stroke(strokeForRaster, contours: contours)
                 let rect = item.worldRect
-                let allowSync = handoff
-                guard rect.intersects(visibleWorld),
-                      let tex = cachedObjectTexture(for: item, screenScale: screenScale, zoom: zoom,
-                                                    visibleWorld: visibleWorld, night: scene.night, isNavigating: scene.isNavigating && !handoff,
-                                                    allowSync: allowSync, device: res.device) else { return }
-                let objBlend: Float = (rawStroke.tool == .highlighter || rawStroke.effectiveFillTool == .highlighter) ? hlBlendCode : 0.0
-                commands.append(.objectQuad(texture: tex.texture, rect: tex.isCropped ? tex.worldRect : rect, alpha: Float(effOpacity), blendCode: objBlend))
+                guard rect.intersects(visibleWorld) else { return }
+                let isNewlyFilledCommit = !scene.isNavigating
+                    && (rawStroke.shapeFilled == true || rawStroke.isFillOnlyRegion == true)
+                    && objectCache[rawStroke.id] == nil
+                    && syncFillRastersThisFrame < 2
+                let allowSync = handoff || isNewlyFilledCommit
+                if isNewlyFilledCommit { syncFillRastersThisFrame += 1 }
+                if let tex = cachedObjectTexture(for: item, screenScale: screenScale, zoom: zoom,
+                                                 visibleWorld: visibleWorld, night: scene.night, isNavigating: scene.isNavigating && !handoff,
+                                                 allowSync: allowSync, device: res.device) {
+                    let objBlend: Float = (rawStroke.tool == .highlighter || rawStroke.effectiveFillTool == .highlighter) ? hlBlendCode : 0.0
+                    commands.append(.objectQuad(texture: tex.texture, rect: tex.isCropped ? tex.worldRect : rect, alpha: Float(effOpacity), blendCode: objBlend))
+                } else if rawStroke.isFillOnlyRegion != true {
+                    // Never allow a filled stroke's outer contour to disappear while its fill texture
+                    // rasterizes asynchronously: immediately draw its GPU outer contour until the texture lands.
+                    if let mesh = cachedStrokeMesh(for: rawStroke, fastNavigate: scene.isNavigating && !handoff, device: res.device),
+                       mesh.worldBounds.intersects(visibleWorld) {
+                        let rgba = fastRGBA(for: rawStroke, night: scene.night, layerOpacity: effOpacity)
+                        let isPencil = (rawStroke.tool == .pencil)
+                        let drawAlpha = isPencil ? Float(effOpacity) : Float(rgba.a)
+                        commands.append(.directStroke(mesh: mesh, count: mesh.vertexCount, r: rgba.r, g: rgba.g, b: rgba.b, alpha: drawAlpha, isPencil: isPencil))
+                    }
+                }
             }
         }
 
