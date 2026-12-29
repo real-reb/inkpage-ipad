@@ -1100,7 +1100,21 @@ final class MetalWhiteboardView: UIView {
                    rawStroke.shapeFilled == true {
                     strokeForRaster.shapeFillOpacity = rawStroke.effectiveFillOpacity * 0.20
                 }
-                let contours = (strokeForRaster.fillContourStrokeIDs ?? []).compactMap { activeStrokesByID[$0] }
+                // Keep filled single-stroke pencil contours on the EXACT native GPU `wbPencilFragment` pipeline
+                // (never degrading/losing outer contour graphite texture into CPU raster), while rasterizing ONLY
+                // the contour-punched fill interior underneath!
+                let splitGPUContour = rawStroke.shapeFilled == true
+                    && rawStroke.isFillOnlyRegion != true
+                    && rawStroke.tool == .pencil
+                    && rawStroke.shapeKind == nil
+                    && rawStroke.lineStyle != .dashed
+                    && rawStroke.lineStyle != .dotted
+                var contours = (strokeForRaster.fillContourStrokeIDs ?? []).compactMap { activeStrokesByID[$0] }
+                if splitGPUContour {
+                    strokeForRaster.isFillOnlyRegion = true
+                    strokeForRaster.fillContourStrokeIDs = [rawStroke.id]
+                    contours = [rawStroke]
+                }
                 let item = RasterItem.stroke(strokeForRaster, contours: contours)
                 let rect = item.worldRect
                 guard rect.intersects(visibleWorld) else { return }
@@ -1110,12 +1124,29 @@ final class MetalWhiteboardView: UIView {
                     && syncFillRastersThisFrame < 2
                 let allowSync = handoff || isNewlyFilledCommit
                 if isNewlyFilledCommit { syncFillRastersThisFrame += 1 }
-                if let tex = cachedObjectTexture(for: item, screenScale: screenScale, zoom: zoom,
-                                                 visibleWorld: visibleWorld, night: scene.night, isNavigating: scene.isNavigating && !handoff,
-                                                 allowSync: allowSync, device: res.device) {
+                let fillTex = cachedObjectTexture(for: item, screenScale: screenScale, zoom: zoom,
+                                                  visibleWorld: visibleWorld, night: scene.night, isNavigating: scene.isNavigating && !handoff,
+                                                  allowSync: allowSync, device: res.device)
+                if let tex = fillTex {
                     let objBlend: Float = (rawStroke.tool == .highlighter || rawStroke.effectiveFillTool == .highlighter) ? hlBlendCode : 0.0
                     commands.append(.objectQuad(texture: tex.texture, rect: tex.isCropped ? tex.worldRect : rect, alpha: Float(effOpacity), blendCode: objBlend))
-                } else if rawStroke.isFillOnlyRegion != true {
+                }
+                if splitGPUContour {
+                    if let mesh = cachedStrokeMesh(for: rawStroke, fastNavigate: scene.isNavigating && !handoff, device: res.device),
+                       mesh.worldBounds.intersects(visibleWorld) {
+                        let rgba = fastRGBA(for: rawStroke, night: scene.night, layerOpacity: effOpacity)
+                        let pencilLayerAlpha = Float(effOpacity)
+                        if pencilLayerAlpha < 0.995 {
+                            let slot = unionJobs.count
+                            unionJobs.append(UnionPassJob(slot: slot, colorHex: rawStroke.colorHex, isPencil: true,
+                                                          blendCode: 0.0,
+                                                          items: [(mesh, rgba.r, rgba.g, rgba.b)]))
+                            commands.append(.unionScratch(slot: slot, alpha: pencilLayerAlpha, blendCode: 0.0))
+                        } else {
+                            commands.append(.directStroke(mesh: mesh, count: mesh.vertexCount, r: rgba.r, g: rgba.g, b: rgba.b, alpha: pencilLayerAlpha, isPencil: true))
+                        }
+                    }
+                } else if fillTex == nil && rawStroke.isFillOnlyRegion != true {
                     // Never allow a filled stroke's outer contour to disappear while its fill texture
                     // rasterizes asynchronously: immediately draw its GPU outer contour until the texture lands.
                     if let mesh = cachedStrokeMesh(for: rawStroke, fastNavigate: scene.isNavigating && !handoff, device: res.device),

@@ -2517,8 +2517,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private var smartHighlightClearFallback: DispatchWorkItem?
     private var smartHighlightRects: [CGRect] = []
     private var smartHighlightText: String = ""
-    private static let smartFillMaxRadiusPt: CGFloat = 2.6
-    private static let smartFillMaxTravelPt: CGFloat = 4.0
+    private static let smartFillMaxRadiusPt: CGFloat = 6.5
+    private static let smartFillMaxTravelPt: CGFloat = 14.0
     private var smartFillTimer: Timer?
     private var smartFillStartView: CGPoint = .zero
     private var smartFillStartScreen: CGPoint = .zero
@@ -3623,8 +3623,12 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let samples = event?.coalescedTouches(for: touch) ?? [touch]
         for sample in samples {
             let pt = screenPoint(for: sample)
-            smartFillTravelScreen += hypot(pt.x - smartFillLastScreen.x, pt.y - smartFillLastScreen.y)
-            smartFillLastScreen = pt
+            let stepDist = hypot(pt.x - smartFillLastScreen.x, pt.y - smartFillLastScreen.y)
+            // Ignore sub-0.35pt 240Hz Apple Pencil digitizer micro-jitter while held still.
+            if stepDist >= 0.35 {
+                smartFillTravelScreen += stepDist
+                smartFillLastScreen = pt
+            }
             let radius = hypot(pt.x - smartFillStartScreen.x, pt.y - smartFillStartScreen.y)
             if radius > smartFillMaxRadiusScreen {
                 smartFillMaxRadiusScreen = radius
@@ -3666,12 +3670,12 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         recentHandwritingEndTimes.removeAll { now - $0 > 1.8 }
         let sinceLastLift = now - lastHandwritingLiftTime
         if tool != .shape {
-            // Suppress smart-fill arming completely during continuous handwriting bursts
-            // so rapid multi-stroke writing can never accidentally trigger color fill.
-            if sinceLastLift < 0.34 && lastHandwritingSpanScreen < 72 {
+            // Suppress smart-fill arming only during rapid back-to-back handwriting bursts
+            // so continuous writing never misfires, while deliberate pauses fill immediately.
+            if sinceLastLift < 0.24 && lastHandwritingSpanScreen < 58 {
                 return
             }
-            if recentHandwritingEndTimes.count >= 3 && sinceLastLift < 0.85 {
+            if recentHandwritingEndTimes.count >= 3 && sinceLastLift < 0.52 {
                 return
             }
         }
@@ -3687,7 +3691,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let selectedHex = settings.colorHex(for: tool)
         let selectedHlOpacity = settings.highlighterOpacity
         let selectedPencilOpacity = settings.pencilOpacity
-        let holdDuration: TimeInterval = (tool != .shape && recentHandwritingEndTimes.count >= 2 && sinceLastLift < 1.2) ? 0.72 : 0.55
+        let holdDuration: TimeInterval = (tool != .shape && recentHandwritingEndTimes.count >= 2 && sinceLastLift < 0.85) ? 0.54 : 0.42
         let timer = Timer(timeInterval: holdDuration, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, self.activeTouch != nil, !self.isSmartHighlightingPDF,
@@ -3698,7 +3702,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     return
                 }
                 let liveMetrics = self.liveStrokeScreenTravelAndSpan()
-                guard liveMetrics.travel <= 4.5, liveMetrics.span <= 3.2 else {
+                guard liveMetrics.travel <= 16.0, liveMetrics.span <= 7.0 else {
                     self.smartFillTimer = nil
                     return
                 }
