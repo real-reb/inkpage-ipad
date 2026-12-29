@@ -352,19 +352,43 @@ final class DocumentStore: ObservableObject {
             return Revision(id:url,date:Date(timeIntervalSince1970:time))
         }.sorted { $0.date > $1.date }
     }
-    func recordOpening(_ item:LibraryItem) {
-        pruneHistory()
+    private static let historyIOQueue = DispatchQueue(label: "com.lou.inkpage.historyIO", qos: .utility)
+    private var lastHistorySnapshotAt: [UUID: Date] = [:]
+
+    func recordOpening(_ item: LibraryItem, force: Bool = false) {
+        let now = Date()
+        if !force, let last = lastHistorySnapshotAt[item.id], now.timeIntervalSince(last) < 300 {
+            return
+        }
+        lastHistorySnapshotAt[item.id] = now
+        let srcFolder = folderURL(for: item)
         let parent = historyFolder(item)
-        let temp = parent.appendingPathComponent(UUID().uuidString)
-        let destination = parent.appendingPathComponent(String(Date().timeIntervalSince1970))
-        do {
-            try fileManager.createDirectory(at:parent,withIntermediateDirectories:true)
-            try fileManager.copyItem(at:folderURL(for:item),to:temp)
-            try JSONEncoder().encode(item).write(to:temp.appendingPathComponent("revision.json"),options:.atomic)
-            try fileManager.moveItem(at:temp,to:destination)
-        } catch {
-            try? fileManager.removeItem(at:temp)
-            errorMessage = L10nFormat("无法保存历史版本：%@", error.localizedDescription)
+        let rootHistory = historyRoot
+        let itemCopy = item
+        Self.historyIOQueue.async {
+            let fm = FileManager.default
+            // Prune revisions older than 30 days off the main thread.
+            let cutoff = Date().addingTimeInterval(-30 * 86400)
+            if let notes = try? fm.contentsOfDirectory(at: rootHistory, includingPropertiesForKeys: nil) {
+                for note in notes {
+                    for rev in (try? fm.contentsOfDirectory(at: note, includingPropertiesForKeys: nil)) ?? [] {
+                        if let time = Double(rev.lastPathComponent), Date(timeIntervalSince1970: time) < cutoff {
+                            try? fm.removeItem(at: rev)
+                        }
+                    }
+                }
+            }
+            guard fm.fileExists(atPath: srcFolder.path) else { return }
+            let temp = parent.appendingPathComponent(UUID().uuidString)
+            let destination = parent.appendingPathComponent(String(Date().timeIntervalSince1970))
+            do {
+                try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+                try fm.copyItem(at: srcFolder, to: temp)
+                try JSONEncoder().encode(itemCopy).write(to: temp.appendingPathComponent("revision.json"), options: .atomic)
+                try fm.moveItem(at: temp, to: destination)
+            } catch {
+                try? fm.removeItem(at: temp)
+            }
         }
     }
     func recoverRevision(_ revision:Revision) throws -> String {
@@ -392,7 +416,7 @@ final class DocumentStore: ObservableObject {
     func restoreRevisionInPlace(_ revision: Revision, for item: LibraryItem) throws {
         guard revision.date >= Date().addingTimeInterval(-30 * 86400) else { throw CocoaError(.fileNoSuchFile) }
         // Snapshot current state into history first so restoring is 100% reversible
-        recordOpening(item)
+        recordOpening(item, force: true)
         let currentFolder = folderURL(for: item)
         let staging = libraryURL.appendingPathComponent("RestoreStaging-" + UUID().uuidString, isDirectory: true)
         do {
@@ -1186,13 +1210,69 @@ final class DocumentStore: ObservableObject {
         upsert(copy)
     }
 
-    // MARK: Ink sidecar
+    // MARK: Ink sidecar (with thread-safe in-memory LRU cache for instant re-opening)
+
+    private final class CachedInkEntry {
+        let ink: DocumentInkData
+        let modTime: TimeInterval
+        let fileSize: Int64
+        init(ink: DocumentInkData, modTime: TimeInterval, fileSize: Int64) {
+            self.ink = ink
+            self.modTime = modTime
+            self.fileSize = fileSize
+        }
+    }
+
+    private static let inkMemoryCache: NSCache<NSUUID, CachedInkEntry> = {
+        let c = NSCache<NSUUID, CachedInkEntry>()
+        c.countLimit = 14
+        c.totalCostLimit = 48 * 1024 * 1024
+        return c
+    }()
+
+    private func inkFileMetadata(for item: LibraryItem) -> (modTime: TimeInterval, fileSize: Int64)? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: inkURL(for: item).path) else {
+            return nil
+        }
+        let mod = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        return (mod, size)
+    }
+
+    func inkFileSize(for item: LibraryItem) -> Int64 {
+        inkFileMetadata(for: item)?.fileSize ?? 0
+    }
+
+    func cachedInkIfCurrent(for item: LibraryItem) -> DocumentInkData? {
+        guard let entry = Self.inkMemoryCache.object(forKey: item.id as NSUUID) else { return nil }
+        guard let meta = inkFileMetadata(for: item) else { return nil }
+        if abs(entry.modTime - meta.modTime) < 0.002 && entry.fileSize == meta.fileSize {
+            return entry.ink
+        }
+        return nil
+    }
+
+    func cacheInkInMemory(_ ink: DocumentInkData, for item: LibraryItem) {
+        let meta = inkFileMetadata(for: item)
+        let size = meta?.fileSize ?? 64_000
+        let mod = meta?.modTime ?? Date().timeIntervalSince1970
+        let entry = CachedInkEntry(ink: ink, modTime: mod, fileSize: size)
+        Self.inkMemoryCache.setObject(entry, forKey: item.id as NSUUID, cost: max(1024, Int(min(size * 3, 24_000_000))))
+    }
+
+    func invalidateCachedInk(for itemID: UUID) {
+        Self.inkMemoryCache.removeObject(forKey: itemID as NSUUID)
+    }
 
     func loadInk(for item: LibraryItem) -> DocumentInkData {
+        if let hit = cachedInkIfCurrent(for: item) {
+            return hit
+        }
         guard let data = try? Data(contentsOf: inkURL(for: item)),
               let decoded = try? JSONDecoder().decode(DocumentInkData.self, from: data) else {
             return DocumentInkData()
         }
+        cacheInkInMemory(decoded, for: item)
         return decoded
     }
 
@@ -1204,6 +1284,7 @@ final class DocumentStore: ObservableObject {
             to: folderURL(for: item).appendingPathComponent("AUTHOR.txt"),
             atomically: true, encoding: .utf8)
         try data.write(to: inkURL(for: item), options: .atomic)
+        cacheInkInMemory(stamped, for: item)
         GlobalSearchService.shared.updateSingleNote(item, ink: stamped, store: self)
         if !isReloadingFromCloud { onLocalMutation?() }
     }

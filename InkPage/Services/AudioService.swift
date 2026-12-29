@@ -382,28 +382,47 @@ final class AudioService: NSObject, ObservableObject {
         }
     }
 
+    private static let audioIOQueue = DispatchQueue(label: "com.lou.inkpage.audioIO", qos: .userInitiated)
+    private var reloadGeneration: UInt64 = 0
+
     func reload() {
-        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let files = (try? FileManager.default.contentsOfDirectory(
-            at: folder, includingPropertiesForKeys: nil)) ?? []
-        var loadedMeta: [String: AudioRecordingMeta] = [:]
-        recordings = files
-            .filter { $0.pathExtension.lowercased() == "m4a" && $0 != currentRecordingURL }
-            .compactMap { url in
-                let stamp = url.deletingPathExtension().lastPathComponent
-                guard let interval = TimeInterval(stamp) else { return nil }
-                let asset = AVURLAsset(url: url)
-                let seconds = CMTimeGetSeconds(asset.duration)
-                let duration = seconds.isFinite && seconds > 0
-                    ? seconds
-                    : ((try? AVAudioPlayer(contentsOf: url))?.duration ?? 0)
-                loadedMeta[url.path] = loadMeta(for: url)
-                return Recording(url: url,
-                                 startedAt: Date(timeIntervalSince1970: interval),
-                                 duration: max(0, duration))
+        reloadGeneration &+= 1
+        let gen = reloadGeneration
+        let targetFolder = folder
+        let activeRecURL = currentRecordingURL
+        Self.audioIOQueue.async { [weak self] in
+            try? FileManager.default.createDirectory(at: targetFolder, withIntermediateDirectories: true)
+            let files = (try? FileManager.default.contentsOfDirectory(
+                at: targetFolder, includingPropertiesForKeys: nil)) ?? []
+            var loadedMeta: [String: AudioRecordingMeta] = [:]
+            let loadedRecordings: [Recording] = files
+                .filter { $0.pathExtension.lowercased() == "m4a" && $0 != activeRecURL }
+                .compactMap { url in
+                    let stamp = url.deletingPathExtension().lastPathComponent
+                    guard let interval = TimeInterval(stamp) else { return nil }
+                    let asset = AVURLAsset(url: url)
+                    let seconds = CMTimeGetSeconds(asset.duration)
+                    let duration = seconds.isFinite && seconds > 0
+                        ? seconds
+                        : ((try? AVAudioPlayer(contentsOf: url))?.duration ?? 0)
+                    let mURL = url.deletingPathExtension().appendingPathExtension("meta.json")
+                    if let data = try? Data(contentsOf: mURL),
+                       let decoded = try? JSONDecoder().decode(AudioRecordingMeta.self, from: data) {
+                        loadedMeta[url.path] = decoded
+                    } else {
+                        loadedMeta[url.path] = AudioRecordingMeta()
+                    }
+                    return Recording(url: url,
+                                     startedAt: Date(timeIntervalSince1970: interval),
+                                     duration: max(0, duration))
+                }
+                .sorted { $0.startedAt > $1.startedAt }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.reloadGeneration == gen else { return }
+                self.recordings = loadedRecordings
+                self.metadataByID = loadedMeta
             }
-            .sorted { $0.startedAt > $1.startedAt }
-        metadataByID = loadedMeta
+        }
     }
 
     // MARK: - Bookmarks (During Recording & Playback)

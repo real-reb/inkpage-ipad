@@ -378,6 +378,7 @@ final class EditorViewModel: ObservableObject {
     private var isCanvasTouchActive = false
     private var pendingSqueezeRestore = false
     private var zoomHideWorkItem: DispatchWorkItem?
+    @Published private(set) var isLoadingInk: Bool = false
     private var scaleTokenCounter = 0
 
     init(item: LibraryItem, store: DocumentStore) {
@@ -388,20 +389,55 @@ final class EditorViewModel: ObservableObject {
         if UserDefaults.standard.object(forKey: viewKey) != nil {
             self.noteViewModeOverride = UserDefaults.standard.bool(forKey: viewKey)
         }
-        let loadedDocument = store.loadDocument(for: item)
+        let loadedDocument = item.isWhiteboard ? nil : store.loadDocument(for: item)
         self.document = loadedDocument
-        var loadedInk = store.loadInk(for: item)
-        if !item.isWhiteboard, loadedInk.outline.isEmpty, let loadedDocument {
-            let pdfOutline = DocumentStore.extractOutline(from: loadedDocument)
-            if !pdfOutline.isEmpty {
-                loadedInk.outline = pdfOutline
-            }
-        }
-        self.ink = loadedInk
+
         let initialCount = item.isWhiteboard ? 1 : (loadedDocument?.pageCount ?? item.pageCount)
         self.pageCount = initialCount
         self.pageIDs = (0..<max(1, initialCount)).map { _ in UUID() }
         self.settings = ToolSettings.loadFromDefaults()
+
+        // Fast path: RAM-cached or compact ink.json (<= 320 KB) loads synchronously (< 5 ms) for zero pop-in.
+        // Heavy cold-opened notes (> 320 KB) decode off the main thread so the navigation transition starts immediately!
+        if let cached = store.cachedInkIfCurrent(for: item) {
+            self.ink = cached
+        } else if store.inkFileSize(for: item) <= 320 * 1024 {
+            self.ink = store.loadInk(for: item)
+        } else {
+            self.ink = DocumentInkData()
+            self.isLoadingInk = true
+            let itemCopy = item
+            let storeRef = store
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                let decoded = storeRef.loadInk(for: itemCopy)
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.item.id == itemCopy.id else { return }
+                    let existingOutline = self.ink.outline
+                    var merged = decoded
+                    if merged.outline.isEmpty && !existingOutline.isEmpty {
+                        merged.outline = existingOutline
+                    }
+                    self.ink = merged
+                    self.isLoadingInk = false
+                    self.bumpAllPageRevisions()
+                    self.inkVersion += 1
+                }
+            }
+        }
+
+        // Never walk potentially huge PDF TOC outlines synchronously on the main thread during note open.
+        if !item.isWhiteboard, let loadedDocument, self.ink.outline.isEmpty {
+            let itemID = item.id
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                let pdfOutline = DocumentStore.extractOutline(from: loadedDocument)
+                guard !pdfOutline.isEmpty else { return }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.item.id == itemID, self.ink.outline.isEmpty else { return }
+                    self.ink.outline = pdfOutline
+                }
+            }
+        }
+
         let loadMS = Int((CACurrentMediaTime() - loadStart) * 1000)
         let fType = item.isWhiteboard ? "whiteboard" : (item.isNotebook ? "notebook" : "pdf")
         let metricName = item.isWhiteboard ? "whiteboard_init_load" : "note_init_load"
@@ -598,10 +634,12 @@ final class EditorViewModel: ObservableObject {
     }
 
     func flushPendingSave() {
+        guard !isLoadingInk else { return }
         if pendingSave != nil { persistInk() }
     }
 
     private func scheduleSave() {
+        guard !isLoadingInk else { return }
         waitingForIdle = false
         pendingSave?.cancel()
         saveRevision += 1
@@ -635,6 +673,7 @@ final class EditorViewModel: ObservableObject {
                         } else {
                             try FileManager.default.moveItem(at: staged, to: destination)
                         }
+                        store.cacheInkInMemory(snapshot, for: item)
                         store.touch(item, pageCount: pageCount)
                         trace.add("persist", "ok", currentPage)
                     } catch {
@@ -649,6 +688,7 @@ final class EditorViewModel: ObservableObject {
     }
 
     private func persistInk() {
+        guard !isLoadingInk else { return }
         waitingForIdle = false
         saveRevision += 1
         pendingSave?.cancel()

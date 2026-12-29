@@ -164,13 +164,7 @@ struct PDFCanvasView: UIViewRepresentable {
         context.coordinator.selectionDragGuard = selGuard
         pdfView.pageOverlayViewProvider = context.coordinator
         pdfView.autoScales = true
-        context.coordinator.applyDisplayLayout(to: pdfView, singlePage: effectiveSinglePage, narrowMargins: narrowMargins)
         pdfView.backgroundColor = .secondarySystemBackground
-        for sub in pdfView.subviews {
-            if let sv = sub as? UIScrollView {
-                sv.contentInsetAdjustmentBehavior = .never
-            }
-        }
         pdfView.minScaleFactor = 0.4
         pdfView.maxScaleFactor = 6.0
         let usesIndependentDoc = viewModel.linkedPDFs.allObjects.contains { $0.window != nil && $0.document === viewModel.document }
@@ -183,7 +177,13 @@ struct PDFCanvasView: UIViewRepresentable {
             context.coordinator.lastPageSession = viewModel.pageSession
             pdfView.document = viewModel.document
         }
-        pdfView.layoutDocumentView()
+        // Apply display layout AFTER setting document so PDFKit runs only ONE layoutDocumentView() pass on open!
+        context.coordinator.applyDisplayLayout(to: pdfView, singlePage: effectiveSinglePage, narrowMargins: narrowMargins)
+        for sub in pdfView.subviews {
+            if let sv = sub as? UIScrollView {
+                sv.contentInsetAdjustmentBehavior = .never
+            }
+        }
         context.coordinator.pdfView = pdfView
         context.coordinator.captureBaselineScaleIfNeeded(pdfView)
         context.coordinator.startObserving(pdfView)
@@ -269,6 +269,9 @@ struct PDFCanvasView: UIViewRepresentable {
         context.coordinator.viewModel = viewModel
         context.coordinator.onActivate = onActivate
         context.coordinator.applyDisplayLayout(to: pdfView, singlePage: effectiveSinglePage, narrowMargins: narrowMargins)
+        if viewModel.requestedPage != nil {
+            context.coordinator.pendingRestoreState = nil
+        }
         context.coordinator.restoreReaderPositionIfNeeded(pdfView)
 
         let docNeedsReload = context.coordinator.usesIndependentDocument

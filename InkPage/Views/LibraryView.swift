@@ -197,10 +197,11 @@ struct LibraryView: View {
     }
     @State private var quickItem: LibraryItem?
     @State private var quickInitialPage: Int? = nil
+    @State private var quickSearchQuery: String? = nil
     @State private var openQuickItem = false
     @State private var wantsRecording = false
 
-    private func openNew(_ item: LibraryItem?, record: Bool = false, page: Int? = nil) {
+    private func openNew(_ item: LibraryItem?, record: Bool = false, page: Int? = nil, searchQuery: String? = nil) {
         guard let item else { return }
         InkDiagnostics.shared.recordAction(
             item.isWhiteboard ? "open_new_whiteboard" : "open_new_note",
@@ -209,6 +210,7 @@ struct LibraryView: View {
         )
         quickItem = item
         quickInitialPage = page
+        quickSearchQuery = searchQuery
         wantsRecording = record
         openQuickItem = true
     }
@@ -562,8 +564,14 @@ struct LibraryView: View {
             #endif
             .navigationDestination(isPresented: $openQuickItem) {
                 if let quickItem {
-                    EditorView(item: quickItem, store: store, startRecording: wantsRecording, initialPage: quickInitialPage)
-                        .onAppear { remember(quickItem) }
+                    EditorView(
+                        item: quickItem,
+                        store: store,
+                        startRecording: wantsRecording,
+                        initialPage: quickInitialPage,
+                        initialSearchQuery: quickSearchQuery
+                    )
+                    .onAppear { remember(quickItem) }
                 }
             }
             .onAppear {
@@ -1395,15 +1403,16 @@ struct LibraryView: View {
 
     private var mainContent: some View {
         let _ = appTheme.themeHex
-        let headerTitle = home ? "" : (selectedTag.map { "#\($0)" } ?? selectedFolder?.components(separatedBy: "/").last ?? L10n(tab.rawValue))
+        let isSearching = !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let headerTitle = home ? "" : (isSearching ? L10n("搜索结果") : (selectedTag.map { "#\($0)" } ?? selectedFolder?.components(separatedBy: "/").last ?? L10n(tab.rawValue)))
         let isMainAtWindowLeading = isOverlaySidebar || !showingSidebar
         let leadingPad: CGFloat = isMainAtWindowLeading && windowControlsLeading > 0
             ? max(contentHorizontalPadding, windowControlsLeading + 8)
             : contentHorizontalPadding
         let inlineBatchBar = isSelecting && (layoutWidth - leadingPad) >= 560
         let availableHeaderWidth = layoutWidth - leadingPad
-        let showInlineViewToggle = !home && !isSelecting && availableHeaderWidth >= 340
-        let showBatchShortcut = !isSelecting && !visibleItems.isEmpty && availableHeaderWidth >= 360
+        let showInlineViewToggle = (!home || isSearching) && !isSelecting && availableHeaderWidth >= 340
+        let showBatchShortcut = !isSelecting && !isSearching && !visibleItems.isEmpty && availableHeaderWidth >= 360
         return VStack(spacing: 0) {
             // Row 1: Original Markable top action bar (sidebar + direct view switcher on left; sort + select + settings(if sidebar closed) + themed New on right)
             HStack(alignment: .center, spacing: isCompactHeader ? 8 : 10) {
@@ -1452,7 +1461,7 @@ struct LibraryView: View {
                             get: { isListMode },
                             set: { next in
                                 withAnimation(.easeOut(duration: 0.20)) {
-                                    isHome = false
+                                    if !isSearching { isHome = false }
                                     isListMode = next
                                 }
                                 InkDiagnostics.shared.recordAction("toggle_view_mode", detail: next ? "list" : "grid")
@@ -1489,6 +1498,7 @@ struct LibraryView: View {
                                     .frame(width: 40, height: 40)
                                     .liquidGlass(cornerRadius: 999, interactive: true)
                                     .contentShape(Circle())
+                                    .contentShape(.hoverEffect, Circle())
                                     .hoverEffect(.lift)
                             }
                             .buttonStyle(LiquidGlassCircleButtonStyle())
@@ -1514,7 +1524,7 @@ struct LibraryView: View {
                                     if !showInlineViewToggle {
                                         Button {
                                             withAnimation(.easeOut(duration: 0.20)) {
-                                                isHome = false
+                                                if !isSearching { isHome = false }
                                                 isListMode.toggle()
                                             }
                                             InkDiagnostics.shared.recordAction("toggle_view_mode", detail: isListMode ? "list" : "grid")
@@ -1673,12 +1683,62 @@ struct LibraryView: View {
         }
     }
 
-    // MARK: - Cross-Notebook Global Search Results (Titles + Handwriting OCR + PDF + TextBox + #Tags + Transcripts)
+    // MARK: - Cross-Notebook Global Search Results (Deduplicated Per-File Grid / List)
+
+    private struct DeduplicatedSearchNote: Identifiable {
+        let item: LibraryItem
+        let firstHit: GlobalSearchService.SearchHit?
+        let matchCount: Int
+        var id: UUID { item.id }
+    }
+
+    private var deduplicatedSearchNotes: [DeduplicatedSearchNote] {
+        let hits = globalSearchHits
+        var groupedHits: [UUID: [GlobalSearchService.SearchHit]] = [:]
+        for hit in hits {
+            groupedHits[hit.item.id, default: []].append(hit)
+        }
+        var results: [DeduplicatedSearchNote] = []
+        var seen = Set<UUID>()
+
+        for item in visibleItems {
+            guard seen.insert(item.id).inserted else { continue }
+            let itemHits = groupedHits[item.id]?.sorted { $0.pageIndex < $1.pageIndex } ?? []
+            results.append(DeduplicatedSearchNote(
+                item: item,
+                firstHit: itemHits.first,
+                matchCount: itemHits.count
+            ))
+        }
+
+        for hit in hits {
+            guard seen.insert(hit.item.id).inserted else { continue }
+            let itemHits = groupedHits[hit.item.id]?.sorted { $0.pageIndex < $1.pageIndex } ?? [hit]
+            results.append(DeduplicatedSearchNote(
+                item: hit.item,
+                firstHit: itemHits.first,
+                matchCount: itemHits.count
+            ))
+        }
+        return results
+    }
+
+    private func searchMatchBadgeText(for entry: DeduplicatedSearchNote) -> String {
+        guard let first = entry.firstHit else { return "" }
+        let pageLabel = entry.item.isWhiteboard
+            ? L10n("白板")
+            : L10nFormat("第 %lld 页", Int64(first.pageIndex + 1))
+        if entry.matchCount > 1 {
+            return "\(pageLabel) · \(L10nFormat("%lld 处匹配", Int64(entry.matchCount)))"
+        }
+        return pageLabel
+    }
 
     private var globalSearchResultsContent: some View {
-        let hits = globalSearchHits
+        let trimmed = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let notes = deduplicatedSearchNotes
         return ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
+            VStack(alignment: .leading, spacing: 14) {
                 if let ocrNote = searchIndex.ocrProgressText {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.small)
@@ -1687,79 +1747,7 @@ struct LibraryView: View {
                     .padding(.horizontal, contentHorizontalPadding)
                 }
 
-                if !visibleItems.isEmpty {
-                    VStack(alignment: .leading, spacing: 12) {
-                        Text("匹配的笔记本（\(visibleItems.count)）")
-                            .font(.headline)
-                            .padding(.horizontal, contentHorizontalPadding)
-                        LazyVGrid(columns: columns, spacing: isUltraNarrow ? 14 : 28) {
-                            ForEach(visibleItems) { item in
-                                noteLink(item) {
-                                    DocumentCard(item: item, selectionState: nil, store: store)
-                                }
-                            }
-                        }
-                        .padding(.horizontal, contentHorizontalPadding)
-                    }
-                }
-
-                if !hits.isEmpty {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("跨笔记本正文 / 手写 / 标签 / 转写匹配（\(hits.count)）")
-                            .font(.headline)
-                            .padding(.horizontal, contentHorizontalPadding)
-
-                        LazyVStack(spacing: 10) {
-                            ForEach(hits) { hit in
-                                Button {
-                                    openNew(hit.item, page: hit.pageIndex)
-                                } label: {
-                                    HStack(spacing: 12) {
-                                        Label(LocalizedStringKey(hit.kind.rawValue), systemImage: hit.kind.systemImage)
-                                            .font(.caption2.weight(.semibold))
-                                            .padding(.horizontal, 9)
-                                            .padding(.vertical, 5)
-                                            .background(Color.markAccent.opacity(0.14), in: Capsule())
-                                            .foregroundStyle(Color.markAccent)
-
-                                        VStack(alignment: .leading, spacing: 3) {
-                                            HStack(spacing: 6) {
-                                                Text(hit.item.title)
-                                                    .font(.subheadline.weight(.semibold))
-                                                    .foregroundStyle(.primary)
-                                                    .lineLimit(1)
-                                                if hit.item.isWhiteboard {
-                                                    Text("白板")
-                                                        .font(.caption2.weight(.medium))
-                                                        .foregroundStyle(.secondary)
-                                                } else {
-                                                    Text("第 \(hit.pageIndex + 1) 页")
-                                                        .font(.caption2.weight(.medium))
-                                                        .foregroundStyle(.secondary)
-                                                }
-                                            }
-                                            Text(hit.snippet)
-                                                .font(.caption)
-                                                .foregroundStyle(.secondary)
-                                                .lineLimit(2)
-                                        }
-                                        Spacer()
-                                        Image(systemName: "chevron.right")
-                                            .font(.caption.weight(.semibold))
-                                            .foregroundStyle(.tertiary)
-                                    }
-                                    .padding(12)
-                                    .background(Color(uiColor: .secondarySystemGroupedBackground),
-                                                in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                        .padding(.horizontal, contentHorizontalPadding)
-                    }
-                }
-
-                if visibleItems.isEmpty && hits.isEmpty {
+                if notes.isEmpty {
                     VStack(spacing: 12) {
                         Image(systemName: "magnifyingglass")
                             .font(.system(size: 38))
@@ -1770,9 +1758,105 @@ struct LibraryView: View {
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 60)
+                } else if isListMode {
+                    LazyVStack(spacing: 0) {
+                        ForEach(notes) { entry in
+                            Button {
+                                remember(entry.item)
+                                openNew(entry.item, page: entry.firstHit?.pageIndex, searchQuery: trimmed)
+                            } label: {
+                                HStack(spacing: isUltraNarrow ? 14 : 18) {
+                                    LibraryCover(item: entry.item, store: store)
+                                        .frame(width: isUltraNarrow ? 84 : 118, height: isUltraNarrow ? 68 : 92)
+                                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                        .shadow(color: .black.opacity(0.10), radius: 6, y: 2)
+                                    VStack(alignment: .leading, spacing: 5) {
+                                        Text(entry.item.title)
+                                            .font(isUltraNarrow ? .system(size: 16, weight: .semibold) : .system(size: 18, weight: .semibold))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(2)
+                                        HStack(spacing: 8) {
+                                            FolderChip(store: store, path: entry.item.folder)
+                                            if let first = entry.firstHit {
+                                                Label(searchMatchBadgeText(for: entry), systemImage: first.kind.systemImage)
+                                                    .font(.caption2.weight(.semibold))
+                                                    .padding(.horizontal, 8)
+                                                    .padding(.vertical, 3)
+                                                    .background(Color.markAccent.opacity(0.14), in: Capsule())
+                                                    .foregroundStyle(Color.markAccent)
+                                                    .lineLimit(1)
+                                            }
+                                            if isUltraNarrow {
+                                                Text(entry.item.modifiedAt.formatted(.dateTime.month().day()))
+                                                    .font(.caption)
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                        }
+                                        if let snippet = entry.firstHit?.snippet, !snippet.isEmpty {
+                                            Text(snippet)
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                        }
+                                    }
+                                    Spacer(minLength: 4)
+                                    if !isUltraNarrow {
+                                        Text(entry.item.modifiedAt.formatted(.dateTime.year().month().day()))
+                                            .font(.system(size: 15))
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                .padding(.vertical, 11)
+                                .frame(maxWidth: .infinity)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .contextMenu { itemContextMenu(entry.item) }
+                        }
+                    }
+                    .padding(.horizontal, contentHorizontalPadding)
+                } else {
+                    LazyVGrid(columns: columns, spacing: gridColumnSpacing) {
+                        ForEach(notes) { entry in
+                            Button {
+                                remember(entry.item)
+                                openNew(entry.item, page: entry.firstHit?.pageIndex, searchQuery: trimmed)
+                            } label: {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    DocumentCard(item: entry.item, selectionState: nil, store: store)
+                                    if let first = entry.firstHit {
+                                        HStack(spacing: 5) {
+                                            Image(systemName: first.kind.systemImage)
+                                                .font(.caption2.weight(.semibold))
+                                            Text(searchMatchBadgeText(for: entry))
+                                                .font(.caption2.weight(.semibold))
+                                                .lineLimit(1)
+                                        }
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 3)
+                                        .background(Color.markAccent.opacity(0.13), in: Capsule())
+                                        .foregroundStyle(Color.markAccent)
+
+                                        if !first.snippet.isEmpty {
+                                            Text(first.snippet)
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                                .padding(.horizontal, 2)
+                                        }
+                                    }
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            .contextMenu { itemContextMenu(entry.item) }
+                        }
+                    }
+                    .animation(.spring(response: 0.36, dampingFraction: 0.86), value: gridColumnCount)
+                    .animation(.spring(response: 0.36, dampingFraction: 0.86), value: showingSidebar)
+                    .padding(.horizontal, contentHorizontalPadding)
                 }
             }
-            .padding(.bottom, 30)
+            .padding(.bottom, 32)
         }
     }
 
@@ -2188,6 +2272,9 @@ struct LibraryView: View {
         )
         .frame(width: targetWidth, height: targetHeight)
         .modifier(LibraryNewButtonGlassModifier(themeHex: appTheme.themeHex, isDark: colorScheme == .dark))
+        .contentShape(Capsule())
+        .contentShape(.hoverEffect, Capsule())
+        .hoverEffect(.lift)
         .id("new-btn-\(appTheme.themeHex)-\(langCode)-\(colorScheme == .dark ? 1 : 0)-\(iconOnly ? 1 : 0)-\(isCompactHeader ? 1 : 0)")
         .accessibilityLabel(Text("新建"))
     }
@@ -2752,6 +2839,24 @@ private final class NewCreationUIButton: UIView {
             layer.shadowOpacity = 0.16
             layer.shadowRadius = 8
             layer.shadowOffset = CGSize(width: 0, height: 3)
+        }
+        if #available(iOS 17.0, *) {
+            hoverStyle = UIHoverStyle(effect: .lift, shape: .capsule)
+        }
+        let hoverGesture = UIHoverGestureRecognizer(target: self, action: #selector(handleButtonHover(_:)))
+        addGestureRecognizer(hoverGesture)
+    }
+
+    @objc private func handleButtonHover(_ recognizer: UIHoverGestureRecognizer) {
+        switch recognizer.state {
+        case .began, .changed:
+            UIView.animate(withDuration: 0.14, delay: 0, options: [.allowUserInteraction, .beginFromCurrentState]) {
+                self.transform = CGAffineTransform(scaleX: 1.04, y: 1.04)
+            }
+        default:
+            UIView.animate(withDuration: 0.14, delay: 0, options: [.allowUserInteraction, .beginFromCurrentState]) {
+                self.transform = .identity
+            }
         }
     }
 

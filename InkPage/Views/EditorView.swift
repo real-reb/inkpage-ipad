@@ -91,9 +91,17 @@ struct EditorView: View {
 
     @State private var beginRecording = false
     private let initialPage: Int?
-    init(item: LibraryItem, store: DocumentStore, startRecording: Bool = false, initialPage: Int? = nil) {
+    private let initialSearchQuery: String?
+    init(
+        item: LibraryItem,
+        store: DocumentStore,
+        startRecording: Bool = false,
+        initialPage: Int? = nil,
+        initialSearchQuery: String? = nil
+    ) {
         _beginRecording = State(initialValue: startRecording)
         self.initialPage = initialPage
+        self.initialSearchQuery = initialSearchQuery
         self.store = store
         _initialModel = StateObject(wrappedValue: EditorViewModel(item: item, store: store))
         _initialAudio = StateObject(wrappedValue: AudioService(folder: store.audioFolderURL(for: item)))
@@ -185,7 +193,9 @@ struct EditorView: View {
             },
             ratio: $splitRatio,
             reversed: $splitReversed,
-            splitVertical: $splitVertical
+            splitVertical: $splitVertical,
+            initialPage: initialPage,
+            initialSearchQuery: initialSearchQuery
         )
         .id(primaryViewModel.item.id)
         .onAppear {
@@ -193,8 +203,13 @@ struct EditorView: View {
                 recorded = true
                 store.recordOpening(primaryViewModel.item)
                 if let targetPage = initialPage, targetPage > 0, !primaryViewModel.item.isWhiteboard {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                    let hasSearch = !(initialSearchQuery?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                    if hasSearch {
                         primaryViewModel.goToPage(targetPage)
+                    } else {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                            primaryViewModel.goToPage(targetPage)
+                        }
                     }
                 }
             }
@@ -486,6 +501,8 @@ private struct EditorWorkspaceView: View {
     @State private var sidebarSearchingOCR = false
     @State private var sidebarSearched = false
     @State private var sidebarSearchTask: Task<Void, Never>?
+    @State private var didTriggerInitialSearch = false
+    @State private var suppressNextSidebarSearchOnChange = false
     @FocusState private var sidebarSearchFocused: Bool
     @State private var showingExportOptions = false
     @State private var exportInitialPages: [Int]? = nil
@@ -512,6 +529,8 @@ private struct EditorWorkspaceView: View {
     @State private var croppingImage: ImageAnnotation? = nil
     @State private var containerWidth: CGFloat = 1200
     @Binding var splitVertical: Bool
+    let initialPage: Int?
+    let initialSearchQuery: String?
     @State private var topPaletteHeight: CGFloat = 0
     @State private var bottomPaletteHeight: CGFloat = 0
     @State private var rightPaletteWidth: CGFloat = 0
@@ -797,6 +816,12 @@ private struct EditorWorkspaceView: View {
         .frame(width: rootGeo.size.width, height: rootGeo.size.height)
         }
         .ignoresSafeArea(.keyboard)
+        .onAppear {
+            triggerInitialSearchIfNeeded()
+        }
+        .onChange(of: primaryViewModel.isLoadingInk) { _ in
+            triggerInitialSearchIfNeeded()
+        }
         #if targetEnvironment(simulator)
         .onAppear {
             if CommandLine.arguments.contains("-InkPageSearchPreview") {
@@ -1884,7 +1909,9 @@ private struct EditorWorkspaceView: View {
                             .frame(maxWidth: 120, alignment: .leading)
                             .padding(.horizontal, 4)
                             .frame(height: 36)
-                            .contentShape(Rectangle())
+                            .contentShape(Capsule())
+                            .contentShape(.hoverEffect, Capsule())
+                            .hoverEffect(.highlight)
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("重命名笔记标题")
@@ -1905,6 +1932,7 @@ private struct EditorWorkspaceView: View {
             .disabled(!activeViewModel.canRedo)
             .accessibilityLabel("重做")
         }
+        .buttonStyle(SelectionIconStyle())
         .padding(.horizontal, compact ? 6 : 10)
         .padding(.vertical, 5)
         .liquidGlass(cornerRadius: 999, interactive: false)
@@ -2095,9 +2123,7 @@ private struct EditorWorkspaceView: View {
                 Image(systemName: "ellipsis.circle")
                     .frame(width: 34, height: 36)
             }
-            .contentShape(Capsule())
-            .contentShape(.hoverEffect, Capsule())
-            .hoverEffect(.highlight)
+            .modifier(NavMenuHoverModifier())
             .accessibilityLabel("页面操作")
 
             // 4) Dual-note split toggle + Orientation switch (左右/上下)
@@ -2167,14 +2193,14 @@ private struct EditorWorkspaceView: View {
                 .foregroundStyle(AppTheme.contrastingTextColor(for: appTheme.themeHex))
                 .contentShape(Capsule())
             }
-            .buttonStyle(SelectionIconStyle())
+            .buttonStyle(NavExportButtonStyle())
             .accessibilityLabel("导出")
         }
         .buttonStyle(SelectionIconStyle())
         .foregroundStyle(.primary)
         .padding(.horizontal, 8)
         .padding(.vertical, 5)
-        .liquidGlass(cornerRadius: 999, interactive: true)
+        .liquidGlass(cornerRadius: 999, interactive: false)
         .popover(isPresented: $showingLayers) {
             LayersPanel(viewModel: activeViewModel)
                 .frame(width: 340, height: 480)
@@ -4794,40 +4820,99 @@ private struct EditorWorkspaceView: View {
         .liquidGlass(cornerRadius: 999, interactive: true)
     }
 
-    private struct SelectionIconStyle: ButtonStyle {
-        func makeBody(configuration: Configuration) -> some View {
-            configuration.label
-                .font(.system(size: 18, weight: .regular))
+    private struct SelectionHoverLabel<Content: View>: View {
+        let content: Content
+        let isPressed: Bool
+        @State private var isHovered = false
+
+        var body: some View {
+            content
                 .contentShape(Capsule())
                 .contentShape(.hoverEffect, Capsule())
                 .background {
-                    // Single-layer Liquid Glass bar: press feedback uses a subtle capsule tint
+                    // Single-layer Liquid Glass bar: press & Apple Pencil hover feedback use a subtle capsule tint
                     // (never nested `.glassEffect`, avoiding double glass stacking & iOS 26 delete portal blobs).
                     Capsule()
-                        .fill(configuration.isPressed ? Color.primary.opacity(0.14) : Color.clear)
+                        .fill(isPressed ? Color.primary.opacity(0.14) : (isHovered ? Color.primary.opacity(0.09) : Color.clear))
                         .allowsHitTesting(false)
                 }
                 .hoverEffect(.highlight)
-                .scaleEffect(configuration.isPressed ? 1.05 : 1)
-                .animation(.easeOut(duration: 0.14), value: configuration.isPressed)
+                .onHover { hovering in
+                    isHovered = hovering
+                }
+                .scaleEffect(isPressed ? 1.05 : (isHovered ? 1.04 : 1.0))
+                .animation(.easeOut(duration: 0.14), value: isPressed)
+                .animation(.easeOut(duration: 0.14), value: isHovered)
+        }
+    }
+
+    private struct NavMenuHoverModifier: ViewModifier {
+        @State private var isHovered = false
+
+        func body(content: Content) -> some View {
+            content
+                .contentShape(Capsule())
+                .contentShape(.hoverEffect, Capsule())
+                .background {
+                    Capsule()
+                        .fill(isHovered ? Color.primary.opacity(0.09) : Color.clear)
+                        .allowsHitTesting(false)
+                }
+                .hoverEffect(.highlight)
+                .onHover { hovering in
+                    isHovered = hovering
+                }
+                .scaleEffect(isHovered ? 1.04 : 1.0)
+                .animation(.easeOut(duration: 0.14), value: isHovered)
+        }
+    }
+
+    private struct NavExportHoverLabel<Content: View>: View {
+        let content: Content
+        let isPressed: Bool
+        @State private var isHovered = false
+
+        var body: some View {
+            content
+                .overlay {
+                    Capsule()
+                        .fill(Color.white.opacity(isPressed ? 0.18 : (isHovered ? 0.12 : 0)))
+                        .allowsHitTesting(false)
+                }
+                .contentShape(Capsule())
+                .contentShape(.hoverEffect, Capsule())
+                .hoverEffect(.lift)
+                .onHover { hovering in
+                    isHovered = hovering
+                }
+                .scaleEffect(isPressed ? 0.96 : (isHovered ? 1.04 : 1.0))
+                .animation(.easeOut(duration: 0.14), value: isPressed)
+                .animation(.easeOut(duration: 0.14), value: isHovered)
+        }
+    }
+
+    private struct NavExportButtonStyle: ButtonStyle {
+        func makeBody(configuration: Configuration) -> some View {
+            NavExportHoverLabel(content: configuration.label, isPressed: configuration.isPressed)
+        }
+    }
+
+    private struct SelectionIconStyle: ButtonStyle {
+        func makeBody(configuration: Configuration) -> some View {
+            SelectionHoverLabel(
+                content: configuration.label.font(.system(size: 18, weight: .regular)),
+                isPressed: configuration.isPressed
+            )
         }
     }
 
     private struct SelectionActionStyle: ButtonStyle {
         var width: CGFloat = 50
         func makeBody(configuration: Configuration) -> some View {
-            configuration.label.font(.system(size: 15))
-                .frame(width: width, height: 38)
-                .contentShape(Capsule())
-                .contentShape(.hoverEffect, Capsule())
-                .background {
-                    Capsule()
-                        .fill(configuration.isPressed ? Color.primary.opacity(0.14) : Color.clear)
-                        .allowsHitTesting(false)
-                }
-                .hoverEffect(.highlight)
-                .scaleEffect(configuration.isPressed ? 1.04 : 1)
-                .animation(.easeOut(duration: 0.14), value: configuration.isPressed)
+            SelectionHoverLabel(
+                content: configuration.label.font(.system(size: 15)).frame(width: width, height: 38),
+                isPressed: configuration.isPressed
+            )
         }
     }
 
@@ -4864,7 +4949,35 @@ private struct EditorWorkspaceView: View {
         return sidebarSearchHits.filter { bookmarked.contains($0.page) }
     }
 
-    private func runInlineSidebarSearch(keepingHighlight: Bool = false) {
+    private func triggerInitialSearchIfNeeded() {
+        guard !didTriggerInitialSearch,
+              let rawQuery = initialSearchQuery?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawQuery.isEmpty,
+              !primaryViewModel.isLoadingInk else { return }
+        didTriggerInitialSearch = true
+        showingTranscriptSidebar = false
+        showingSearch = false
+        sidebarTab = 0
+        suppressNextSidebarSearchOnChange = true
+        sidebarSearchQuery = rawQuery
+        withAnimation(.spring(response: 0.36, dampingFraction: 0.86, blendDuration: 0.12)) {
+            showingThumbnails = true
+        }
+        let targetPage = initialPage
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+            runInlineSidebarSearch(
+                keepingHighlight: false,
+                autoFocusFirstHit: true,
+                preferredPage: targetPage
+            )
+        }
+    }
+
+    private func runInlineSidebarSearch(
+        keepingHighlight: Bool = false,
+        autoFocusFirstHit: Bool = false,
+        preferredPage: Int? = nil
+    ) {
         let keyword = sidebarSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         sidebarSearchTask?.cancel()
         if !keepingHighlight { activeViewModel.clearSearchHighlights() }
@@ -4882,9 +4995,34 @@ private struct EditorWorkspaceView: View {
         let generation = model.searchGeneration
         let page = model.currentPage
         let request = model.trace.add("search", keyword, page)
+        var didAutoFocus = false
+        func focusFirstHitIfNeeded(from hits: [EditorViewModel.SearchHit], allowWithoutRects: Bool) {
+            guard autoFocusFirstHit, !didAutoFocus, !hits.isEmpty else { return }
+            let sorted = hits.sorted { $0.page < $1.page }
+            let chosen: EditorViewModel.SearchHit? = {
+                if let preferredPage,
+                   let match = sorted.first(where: { $0.page == preferredPage && !$0.rects.isEmpty }) {
+                    return match
+                }
+                if let match = sorted.first(where: { !$0.rects.isEmpty }) {
+                    return match
+                }
+                guard allowWithoutRects else { return nil }
+                if let preferredPage,
+                   let match = sorted.first(where: { $0.page == preferredPage }) {
+                    return match
+                }
+                return sorted.first
+            }()
+            if let chosen {
+                didAutoFocus = true
+                model.showSearchHit(chosen)
+            }
+        }
         sidebarSearchHits = model.searchText(keyword)
         sidebarSearched = true
         sidebarSearchingOCR = true
+        focusFirstHitIfNeeded(from: sidebarSearchHits, allowWithoutRects: false)
         sidebarSearchTask = Task { @MainActor in
             defer {
                 let stopped = Task.isCancelled || generation != model.searchGeneration
@@ -4893,7 +5031,9 @@ private struct EditorWorkspaceView: View {
                                 bounds: stopped ? [] : sidebarSearchHits.prefix(50).flatMap { $0.rects })
                 if !Task.isCancelled { sidebarSearchingOCR = false }
             }
-            try? await Task.sleep(nanoseconds: 240_000_000)
+            if !autoFocusFirstHit {
+                try? await Task.sleep(nanoseconds: 240_000_000)
+            }
             guard !Task.isCancelled else { return }
             let started = CACurrentMediaTime()
             defer {
@@ -4901,6 +5041,13 @@ private struct EditorWorkspaceView: View {
             }
             await SearchView.collectMatches(model, keyword: keyword, generation: generation) { added in
                 sidebarSearchHits += added
+                focusFirstHitIfNeeded(from: sidebarSearchHits, allowWithoutRects: false)
+            }
+            if !Task.isCancelled {
+                focusFirstHitIfNeeded(from: sidebarSearchHits, allowWithoutRects: true)
+                if autoFocusFirstHit, !didAutoFocus, let preferredPage, !model.item.isWhiteboard {
+                    model.goToPage(preferredPage)
+                }
             }
         }
     }
@@ -4934,6 +5081,10 @@ private struct EditorWorkspaceView: View {
                         .focused($sidebarSearchFocused)
                         .submitLabel(.search)
                         .onChange(of: sidebarSearchQuery) { newVal in
+                            if suppressNextSidebarSearchOnChange {
+                                suppressNextSidebarSearchOnChange = false
+                                return
+                            }
                             if !newVal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && sidebarTab != 0 {
                                 withAnimation(.easeOut(duration: 0.18)) {
                                     sidebarTab = 0

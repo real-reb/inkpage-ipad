@@ -12,6 +12,7 @@
 "%d 个（保留 30 天）" = "%d versions (kept for 30 days)";
 "%d 页" = "%d pages";
 "%lld 份" = "%lld items";
+"%lld 处匹配" = "%lld matches";
 "%lld 条" = "%lld items";
 "%lld 条 · %@ MB" = "%lld items · %@ MB";
 "%lld 结果" = "%lld results";
@@ -592,6 +593,7 @@
 "搜索现有笔记" = "Search existing notes";
 "搜索笔记" = "Search Notes";
 "搜索笔记或文件夹" = "Search notes or folders";
+"搜索结果" = "Search Results";
 "搜索网页" = "Search Web";
 "搜索页码或内容" = "Search page numbers or content";
 "撤销" = "Undo";
