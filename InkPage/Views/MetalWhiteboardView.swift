@@ -540,8 +540,8 @@ final class MetalWhiteboardView: UIView {
             return hit
         }
         var vertices = [InkGPUVertex]()
-        // Generous AA padding prevents outer SDF fringe clipping at low zoom while keeping overdraw tight.
-        let padding = max(2.2, min(4.2, stroke.baseWidth * 0.45))
+        // Generous AA padding prevents outer SDF fringe clipping and sub-pixel triangle dropout at very low zoom.
+        let padding = max(4.5, min(6.5, stroke.baseWidth * 0.55))
         var times = [Float]()
         let isPencil = (stroke.tool == .pencil)
         if isPencil && (stroke.lineStyle == nil || stroke.lineStyle == .variable || stroke.lineStyle == .uniform) {
@@ -1666,7 +1666,14 @@ fragment float4 wbInkAlphaFragment(InkRaster in [[stage_in]], constant StrokeUni
         ? (length(float2(in.uv.x, abs(in.uv.y) + 0.2727f * in.shape.y)) - 1.1527f * in.shape.y)
         : sdUnevenCapsuleWB(in.uv, in.shape.x, in.shape.y, in.shape.z);
     float fw = max(length(float2(dfdx(d), dfdy(d))), 0.00001f);
-    float a = smoothstep(0.75f * fw, -0.75f * fw, d);
+    // Energy-conserving sub-pixel hairline guard: when a very thin stroke or extreme zoom-out makes
+    // physical radius < 0.55px, lift SDF floor to ~0.55px while attenuating alpha proportionally
+    // so thin strokes stay smooth & continuous instead of breaking into dashed fragments.
+    float baseR = max(in.shape.y, in.shape.z);
+    float minR = 0.55f * fw;
+    float lift = max(0.0f, minR - baseR);
+    float energyScale = (baseR < minR) ? clamp(baseR / max(minR, 1e-5f), 0.30f, 1.0f) : 1.0f;
+    float a = smoothstep(0.75f * fw, -0.75f * fw, d - lift) * energyScale;
     if (a <= 0.001f) { discard_fragment(); }
     if (u.style.x > 0.02f) {
         float2 cell = floor(in.page * float2(3.0f, 7.0f));
@@ -1682,7 +1689,11 @@ fragment float4 wbInkUnionFragment(InkRaster in [[stage_in]], constant StrokeUni
         ? (length(float2(in.uv.x, abs(in.uv.y) + 0.2727f * in.shape.y)) - 1.1527f * in.shape.y)
         : sdUnevenCapsuleWB(in.uv, in.shape.x, in.shape.y, in.shape.z);
     float fw = max(length(float2(dfdx(d), dfdy(d))), 0.00001f);
-    float a = smoothstep(0.75f * fw, -0.75f * fw, d);
+    float baseR = max(in.shape.y, in.shape.z);
+    float minR = 0.55f * fw;
+    float lift = max(0.0f, minR - baseR);
+    float energyScale = (baseR < minR) ? clamp(baseR / max(minR, 1e-5f), 0.30f, 1.0f) : 1.0f;
+    float a = smoothstep(0.75f * fw, -0.75f * fw, d - lift) * energyScale;
     if (a <= 0.001f) { discard_fragment(); }
     if (u.style.x > 0.02f) {
         float2 cell = floor(in.page * float2(3.0f, 7.0f));

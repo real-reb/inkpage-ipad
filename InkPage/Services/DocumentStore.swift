@@ -1261,14 +1261,22 @@ final class DocumentStore: ObservableObject {
             return CGRect(x: -w / 2, y: -h / 2, width: w, height: h)
         }
 
-        let pad = max(24, min(64, max(target.width, target.height) * 0.12))
+        let pad = max(36, min(96, max(target.width, target.height) * 0.14))
         let padded = target.insetBy(dx: -pad, dy: -pad)
-        var frameW = max(padded.width, 240)
-        var frameH = max(padded.height, 240 / aspectRatio)
+        // Match A4 notebook visual scale (~620pt min width) so whiteboard strokes never look 3x bloated,
+        // and cap max framing span (~1480pt) so huge multi-screen boards never collapse into muddy blobs.
+        let minFrameW: CGFloat = 620
+        let maxFrameW: CGFloat = 1480
+        var frameW = max(padded.width, minFrameW)
+        var frameH = max(padded.height, minFrameW / aspectRatio)
         if frameW / frameH > aspectRatio {
             frameH = frameW / aspectRatio
         } else {
             frameW = frameH * aspectRatio
+        }
+        if frameW > maxFrameW {
+            frameW = maxFrameW
+            frameH = frameW / aspectRatio
         }
         return CGRect(
             x: padded.midX - frameW / 2,
@@ -1280,7 +1288,7 @@ final class DocumentStore: ObservableObject {
 
     // MARK: - Unified 2-Tier High-Resolution Cover Thumbnail Cache (RAM + Persistent Disk)
 
-    private static let thumbnailCacheVersion = "v2"
+    private static let thumbnailCacheVersion = "v3"
     private static let thumbnailMemoryCache: NSCache<NSString, UIImage> = {
         let c = NSCache<NSString, UIImage>()
         c.countLimit = 260
@@ -1391,6 +1399,10 @@ final class DocumentStore: ObservableObject {
         let wbStyle = ink.effectivePaperStyle(for: 0)
         return UIGraphicsImageRenderer(size: size, format: format).image { ctx in
             let cg = ctx.cgContext
+            cg.interpolationQuality = .high
+            cg.setAllowsAntialiasing(true)
+            cg.setShouldAntialias(true)
+            cg.setShouldSmoothFonts(true)
             if includeBackground {
                 let bg = wbStyle.isDefaultWhiteBackground ? UIColor.white : UIColor(hex: wbStyle.backgroundHex)
                 bg.setFill()
@@ -1403,9 +1415,11 @@ final class DocumentStore: ObservableObject {
                 content: ink.content(for: 0),
                 layers: ink.layers,
                 in: worldRect,
+                cullRect: worldRect,
                 context: cg,
                 infiniteBoard: true,
                 paperStyle: includeBackground ? wbStyle : PaperStyle(template: .none),
+                preferSprites: true,
                 highlighterStacking: hlStack,
                 highlighterBlendMode: hlBlend
             )
@@ -1554,10 +1568,44 @@ final class DocumentStore: ObservableObject {
     /// by the page below protruding up), clipped to this page's rect so
     /// each exported page shows its own part of a cross-page object.
     /// Caller must have the context already scaled to page points.
+    private func hasCrossPageOverflowForExport(
+        ink: DocumentInkData, document: PDFDocument, index: Int, pageSize: CGSize
+    ) -> Bool {
+        let totalPages = document.pageCount
+        guard totalPages > 1 else { return false }
+        let pageRect = CGRect(origin: .zero, size: pageSize)
+        var pageOriginY: [CGFloat] = []
+        pageOriginY.reserveCapacity(totalPages)
+        var accY: CGFloat = 0
+        for p in 0..<totalPages {
+            pageOriginY.append(accY)
+            accY += document.page(at: p)?.bounds(for: .cropBox).height ?? pageSize.height
+        }
+        let targetY = pageOriginY[index]
+        for neighbour in 0..<totalPages where neighbour != index {
+            let content = ink.content(for: neighbour)
+            guard !content.isEmpty else { continue }
+            let dy = pageOriginY[neighbour] - targetY
+            let shiftedRect = pageRect.offsetBy(dx: 0, dy: -dy)
+            if content.strokes.contains(where: { InkGeometry.strokeBounds($0).intersects(shiftedRect) })
+                || content.images.contains(where: {
+                    StrokeRenderer.rotatedBounds(CGRect(x: $0.x, y: $0.y, width: $0.width, height: $0.height), $0.rotation).intersects(shiftedRect)
+                })
+                || content.texts.contains(where: { StrokeRenderer.actualTextRect($0).intersects(shiftedRect) })
+                || content.tapes.contains(where: {
+                    InkGeometry.bounds(of: $0.points.map(\.cgPoint)).insetBy(dx: -$0.width, dy: -$0.width).intersects(shiftedRect)
+                }) {
+                return true
+            }
+        }
+        return false
+    }
+
     private func drawCrossPageOverflowForExport(
         ink: DocumentInkData, document: PDFDocument, index: Int,
         pageSize: CGSize, highlighterStacking: Bool,
-        highlighterBlendMode: HighlighterBlendMode = .auto, context cg: CGContext
+        highlighterBlendMode: HighlighterBlendMode = .auto, context cg: CGContext,
+        pdfOptimized: Bool = false
     ) {
         let totalPages = document.pageCount
         guard totalPages > 1 else { return }
@@ -1598,7 +1646,8 @@ final class DocumentStore: ObservableObject {
                 context: cg,
                 paperStyle: PaperStyle(template: .none),
                 highlighterStacking: highlighterStacking,
-                highlighterBlendMode: highlighterBlendMode
+                highlighterBlendMode: highlighterBlendMode,
+                pdfOptimized: pdfOptimized
             )
             cg.restoreGState()
         }
@@ -1875,7 +1924,8 @@ final class DocumentStore: ObservableObject {
                     paperStyle: options.includeBackground ? wbStyle : PaperStyle(template: .none),
                     preferSprites: false,
                     highlighterStacking: hlStack,
-                    highlighterBlendMode: hlBlend
+                    highlighterBlendMode: hlBlend,
+                    pdfOptimized: true
                 )
             }
             progress?(0.85, L10n("正在写入 PDF 文档..."))
@@ -1932,6 +1982,92 @@ final class DocumentStore: ObservableObject {
 
         guard let firstPage = document.page(at: pages[0]) else { return [] }
         let total = max(1, pages.count)
+
+        // Preserve unmodified original PDF pages byte-for-byte via PDFKit assembly when exporting
+        // imported PDFs: avoids CoreGraphics re-encoding untouched JPEG/JBIG2 scan pages & fonts
+        // (often cutting exported PDF size by 5x–10x while keeping annotated pages 100% vector!).
+        let canPassthroughCleanPages = options.includeBackground && !item.isNotebook && !item.isWhiteboard
+        var dirtyPageSet = Set<Int>()
+        if canPassthroughCleanPages {
+            for index in pages {
+                let content = filtered.content(for: index)
+                let style = filtered.effectivePaperStyle(for: index)
+                let hasStyleOverlay = style.template != .none || !style.isDefaultWhiteBackground || style.coverStyle != nil
+                let pageSize = document.page(at: index)?.bounds(for: .cropBox).size ?? firstPage.bounds(for: .cropBox).size
+                let hasOverflow = (options.includeNotes || options.includeTape)
+                    && hasCrossPageOverflowForExport(ink: filtered, document: document, index: index, pageSize: pageSize)
+                if !content.isEmpty || hasStyleOverlay || hasOverflow {
+                    dirtyPageSet.insert(index)
+                }
+            }
+        } else {
+            dirtyPageSet = Set(pages)
+        }
+
+        let url = fileManager.temporaryDirectory
+            .appendingPathComponent("\(safeTitle).pdf")
+
+        if canPassthroughCleanPages && dirtyPageSet.count < pages.count {
+            let assembled = PDFDocument()
+            for (idx, index) in pages.enumerated() {
+                autoreleasepool {
+                    progress?(0.10 + 0.74 * Double(idx) / Double(total),
+                              L10nFormat("正在渲染第 %d 页内容（%d/%d）...", index + 1, idx + 1, total))
+                    guard let origPage = document.page(at: index) else { return }
+                    if !dirtyPageSet.contains(index) {
+                        if let pageCopy = origPage.copy() as? PDFPage {
+                            assembled.insert(pageCopy, at: assembled.pageCount)
+                        }
+                        return
+                    }
+                    let bounds = origPage.bounds(for: .cropBox)
+                    let pageRenderer = UIGraphicsPDFRenderer(
+                        bounds: CGRect(origin: .zero, size: bounds.size),
+                        format: AuthorInfo.pdfFormat(title: item.title))
+                    let singleData = pageRenderer.pdfData { context in
+                        context.beginPage(withBounds: CGRect(origin: .zero, size: bounds.size), pageInfo: [:])
+                        let cg = context.cgContext
+                        cg.saveGState()
+                        cg.translateBy(x: 0, y: bounds.height)
+                        cg.scaleBy(x: 1, y: -1)
+                        cg.translateBy(x: -bounds.origin.x, y: -bounds.origin.y)
+                        origPage.draw(with: .cropBox, to: cg)
+                        cg.restoreGState()
+                        StrokeRenderer.drawPage(
+                            template: filtered.effectivePaperStyle(for: index).template,
+                            content: filtered.content(for: index),
+                            layers: filtered.layers,
+                            in: CGRect(origin: .zero, size: bounds.size),
+                            context: cg,
+                            paperStyle: filtered.effectivePaperStyle(for: index),
+                            preferSprites: false,
+                            highlighterStacking: hlStack,
+                            highlighterBlendMode: hlBlend,
+                            pdfOptimized: true
+                        )
+                        if options.includeNotes || options.includeTape {
+                            drawCrossPageOverflowForExport(
+                                ink: filtered, document: document, index: index,
+                                pageSize: bounds.size, highlighterStacking: hlStack,
+                                highlighterBlendMode: hlBlend, context: cg,
+                                pdfOptimized: true)
+                        }
+                    }
+                    if let renderedDoc = PDFDocument(data: singleData),
+                       let renderedPage = renderedDoc.page(at: 0) {
+                        assembled.insert(renderedPage, at: assembled.pageCount)
+                    }
+                }
+            }
+            progress?(0.88, L10n("正在写入 PDF 文件..."))
+            if assembled.write(to: url) {
+                progress?(1.0, L10n("PDF 文件生成完成"))
+                return [url]
+            }
+            errorMessageOnMain(L10n("导出 PDF 失败。"))
+            return []
+        }
+
         let renderer = UIGraphicsPDFRenderer(
             bounds: CGRect(origin: .zero,
                            size: firstPage.bounds(for: .cropBox).size),
@@ -1964,20 +2100,20 @@ final class DocumentStore: ObservableObject {
                         paperStyle: options.includeBackground ? filtered.effectivePaperStyle(for: index) : PaperStyle(template: .none),
                         preferSprites: false,
                         highlighterStacking: hlStack,
-                        highlighterBlendMode: hlBlend
+                        highlighterBlendMode: hlBlend,
+                        pdfOptimized: true
                     )
                     if options.includeNotes || options.includeTape {
                         drawCrossPageOverflowForExport(
                             ink: filtered, document: document, index: index,
                             pageSize: bounds.size, highlighterStacking: hlStack,
-                            highlighterBlendMode: hlBlend, context: cg)
+                            highlighterBlendMode: hlBlend, context: cg,
+                            pdfOptimized: true)
                     }
                 }
             }
         }
         progress?(0.88, L10n("正在写入 PDF 文件..."))
-        let url = fileManager.temporaryDirectory
-            .appendingPathComponent("\(safeTitle).pdf")
         do {
             try data.write(to: url, options: .atomic)
             progress?(1.0, L10n("PDF 文件生成完成"))

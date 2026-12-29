@@ -387,6 +387,7 @@
 "导入选项" = "Import Options";
 "导出" = "Export";
 "导出 .mark 文件失败：%@" = "Failed to export .mark file: %@";
+"导出 PDF 失败。" = "Failed to export PDF.";
 "导出 PNG 失败。" = "PNG export failed.";
 "导出 ZIP 包含 manifest.json、crash/、performance/、events/（含崩溃堆栈、主线程卡顿、加载耗时、内存峰值及最近 800 条操作轨迹），不含笔记正文、笔迹或 PDF 原文件。" = "The exported ZIP contains manifest.json, crash/, performance/, and events/ (crash stacks, main-thread stalls, load times, peak memory, and the last 800 actions). It contains no note text, ink, or original PDFs.";
 "导出为…" = "Export As…";

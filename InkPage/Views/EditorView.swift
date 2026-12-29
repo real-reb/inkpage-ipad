@@ -5117,7 +5117,7 @@ private struct EditorWorkspaceView: View {
                 LazyVStack(spacing: 14) {
                     if activeViewModel.item.isWhiteboard {
                         VStack(spacing: 8) {
-                            PagePreview(model: activeViewModel,page: 0).frame(width: 180)
+                            PagePreview(model: activeViewModel, page: 0, maxDimension: 520).frame(width: 180)
                             Text("无限白板（可向任意方向自由拖动扩展）")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)

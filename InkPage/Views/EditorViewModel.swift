@@ -517,7 +517,18 @@ final class EditorViewModel: ObservableObject {
     private func recordWhiteboardEditedRect(_ rect: CGRect) {
         guard item.isWhiteboard, !rect.isNull, !rect.isInfinite,
               rect.minX.isFinite, rect.minY.isFinite, rect.width.isFinite, rect.height.isFinite else { return }
-        sessionEditedWorldRect = sessionEditedWorldRect.isNull ? rect : sessionEditedWorldRect.union(rect)
+        if sessionEditedWorldRect.isNull {
+            sessionEditedWorldRect = rect
+        } else {
+            let combined = sessionEditedWorldRect.union(rect)
+            // If the user panned far away on a huge whiteboard, refocus the thumbnail window
+            // onto the newly edited cluster instead of zooming out over a giant empty expanse.
+            if combined.width > 1350 || combined.height > 1100 {
+                sessionEditedWorldRect = rect
+            } else {
+                sessionEditedWorldRect = combined
+            }
+        }
         ink.lastEditedWorldRect = sessionEditedWorldRect
     }
 
@@ -3493,7 +3504,7 @@ final class EditorViewModel: ObservableObject {
                                     layers: source.layers, in: pageRect, cullRect: region, context: cg,
                                     infiniteBoard: board,
                                     paperStyle: pStyle,
-                                    preferSprites: false,
+                                    preferSprites: true,
                                     highlighterStacking: highlighterStacking,
                                     highlighterBlendMode: highlighterBlendMode)
         }
@@ -3936,10 +3947,13 @@ final class EditorViewModel: ObservableObject {
                     cg.restoreGState()
                 }
                 if s.isFillOnlyRegion == true { return }
-                let alpha: CGFloat = s.tool == .highlighter ? 0.32 : (s.tool == .pencil ? 0.68 : 0.92)
-                cg.setStrokeColor(UIColor(hex: s.colorHex).withAlphaComponent(alpha).cgColor)
-                let minLW: CGFloat = s.tool == .highlighter ? 0.70 : 0.28
-                cg.setLineWidth(max(minLW, min(2.4, CGFloat(s.baseWidth) * scale)))
+                let baseAlpha: CGFloat = s.tool == .highlighter ? 0.28 : (s.tool == .pencil ? 0.62 : 0.90)
+                let minLW: CGFloat = s.tool == .highlighter ? 0.45 : 0.18
+                let rawLW = CGFloat(s.baseWidth) * scale
+                let drawLW = max(minLW, min(1.8, rawLW))
+                let alphaScale: CGFloat = rawLW < minLW ? max(0.24, rawLW / minLW) : 1.0
+                cg.setStrokeColor(UIColor(hex: s.colorHex).withAlphaComponent(baseAlpha * alphaScale).cgColor)
+                cg.setLineWidth(drawLW)
                 cg.addPath(cgPath)
                 cg.strokePath()
             }

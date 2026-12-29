@@ -2390,11 +2390,17 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             "contents": NSNull(), "hidden": NSNull(), "opacity": NSNull(), "path": NSNull()
         ]
         surface.layer.actions = noActions
+        surface.layer.minificationFilter = .trilinear
+        surface.layer.magnificationFilter = .linear
         staticInkLayer.actions = noActions
+        staticInkLayer.minificationFilter = .trilinear
+        staticInkLayer.magnificationFilter = .linear
         staticInkLayer.masksToBounds = true
         staticInkLayer.isHidden = true
         layer.insertSublayer(staticInkLayer, below: surface.layer)
         seamBridgeLayer.actions = noActions
+        seamBridgeLayer.minificationFilter = .trilinear
+        seamBridgeLayer.magnificationFilter = .linear
         seamBridgeLayer.masksToBounds = true
         seamBridgeLayer.isHidden = true
         seamBridgeLayer.zPosition = 2
