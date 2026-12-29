@@ -5,16 +5,16 @@ import UIKit
 /// and brush rendering can be previewed in the simulator / screenshots.
 extension DocumentStore {
     func demoItem() -> LibraryItem {
-        if let existing = items.first(where: { $0.title == "Markable 演示" }) {
+        if let existing = items.first(where: { $0.title == "Markable Demo" }) {
             return existing
         }
         guard let item = createNotebook(template: .lined) else {
-            return LibraryItem(title: "Markable 演示", pageCount: 1, isNotebook: true)
+            return LibraryItem(title: "Markable Demo", pageCount: 1, isNotebook: true)
         }
-        rename(item, to: "Markable 演示")
+        rename(item, to: "Markable Demo")
         var ink = DocumentInkData(template: .lined)
-        let baseLayer = InkLayer(name: "图层 1")
-        let annotationLayer = InkLayer(name: "标注层")
+        let baseLayer = InkLayer(name: "Layer 1")
+        let annotationLayer = InkLayer(name: "Annotations")
         ink.layers = [baseLayer, annotationLayer]
         ink.activeLayerID = annotationLayer.id
         var content = Self.demoContent()
@@ -32,7 +32,7 @@ extension DocumentStore {
         ink.setContent(content, for: 0)
         try? saveInk(ink, for: item)
         var renamed = item
-        renamed.title = "Markable 演示"
+        renamed.title = "Markable Demo"
         return renamed
     }
 
@@ -107,12 +107,19 @@ extension DocumentStore {
                                             from: CGPoint(x: 80, y: 470),
                                             to: CGPoint(x: 300, y: 420))))
 
+        // Calligraphy brush: pressure-driven wolf-hair strokes.
+        content.strokes.append(stroke(
+            tool: .calligraphyBrush, color: "#1C1C1E", width: 5.2,
+            points: wave(from: CGPoint(x: 70, y: 640), length: 420,
+                         amplitude: 16, waves: 2.2, count: 160),
+            pressure: { 0.15 + 0.8 * abs(sin(Double($0) / 22)) }))
+
         content.texts.append(TextAnnotation(
-            text: "Markable · 液态玻璃界面\n钢笔 / 圆珠笔 / 铅笔 / 荧光笔 / 套索",
+            text: "Welcome to Markable\nTry the calligraphy brush, lasso and smart fill",
             x: 70, y: 60, width: 420, fontSize: 24,
             colorHex: "#1C1C1E", bold: true))
         content.texts.append(TextAnnotation(
-            text: "点按胶带可以揭示被遮住的内容 ↓",
+            text: "Tap the tape to reveal what is hidden underneath ↓",
             x: 70, y: 520, width: 340, fontSize: 17,
             colorHex: "#AF52DE", bold: false))
 

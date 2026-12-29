@@ -3118,7 +3118,7 @@ private struct EditorWorkspaceView: View {
                                 HStack(spacing: 4) {
                                     Image(systemName: mode.systemImage)
                                         .font(.caption.weight(.semibold))
-                                    Text(mode.title)
+                                    Text(LocalizedStringKey(mode.title))
                                         .font(.caption.weight(.semibold))
                                 }
                                 .padding(.horizontal, 10)
@@ -3253,7 +3253,7 @@ private struct EditorWorkspaceView: View {
                     set: { activeViewModel.settings.eraserMode = $0 }
                 )) {
                     ForEach(EraserMode.allCases) { mode in
-                        Text(mode.title).tag(mode)
+                        Text(LocalizedStringKey(mode.title)).tag(mode)
                     }
                 }
                 .pickerStyle(.segmented)
@@ -4156,7 +4156,7 @@ private struct EditorWorkspaceView: View {
                     Button {
                         activeViewModel.setSelectionFillStyle(tool: entry.tool)
                     } label: {
-                        Text(entry.title)
+                        Text(LocalizedStringKey(entry.title))
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(activeStyle ? Color.markAccent : .primary)
                             .frame(maxWidth: .infinity)
@@ -5257,6 +5257,13 @@ private struct EditorWorkspaceView: View {
             }
         }
 
+        /// Panes shown in the settings menu. The competition build hides the
+        /// iCloud backup and subscription panes (code kept, entry hidden).
+        static var visibleCases: [Pane] {
+            CompetitionBuild.isEnabled
+                ? allCases.filter { $0 != .backup && $0 != .subscription }
+                : allCases
+        }
         var icon: String {
             switch self {
             case .left: return "rectangle.lefthalf.inset.filled"
@@ -5859,7 +5866,7 @@ private struct EditorWorkspaceView: View {
                                     switcherSelectedFolder = nil
                                     switcherTab = tab.id
                                 } label: {
-                                    Text(tab.title)
+                                    Text(LocalizedStringKey(tab.title))
                                         .font(.subheadline.weight(isActive ? .semibold : .medium))
                                         .foregroundStyle(isActive ? Color.primary : Color.secondary)
                                         .frame(minHeight: 36)
@@ -7508,7 +7515,7 @@ struct EditorSettingsSheet: View {
             let wide = geometry.size.width >= 700
             let menuColumn: some View = ScrollView {
                 VStack(spacing: 6) {
-                    ForEach(Pane.allCases, id: \.self) { entry in
+                    ForEach(Pane.visibleCases, id: \.self) { entry in
                         Button {
                             pane = entry
                             detailNavigationPath = NavigationPath()
@@ -7522,7 +7529,7 @@ struct EditorSettingsSheet: View {
                                 Image(systemName: entry.icon)
                                     .font(.system(size: 18, weight: .medium))
                                     .frame(width: 26)
-                                Text(entry.rawValue)
+                                Text(LocalizedStringKey(entry.rawValue))
                                     .font(.system(size: 18))
                                     .fixedSize(horizontal: false, vertical: true)
                                 Spacer(minLength: 4)
@@ -7546,6 +7553,7 @@ struct EditorSettingsSheet: View {
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 VStack(alignment: .leading, spacing: 10) {
+                    if !CompetitionBuild.isEnabled {
                     Button {
                         pane = .subscription
                         detailNavigationPath = NavigationPath()
@@ -7571,6 +7579,7 @@ struct EditorSettingsSheet: View {
                         .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Color.primary.opacity(0.08), lineWidth: 0.7))
                     }
                     .buttonStyle(.plain)
+                    }
                     Divider()
                     Text(version).font(.caption).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -7660,7 +7669,9 @@ struct EditorSettingsSheet: View {
                     case .about:
                         Section("Markable") {
                             Text(version)
-                            LabeledContent("会员计划", value: subscription.planDisplayName)
+                            if !CompetitionBuild.isEnabled {
+                                LabeledContent("会员计划", value: subscription.planDisplayName)
+                            }
                         }
                         Section {
                             LabeledContent("崩溃 / 异常退出记录", value: "\(diagCounts.crashes) 条")

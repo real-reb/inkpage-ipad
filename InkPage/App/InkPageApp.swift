@@ -35,6 +35,10 @@ struct InkPageApp: App {
     }
 
     init() {
+        if CompetitionBuild.isEnabled {
+            // Competition build: default to English for offline judging.
+            UserDefaults.standard.set(["en"], forKey: "AppleLanguages")
+        }
         // Cache invalidation anchor: bump when calibration tables change.
         let calibration = BrushMath.calibrationRevision + StrokeRenderer.grainRevision
             + InkStream.chunkRevision + PageMetrics.revision
@@ -66,7 +70,16 @@ struct InkPageApp: App {
                 .onAppear {
                     Self.applyAppearance(appearanceMode)
                     UIApplication.shared.isIdleTimerDisabled = keepAwake && phase == .active
-                    cloudSync.attach(to: store)
+                    if CompetitionBuild.isEnabled {
+                        // Seed the demo notebook once so judges see the
+                        // highlights immediately; no sign-in, fully offline.
+                        if !UserDefaults.standard.bool(forKey: "competitionDemoSeeded") {
+                            _ = store.demoItem()
+                            UserDefaults.standard.set(true, forKey: "competitionDemoSeeded")
+                        }
+                    } else {
+                        cloudSync.attach(to: store)
+                    }
                 }
                 .onChange(of: appearanceMode) { mode in
                     Self.applyAppearance(mode)
@@ -78,10 +91,12 @@ struct InkPageApp: App {
                         Self.applyAppearance(appearanceMode)
                         // Defer foreground cloud/entitlement sync off SwiftUI's scenePhase transaction
                         // to prevent iPadOS 27 SwiftUICore/Concurrency SIGTRAP on foreground resume.
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                            cloudSync.handleSceneDidBecomeActive()
-                            Task { @MainActor in
-                                await subscription.refreshEntitlements(userInitiated: false)
+                        if !CompetitionBuild.isEnabled {
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                                cloudSync.handleSceneDidBecomeActive()
+                                Task { @MainActor in
+                                    await subscription.refreshEntitlements(userInitiated: false)
+                                }
                             }
                         }
                     }
