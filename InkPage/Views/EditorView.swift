@@ -1467,6 +1467,7 @@ private struct EditorWorkspaceView: View {
         // PDF text markup palette syncs with the highlighter's own swatches:
         // show exactly as many colors as the highlighter has (no padding to six).
         let swatches = settings.swatches(for: .highlighter)
+        let ownerLayerID = markup.layerID ?? activeViewModel.ink.layers.first?.id
         return HStack(spacing: 1) {
             // Leftmost circular color swatch button
             Button {
@@ -1550,6 +1551,23 @@ private struct EditorWorkspaceView: View {
                     .frame(width: 40, height: 38)
             }
             .accessibilityLabel("原位复制标记")
+
+            Menu {
+                Button { activeViewModel.moveSelectedPDFMarkup() } label: {
+                    Label("新建上层并移入", systemImage: "rectangle.stack.badge.plus")
+                }
+                Divider()
+                ForEach(Array(activeViewModel.ink.layers.reversed())) { layer in
+                    Button { activeViewModel.moveSelectedPDFMarkup(to: layer) } label: {
+                        Label(layer.name, systemImage: ownerLayerID == layer.id ? "checkmark" : "square.3.layers.3d")
+                    }
+                    .disabled(!layer.visible)
+                }
+            } label: {
+                MarkActionIcon(kind: .layers, size: 22)
+                    .frame(width: 40, height: 38)
+            }
+            .accessibilityLabel("移到图层")
 
             Button {
                 activeViewModel.deleteSelectedPDFMarkup()

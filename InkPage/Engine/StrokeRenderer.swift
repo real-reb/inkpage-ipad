@@ -557,7 +557,7 @@ enum StrokeRenderer {
             }
             for key in highlightBatchOrder {
                 guard let batch = highlightBatches[key], !batch.rects.isEmpty else { continue }
-                let effAlpha = CGFloat(batch.opacity) * (batch.dimmed ? 0.20 : 1.0)
+                let effAlpha = CGFloat(layer.opacity) * CGFloat(batch.opacity) * (batch.dimmed ? 0.20 : 1.0)
                 var batchBox = CGRect.null
                 for r in batch.rects where !r.isEmpty { batchBox = batchBox.union(r) }
                 context.saveGState()

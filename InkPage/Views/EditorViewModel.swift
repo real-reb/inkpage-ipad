@@ -791,7 +791,11 @@ final class EditorViewModel: ObservableObject {
         content.texts.removeAll { ink.isEditable(layerID: $0.layerID) }
         content.images.removeAll { ink.isEditable(layerID: $0.layerID) }
         content.tapes.removeAll { ink.isEditable(layerID: $0.layerID) }
+        content.pdfMarkups.removeAll { ink.isEditable(layerID: $0.layerID) }
         ink.setContent(content, for: currentPage)
+        if selectedPDFMarkup?.pageIndex == currentPage {
+            selectedPDFMarkup = nil
+        }
         if item.isWhiteboard && currentPage == 0 && content.isEmpty {
             sessionEditedWorldRect = .null
             ink.lastEditedWorldRect = nil
@@ -1356,7 +1360,11 @@ final class EditorViewModel: ObservableObject {
         content.texts.removeAll { ink.isEditable(layerID: $0.layerID) }
         content.images.removeAll { ink.isEditable(layerID: $0.layerID) }
         content.tapes.removeAll { ink.isEditable(layerID: $0.layerID) }
+        content.pdfMarkups.removeAll { ink.isEditable(layerID: $0.layerID) }
         ink.setContent(content, for: index)
+        if selectedPDFMarkup?.pageIndex == index {
+            selectedPDFMarkup = nil
+        }
         if selection?.pageIndex == index {
             selection = nil
             isSelectionToolbarVisible = false
@@ -2275,6 +2283,7 @@ final class EditorViewModel: ObservableObject {
         pin(&data.imagePages, \.layerID)
         pin(&data.textPages, \.layerID)
         pin(&data.tapePages, \.layerID)
+        pin(&data.markupPages, \.layerID)
         ink = data
         bumpAllPageRevisions()
     }
@@ -3398,6 +3407,7 @@ final class EditorViewModel: ObservableObject {
             for page in ink.textPages.values { for element in page { add(element.layerID) } }
             for page in ink.imagePages.values { for element in page { add(element.layerID) } }
             for page in ink.tapePages.values { for element in page { add(element.layerID) } }
+            for page in ink.markupPages.values { for element in page { add(element.layerID) } }
             counts = result
         }
         return counts?[layer.id] ?? 0
@@ -3969,6 +3979,7 @@ final class EditorViewModel: ObservableObject {
         let ownedImages = pageContent.images.filter { ($0.layerID ?? firstLayerID) == layerID || (isFirst && $0.layerID == nil) }
         let ownedTexts = pageContent.texts.filter { ($0.layerID ?? firstLayerID) == layerID || (isFirst && $0.layerID == nil) }
         let ownedTapes = pageContent.tapes.filter { ($0.layerID ?? firstLayerID) == layerID || (isFirst && $0.layerID == nil) }
+        let ownedMarkups = pageContent.pdfMarkups.filter { ($0.layerID ?? firstLayerID) == layerID || (isFirst && $0.layerID == nil) }
 
         let op = BlockOperation()
         let image: UIImage? = await withTaskCancellationHandler {
@@ -3993,6 +4004,7 @@ final class EditorViewModel: ObservableObject {
                             images: ownedImages,
                             texts: ownedTexts,
                             tapes: ownedTapes,
+                            pdfMarkups: ownedMarkups,
                             viewportRect: vp
                         )
                     }
@@ -4021,6 +4033,7 @@ final class EditorViewModel: ObservableObject {
         images: [ImageAnnotation],
         texts: [TextAnnotation],
         tapes: [TapeAnnotation],
+        pdfMarkups: [PDFTextMarkup],
         viewportRect: CGRect
     ) -> UIImage {
         let thumbSize = CGSize(width: 54, height: 42)
@@ -4051,13 +4064,18 @@ final class EditorViewModel: ObservableObject {
                 let r = InkGeometry.bounds(of: tp.points.map(\.cgPoint)).insetBy(dx: -CGFloat(tp.width) * 0.5, dy: -CGFloat(tp.width) * 0.5)
                 if r.intersects(baseViewport) { visibleTapes.append((tp, r)) }
             }
+            var visibleMarkups: [(PDFTextMarkup, CGRect)] = []
+            for m in pdfMarkups where !m.rects.isEmpty {
+                let r = m.unionBounds
+                if !r.isNull && !r.isEmpty && r.intersects(baseViewport) { visibleMarkups.append((m, r)) }
+            }
             var visibleStrokes: [(InkStroke, CGRect)] = []
             for s in strokes where !s.points.isEmpty {
                 let r = InkGeometry.strokeBounds(s)
                 if r.intersects(baseViewport) { visibleStrokes.append((s, r)) }
             }
 
-            guard !visibleStrokes.isEmpty || !visibleImages.isEmpty || !visibleTexts.isEmpty || !visibleTapes.isEmpty else {
+            guard !visibleStrokes.isEmpty || !visibleImages.isEmpty || !visibleTexts.isEmpty || !visibleTapes.isEmpty || !visibleMarkups.isEmpty else {
                 // Subtle empty-in-viewport diagonal hairline cue
                 cg.setStrokeColor(UIColor.systemGray5.cgColor)
                 cg.setLineWidth(0.75)
@@ -4072,6 +4090,7 @@ final class EditorViewModel: ObservableObject {
             for (_, r) in visibleImages { contentBox = contentBox.union(r.intersection(baseViewport)) }
             for (_, r) in visibleTexts { contentBox = contentBox.union(r.intersection(baseViewport)) }
             for (_, r) in visibleTapes { contentBox = contentBox.union(r.intersection(baseViewport)) }
+            for (_, r) in visibleMarkups { contentBox = contentBox.union(r.intersection(baseViewport)) }
             for (_, r) in visibleStrokes { contentBox = contentBox.union(r.intersection(baseViewport)) }
             let sourceRect: CGRect = {
                 guard !contentBox.isNull, contentBox.width > 1, contentBox.height > 1 else { return baseViewport }
@@ -4159,8 +4178,45 @@ final class EditorViewModel: ObservableObject {
                 cg.strokePath()
             }
 
+            for (m, _) in visibleMarkups where m.hasHighlight {
+                let fillColor = UIColor(hex: m.colorHex).withAlphaComponent(max(0.28, min(0.72, CGFloat(m.opacity) * 0.85)))
+                cg.setFillColor(fillColor.cgColor)
+                for rect in m.rects where !rect.isEmpty {
+                    let r = CGRect(
+                        x: ox + rect.minX * scale,
+                        y: oy + rect.minY * scale,
+                        width: max(2.0, rect.width * scale),
+                        height: max(1.6, rect.height * scale)
+                    )
+                    cg.addPath(UIBezierPath(roundedRect: r, cornerRadius: min(1.0, r.height * 0.25)).cgPath)
+                    cg.fillPath()
+                }
+            }
             for (s, _) in visibleStrokes where s.tool == .highlighter {
                 drawThumbStroke(s)
+            }
+            for (m, _) in visibleMarkups where m.hasUnderline || m.hasStrikethrough {
+                cg.setStrokeColor(UIColor(hex: m.colorHex).withAlphaComponent(0.90).cgColor)
+                for rect in m.rects where !rect.isEmpty {
+                    let x0 = ox + rect.minX * scale
+                    let x1 = max(x0 + 2.0, ox + rect.maxX * scale)
+                    let lw = max(0.55, min(1.3, rect.height * scale * 0.16))
+                    cg.setLineWidth(lw)
+                    if m.hasUnderline {
+                        let y = oy + rect.maxY * scale
+                        cg.beginPath()
+                        cg.move(to: CGPoint(x: x0, y: y))
+                        cg.addLine(to: CGPoint(x: x1, y: y))
+                        cg.strokePath()
+                    }
+                    if m.hasStrikethrough {
+                        let y = oy + rect.midY * scale
+                        cg.beginPath()
+                        cg.move(to: CGPoint(x: x0, y: y))
+                        cg.addLine(to: CGPoint(x: x1, y: y))
+                        cg.strokePath()
+                    }
+                }
             }
             for (tp, _) in visibleTapes {
                 cg.beginPath()
@@ -4411,9 +4467,15 @@ final class EditorViewModel: ObservableObject {
         guard !validEntries.isEmpty else { return }
         let finishTrace = traceMutation()
         defer { finishTrace() }
+        let activeLayer = ink.activeLayer
+        guard activeLayer.visible && !activeLayer.locked else {
+            showGestureToast("当前图层已锁定或隐藏")
+            return
+        }
         // Highlighter color & opacity always follow the Highlighter brush!
         let colorHex = settings.colorHex(for: .highlighter)
-        let activeLayerID = ink.activeLayer.id
+        let activeLayerID = activeLayer.id
+        let bottomLayerID = ink.layers.first?.id
         snapshotForUndo()
         for (page, kind, validRects, text) in validEntries {
             let opacity = kind == .highlight ? settings.highlighterOpacity : 0.92
@@ -4426,7 +4488,7 @@ final class EditorViewModel: ObservableObject {
                     var band = adjustedRects[bandIdx]
                     for index in content.pdfMarkups.indices {
                         let previous = content.pdfMarkups[index]
-                        guard previous.hasHighlight, previous.layerID == activeLayerID else { continue }
+                        guard previous.hasHighlight, (previous.layerID ?? bottomLayerID) == activeLayerID else { continue }
                         var pieces: [CGRect] = []
                         for var old in previous.rects {
                             let sameLine = abs(old.midY - band.midY) < min(old.height, band.height) * 0.42
@@ -4504,6 +4566,36 @@ final class EditorViewModel: ObservableObject {
     func currentSelectedMarkup() -> PDFTextMarkup? {
         guard let sel = selectedPDFMarkup else { return nil }
         return ink.content(for: sel.pageIndex).pdfMarkups.first { $0.id == sel.markupID }
+    }
+
+    func moveSelectedPDFMarkup(to destination: InkLayer? = nil) {
+        guard let sel = selectedPDFMarkup else { return }
+        let finishTrace = traceMutation()
+        defer { finishTrace() }
+        let targetLayer = destination ?? InkLayer(name: L10nFormat("图层 %d", ink.layers.count + 1))
+        guard targetLayer.visible else {
+            showGestureToast("当前图层已锁定或隐藏")
+            return
+        }
+        var content = ink.content(for: sel.pageIndex)
+        guard let idx = content.pdfMarkups.firstIndex(where: { $0.id == sel.markupID }),
+              ink.isEditable(layerID: content.pdfMarkups[idx].layerID) else { return }
+        let currentLayerID = content.pdfMarkups[idx].layerID ?? ink.layers.first?.id
+        if destination != nil && currentLayerID == targetLayer.id { return }
+        snapshotForUndo()
+        if destination == nil {
+            ink.layers.append(targetLayer)
+            ink.activeLayerID = targetLayer.id
+            syncLayerLocksForActiveLayer(targetLayer.id)
+        }
+        content.pdfMarkups[idx].layerID = targetLayer.id
+        ink.setContent(content, for: sel.pageIndex)
+        if targetLayer.id != ink.activeLayer.id {
+            selectedPDFMarkup = nil
+        }
+        _ = bumpPageRevision(sel.pageIndex)
+        inkVersion += 1
+        scheduleSave()
     }
 
     func recolorSelectedPDFMarkup(colorHex: String) {
