@@ -2088,6 +2088,9 @@ private struct EditorWorkspaceView: View {
                 Image(systemName: "ellipsis.circle")
                     .frame(width: 34, height: 36)
             }
+            .contentShape(Capsule())
+            .contentShape(.hoverEffect, Capsule())
+            .hoverEffect(.highlight)
             .accessibilityLabel("页面操作")
 
             // 4) Dual-note split toggle + Orientation switch (左右/上下)
@@ -2110,9 +2113,9 @@ private struct EditorWorkspaceView: View {
                         .frame(height: 28)
                         .background(Color.markAccent.opacity(0.12), in: Capsule())
                         .frame(height: 36)
-                        .contentShape(Rectangle())
+                        .contentShape(Capsule())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(SelectionIconStyle())
                     .accessibilityLabel(splitVertical ? "切换为左右分屏" : "切换为上下分屏")
                 }
 
@@ -2155,12 +2158,16 @@ private struct EditorWorkspaceView: View {
                 .background(Color(hex: appTheme.themeHex).opacity(0.90),
                             in: Capsule())
                 .foregroundStyle(AppTheme.contrastingTextColor(for: appTheme.themeHex))
+                .contentShape(Capsule())
             }
+            .buttonStyle(SelectionIconStyle())
             .accessibilityLabel("导出")
         }
+        .buttonStyle(SelectionIconStyle())
+        .foregroundStyle(.primary)
         .padding(.horizontal, 8)
         .padding(.vertical, 5)
-        .liquidGlass(cornerRadius: 999, interactive: false)
+        .liquidGlass(cornerRadius: 999, interactive: true)
         .popover(isPresented: $showingLayers) {
             LayersPanel(viewModel: activeViewModel)
                 .frame(width: 340, height: 480)
@@ -4038,11 +4045,17 @@ private struct EditorWorkspaceView: View {
     }
 
     @ViewBuilder private var lassoStylePopoverContent: some View {
-        let swatchTool: ToolKind = activeViewModel.settings.selectedTool.usesColor ? activeViewModel.settings.selectedTool : .aeroPen
+        let primaryStroke = activeViewModel.selectedPrimaryStroke
+        let activeTool = primaryStroke?.tool ?? activeViewModel.settings.selectedTool
+        let swatchTool: ToolKind = activeTool.usesColor ? activeTool : .aeroPen
         let swatches = Array(activeViewModel.settings.swatches(for: swatchTool).prefix(6))
-        VStack(spacing: 12) {
+        let currentColorHex = primaryStroke?.colorHex ?? activeViewModel.settings.colorHex(for: swatchTool)
+        let activeStyle = activeViewModel.selectedStrokeLineStyle
+
+        VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 11) {
                 ForEach(swatches, id: \.self) { hex in
+                    let isSelectedColor = currentColorHex.uppercased() == hex.uppercased()
                     Button {
                         activeViewModel.recolorSelection(hex: hex)
                         showingLassoColorPopover = false
@@ -4052,11 +4065,15 @@ private struct EditorWorkspaceView: View {
                             .frame(width: 28, height: 28)
                             .overlay(
                                 Circle()
-                                    .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
+                                    .strokeBorder(isSelectedColor ? Color.primary : Color.primary.opacity(0.14),
+                                                  lineWidth: isSelectedColor ? 2 : 1)
                             )
                             .shadow(color: .black.opacity(0.10), radius: 2, y: 1)
+                            .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
+                    .contentShape(.hoverEffect, Circle())
+                    .hoverEffect(.highlight)
                 }
 
                 Divider().frame(height: 22)
@@ -4064,7 +4081,7 @@ private struct EditorWorkspaceView: View {
                 ColorPicker(
                     "",
                     selection: Binding(
-                        get: { Color(hex: activeViewModel.settings.colorHex(for: activeViewModel.settings.selectedTool)) },
+                        get: { Color(hex: currentColorHex) },
                         set: { activeViewModel.recolorSelection(hex: $0.hexString) }
                     ),
                     supportsOpacity: false
@@ -4076,7 +4093,7 @@ private struct EditorWorkspaceView: View {
                 Button {
                     beginEyedropper(
                         for: .lassoStrokeColor(tool: swatchTool),
-                        initialHex: activeViewModel.settings.colorHex(for: swatchTool)
+                        initialHex: currentColorHex
                     )
                 } label: {
                     Image(systemName: "eyedropper")
@@ -4084,51 +4101,93 @@ private struct EditorWorkspaceView: View {
                         .foregroundStyle(Color.markAccent)
                         .frame(width: 28, height: 28)
                         .background(Circle().fill(Color.secondary.opacity(0.14)))
+                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
+                .contentShape(.hoverEffect, Circle())
+                .hoverEffect(.highlight)
                 .accessibilityLabel("吸取颜色")
             }
 
             if let sel = activeViewModel.selection, !sel.strokeIDs.isEmpty {
                 Divider()
-                HStack(spacing: 8) {
-                    ForEach(StrokeLineStyle.allCases) { style in
+
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 8) {
+                        ForEach(StrokeLineStyle.allCases) { style in
+                            let selected = activeStyle == style
+                            Button {
+                                activeViewModel.restyleSelection(lineStyle: style)
+                            } label: {
+                                NotabilityWaveShapeView(
+                                    style: style,
+                                    color: selected ? Color.markAccent : .primary.opacity(0.85)
+                                )
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 34)
+                                .background(
+                                    Capsule()
+                                        .fill(selected ? Color.markAccent.opacity(0.14) : Color.secondary.opacity(0.12))
+                                )
+                                .overlay(
+                                    Capsule()
+                                        .strokeBorder(selected ? Color.markAccent.opacity(0.75) : .clear, lineWidth: 1.5)
+                                )
+                                .contentShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .contentShape(.hoverEffect, Capsule())
+                            .hoverEffect(.highlight)
+                            .accessibilityLabel(style.title)
+                        }
+                    }
+
+                    HStack(spacing: 10) {
+                        Text("粗细")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.secondary)
+                        Spacer()
                         Button {
-                            activeViewModel.restyleSelection(lineStyle: style)
+                            activeViewModel.adjustSelectionStrokeWidth(factor: 0.82)
                         } label: {
-                            NotabilityWaveShapeView(style: style, color: .primary.opacity(0.85))
-                                .frame(width: 52, height: 30)
+                            Image(systemName: "minus")
+                                .font(.system(size: 13, weight: .bold))
+                                .frame(width: 36, height: 34)
                                 .background(Capsule().fill(Color.secondary.opacity(0.12)))
+                                .contentShape(Capsule())
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel(style.title)
+                        .contentShape(.hoverEffect, Capsule())
+                        .hoverEffect(.highlight)
+                        .accessibilityLabel("变细")
+
+                        if let widthPt = primaryStroke?.baseWidth {
+                            Text(String(format: "%.2f mm", widthPt / 2.83465))
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .frame(minWidth: 56, alignment: .center)
+                        }
+
+                        Button {
+                            activeViewModel.adjustSelectionStrokeWidth(factor: 1.22)
+                        } label: {
+                            Image(systemName: "plus")
+                                .font(.system(size: 13, weight: .bold))
+                                .frame(width: 36, height: 34)
+                                .background(Capsule().fill(Color.secondary.opacity(0.12)))
+                                .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .contentShape(.hoverEffect, Capsule())
+                        .hoverEffect(.highlight)
+                        .accessibilityLabel("变粗")
                     }
-                    Divider().frame(height: 22)
-                    Button {
-                        activeViewModel.adjustSelectionStrokeWidth(factor: 0.82)
-                    } label: {
-                        Image(systemName: "minus")
-                            .font(.caption.weight(.bold))
-                            .frame(width: 30, height: 30)
-                            .background(Circle().fill(Color.secondary.opacity(0.12)))
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("变细")
-                    Button {
-                        activeViewModel.adjustSelectionStrokeWidth(factor: 1.22)
-                    } label: {
-                        Image(systemName: "plus")
-                            .font(.caption.weight(.bold))
-                            .frame(width: 30, height: 30)
-                            .background(Circle().fill(Color.secondary.opacity(0.12)))
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("变粗")
                 }
             }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
+        .frame(width: 300)
     }
 
     @ViewBuilder private var lassoFillColorPopoverContent: some View {

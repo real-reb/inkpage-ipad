@@ -544,9 +544,10 @@ final class MetalWhiteboardView: UIView {
         let padding = max(2.2, min(4.2, stroke.baseWidth * 0.45))
         var times = [Float]()
         let isPencil = (stroke.tool == .pencil)
-        if isPencil {
+        if isPencil && (stroke.lineStyle == nil || stroke.lineStyle == .variable || stroke.lineStyle == .uniform) {
             MetalLiveInkView.appendAllPencilDustStamps(for: stroke, into: &vertices, times: &times)
-        } else if let spine = stroke.bakedSpine, spine.count >= 2 {
+        } else if let spine = stroke.bakedSpine, spine.count >= 2,
+                  (stroke.lineStyle == nil || stroke.lineStyle == .variable) {
             let totalDur = max(0.01, (stroke.points.last?.time ?? 0) - (stroke.points.first?.time ?? 0))
             let denom = max(1, spine.count - 1)
             let defaultAng = (stroke.nibAngleDegrees ?? 45.0) * .pi / 180.0

@@ -2355,6 +2355,19 @@ final class EditorViewModel: ObservableObject {
         }
     }
 
+    var selectedPrimaryStroke: InkStroke? {
+        guard let selection, !selection.strokeIDs.isEmpty else { return nil }
+        return ink.content(for: selection.pageIndex).strokes.first {
+            selection.strokeIDs.contains($0.id) && $0.isFillOnlyRegion != true
+        } ?? ink.content(for: selection.pageIndex).strokes.first { selection.strokeIDs.contains($0.id) }
+    }
+
+    var selectedStrokeLineStyle: StrokeLineStyle? {
+        guard let s = selectedPrimaryStroke else { return nil }
+        if let explicit = s.lineStyle { return explicit }
+        return (s.tool == .highlighter || s.tool == .ballpoint || s.tool == .shape || s.shapeKind != nil) ? .uniform : .variable
+    }
+
     /// Notability Lasso → Style: change selected strokes' line style (uniform / variable / dashed / dotted).
     func restyleSelection(lineStyle: StrokeLineStyle) {
         let finishTrace = traceMutation()
@@ -2362,7 +2375,7 @@ final class EditorViewModel: ObservableObject {
         guard let selection, !selection.strokeIDs.isEmpty else { return }
         mutateContent(page: selection.pageIndex) { content in
             content.strokes = content.strokes.map { stroke in
-                guard selection.strokeIDs.contains(stroke.id) else { return stroke }
+                guard selection.strokeIDs.contains(stroke.id), stroke.isFillOnlyRegion != true else { return stroke }
                 var copy = stroke
                 copy.lineStyle = lineStyle
                 return copy
@@ -2377,10 +2390,17 @@ final class EditorViewModel: ObservableObject {
         guard let selection, !selection.strokeIDs.isEmpty, factor > 0 else { return }
         mutateContent(page: selection.pageIndex) { content in
             content.strokes = content.strokes.map { stroke in
-                guard selection.strokeIDs.contains(stroke.id) else { return stroke }
+                guard selection.strokeIDs.contains(stroke.id), stroke.isFillOnlyRegion != true else { return stroke }
                 var copy = stroke
                 let range = stroke.tool.widthRange
-                copy.baseWidth = min(max(stroke.baseWidth * factor, range.lowerBound), range.upperBound)
+                let newBase = min(max(stroke.baseWidth * factor, range.lowerBound), range.upperBound)
+                let appliedRatio = stroke.baseWidth > 1e-6 ? (newBase / stroke.baseWidth) : factor
+                copy.baseWidth = newBase
+                if let spine = stroke.bakedSpine {
+                    copy.bakedSpine = spine.map {
+                        BakedInkNode(x: $0.x, y: $0.y, w: $0.w * appliedRatio, a: $0.a)
+                    }
+                }
                 return copy
             }
         }
