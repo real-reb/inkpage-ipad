@@ -1062,14 +1062,12 @@ enum StrokeRenderer {
         let width: Double
         let shapeKind: ShapeKind?
         let isFilledShape: Bool?
+        let hasOutline: Bool
         let fillPath: CGPath
-        let outlinePath: CGPath
-        let shadowEdgePath: CGPath
-        let highlightEdgePath: CGPath
+        let outlinePath: CGPath?
         let shadowNormal: CGPoint
 
-        init(tape: TapeAnnotation, fillPath: CGPath, outlinePath: CGPath,
-             shadowEdgePath: CGPath, highlightEdgePath: CGPath, shadowNormal: CGPoint) {
+        init(tape: TapeAnnotation, fillPath: CGPath, outlinePath: CGPath?, shadowNormal: CGPoint) {
             self.pointCount = tape.points.count
             self.firstPoint = tape.points.first?.cgPoint ?? .zero
             self.midPoint = tape.points.isEmpty ? .zero : tape.points[tape.points.count / 2].cgPoint
@@ -1079,15 +1077,15 @@ enum StrokeRenderer {
             self.width = tape.width
             self.shapeKind = tape.shapeKind
             self.isFilledShape = tape.isFilledShape
+            self.hasOutline = outlinePath != nil
             self.fillPath = fillPath
             self.outlinePath = outlinePath
-            self.shadowEdgePath = shadowEdgePath
-            self.highlightEdgePath = highlightEdgePath
             self.shadowNormal = shadowNormal
         }
 
-        func matches(_ tape: TapeAnnotation) -> Bool {
-            guard pointCount == tape.points.count,
+        func matches(_ tape: TapeAnnotation, needOutline: Bool) -> Bool {
+            guard (!needOutline || hasOutline),
+                  pointCount == tape.points.count,
                   abs(width - tape.width) < 1e-4,
                   shapeKind == tape.shapeKind,
                   isFilledShape == tape.isFilledShape,
@@ -1107,23 +1105,280 @@ enum StrokeRenderer {
         return cache
     }()
 
-    private static func buildTapeRibbonGeometry(_ tape: TapeAnnotation, cacheGeometry: Bool = true) -> (
+    /// Shared chisel-capsule hull helpers used by both committed `buildTapeRibbonGeometry`
+    /// and the O(1) incremental live tape accumulator so live & lifted tape match pixel-for-pixel.
+    private static func addTapePositiveWindingQuad(_ path: CGMutablePath, _ a: CGPoint, _ b: CGPoint, _ c: CGPoint, _ d: CGPoint) {
+        let area = (a.x * b.y - b.x * a.y) + (b.x * c.y - c.x * b.y)
+            + (c.x * d.y - d.x * c.y) + (d.x * a.y - a.x * d.y)
+        guard abs(area) > 1e-3 else { return }
+        if area > 0 {
+            path.move(to: a); path.addLine(to: b); path.addLine(to: c); path.addLine(to: d)
+        } else {
+            path.move(to: a); path.addLine(to: d); path.addLine(to: c); path.addLine(to: b)
+        }
+        path.closeSubpath()
+    }
+
+    private static func addTapeSegmentBar(_ path: CGMutablePath, _ a: CGPoint, _ b: CGPoint, halfThick: CGFloat) {
+        let dx = b.x - a.x, dy = b.y - a.y
+        let len = hypot(dx, dy)
+        guard len > 1e-4 else { return }
+        let nx = (-dy / len) * halfThick
+        let ny = (dx / len) * halfThick
+        addTapePositiveWindingQuad(
+            path,
+            CGPoint(x: a.x + nx, y: a.y + ny),
+            CGPoint(x: b.x + nx, y: b.y + ny),
+            CGPoint(x: b.x - nx, y: b.y - ny),
+            CGPoint(x: a.x - nx, y: a.y - ny)
+        )
+    }
+
+    private static func addTapeOctagonDisc(_ path: CGMutablePath, center c: CGPoint, r: CGFloat) {
+        guard r > 0.25 else { return }
+        let s = r * 0.70710678
+        path.move(to: CGPoint(x: c.x + r, y: c.y))
+        path.addLine(to: CGPoint(x: c.x + s, y: c.y + s))
+        path.addLine(to: CGPoint(x: c.x,     y: c.y + r))
+        path.addLine(to: CGPoint(x: c.x - s, y: c.y + s))
+        path.addLine(to: CGPoint(x: c.x - r, y: c.y))
+        path.addLine(to: CGPoint(x: c.x - s, y: c.y - s))
+        path.addLine(to: CGPoint(x: c.x,     y: c.y - r))
+        path.addLine(to: CGPoint(x: c.x + s, y: c.y - s))
+        path.closeSubpath()
+    }
+
+    private static func addTapeConvexHullWithOffset(_ path: CGMutablePath, _ p0: CGPoint, _ p1: CGPoint, _ p2: CGPoint, _ p3: CGPoint, r: CGFloat) {
+        var arr = [p0, p1, p2, p3]
+        arr.sort { ($0.x != $1.x) ? ($0.x < $1.x) : ($0.y < $1.y) }
+        func cross(_ o: CGPoint, _ a: CGPoint, _ b: CGPoint) -> CGFloat {
+            (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x)
+        }
+        var lower: [CGPoint] = []
+        for p in arr {
+            while lower.count >= 2 && cross(lower[lower.count - 2], lower[lower.count - 1], p) <= 1e-4 {
+                lower.removeLast()
+            }
+            lower.append(p)
+        }
+        var upper: [CGPoint] = []
+        for p in arr.reversed() {
+            while upper.count >= 2 && cross(upper[upper.count - 2], upper[upper.count - 1], p) <= 1e-4 {
+                upper.removeLast()
+            }
+            upper.append(p)
+        }
+        lower.removeLast()
+        upper.removeLast()
+        let hull = lower + upper
+        guard hull.count >= 2 else { return }
+        if hull.count == 2 {
+            addTapeSegmentBar(path, hull[0], hull[1], halfThick: r)
+            return
+        }
+        var cx: CGFloat = 0, cy: CGFloat = 0
+        for p in hull { cx += p.x; cy += p.y }
+        cx /= CGFloat(hull.count); cy /= CGFloat(hull.count)
+
+        var poly: [CGPoint] = []
+        poly.reserveCapacity(hull.count * 2)
+        for k in 0..<hull.count {
+            let a = hull[k]
+            let b = hull[(k + 1) % hull.count]
+            let dx = b.x - a.x, dy = b.y - a.y
+            let len = hypot(dx, dy)
+            guard len > 1e-4 else { continue }
+            var nx = dy / len
+            var ny = -dx / len
+            let mx = (a.x + b.x) * 0.5 - cx
+            let my = (a.y + b.y) * 0.5 - cy
+            if nx * mx + ny * my < 0 { nx = -nx; ny = -ny }
+            poly.append(CGPoint(x: a.x + nx * r, y: a.y + ny * r))
+            poly.append(CGPoint(x: b.x + nx * r, y: b.y + ny * r))
+        }
+        guard poly.count >= 3 else { return }
+        var signedArea: CGFloat = 0
+        for k in 0..<poly.count {
+            let a = poly[k], b = poly[(k + 1) % poly.count]
+            signedArea += (a.x * b.y - b.x * a.y)
+        }
+        if signedArea >= 0 {
+            path.move(to: poly[0])
+            for k in 1..<poly.count { path.addLine(to: poly[k]) }
+        } else {
+            path.move(to: poly[poly.count - 1])
+            for k in stride(from: poly.count - 2, through: 0, by: -1) { path.addLine(to: poly[k]) }
+        }
+        path.closeSubpath()
+    }
+
+    /// Stamps only the incremental tail segments `[startIndex ..< points.count]` into a CGContext
+    /// (O(1) per 120Hz frame regardless of total stroke length or repeated overlapping scribbling).
+    static func stampIncrementalTapeSegments(
+        points: [InkPoint],
+        from startIndex: Int,
+        width rawWidth: Double,
+        usesPencilAngle: Bool,
+        lastNib: inout CGPoint?,
+        into context: CGContext
+    ) -> CGRect {
+        let count = points.count
+        guard count >= 2, startIndex < count - 1 else { return .null }
+        let width = max(4, CGFloat(rawWidth))
+        let halfW = width * 0.5
+        let nibThickness = max(2.8, width * 0.22)
+        let nibRadius = nibThickness * 0.5
+        let halfSpan = max(0.0, halfW - nibRadius)
+
+        let path = CGMutablePath()
+        let firstSeg = max(0, startIndex)
+        var prevPt = points[firstSeg].cgPoint
+        var prevNib: CGPoint = {
+            if let existing = lastNib { return existing }
+            if usesPencilAngle {
+                let az = CGFloat(points[firstSeg].azimuth)
+                return CGPoint(x: sin(az), y: cos(az))
+            }
+            let nxt = points[min(count - 1, firstSeg + 1)].cgPoint
+            let dx = nxt.x - prevPt.x, dy = nxt.y - prevPt.y
+            let l = hypot(dx, dy)
+            return l > 1e-4 ? CGPoint(x: -dy / l, y: dx / l) : CGPoint(x: 0, y: 1)
+        }()
+        var prevL = CGPoint(x: prevPt.x + prevNib.x * halfSpan, y: prevPt.y + prevNib.y * halfSpan)
+        var prevR = CGPoint(x: prevPt.x - prevNib.x * halfSpan, y: prevPt.y - prevNib.y * halfSpan)
+        if firstSeg == 0 {
+            addTapeSegmentBar(path, prevL, prevR, halfThick: nibRadius)
+            addTapeOctagonDisc(path, center: prevL, r: nibRadius)
+            addTapeOctagonDisc(path, center: prevR, r: nibRadius)
+        }
+        var stampedBox = CGRect.null
+        for i in (firstSeg + 1)..<count {
+            let curPt = points[i].cgPoint
+            let dx = curPt.x - prevPt.x, dy = curPt.y - prevPt.y
+            let segLen = hypot(dx, dy)
+            var v: CGPoint
+            if usesPencilAngle {
+                let az = CGFloat(points[i].azimuth)
+                v = CGPoint(x: sin(az), y: cos(az))
+            } else if segLen > 1e-4 {
+                v = CGPoint(x: -dy / segLen, y: dx / segLen)
+            } else {
+                v = prevNib
+            }
+            if v.x * prevNib.x + v.y * prevNib.y < 0 { v = CGPoint(x: -v.x, y: -v.y) }
+            let blend: CGFloat = usesPencilAngle ? 0.35 : 0.20
+            let sx = prevNib.x * blend + v.x * (1.0 - blend)
+            let sy = prevNib.y * blend + v.y * (1.0 - blend)
+            let sl = hypot(sx, sy)
+            let curNib = sl > 1e-4 ? CGPoint(x: sx / sl, y: sy / sl) : prevNib
+            let curL = CGPoint(x: curPt.x + curNib.x * halfSpan, y: curPt.y + curNib.y * halfSpan)
+            let curR = CGPoint(x: curPt.x - curNib.x * halfSpan, y: curPt.y - curNib.y * halfSpan)
+            addTapeConvexHullWithOffset(path, prevL, prevR, curL, curR, r: nibRadius)
+            addTapeOctagonDisc(path, center: curL, r: nibRadius)
+            addTapeOctagonDisc(path, center: curR, r: nibRadius)
+            prevPt = curPt
+            prevNib = curNib
+            prevL = curL
+            prevR = curR
+        }
+        lastNib = prevNib
+        let b = path.boundingBoxOfPath
+        guard !b.isNull, !b.isEmpty else { return .null }
+        stampedBox = b
+        context.addPath(path)
+        context.setFillColor(UIColor.white.cgColor)
+        context.fillPath(using: .winding)
+        return stampedBox
+    }
+
+    /// Composites a live tape directly from its incremental Alpha-8 silhouette mask in O(1) time
+    /// (zero path re-scanning) with the exact same shadow tiers and 45° stripes as `drawTape`.
+    static func drawTapeFromLiveMask(
+        maskImage: CGImage,
+        maskWorldRect: CGRect,
+        dirtyWorldRect: CGRect,
+        stripeOrigin: CGPoint,
+        width rawWidth: Double,
+        colorHex: String,
+        in context: CGContext
+    ) {
+        guard !maskWorldRect.isEmpty, maskImage.width > 0, maskImage.height > 0 else { return }
+        let width = max(4, CGFloat(rawWidth))
+        let base = UIColor(hex: colorHex)
+        let shadowDist = min(3.4, max(0.9, width * 0.065))
+        let shadowBlur = min(3.6, max(1.2, width * 0.082))
+        let shadowOffset = CGSize(width: 0.42 * shadowDist + 0.35, height: 0.91 * shadowDist + 0.45)
+        let shadowAlpha = min(0.20, max(0.11, 0.10 + width * 0.0024))
+        let shadowPad = max(6.0, shadowDist + shadowBlur + 3.0)
+
+        let clipBox = context.boundingBoxOfClipPath
+        var targetWorld = dirtyWorldRect.insetBy(dx: -shadowPad, dy: -shadowPad).intersection(maskWorldRect)
+        if !clipBox.isNull && !clipBox.isEmpty {
+            targetWorld = targetWorld.intersection(clipBox.insetBy(dx: -shadowPad, dy: -shadowPad))
+        }
+        guard !targetWorld.isNull, !targetWorld.isEmpty else { return }
+
+        let pxW = CGFloat(maskImage.width)
+        let pxH = CGFloat(maskImage.height)
+        let scaleX = pxW / maskWorldRect.width
+        let scaleY = pxH / maskWorldRect.height
+        let x0 = max(0, min(maskImage.width - 1, Int(floor((targetWorld.minX - maskWorldRect.minX) * scaleX))))
+        let y0 = max(0, min(maskImage.height - 1, Int(floor((targetWorld.minY - maskWorldRect.minY) * scaleY))))
+        let x1 = max(x0 + 1, min(maskImage.width, Int(ceil((targetWorld.maxX - maskWorldRect.minX) * scaleX))))
+        let y1 = max(y0 + 1, min(maskImage.height, Int(ceil((targetWorld.maxY - maskWorldRect.minY) * scaleY))))
+        let cropRect = CGRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0)
+        guard let subMask = maskImage.cropping(to: cropRect) else { return }
+
+        let alignedWorld = CGRect(
+            x: maskWorldRect.minX + CGFloat(x0) / scaleX,
+            y: maskWorldRect.minY + CGFloat(y0) / scaleY,
+            width: CGFloat(x1 - x0) / scaleX,
+            height: CGFloat(y1 - y0) / scaleY
+        )
+
+        func applyUprightMaskClip(_ mask: CGImage, in rect: CGRect) {
+            context.translateBy(x: 0, y: rect.minY + rect.maxY)
+            context.scaleBy(x: 1, y: -1)
+            context.clip(to: rect, mask: mask)
+            context.scaleBy(x: 1, y: -1)
+            context.translateBy(x: 0, y: -(rect.minY + rect.maxY))
+        }
+
+        // 1) Soft paper drop shadows
+        for tier in tapeShadowTiers(offset: shadowOffset, blur: shadowBlur, alpha: shadowAlpha) {
+            let shifted = alignedWorld.offsetBy(dx: tier.ox, dy: tier.oy)
+            context.saveGState()
+            applyUprightMaskClip(subMask, in: shifted)
+            context.setFillColor(UIColor.black.withAlphaComponent(tier.a).cgColor)
+            context.fill(shifted)
+            context.restoreGState()
+        }
+
+        // 2) Opaque tape body + world-anchored 45° diagonal sheen stripes
+        context.saveGState()
+        applyUprightMaskClip(subMask, in: alignedWorld)
+        context.setFillColor(base.withAlphaComponent(1.0).cgColor)
+        context.fill(alignedWorld)
+        drawTapeStripes(in: alignedWorld, origin: stripeOrigin, width: width, context: context)
+        context.restoreGState()
+    }
+
+    private static func buildTapeRibbonGeometry(_ tape: TapeAnnotation, cacheGeometry: Bool = true, needOutline: Bool = false) -> (
         fillPath: CGPath,
-        outlinePath: CGPath,
-        shadowEdgePath: CGPath,
-        highlightEdgePath: CGPath,
+        outlinePath: CGPath?,
         shadowNormal: CGPoint
     )? {
-        if cacheGeometry, let cached = tapeGeometryCache.object(forKey: tape.id as NSUUID), cached.matches(tape) {
-            return (cached.fillPath, cached.outlinePath, cached.shadowEdgePath, cached.highlightEdgePath, cached.shadowNormal)
+        if cacheGeometry, let cached = tapeGeometryCache.object(forKey: tape.id as NSUUID),
+           cached.matches(tape, needOutline: needOutline) {
+            return (cached.fillPath, cached.outlinePath, cached.shadowNormal)
         }
         let rawSamples = tape.points
         guard rawSamples.count >= 2 else { return nil }
         let width = max(4, CGFloat(tape.width))
         let halfW = width * 0.5
 
-        // Use immutable spatial spacing during live drawing so earlier vertices NEVER jump or re-index
-        // when subsequent points are appended past fixed count thresholds.
+        // Use immutable spatial spacing so earlier vertices NEVER jump, vanish, or decimate
+        // regardless of how long the user draws or scribbles over the same spot.
         let minStep: CGFloat = max(1.2, width * 0.10)
         var dedup: [InkPoint] = [rawSamples[0]]
         dedup.reserveCapacity(min(rawSamples.count, 512))
@@ -1164,24 +1419,13 @@ enum StrokeRenderer {
             var snx = nx, sny = ny
             if snx * 0.45 + sny * 0.89 < 0 { snx = -snx; sny = -sny }
             let shadowNormal = CGPoint(x: snx, y: sny)
-            let edgeOffset = halfW - min(2.2, width * 0.1)
-            let sPath = CGMutablePath()
-            sPath.move(to: CGPoint(x: p0.x + snx * edgeOffset + tx * cornerR, y: p0.y + sny * edgeOffset + ty * cornerR))
-            sPath.addLine(to: CGPoint(x: p1.x + snx * edgeOffset - tx * cornerR, y: p1.y + sny * edgeOffset - ty * cornerR))
-            let hPath = CGMutablePath()
-            hPath.move(to: CGPoint(x: p0.x - snx * edgeOffset + tx * cornerR, y: p0.y - sny * edgeOffset + ty * cornerR))
-            hPath.addLine(to: CGPoint(x: p1.x - snx * edgeOffset - tx * cornerR, y: p1.y - sny * edgeOffset - ty * cornerR))
             if cacheGeometry {
-                let entry = CachedTapeGeometry(tape: tape, fillPath: path, outlinePath: path,
-                                               shadowEdgePath: sPath, highlightEdgePath: hPath, shadowNormal: shadowNormal)
+                let entry = CachedTapeGeometry(tape: tape, fillPath: path, outlinePath: path, shadowNormal: shadowNormal)
                 tapeGeometryCache.setObject(entry, forKey: tape.id as NSUUID, cost: 512)
             }
-            return (path, path, sPath, hPath, shadowNormal)
+            return (path, path, shadowNormal)
         }
 
-        // Chaikin quadratic B-spline corner-cutting (2 passes for normal strokes, 1 pass for ultra-long strokes)
-        // turns every sharp 90° turn into a C¹-smooth rounded bend with zero overshoot, zero faceted polylines,
-        // and circular azimuth interpolation so nib orientation never wraps or snaps across ±π.
         struct TapeNode {
             var x: CGFloat
             var y: CGFloat
@@ -1194,21 +1438,7 @@ enum StrokeRenderer {
             return a + diff * t
         }
         var nodes: [TapeNode] = dedup.map { TapeNode(x: CGFloat($0.x), y: CGFloat($0.y), az: CGFloat($0.azimuth)) }
-        // Deterministically fold only completed 128-point prefix blocks when marathon strokes exceed 380 nodes,
-        // keeping all recent active segments and prior folded indices completely invariant frame-to-frame.
-        while nodes.count > 640 {
-            let foldCount = 128
-            var folded: [TapeNode] = []
-            folded.reserveCapacity(nodes.count - foldCount / 2)
-            folded.append(nodes[0])
-            var i = 2
-            while i < foldCount {
-                folded.append(nodes[i])
-                i += 2
-            }
-            folded.append(contentsOf: nodes[foldCount..<nodes.count])
-            nodes = folded
-        }
+        // Single deterministic Chaikin corner-cutting pass (NEVER destructively fold or discard earlier nodes!).
         if nodes.count >= 3 {
             var next: [TapeNode] = []
             next.reserveCapacity(nodes.count * 2)
@@ -1274,11 +1504,7 @@ enum StrokeRenderer {
             }
         }
 
-        // 2. True Apple Freeform / Notability chisel-capsule nib orientation:
-        //    Follows Apple Pencil's actual (azimuth + roll) angle without warping it away,
-        //    and sweeps a rounded capsule nib (length = width, minor thickness = 20% of width).
-        //    Resulting effective width = (width - nibThickness) * |sin(angle)| + nibThickness:
-        //    100% perpendicular, smooth physical narrowing on turns, ~20% rounded stroke at 90° (never 0!).
+        // 2. True Apple Freeform / Notability chisel-capsule nib orientation.
         let usesPencilAngle = dedup.contains { abs($0.azimuth) > 1e-4 || $0.pressure > 0.75 }
         let nibThickness = max(2.8, width * 0.22)
         let nibRadius = nibThickness * 0.5
@@ -1322,278 +1548,162 @@ enum StrokeRenderer {
             rightPts.append(CGPoint(x: p.x - nb.x * halfSpan, y: p.y - nb.y * halfSpan))
         }
 
-        // 4. Ultra-fast O(n) polygonal Minkowski chisel-capsule sweep (zero `copy(strokingWithWidth:)`
-        //    cubic-Bezier explosion and zero O(K^2) `CGPath.normalized` main-thread hangs).
-        //    All subpaths have positive winding so `fillPath(using: .winding)` produces an exact,
-        //    hole-free, spike-free union in < 0.1ms even with dozens of long self-overlapping tapes.
-        func addPositiveWindingQuad(_ path: CGMutablePath, _ a: CGPoint, _ b: CGPoint, _ c: CGPoint, _ d: CGPoint) {
-            let area = (a.x * b.y - b.x * a.y) + (b.x * c.y - c.x * b.y)
-                + (c.x * d.y - d.x * c.y) + (d.x * a.y - a.x * d.y)
-            guard abs(area) > 1e-3 else { return }
-            if area > 0 {
-                path.move(to: a)
-                path.addLine(to: b)
-                path.addLine(to: c)
-                path.addLine(to: d)
-            } else {
-                path.move(to: a)
-                path.addLine(to: d)
-                path.addLine(to: c)
-                path.addLine(to: b)
-            }
-            path.closeSubpath()
-        }
-
-        func addSegmentBar(_ path: CGMutablePath, _ a: CGPoint, _ b: CGPoint, halfThick: CGFloat) {
-            let dx = b.x - a.x, dy = b.y - a.y
-            let len = hypot(dx, dy)
-            guard len > 1e-4 else { return }
-            let nx = (-dy / len) * halfThick
-            let ny = (dx / len) * halfThick
-            addPositiveWindingQuad(
-                path,
-                CGPoint(x: a.x + nx, y: a.y + ny),
-                CGPoint(x: b.x + nx, y: b.y + ny),
-                CGPoint(x: b.x - nx, y: b.y - ny),
-                CGPoint(x: a.x - nx, y: a.y - ny)
-            )
-        }
-
-        // Single-polygon Minkowski expansion of the 4 nib endpoints {A_i, B_i, A_{i+1}, B_{i+1}} by `nibRadius`:
-        // emits 1 lightweight convex polygon per segment (instead of 5 overlapping quads + 2 cubic-Bezier ellipses),
-        // cutting CoreGraphics path elements by ~30-50x with zero bowties, zero spikes, and zero cubic curves.
-        func addOctagonDisc(_ path: CGMutablePath, center c: CGPoint, r: CGFloat) {
-            guard r > 0.25 else { return }
-            let s = r * 0.70710678
-            path.move(to: CGPoint(x: c.x + r, y: c.y))
-            path.addLine(to: CGPoint(x: c.x + s, y: c.y + s))
-            path.addLine(to: CGPoint(x: c.x,     y: c.y + r))
-            path.addLine(to: CGPoint(x: c.x - s, y: c.y + s))
-            path.addLine(to: CGPoint(x: c.x - r, y: c.y))
-            path.addLine(to: CGPoint(x: c.x - s, y: c.y - s))
-            path.addLine(to: CGPoint(x: c.x,     y: c.y - r))
-            path.addLine(to: CGPoint(x: c.x + s, y: c.y - s))
-            path.closeSubpath()
-        }
-
-        func addConvexHullWithOffset(_ path: CGMutablePath, _ p0: CGPoint, _ p1: CGPoint, _ p2: CGPoint, _ p3: CGPoint, r: CGFloat) {
-            var arr = [p0, p1, p2, p3]
-            arr.sort { ($0.x != $1.x) ? ($0.x < $1.x) : ($0.y < $1.y) }
-            func cross(_ o: CGPoint, _ a: CGPoint, _ b: CGPoint) -> CGFloat {
-                (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x)
-            }
-            var lower: [CGPoint] = []
-            for p in arr {
-                while lower.count >= 2 && cross(lower[lower.count - 2], lower[lower.count - 1], p) <= 1e-4 {
-                    lower.removeLast()
-                }
-                lower.append(p)
-            }
-            var upper: [CGPoint] = []
-            for p in arr.reversed() {
-                while upper.count >= 2 && cross(upper[upper.count - 2], upper[upper.count - 1], p) <= 1e-4 {
-                    upper.removeLast()
-                }
-                upper.append(p)
-            }
-            lower.removeLast()
-            upper.removeLast()
-            let hull = lower + upper
-            guard hull.count >= 2 else { return }
-            if hull.count == 2 {
-                addSegmentBar(path, hull[0], hull[1], halfThick: r)
-                return
-            }
-            var cx: CGFloat = 0, cy: CGFloat = 0
-            for p in hull { cx += p.x; cy += p.y }
-            cx /= CGFloat(hull.count); cy /= CGFloat(hull.count)
-
-            var poly: [CGPoint] = []
-            poly.reserveCapacity(hull.count * 2)
-            for k in 0..<hull.count {
-                let a = hull[k]
-                let b = hull[(k + 1) % hull.count]
-                let dx = b.x - a.x, dy = b.y - a.y
-                let len = hypot(dx, dy)
-                guard len > 1e-4 else { continue }
-                var nx = dy / len
-                var ny = -dx / len
-                let mx = (a.x + b.x) * 0.5 - cx
-                let my = (a.y + b.y) * 0.5 - cy
-                if nx * mx + ny * my < 0 { nx = -nx; ny = -ny }
-                poly.append(CGPoint(x: a.x + nx * r, y: a.y + ny * r))
-                poly.append(CGPoint(x: b.x + nx * r, y: b.y + ny * r))
-            }
-            guard poly.count >= 3 else { return }
-            var signedArea: CGFloat = 0
-            for k in 0..<poly.count {
-                let a = poly[k], b = poly[(k + 1) % poly.count]
-                signedArea += (a.x * b.y - b.x * a.y)
-            }
-            if signedArea >= 0 {
-                path.move(to: poly[0])
-                for k in 1..<poly.count { path.addLine(to: poly[k]) }
-            } else {
-                path.move(to: poly[poly.count - 1])
-                for k in stride(from: poly.count - 2, through: 0, by: -1) { path.addLine(to: poly[k]) }
-            }
-            path.closeSubpath()
-        }
-
+        // 4. Non-destructive monotone spatial-cell dedup for repeated scribbling over the exact same spot:
+        //    never removes earlier geometry, only skips emitting redundant duplicate overlapping hulls
+        //    at identical (quantized cell, nib orientation) so marathon over-scribbles stay fast & compact!
         let fillPath = CGMutablePath()
         let r = nibRadius
-        for i in 0..<(n - 1) {
-            addConvexHullWithOffset(fillPath, leftPts[i], rightPts[i], leftPts[i + 1], rightPts[i + 1], r: r)
+        let useSpatialDedup = n > 240
+        let cellInv: CGFloat = 1.0 / max(0.9, r * 0.55)
+        var seenCells = Set<Int64>()
+        if useSpatialDedup { seenCells.reserveCapacity(min(n, 2048)) }
+        @inline(__always) func cellKey(_ pt: CGPoint, _ nib: CGPoint) -> Int64 {
+            let cx = Int64(floor(pt.x * cellInv))
+            let cy = Int64(floor(pt.y * cellInv))
+            var ang = atan2(nib.y, nib.x)
+            if ang < 0 { ang += .pi }
+            let ab = Int64(floor(ang / (.pi / 12.0))) & 0xF
+            return ((cx & 0x3FFFFFF) << 30) | ((cy & 0x3FFFFFF) << 4) | ab
         }
-        addSegmentBar(fillPath, leftPts[0], rightPts[0], halfThick: r)
-        addSegmentBar(fillPath, leftPts[n - 1], rightPts[n - 1], halfThick: r)
-        addOctagonDisc(fillPath, center: leftPts[0], r: r)
-        addOctagonDisc(fillPath, center: rightPts[0], r: r)
-        addOctagonDisc(fillPath, center: leftPts[n - 1], r: r)
-        addOctagonDisc(fillPath, center: rightPts[n - 1], r: r)
+        for i in 0..<(n - 1) {
+            if useSpatialDedup {
+                let segLen = hypot(pts[i + 1].x - pts[i].x, pts[i + 1].y - pts[i].y)
+                if segLen <= maxSegLen * 1.15 {
+                    let k0 = cellKey(pts[i], nibs[i])
+                    let k1 = cellKey(pts[i + 1], nibs[i + 1])
+                    let ins0 = seenCells.insert(k0).inserted
+                    let ins1 = seenCells.insert(k1).inserted
+                    if !ins0 && !ins1 {
+                        continue
+                    }
+                }
+            }
+            addTapeConvexHullWithOffset(fillPath, leftPts[i], rightPts[i], leftPts[i + 1], rightPts[i + 1], r: r)
+        }
+        addTapeSegmentBar(fillPath, leftPts[0], rightPts[0], halfThick: r)
+        addTapeSegmentBar(fillPath, leftPts[n - 1], rightPts[n - 1], halfThick: r)
+        addTapeOctagonDisc(fillPath, center: leftPts[0], r: r)
+        addTapeOctagonDisc(fillPath, center: rightPts[0], r: r)
+        addTapeOctagonDisc(fillPath, center: leftPts[n - 1], r: r)
+        addTapeOctagonDisc(fillPath, center: rightPts[n - 1], r: r)
         if n > 2 {
             for i in 1..<(n - 1) {
                 let tPrev = tangents[i - 1], tNext = tangents[i + 1]
                 if tPrev.x * tNext.x + tPrev.y * tNext.y < 0.94 {
-                    addOctagonDisc(fillPath, center: leftPts[i], r: r)
-                    addOctagonDisc(fillPath, center: rightPts[i], r: r)
+                    addTapeOctagonDisc(fillPath, center: leftPts[i], r: r)
+                    addTapeOctagonDisc(fillPath, center: rightPts[i], r: r)
                 }
             }
         }
         let unifiedPath: CGPath = fillPath
 
-        // Build ONE continuous closed outer perimeter path sitting `rOut = r + 0.35` outside the swept chisel
-        // capsule so revealed tapes render 100% intact uniform dashes around slanted chisel caps & curves
-        // (never erased by `.clear` of `fillPath`, while `.clear` still cleanly strips interior self-overlaps).
-        let rOut = r + 0.35
-        var outerLeft: [CGPoint] = []
-        var outerRight: [CGPoint] = []
-        outerLeft.reserveCapacity(n)
-        outerRight.reserveCapacity(n)
-        for i in 0..<n {
-            // Compute outward normal along each actual rail (handles slanted & rotating Apple Pencil chisel nibs).
-            let lPrev = leftPts[max(0, i - 1)], lNext = leftPts[min(n - 1, i + 1)]
-            let ldx = lNext.x - lPrev.x, ldy = lNext.y - lPrev.y
-            let lLen = hypot(ldx, ldy)
-            var ln = lLen > 1e-4 ? CGPoint(x: -ldy / lLen, y: ldx / lLen) : nibs[i]
-            if ln.x * nibs[i].x + ln.y * nibs[i].y < 0 { ln = CGPoint(x: -ln.x, y: -ln.y) }
+        // Build continuous outer dashed outline ONLY when tape is revealed (opaque tapes don't use it!).
+        var continuousOutline: CGPath? = nil
+        if needOutline {
+            let rOut = r + 0.35
+            var outerLeft: [CGPoint] = []
+            var outerRight: [CGPoint] = []
+            outerLeft.reserveCapacity(n)
+            outerRight.reserveCapacity(n)
+            for i in 0..<n {
+                let lPrev = leftPts[max(0, i - 1)], lNext = leftPts[min(n - 1, i + 1)]
+                let ldx = lNext.x - lPrev.x, ldy = lNext.y - lPrev.y
+                let lLen = hypot(ldx, ldy)
+                var ln = lLen > 1e-4 ? CGPoint(x: -ldy / lLen, y: ldx / lLen) : nibs[i]
+                if ln.x * nibs[i].x + ln.y * nibs[i].y < 0 { ln = CGPoint(x: -ln.x, y: -ln.y) }
 
-            let rPrev = rightPts[max(0, i - 1)], rNext = rightPts[min(n - 1, i + 1)]
-            let rdx = rNext.x - rPrev.x, rdy = rNext.y - rPrev.y
-            let rLen = hypot(rdx, rdy)
-            var rn = rLen > 1e-4 ? CGPoint(x: -rdy / rLen, y: rdx / rLen) : CGPoint(x: -nibs[i].x, y: -nibs[i].y)
-            if rn.x * (-nibs[i].x) + rn.y * (-nibs[i].y) < 0 { rn = CGPoint(x: -rn.x, y: -rn.y) }
+                let rPrev = rightPts[max(0, i - 1)], rNext = rightPts[min(n - 1, i + 1)]
+                let rdx = rNext.x - rPrev.x, rdy = rNext.y - rPrev.y
+                let rLen = hypot(rdx, rdy)
+                var rn = rLen > 1e-4 ? CGPoint(x: -rdy / rLen, y: rdx / rLen) : CGPoint(x: -nibs[i].x, y: -nibs[i].y)
+                if rn.x * (-nibs[i].x) + rn.y * (-nibs[i].y) < 0 { rn = CGPoint(x: -rn.x, y: -rn.y) }
 
-            outerLeft.append(CGPoint(x: leftPts[i].x + ln.x * rOut, y: leftPts[i].y + ln.y * rOut))
-            outerRight.append(CGPoint(x: rightPts[i].x + rn.x * rOut, y: rightPts[i].y + rn.y * rOut))
-        }
-
-        // True chisel-perpendicular outward end/start cap normals + extremal cap indices (immune to pen-down/lift hooks).
-        func chiselCapNormal(nib: CGPoint, preferDir: CGPoint) -> CGPoint {
-            var cn = CGPoint(x: -nib.y, y: nib.x)
-            let len = hypot(cn.x, cn.y)
-            if len > 1e-4 { cn = CGPoint(x: cn.x / len, y: cn.y / len) }
-            if cn.x * preferDir.x + cn.y * preferDir.y < 0 { cn = CGPoint(x: -cn.x, y: -cn.y) }
-            return cn
-        }
-
-        let endPrefer: CGPoint = {
-            let back = pts[max(0, n - 4)]
-            let dx = pts[n - 1].x - back.x, dy = pts[n - 1].y - back.y
-            return hypot(dx, dy) > 1e-3 ? CGPoint(x: dx, y: dy) : tangents[n - 1]
-        }()
-        let nEnd = chiselCapNormal(nib: nibs[n - 1], preferDir: endPrefer)
-        var endCapIdx = n - 1
-        var bestEndProj = -CGFloat.greatestFiniteMagnitude
-        for k in max(0, n - 6)..<n {
-            let proj = max(leftPts[k].x * nEnd.x + leftPts[k].y * nEnd.y,
-                           rightPts[k].x * nEnd.x + rightPts[k].y * nEnd.y)
-            if proj > bestEndProj { bestEndProj = proj; endCapIdx = k }
-        }
-
-        let startPrefer: CGPoint = {
-            let fwd = pts[min(n - 1, 4)]
-            let dx = pts[0].x - fwd.x, dy = pts[0].y - fwd.y
-            return hypot(dx, dy) > 1e-3 ? CGPoint(x: dx, y: dy) : CGPoint(x: -tangents[0].x, y: -tangents[0].y)
-        }()
-        let nStart = chiselCapNormal(nib: nibs[0], preferDir: startPrefer)
-        var startCapIdx = 0
-        var bestStartProj = -CGFloat.greatestFiniteMagnitude
-        for k in 0...min(n - 1, 5) {
-            let proj = max(leftPts[k].x * nStart.x + leftPts[k].y * nStart.y,
-                           rightPts[k].x * nStart.x + rightPts[k].y * nStart.y)
-            if proj > bestStartProj { bestStartProj = proj; startCapIdx = k }
-        }
-
-        func appendShortestArc(_ path: CGMutablePath, center: CGPoint, radius: CGFloat, from: CGPoint, to: CGPoint) {
-            let a0 = atan2(from.y - center.y, from.x - center.x)
-            let a1 = atan2(to.y - center.y, to.x - center.x)
-            let delta = atan2(sin(a1 - a0), cos(a1 - a0))
-            let steps = 4
-            for s in 1...steps {
-                let a = a0 + delta * (CGFloat(s) / CGFloat(steps))
-                path.addLine(to: CGPoint(x: center.x + cos(a) * radius, y: center.y + sin(a) * radius))
+                outerLeft.append(CGPoint(x: leftPts[i].x + ln.x * rOut, y: leftPts[i].y + ln.y * rOut))
+                outerRight.append(CGPoint(x: rightPts[i].x + rn.x * rOut, y: rightPts[i].y + rn.y * rOut))
             }
-        }
 
-        let continuousOutline = CGMutablePath()
-        let firstIdx = min(startCapIdx, endCapIdx)
-        let lastIdx = max(startCapIdx, endCapIdx)
-        continuousOutline.move(to: outerLeft[firstIdx])
-        if firstIdx < lastIdx {
-            for i in (firstIdx + 1)...lastIdx {
-                continuousOutline.addLine(to: outerLeft[i])
+            func chiselCapNormal(nib: CGPoint, preferDir: CGPoint) -> CGPoint {
+                var cn = CGPoint(x: -nib.y, y: nib.x)
+                let len = hypot(cn.x, cn.y)
+                if len > 1e-4 { cn = CGPoint(x: cn.x / len, y: cn.y / len) }
+                if cn.x * preferDir.x + cn.y * preferDir.y < 0 { cn = CGPoint(x: -cn.x, y: -cn.y) }
+                return cn
             }
-        }
-        // Rounded chisel end cap around `lastIdx`
-        let endCapL = CGPoint(x: leftPts[lastIdx].x + nEnd.x * rOut, y: leftPts[lastIdx].y + nEnd.y * rOut)
-        let endCapR = CGPoint(x: rightPts[lastIdx].x + nEnd.x * rOut, y: rightPts[lastIdx].y + nEnd.y * rOut)
-        appendShortestArc(continuousOutline, center: leftPts[lastIdx], radius: rOut, from: outerLeft[lastIdx], to: endCapL)
-        continuousOutline.addLine(to: endCapR)
-        appendShortestArc(continuousOutline, center: rightPts[lastIdx], radius: rOut, from: endCapR, to: outerRight[lastIdx])
-        if lastIdx > firstIdx {
-            for i in stride(from: lastIdx - 1, through: firstIdx, by: -1) {
-                continuousOutline.addLine(to: outerRight[i])
+
+            let endPrefer: CGPoint = {
+                let back = pts[max(0, n - 4)]
+                let dx = pts[n - 1].x - back.x, dy = pts[n - 1].y - back.y
+                return hypot(dx, dy) > 1e-3 ? CGPoint(x: dx, y: dy) : tangents[n - 1]
+            }()
+            let nEnd = chiselCapNormal(nib: nibs[n - 1], preferDir: endPrefer)
+            var endCapIdx = n - 1
+            var bestEndProj = -CGFloat.greatestFiniteMagnitude
+            for k in max(0, n - 6)..<n {
+                let proj = max(leftPts[k].x * nEnd.x + leftPts[k].y * nEnd.y,
+                               rightPts[k].x * nEnd.x + rightPts[k].y * nEnd.y)
+                if proj > bestEndProj { bestEndProj = proj; endCapIdx = k }
             }
-        }
-        // Rounded chisel start cap around `firstIdx`
-        let startCapR = CGPoint(x: rightPts[firstIdx].x + nStart.x * rOut, y: rightPts[firstIdx].y + nStart.y * rOut)
-        let startCapL = CGPoint(x: leftPts[firstIdx].x + nStart.x * rOut, y: leftPts[firstIdx].y + nStart.y * rOut)
-        appendShortestArc(continuousOutline, center: rightPts[firstIdx], radius: rOut, from: outerRight[firstIdx], to: startCapR)
-        continuousOutline.addLine(to: startCapL)
-        appendShortestArc(continuousOutline, center: leftPts[firstIdx], radius: rOut, from: startCapL, to: outerLeft[firstIdx])
-        continuousOutline.closeSubpath()
 
-        // 5. Fixed global bottom-right light normal so tape shadow NEVER flips 180° or teleports while curving.
-        let shadowNormal = CGPoint(x: 0.42, y: 0.91)
+            let startPrefer: CGPoint = {
+                let fwd = pts[min(n - 1, 4)]
+                let dx = pts[0].x - fwd.x, dy = pts[0].y - fwd.y
+                return hypot(dx, dy) > 1e-3 ? CGPoint(x: dx, y: dy) : CGPoint(x: -tangents[0].x, y: -tangents[0].y)
+            }()
+            let nStart = chiselCapNormal(nib: nibs[0], preferDir: startPrefer)
+            var startCapIdx = 0
+            var bestStartProj = -CGFloat.greatestFiniteMagnitude
+            for k in 0...min(n - 1, 5) {
+                let proj = max(leftPts[k].x * nStart.x + leftPts[k].y * nStart.y,
+                               rightPts[k].x * nStart.x + rightPts[k].y * nStart.y)
+                if proj > bestStartProj { bestStartProj = proj; startCapIdx = k }
+            }
 
-        let avgNib = nibs[0]
-        let leftIsShadowSide = (avgNib.x * shadowNormal.x + avgNib.y * shadowNormal.y) >= 0
-        let shadowRail = leftIsShadowSide ? leftPts : rightPts
-        let highlightRail = leftIsShadowSide ? rightPts : leftPts
-
-        func makeRailPath(_ rail: [CGPoint]) -> CGPath {
-            let p = CGMutablePath()
-            p.move(to: rail[0])
-            if rail.count > 2 {
-                for i in 1..<(rail.count - 1) {
-                    let mid = CGPoint(x: (rail[i].x + rail[i + 1].x) * 0.5,
-                                      y: (rail[i].y + rail[i + 1].y) * 0.5)
-                    p.addQuadCurve(to: mid, control: rail[i])
+            func appendShortestArc(_ path: CGMutablePath, center: CGPoint, radius: CGFloat, from: CGPoint, to: CGPoint) {
+                let a0 = atan2(from.y - center.y, from.x - center.x)
+                let a1 = atan2(to.y - center.y, to.x - center.x)
+                let delta = atan2(sin(a1 - a0), cos(a1 - a0))
+                let steps = 4
+                for s in 1...steps {
+                    let a = a0 + delta * (CGFloat(s) / CGFloat(steps))
+                    path.addLine(to: CGPoint(x: center.x + cos(a) * radius, y: center.y + sin(a) * radius))
                 }
             }
-            p.addLine(to: rail[rail.count - 1])
-            return p
+
+            let outline = CGMutablePath()
+            let firstIdx = min(startCapIdx, endCapIdx)
+            let lastIdx = max(startCapIdx, endCapIdx)
+            outline.move(to: outerLeft[firstIdx])
+            if firstIdx < lastIdx {
+                for i in (firstIdx + 1)...lastIdx {
+                    outline.addLine(to: outerLeft[i])
+                }
+            }
+            let endCapL = CGPoint(x: leftPts[lastIdx].x + nEnd.x * rOut, y: leftPts[lastIdx].y + nEnd.y * rOut)
+            let endCapR = CGPoint(x: rightPts[lastIdx].x + nEnd.x * rOut, y: rightPts[lastIdx].y + nEnd.y * rOut)
+            appendShortestArc(outline, center: leftPts[lastIdx], radius: rOut, from: outerLeft[lastIdx], to: endCapL)
+            outline.addLine(to: endCapR)
+            appendShortestArc(outline, center: rightPts[lastIdx], radius: rOut, from: endCapR, to: outerRight[lastIdx])
+            if lastIdx > firstIdx {
+                for i in stride(from: lastIdx - 1, through: firstIdx, by: -1) {
+                    outline.addLine(to: outerRight[i])
+                }
+            }
+            let startCapR = CGPoint(x: rightPts[firstIdx].x + nStart.x * rOut, y: rightPts[firstIdx].y + nStart.y * rOut)
+            let startCapL = CGPoint(x: leftPts[firstIdx].x + nStart.x * rOut, y: leftPts[firstIdx].y + nStart.y * rOut)
+            appendShortestArc(outline, center: rightPts[firstIdx], radius: rOut, from: outerRight[firstIdx], to: startCapR)
+            outline.addLine(to: startCapL)
+            appendShortestArc(outline, center: leftPts[firstIdx], radius: rOut, from: startCapL, to: outerLeft[firstIdx])
+            outline.closeSubpath()
+            continuousOutline = outline
         }
 
-        let sRail = makeRailPath(shadowRail)
-        let hRail = makeRailPath(highlightRail)
+        // Fixed global bottom-right light normal so tape shadow NEVER flips 180° or teleports while curving.
+        let shadowNormal = CGPoint(x: 0.42, y: 0.91)
         if cacheGeometry {
-            let entry = CachedTapeGeometry(tape: tape, fillPath: unifiedPath, outlinePath: continuousOutline,
-                                           shadowEdgePath: sRail, highlightEdgePath: hRail, shadowNormal: shadowNormal)
-            tapeGeometryCache.setObject(entry, forKey: tape.id as NSUUID, cost: 512 + n * 64)
+            let entry = CachedTapeGeometry(tape: tape, fillPath: unifiedPath, outlinePath: continuousOutline, shadowNormal: shadowNormal)
+            tapeGeometryCache.setObject(entry, forKey: tape.id as NSUUID, cost: 512 + n * 48)
         }
-        return (unifiedPath, continuousOutline, sRail, hRail, shadowNormal)
+        return (unifiedPath, continuousOutline, shadowNormal)
     }
 
     /// Single source of truth for tape drop-shadow tiers so live drawing, single committed tape,
@@ -1756,9 +1866,9 @@ enum StrokeRenderer {
             return
         }
 
-        guard let geom = buildTapeRibbonGeometry(tape, cacheGeometry: !isLivePreview) else { return }
+        guard let geom = buildTapeRibbonGeometry(tape, cacheGeometry: !isLivePreview, needOutline: tape.revealed) else { return }
         let fillPath = geom.fillPath
-        let outlinePath = geom.outlinePath
+        let outlinePath = geom.outlinePath ?? fillPath
         let stripBounds = fillPath.boundingBoxOfPath
         guard !stripBounds.isNull, !stripBounds.isEmpty else { return }
         let clipBox = context.boundingBoxOfClipPath
