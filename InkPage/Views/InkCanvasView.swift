@@ -2406,10 +2406,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             height: pxH,
             bitsPerComponent: 8,
             bytesPerRow: pxW,
-            space: nil,
-            bitmapInfo: CGImageAlphaInfo.alphaOnly.rawValue
+            space: CGColorSpaceCreateDeviceGray(),
+            bitmapInfo: CGImageAlphaInfo.none.rawValue
         ) else { return nil }
-        ctx.clear(CGRect(x: 0, y: 0, width: pxW, height: pxH))
+        ctx.setFillColor(gray: 0, alpha: 1)
+        ctx.fill(CGRect(x: 0, y: 0, width: pxW, height: pxH))
         ctx.translateBy(x: 0, y: CGFloat(pxH))
         ctx.scaleBy(x: CGFloat(pxW) / worldRect.width, y: -CGFloat(pxH) / worldRect.height)
         ctx.translateBy(x: -worldRect.minX, y: -worldRect.minY)

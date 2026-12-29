@@ -1286,7 +1286,7 @@ enum StrokeRenderer {
         guard !b.isNull, !b.isEmpty else { return .null }
         stampedBox = b
         context.addPath(path)
-        context.setFillColor(UIColor.white.cgColor)
+        context.setFillColor(gray: 1, alpha: 1)
         context.fillPath(using: .winding)
         return stampedBox
     }
