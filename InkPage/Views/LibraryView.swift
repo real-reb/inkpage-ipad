@@ -82,15 +82,16 @@ private struct FolderChip: View {
     let path:String
     @AppStorage("colorfulFolders") private var colorfulFolders = false
     @ObservedObject private var appTheme = AppTheme.shared
+    @ObservedObject private var appLanguage = AppLanguageManager.shared
     var body:some View {
         let _ = appTheme.themeHex
         let tint = libraryTint(path, customHex: store.folderColorHex(for: path), colorful: colorfulFolders)
-        let name = path == "未分类" || path.isEmpty ? "未归档" : String(path.split(separator:"/").last ?? "")
-        Text(name).font(.caption2.weight(.semibold)).lineLimit(1)
+        let name = path == "未分类" || path.isEmpty ? L10n("未归档") : String(path.split(separator:"/").last ?? "")
+        Text(verbatim: name).font(.caption2.weight(.semibold)).lineLimit(1)
             .padding(.horizontal,8).padding(.vertical,3)
             .background(tint.opacity(0.16),in:Capsule())
             .overlay(Capsule().stroke(tint.opacity(0.65),lineWidth:0.8))
-            .accessibilityLabel("文件夹，"+path)
+            .accessibilityLabel(L10nFormat("文件夹，%@", name))
     }
 }
 
@@ -100,6 +101,7 @@ struct LibraryView: View {
     @AppStorage("hideStatusBar") private var hideStatusBar = false
     @AppStorage("colorfulFolders") private var colorfulFolders = false
     @ObservedObject private var appTheme = AppTheme.shared
+    @ObservedObject private var appLanguage = AppLanguageManager.shared
     @Environment(\.colorScheme) private var colorScheme
     @EnvironmentObject private var store: DocumentStore
     @ObservedObject private var searchIndex = GlobalSearchService.shared
@@ -232,7 +234,7 @@ struct LibraryView: View {
             await waitForImportIdle()
             var last: LibraryItem?
             for url in staged {
-                convertingMessage = "正在转换 \(url.lastPathComponent)…"
+                convertingMessage = L10nFormat("正在转换 %@…", url.lastPathComponent)
                 let converter = WebPDFConverter()
                 if let data = await converter.pdf(fromOfficeFile: url, progress: { _ in }),
                    let item = store.importConvertedPDF(
@@ -241,7 +243,7 @@ struct LibraryView: View {
                        folder: folder) {
                     last = item
                 } else {
-                    store.errorMessage = "无法转换 \(url.lastPathComponent)，文件可能损坏或格式不受支持。"
+                    store.errorMessage = L10nFormat("无法转换 %@，文件可能损坏或格式不受支持。", url.lastPathComponent)
                 }
             }
             convertingMessage = nil
@@ -256,13 +258,13 @@ struct LibraryView: View {
             await waitForImportIdle()
             var last: LibraryItem?
             for url in urls {
-                convertingMessage = "正在导入 \(url.lastPathComponent)…"
+                convertingMessage = L10nFormat("正在导入 %@…", url.lastPathComponent)
                 let scoped = url.startAccessingSecurityScopedResource()
                 let text = (try? String(contentsOf: url, encoding: .utf8))
                     ?? (try? String(contentsOf: url, encoding: .utf16))
                 if scoped { url.stopAccessingSecurityScopedResource() }
                 guard let text else {
-                    store.errorMessage = "无法读取 \(url.lastPathComponent)。"
+                    store.errorMessage = L10nFormat("无法读取 %@。", url.lastPathComponent)
                     continue
                 }
                 let title = url.deletingPathExtension().lastPathComponent
@@ -278,7 +280,7 @@ struct LibraryView: View {
                        let item = store.importConvertedPDF(data: data, title: title, folder: folder) {
                         last = item
                     } else {
-                        store.errorMessage = "Markdown 转 PDF 失败：\(url.lastPathComponent)"
+                        store.errorMessage = L10nFormat("Markdown 转 PDF 失败：%@", url.lastPathComponent)
                     }
                 } else if let item = store.importRawMarkdown(text: text, title: title, folder: folder) {
                     last = item
@@ -316,7 +318,7 @@ struct LibraryView: View {
                         tab = option
                         selectedItemIDs.removeAll()
                     } label: {
-                        Text(option.rawValue).font(.headline)
+                        Text(LocalizedStringKey(option.rawValue)).font(.headline)
                             .foregroundStyle(option == tab ? Color.primary : Color.secondary)
                             .frame(minHeight: 44)
                             .overlay(alignment: .bottom) {
@@ -616,7 +618,7 @@ struct LibraryView: View {
                         }
                     }
                 case .failure(let error):
-                    store.errorMessage = "导入失败：\(error.localizedDescription)"
+                    store.errorMessage = L10nFormat("导入失败：%@", error.localizedDescription)
                 }
             }
             .sheet(item: $exportItem) { item in
@@ -624,6 +626,7 @@ struct LibraryView: View {
                     exportItem = nil
                     if !urls.isEmpty { libraryExportPayload = ExportActivityPayload(urls: urls, temporary: true) }
                 }
+                .appLocaleScope()
             }
             .sheet(isPresented: $creatingNotebook) {
                 NoteTemplatePickerSheet(isWhiteboard: false, targetPageIndex: 0, totalPages: 1,
@@ -1186,7 +1189,13 @@ struct LibraryView: View {
                 .font(.system(size: 14))
                 .foregroundStyle(isColorfulSelected ? .white : color)
                 .frame(width: 18)
-            Text(title)
+            Group {
+                if path == nil {
+                    Text(LocalizedStringKey(title))
+                } else {
+                    Text(verbatim: title)
+                }
+            }
                 .font(.body.weight((selected || isColorful) ? .semibold : .regular))
                 .foregroundStyle(isColorfulSelected ? .white : .primary)
                 .lineLimit(1)
@@ -1386,7 +1395,7 @@ struct LibraryView: View {
 
     private var mainContent: some View {
         let _ = appTheme.themeHex
-        let headerTitle = home ? "" : (selectedTag.map { "#\($0)" } ?? selectedFolder?.components(separatedBy: "/").last ?? tab.rawValue)
+        let headerTitle = home ? "" : (selectedTag.map { "#\($0)" } ?? selectedFolder?.components(separatedBy: "/").last ?? L10n(tab.rawValue))
         let isMainAtWindowLeading = isOverlaySidebar || !showingSidebar
         let leadingPad: CGFloat = isMainAtWindowLeading && windowControlsLeading > 0
             ? max(contentHorizontalPadding, windowControlsLeading + 8)
@@ -1417,7 +1426,7 @@ struct LibraryView: View {
                             .hoverEffect(.lift)
                     }
                     .buttonStyle(LiquidGlassCircleButtonStyle())
-                    .accessibilityLabel(showingSidebar ? "收起侧栏" : "展开侧栏")
+                    .accessibilityLabel(Text(LocalizedStringKey(showingSidebar ? "收起侧栏" : "展开侧栏")))
 
                     if !showingSidebar {
                         Button {
@@ -1493,9 +1502,9 @@ struct LibraryView: View {
                                         sortMode = mode
                                     } label: {
                                         if sortMode == mode {
-                                            Label(mode.rawValue, systemImage: "checkmark")
+                                            Label(LocalizedStringKey(mode.rawValue), systemImage: "checkmark")
                                         } else {
-                                            Text(mode.rawValue)
+                                            Text(LocalizedStringKey(mode.rawValue))
                                         }
                                     }
                                 }
@@ -1510,7 +1519,7 @@ struct LibraryView: View {
                                             }
                                             InkDiagnostics.shared.recordAction("toggle_view_mode", detail: isListMode ? "list" : "grid")
                                         } label: {
-                                            Label(isListMode ? "切换为网格预览" : "切换为紧凑列表",
+                                            Label(LocalizedStringKey(isListMode ? "切换为网格预览" : "切换为紧凑列表"),
                                                   systemImage: isListMode ? "square.grid.2x2" : "list.bullet")
                                         }
                                     }
@@ -1612,7 +1621,7 @@ struct LibraryView: View {
                                 .frame(width: isUltraNarrow ? 44 : 52, height: isUltraNarrow ? 48 : 56)
                                 .accessibilityHidden(true)
                             VStack(alignment: .leading, spacing: 3) {
-                                Text(Date.now.formatted(.dateTime.month().day().weekday(.wide)))
+                                Text(Date.now.formatted(.dateTime.month().day().weekday(.wide).locale(appLanguage.resolvedLocale)))
                                     .font(isUltraNarrow ? .title3.bold() : .title2.bold())
                                 Text("共 \(store.items.count) 篇笔记与白板")
                                     .font(.subheadline)
@@ -1706,7 +1715,7 @@ struct LibraryView: View {
                                     openNew(hit.item, page: hit.pageIndex)
                                 } label: {
                                     HStack(spacing: 12) {
-                                        Label(hit.kind.rawValue, systemImage: hit.kind.systemImage)
+                                        Label(LocalizedStringKey(hit.kind.rawValue), systemImage: hit.kind.systemImage)
                                             .font(.caption2.weight(.semibold))
                                             .padding(.horizontal, 9)
                                             .padding(.vertical, 5)
@@ -1719,9 +1728,15 @@ struct LibraryView: View {
                                                     .font(.subheadline.weight(.semibold))
                                                     .foregroundStyle(.primary)
                                                     .lineLimit(1)
-                                                Text(hit.item.isWhiteboard ? "白板" : "第 \(hit.pageIndex + 1) 页")
-                                                    .font(.caption2.weight(.medium))
-                                                    .foregroundStyle(.secondary)
+                                                if hit.item.isWhiteboard {
+                                                    Text("白板")
+                                                        .font(.caption2.weight(.medium))
+                                                        .foregroundStyle(.secondary)
+                                                } else {
+                                                    Text("第 \(hit.pageIndex + 1) 页")
+                                                        .font(.caption2.weight(.medium))
+                                                        .foregroundStyle(.secondary)
+                                                }
                                             }
                                             Text(hit.snippet)
                                                 .font(.caption)
@@ -1800,9 +1815,15 @@ struct LibraryView: View {
                                         .foregroundStyle(.primary)
                                         .lineLimit(1)
                                     HStack(spacing: 6) {
-                                        Text(ref.item.isWhiteboard ? "白板" : "第 \(ref.pageIndex + 1) 页")
-                                            .font(.caption2.weight(.medium))
-                                            .foregroundStyle(.secondary)
+                                        if ref.item.isWhiteboard {
+                                            Text("白板")
+                                                .font(.caption2.weight(.medium))
+                                                .foregroundStyle(.secondary)
+                                        } else {
+                                            Text("第 \(ref.pageIndex + 1) 页")
+                                                .font(.caption2.weight(.medium))
+                                                .foregroundStyle(.secondary)
+                                        }
                                         Spacer()
                                         Text(ref.tags.prefix(2).map { "#\($0)" }.joined(separator: " "))
                                             .font(.caption2)
@@ -1847,12 +1868,12 @@ struct LibraryView: View {
                             .frame(width: 34, height: 34)
                             .background(Color.markAccent.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(card.title)
+                            Text(LocalizedStringKey(card.title))
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(.primary)
                                 .lineLimit(1)
                             if !isUltraNarrow {
-                                Text(card.subtitle)
+                                Text(LocalizedStringKey(card.subtitle))
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
@@ -1912,7 +1933,7 @@ struct LibraryView: View {
         return HStack(spacing: 10) {
             Text("已选 \(selectedItemIDs.count) 项")
                 .font(.subheadline.weight(.semibold))
-            Button(selectedItemIDs.count == candidates.count ? "取消全选" : "全选") {
+            Button(LocalizedStringKey(selectedItemIDs.count == candidates.count ? "取消全选" : "全选")) {
                 if selectedItemIDs.count == candidates.count {
                     selectedItemIDs.removeAll()
                 } else {
@@ -1923,7 +1944,7 @@ struct LibraryView: View {
 
             Menu {
                 ForEach(["未分类"] + store.folders.filter { $0 != "未分类" }, id: \.self) { folder in
-                    Button(folder == "未分类" ? "移到未归档" : folder) {
+                    Button(folder == "未分类" ? L10n("移到未归档") : folder) {
                         let targets = store.items.filter { selectedItemIDs.contains($0.id) }
                         for item in targets { store.move(item, to: folder) }
                         selectedItemIDs.removeAll()
@@ -2072,7 +2093,7 @@ struct LibraryView: View {
             var ids = Set(starred.components(separatedBy: ",").filter { !$0.isEmpty })
             if marked { ids.remove(key) } else { ids.insert(key) }
             starred = ids.sorted().joined(separator: ",")
-        } label: { Label(marked ? "取消收藏" : "收藏", systemImage: marked ? "star.fill" : "star") }
+        } label: { Label(LocalizedStringKey(marked ? "取消收藏" : "收藏"), systemImage: marked ? "star.fill" : "star") }
         Button {
             renameTarget = item
             renameText = item.title
@@ -2085,9 +2106,9 @@ struct LibraryView: View {
                     store.move(item, to: folder)
                 } label: {
                     if item.folder == folder {
-                        Label(folder == "未分类" ? "未归档" : folder, systemImage: "checkmark")
+                        Label(folder == "未分类" ? L10n("未归档") : folder, systemImage: "checkmark")
                     } else {
-                        Text(folder == "未分类" ? "移到未归档" : folder)
+                        Text(folder == "未分类" ? L10n("移到未归档") : folder)
                     }
                 }
             }
@@ -2131,13 +2152,15 @@ struct LibraryView: View {
 
     private var newMenu: some View {
         let _ = appTheme.themeHex
+        let langCode = appLanguage.resolvedLanguageCode
         let iconOnly = (layoutWidth - (windowControlsLeading > 0 ? windowControlsLeading : 0)) < 270
-        let targetWidth: CGFloat = iconOnly ? 38 : (isCompactHeader ? 84 : 96)
+        let targetWidth: CGFloat = iconOnly ? 38 : (isCompactHeader ? 88 : 100)
         let targetHeight: CGFloat = iconOnly ? 38 : (isCompactHeader ? 36 : 40)
         return LibraryNewButton(
             iconOnly: iconOnly,
             compact: isCompactHeader,
             themeHex: appTheme.themeHex,
+            languageCode: langCode,
             onQuickCreateNotebook: {
                 let defaultStyle = CustomTemplateStore.defaultPaperStyle(board: false)
                 openNew(store.createNotebook(
@@ -2165,8 +2188,8 @@ struct LibraryView: View {
         )
         .frame(width: targetWidth, height: targetHeight)
         .modifier(LibraryNewButtonGlassModifier(themeHex: appTheme.themeHex, isDark: colorScheme == .dark))
-        .id("new-btn-\(appTheme.themeHex)-\(colorScheme == .dark ? 1 : 0)-\(iconOnly ? 1 : 0)-\(isCompactHeader ? 1 : 0)")
-        .accessibilityLabel("新建")
+        .id("new-btn-\(appTheme.themeHex)-\(langCode)-\(colorScheme == .dark ? 1 : 0)-\(iconOnly ? 1 : 0)-\(isCompactHeader ? 1 : 0)")
+        .accessibilityLabel(Text("新建"))
     }
 
     private func creationMenuImage(for template: PageTemplate) -> String {
@@ -2195,9 +2218,9 @@ struct LibraryView: View {
             Image(systemName: "scribble.variable")
                 .font(.system(size: 48, weight: .medium))
                 .foregroundStyle(Color.markAccent)
-            Text(title)
+            Text(LocalizedStringKey(title))
                 .font(.title2.weight(.semibold))
-            Text(subtitle)
+            Text(LocalizedStringKey(subtitle))
                 .font(.subheadline)
                 .multilineTextAlignment(.center)
                 .foregroundStyle(.secondary)
@@ -2712,7 +2735,7 @@ private final class NewCreationUIButton: UIView {
         iconView.tintColor = .white
         iconView.isUserInteractionEnabled = false
 
-        titleLabel.text = "新建"
+        titleLabel.text = L10n("新建")
         titleLabel.textColor = .white
         titleLabel.isUserInteractionEnabled = false
 
@@ -2773,25 +2796,29 @@ private final class NewCreationUIButton: UIView {
         }
     }
 
+    func refreshLocalizedTitle() {
+        titleLabel.text = L10n("新建")
+    }
+
     private func makeRowItems() -> [CreationMenuOverlayView.RowItem] {
         let symCfg = UIImage.SymbolConfiguration(pointSize: 16, weight: .regular)
         return [
-            .init(title: "无限白板",
+            .init(title: L10n("无限白板"),
                   icon: UIImage(systemName: "rectangle.dashed", withConfiguration: symCfg),
                   hasDividerAfter: false) { [weak self] in self?.onCreateWhiteboard?() },
-            .init(title: "新建笔记（选纸张）",
+            .init(title: L10n("新建笔记（选纸张）"),
                   icon: UIImage(systemName: "doc.badge.plus", withConfiguration: symCfg),
                   hasDividerAfter: true) { [weak self] in self?.onCreateNotebookPicker?() },
-            .init(title: "导入文件",
+            .init(title: L10n("导入文件"),
                   icon: UIImage(systemName: "square.and.arrow.down", withConfiguration: symCfg),
                   hasDividerAfter: false) { [weak self] in self?.onImportFile?() },
-            .init(title: "从相册导入图片",
+            .init(title: L10n("从相册导入图片"),
                   icon: UIImage(systemName: "photo.on.rectangle", withConfiguration: symCfg),
                   hasDividerAfter: false) { [weak self] in self?.onImportPhoto?() },
-            .init(title: "相机扫描文档",
+            .init(title: L10n("相机扫描文档"),
                   icon: UIImage(systemName: "doc.viewfinder", withConfiguration: symCfg),
                   hasDividerAfter: true) { [weak self] in self?.onScanDocument?() },
-            .init(title: "新建文件夹",
+            .init(title: L10n("新建文件夹"),
                   icon: UIImage(systemName: "folder.badge.plus", withConfiguration: symCfg),
                   hasDividerAfter: false) { [weak self] in self?.onCreateFolder?() }
         ]
@@ -2975,6 +3002,7 @@ private struct LibraryNewButton: UIViewRepresentable {
     let iconOnly: Bool
     let compact: Bool
     let themeHex: String
+    let languageCode: String
     let onQuickCreateNotebook: () -> Void
     let onCreateWhiteboard: () -> Void
     let onCreateNotebookPicker: () -> Void
@@ -2986,13 +3014,16 @@ private struct LibraryNewButton: UIViewRepresentable {
     func makeUIView(context: Context) -> NewCreationUIButton {
         let btn = NewCreationUIButton(frame: .zero)
         updateCallbacks(btn)
+        btn.refreshLocalizedTitle()
         btn.configureStyle(iconOnly: iconOnly, compact: compact, themeHex: themeHex)
         return btn
     }
 
     func updateUIView(_ uiView: NewCreationUIButton, context: Context) {
         let _ = themeHex
+        let _ = languageCode
         updateCallbacks(uiView)
+        uiView.refreshLocalizedTitle()
         uiView.configureStyle(iconOnly: iconOnly, compact: compact, themeHex: themeHex)
     }
 
@@ -3043,7 +3074,7 @@ private struct QuickTipsPopover: View {
         .padding(18)
     }
 
-    private func tipRow(icon: String, title: String, detail: String) -> some View {
+    private func tipRow(icon: String, title: LocalizedStringKey, detail: LocalizedStringKey) -> some View {
         HStack(alignment: .top, spacing: 10) {
             Image(systemName: icon)
                 .font(.system(size: 16, weight: .semibold))

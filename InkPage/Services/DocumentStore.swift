@@ -364,14 +364,14 @@ final class DocumentStore: ObservableObject {
             try fileManager.moveItem(at:temp,to:destination)
         } catch {
             try? fileManager.removeItem(at:temp)
-            errorMessage = "无法保存历史版本：\(error.localizedDescription)"
+            errorMessage = L10nFormat("无法保存历史版本：%@", error.localizedDescription)
         }
     }
     func recoverRevision(_ revision:Revision) throws -> String {
         guard revision.date >= Date().addingTimeInterval(-30*86400) else { throw CocoaError(.fileNoSuchFile) }
         var copy = try JSONDecoder().decode(LibraryItem.self,from:Data(contentsOf:revision.id.appendingPathComponent("revision.json")))
         copy.id = UUID()
-        copy.title += "（恢复 " + revision.date.formatted(date:.numeric,time:.standard) + "）"
+        copy.title += L10nFormat("（恢复 %@）", revision.date.formatted(date:.numeric,time:.standard))
         copy.createdAt = Date()
         copy.modifiedAt = Date()
         if !folders.contains(copy.folder) { copy.folder = "未分类" }
@@ -466,7 +466,7 @@ final class DocumentStore: ObservableObject {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         guard let document = PDFDocument(url: url), document.pageCount > 0 else {
-            errorMessage = "无法打开这个 PDF 文件。"
+            errorMessage = L10n("无法打开这个 PDF 文件。")
             return nil
         }
         var item = LibraryItem(
@@ -487,7 +487,7 @@ final class DocumentStore: ObservableObject {
             ink.outline = Self.extractOutline(from: document)
             try saveInk(ink, for: item)
         } catch {
-            errorMessage = "导入失败：\(error.localizedDescription)"
+            errorMessage = L10nFormat("导入失败：%@", error.localizedDescription)
             return nil
         }
         item.modifiedAt = Date()
@@ -499,7 +499,7 @@ final class DocumentStore: ObservableObject {
     @discardableResult
     func importConvertedPDF(data: Data, title: String, folder: String = "未分类") -> LibraryItem? {
         guard let document = PDFDocument(data: data), document.pageCount > 0 else {
-            errorMessage = "转换后的 PDF 无法打开。"
+            errorMessage = L10n("转换后的 PDF 无法打开。")
             return nil
         }
         var item = LibraryItem(title: title, pageCount: document.pageCount,
@@ -511,7 +511,7 @@ final class DocumentStore: ObservableObject {
             ink.outline = Self.extractOutline(from: document)
             try saveInk(ink, for: item)
         } catch {
-            errorMessage = "导入失败：\(error.localizedDescription)"
+            errorMessage = L10nFormat("导入失败：%@", error.localizedDescription)
             return nil
         }
         item.modifiedAt = Date()
@@ -573,7 +573,7 @@ final class DocumentStore: ObservableObject {
                 .write(to: pdfURL(for: item), options: .atomic)
             try saveInk(ink, for: item)
         } catch {
-            errorMessage = "导入失败：\(error.localizedDescription)"
+            errorMessage = L10nFormat("导入失败：%@", error.localizedDescription)
             return nil
         }
         item.modifiedAt = Date()
@@ -861,7 +861,7 @@ final class DocumentStore: ObservableObject {
             margin: margin,
             defaultTemplate: defaultTemplate
         ), document.pageCount > 0 else {
-            DispatchQueue.main.async { self.errorMessage = "无法打开或解析这个 PDF 文件。" }
+            DispatchQueue.main.async { self.errorMessage = L10n("无法打开或解析这个 PDF 文件。") }
             return nil
         }
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -891,7 +891,7 @@ final class DocumentStore: ObservableObject {
             ink.outline = Self.extractOutline(from: document)
             try saveInk(ink, for: item)
         } catch {
-            DispatchQueue.main.async { self.errorMessage = "导入失败：\(error.localizedDescription)" }
+            DispatchQueue.main.async { self.errorMessage = L10nFormat("导入失败：%@", error.localizedDescription) }
             return nil
         }
         item.modifiedAt = Date()
@@ -979,7 +979,7 @@ final class DocumentStore: ObservableObject {
 
     @discardableResult
     func importScannedImages(_ images: [UIImage],
-                             titlePrefix: String = "扫描",
+                             titlePrefix: String = L10n("扫描"),
                              folder: String = "未分类") -> LibraryItem? {
         guard !images.isEmpty else { return nil }
         let pageSize = CGSize(width: 595, height: 842)
@@ -1002,9 +1002,10 @@ final class DocumentStore: ObservableObject {
             }
         }
         let formatter = DateFormatter()
-        formatter.dateFormat = "M月d日 HH:mm"
+        formatter.locale = AppLanguageManager.shared.resolvedLocale
+        formatter.setLocalizedDateFormatFromTemplate("MMMd HH:mm")
         var item = LibraryItem(
-            title: "\(titlePrefix) \(formatter.string(from: Date()))",
+            title: "\(L10n(titlePrefix)) \(formatter.string(from: Date()))",
             pageCount: images.count, isNotebook: false, isWhiteboard: false,
             folder: folder)
         do {
@@ -1016,7 +1017,7 @@ final class DocumentStore: ObservableObject {
             upsert(item)
             return item
         } catch {
-            errorMessage = "保存图片笔记失败：\(error.localizedDescription)"
+            errorMessage = L10nFormat("保存图片笔记失败：%@", error.localizedDescription)
             return nil
         }
     }
@@ -1040,7 +1041,7 @@ final class DocumentStore: ObservableObject {
             if style.template != template { style.template = template; style.customTemplateID = nil }
             try saveInk(DocumentInkData(template: style.template, paperStyle: style), for: item)
         } catch {
-            errorMessage = "新建白板失败：\(error.localizedDescription)"
+            errorMessage = L10nFormat("新建白板失败：%@", error.localizedDescription)
             return nil
         }
         item.modifiedAt = Date()
@@ -1080,7 +1081,7 @@ final class DocumentStore: ObservableObject {
             }
             try saveInk(ink, for: item)
         } catch {
-            errorMessage = "新建笔记失败：\(error.localizedDescription)"
+            errorMessage = L10nFormat("新建笔记失败：%@", error.localizedDescription)
             return nil
         }
         item.modifiedAt = Date()
@@ -1107,7 +1108,7 @@ final class DocumentStore: ObservableObject {
             }
             try saveInk(ink, for: updated)
         } catch {
-            errorMessage = "切换白板失败：\(error.localizedDescription)"
+            errorMessage = L10nFormat("切换白板失败：%@", error.localizedDescription)
             return nil
         }
         upsert(updated)
@@ -1121,7 +1122,7 @@ final class DocumentStore: ObservableObject {
             try JSONEncoder().encode(active + removed).write(to:indexURL,options:.atomic)
             items = active
             recentlyDeleted = removed
-        } catch { errorMessage = "无法保存笔记列表：\(error.localizedDescription)" }
+        } catch { errorMessage = L10nFormat("无法保存笔记列表：%@", error.localizedDescription) }
         syncWidgetSnapshot()
     }
 
@@ -1498,7 +1499,7 @@ final class DocumentStore: ObservableObject {
             try data.write(to: pdfURL(for: item), options: .atomic)
             return true
         } catch {
-            errorMessage = "保存 PDF 失败：\(error.localizedDescription)"
+            errorMessage = L10nFormat("保存 PDF 失败：%@", error.localizedDescription)
             return false
         }
     }
@@ -1694,14 +1695,14 @@ final class DocumentStore: ObservableObject {
 
         let baseURLs: [URL]
         if options.asMark {
-            docProgress(0.15, "正在整理矢量笔迹与图层结构...")
+            docProgress(0.15, L10n("正在整理矢量笔迹与图层结构..."))
             do {
-                docProgress(0.45, "正在打包 .mark 原生工程文件...")
+                docProgress(0.45, L10n("正在打包 .mark 原生工程文件..."))
                 let markURL = try MarkArchiveService.exportMarkFile(item: item, ink: ink, store: self)
-                docProgress(1.0, "原生工程文件打包完成")
+                docProgress(1.0, L10n("原生工程文件打包完成"))
                 baseURLs = [markURL]
             } catch {
-                errorMessageOnMain("导出 .mark 文件失败：\(error.localizedDescription)")
+                errorMessageOnMain(L10nFormat("导出 .mark 文件失败：%@", error.localizedDescription))
                 return []
             }
         } else {
@@ -1713,7 +1714,7 @@ final class DocumentStore: ObservableObject {
         let audioURLs = audioRecordingFiles(for: item)
         // If user did NOT choose to include audio (or note has no audio), return PDF/PNG directly!
         guard options.includeAudio, !audioURLs.isEmpty else {
-            progress?(1.0, "导出完成")
+            progress?(1.0, L10n("导出完成"))
             return baseURLs
         }
 
@@ -1735,8 +1736,8 @@ final class DocumentStore: ObservableObject {
         for (idx, m4aURL) in audioURLs.enumerated() {
             let audioFrac = docShare + (0.94 - docShare) * Double(idx) / Double(max(1, audioURLs.count))
             progress?(audioFrac, options.audioAsMP3
-                      ? "正在转码录音 \(idx + 1)/\(audioURLs.count) (MP3)..."
-                      : "正在打包录音 \(idx + 1)/\(audioURLs.count)...")
+                      ? L10nFormat("正在转码录音 %d/%d (MP3)...", idx + 1, audioURLs.count)
+                      : L10nFormat("正在打包录音 %d/%d...", idx + 1, audioURLs.count))
             let stamp = TimeInterval(m4aURL.deletingPathExtension().lastPathComponent)
             let date = stamp.map { Date(timeIntervalSince1970: $0) } ?? Date()
             let readableStamp = dateFormatter.string(from: date)
@@ -1754,7 +1755,7 @@ final class DocumentStore: ObservableObject {
                         modifiedDate: date
                     ))
                 } catch {
-                    errorMessageOnMain("音频转码 MP3 失败：\(error.localizedDescription)")
+                    errorMessageOnMain(L10nFormat("音频转码 MP3 失败：%@", error.localizedDescription))
                     return []
                 }
             } else if let m4aData = try? Data(contentsOf: m4aURL) {
@@ -1766,15 +1767,15 @@ final class DocumentStore: ObservableObject {
             }
         }
 
-        progress?(0.96, "正在封装 ZIP 导出压缩包...")
+        progress?(0.96, L10n("正在封装 ZIP 导出压缩包..."))
         let zipURL = fileManager.temporaryDirectory
-            .appendingPathComponent("\(safeTitle)-笔记与录音.zip")
+            .appendingPathComponent("\(safeTitle)-\(L10n("笔记与录音")).zip")
         do {
             try AudioArchiveExporter.writeZip(entries: entries, to: zipURL)
-            progress?(1.0, "导出完成")
+            progress?(1.0, L10n("导出完成"))
             return [zipURL]
         } catch {
-            errorMessageOnMain("打包压缩包失败：\(error.localizedDescription)")
+            errorMessageOnMain(L10nFormat("打包压缩包失败：%@", error.localizedDescription))
             return []
         }
     }
@@ -1790,7 +1791,7 @@ final class DocumentStore: ObservableObject {
     private func exportDocumentOnlyURLs(item: LibraryItem, ink: DocumentInkData,
                                         options: ExportOptions,
                                         progress: ((Double, String) -> Void)? = nil) -> [URL] {
-        progress?(0.04, "正在准备导出内容与图层...")
+        progress?(0.04, L10n("正在准备导出内容与图层..."))
         var filtered = ink
         if !options.includeNotes {
             filtered.pages = [:]; filtered.textPages = [:]; filtered.imagePages = [:]; filtered.markupPages = [:]
@@ -1829,7 +1830,7 @@ final class DocumentStore: ObservableObject {
                 let pxW = max(1, Int((worldRect.width * estScale).rounded()))
                 let pxH = max(1, Int((worldRect.height * estScale).rounded()))
 
-                progress?(0.18, "正在以 \(pxW)×\(pxH) 渲染高清白板...")
+                progress?(0.18, L10nFormat("正在以 %d×%d 渲染高清白板...", pxW, pxH))
                 let url = fileManager.temporaryDirectory
                     .appendingPathComponent("\(safeTitle).png")
                 var ok = false
@@ -1838,23 +1839,23 @@ final class DocumentStore: ObservableObject {
                         ink: filtered, maxDimension: maxDim, maxScale: maxScale,
                         maxPixels: maxPx, includeBackground: options.includeBackground
                     ) else { return }
-                    progress?(0.74, "正在编码高清 PNG 图像文件...")
+                    progress?(0.74, L10n("正在编码高清 PNG 图像文件..."))
                     ok = AuthorInfo.writePNG(image, to: url, title: item.title)
                 }
                 guard ok else {
-                    errorMessageOnMain("导出白板 PNG 失败。")
+                    errorMessageOnMain(L10n("导出白板 PNG 失败。"))
                     return []
                 }
-                progress?(1.0, "白板高清 PNG 渲染完成")
+                progress?(1.0, L10n("白板高清 PNG 渲染完成"))
                 return [url]
             }
-            progress?(0.20, "正在计算白板画布尺寸...")
+            progress?(0.20, L10n("正在计算白板画布尺寸..."))
             let worldRect = Self.whiteboardWorldRect(ink: filtered, padding: 56)
             let pageBounds = CGRect(origin: .zero, size: worldRect.size)
             let wbStyle = filtered.effectivePaperStyle(for: 0)
             let renderer = UIGraphicsPDFRenderer(
                 bounds: pageBounds, format: AuthorInfo.pdfFormat(title: item.title))
-            progress?(0.45, "正在渲染白板矢量笔迹与媒体内容...")
+            progress?(0.45, L10n("正在渲染白板矢量笔迹与媒体内容..."))
             let data = renderer.pdfData { context in
                 context.beginPage(withBounds: pageBounds, pageInfo: [:])
                 let cg = context.cgContext
@@ -1877,20 +1878,20 @@ final class DocumentStore: ObservableObject {
                     highlighterBlendMode: hlBlend
                 )
             }
-            progress?(0.85, "正在写入 PDF 文档...")
+            progress?(0.85, L10n("正在写入 PDF 文档..."))
             let url = fileManager.temporaryDirectory
                 .appendingPathComponent("\(safeTitle).pdf")
             do {
                 try data.write(to: url, options: .atomic)
-                progress?(1.0, "白板 PDF 导出完成")
+                progress?(1.0, L10n("白板 PDF 导出完成"))
                 return [url]
             } catch {
-                errorMessageOnMain("导出失败：\(error.localizedDescription)")
+                errorMessageOnMain(L10nFormat("导出失败：%@", error.localizedDescription))
                 return []
             }
         }
 
-        progress?(0.08, "正在加载 PDF 底图文档...")
+        progress?(0.08, L10n("正在加载 PDF 底图文档..."))
         guard let document = loadDocument(for: item) else { return [] }
         let pages = options.pages.filter { $0 >= 0 && $0 < document.pageCount }
         guard !pages.isEmpty else { return [] }
@@ -1904,7 +1905,7 @@ final class DocumentStore: ObservableObject {
             for (idx, pageIndex) in pages.enumerated() {
                 autoreleasepool {
                     let pageBase = 0.10 + 0.85 * Double(idx) / Double(total)
-                    progress?(pageBase, "正在渲染第 \(pageIndex + 1) 页高清图像（\(idx + 1)/\(total)）...")
+                    progress?(pageBase, L10nFormat("正在渲染第 %d 页高清图像（%d/%d）...", pageIndex + 1, idx + 1, total))
                     guard let pdfPage = document.page(at: pageIndex) else { return }
                     let bounds = pdfPage.bounds(for: .cropBox)
                     let pw = max(bounds.width, 1)
@@ -1916,7 +1917,7 @@ final class DocumentStore: ObservableObject {
                         item: item, ink: filtered, page: pageIndex, scale: exportScale,
                         includeBackground: options.includeBackground) else { return }
                     progress?(0.10 + 0.85 * (Double(idx) + 0.65) / Double(total),
-                              "正在编码第 \(pageIndex + 1) 页 PNG（\(idx + 1)/\(total)）...")
+                              L10nFormat("正在编码第 %d 页 PNG（%d/%d）...", pageIndex + 1, idx + 1, total))
                     let url = fileManager.temporaryDirectory
                         .appendingPathComponent("\(safeTitle)-第\(pageIndex + 1)页.png")
                     if AuthorInfo.writePNG(image, to: url, title: item.title) {
@@ -1924,8 +1925,8 @@ final class DocumentStore: ObservableObject {
                     }
                 }
             }
-            if urls.isEmpty { errorMessageOnMain("导出 PNG 失败。") }
-            else { progress?(1.0, "全部 \(total) 页 PNG 渲染完成") }
+            if urls.isEmpty { errorMessageOnMain(L10n("导出 PNG 失败。")) }
+            else { progress?(1.0, L10nFormat("全部 %d 页 PNG 渲染完成", total)) }
             return urls
         }
 
@@ -1939,7 +1940,7 @@ final class DocumentStore: ObservableObject {
             for (idx, index) in pages.enumerated() {
                 autoreleasepool {
                     progress?(0.10 + 0.74 * Double(idx) / Double(total),
-                              "正在渲染第 \(index + 1) 页内容（\(idx + 1)/\(total)）...")
+                              L10nFormat("正在渲染第 %d 页内容（%d/%d）...", index + 1, idx + 1, total))
                     guard let page = document.page(at: index) else { return }
                     let bounds = page.bounds(for: .cropBox)
                     context.beginPage(
@@ -1974,15 +1975,15 @@ final class DocumentStore: ObservableObject {
                 }
             }
         }
-        progress?(0.88, "正在写入 PDF 文件...")
+        progress?(0.88, L10n("正在写入 PDF 文件..."))
         let url = fileManager.temporaryDirectory
             .appendingPathComponent("\(safeTitle).pdf")
         do {
             try data.write(to: url, options: .atomic)
-            progress?(1.0, "PDF 文件生成完成")
+            progress?(1.0, L10n("PDF 文件生成完成"))
             return [url]
         } catch {
-            errorMessageOnMain("导出失败：\(error.localizedDescription)")
+            errorMessageOnMain(L10nFormat("导出失败：%@", error.localizedDescription))
             return []
         }
     }
@@ -2023,7 +2024,7 @@ final class DocumentStore: ObservableObject {
                 try fileManager.copyItem(at: pdfURL(for: item), to: url)
                 return url
             } catch {
-                errorMessage = "导出失败：\(error.localizedDescription)"
+                errorMessage = L10nFormat("导出失败：%@", error.localizedDescription)
                 return nil
             }
         }

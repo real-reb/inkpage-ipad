@@ -45,13 +45,13 @@ struct PaperStylePreviewCard: View {
             )
             .shadow(color: .black.opacity(isSelected ? 0.14 : 0.06), radius: isSelected ? 5 : 2, y: 1)
 
-            Text(title)
+            Text(LocalizedStringKey(title))
                 .font(.caption.weight(isSelected ? .semibold : .medium))
                 .foregroundStyle(isSelected ? Color.markAccent : .primary)
                 .lineLimit(1)
 
             if let subtitle, !subtitle.isEmpty {
-                Text(subtitle)
+                Text(LocalizedStringKey(subtitle))
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -222,12 +222,12 @@ struct NoteTemplatePickerSheet: View {
             .frame(maxWidth: .infinity)
             .frame(height: 236)
             VStack(spacing: 4) {
-                Text(draftStyle.template.title)
+                Text(LocalizedStringKey(draftStyle.template.title))
                     .font(.headline)
                     .lineLimit(1)
                     .minimumScaleFactor(0.85)
                 if !isWhiteboard {
-                    Text("\(draftStyle.sheetSize ?? "A4") · \(draftStyle.landscape == true ? "横向" : "纵向")")
+                    Text(verbatim: "\(draftStyle.sheetSize ?? "A4") · \(L10n(draftStyle.landscape == true ? "横向" : "纵向"))")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
@@ -262,7 +262,7 @@ struct NoteTemplatePickerSheet: View {
                     Text("横向").tag(true)
                 }.pickerStyle(.segmented)
                 if onResize != nil {
-                    Text(sizeChanged ? "页面内容会等比缩放并居中，可撤销。" : "可随时切换尺寸与方向，应用后支持撤销。")
+                    Text(LocalizedStringKey(sizeChanged ? "页面内容会等比缩放并居中，可撤销。" : "可随时切换尺寸与方向，应用后支持撤销。"))
                         .font(.caption)
                         .foregroundStyle(sizeChanged ? Color.markAccent : .secondary)
                         .lineLimit(1)
@@ -299,7 +299,7 @@ struct NoteTemplatePickerSheet: View {
                                         )
                                     )
                                     .shadow(color: .black.opacity(0.08), radius: 2, y: 1)
-                                Text(preset.name)
+                                Text(LocalizedStringKey(preset.name))
                                     .font(.caption2)
                                     .foregroundStyle(active ? Color.markAccent : .secondary)
                             }
@@ -315,13 +315,19 @@ struct NoteTemplatePickerSheet: View {
                     Text("行距 / 格距")
                         .font(.subheadline.weight(.semibold))
                     Spacer()
-                    Text(supportsLineSpacing ? "\(Int(round(draftStyle.lineSpacing))) pt" : "当前模板无间距")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
+                    if supportsLineSpacing {
+                        Text(verbatim: "\(Int(round(draftStyle.lineSpacing))) pt")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("当前模板无间距")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
                 }
                 HStack(spacing: 12) {
                     ForEach([("紧凑", 20.0), ("标准", 28.0), ("宽松", 36.0)], id: \.0) { label, val in
-                        Button(label) {
+                        Button(LocalizedStringKey(label)) {
                             draftStyle.lineSpacing = val
                         }
                         .font(.caption2.weight(.medium))
@@ -361,7 +367,7 @@ struct NoteTemplatePickerSheet: View {
             ForEach(TemplateCategory.allCases) { category in
                 let items = templates.filter { $0.category == category && $0 != .lined }
                 if !items.isEmpty {
-                    Text(category.rawValue).font(.headline)
+                    Text(LocalizedStringKey(category.rawValue)).font(.headline)
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: colMin), spacing: 16)], spacing: 16) {
                         ForEach(items) { template in
                             tile(template, title: template.title)
@@ -439,10 +445,10 @@ struct NoteTemplatePickerSheet: View {
             .frame(maxWidth: .infinity)
             .frame(height: 236)
             VStack(spacing: 4) {
-                Text(coverEnabled ? selectedCoverStyle.title : "未启用封面")
+                Text(LocalizedStringKey(coverEnabled ? selectedCoverStyle.title : "未启用封面"))
                     .font(.headline)
                     .lineLimit(1)
-                Text("\(draftStyle.sheetSize ?? "A4") · \(draftStyle.landscape == true ? "横向" : "纵向")")
+                Text(verbatim: "\(draftStyle.sheetSize ?? "A4") · \(L10n(draftStyle.landscape == true ? "横向" : "纵向"))")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
@@ -534,7 +540,7 @@ struct NoteTemplatePickerSheet: View {
             ForEach(CoverCategory.allCases) { category in
                 let items = CoverStyle.allCases.filter { $0.category == category }
                 if !items.isEmpty {
-                    Text(category.rawValue).font(.headline)
+                    Text(LocalizedStringKey(category.rawValue)).font(.headline)
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: galleryColumnMinWidth), spacing: 16)], spacing: 16) {
                         ForEach(items) { cover in
                             let previewHex = (cover == selectedCoverStyle) ? selectedCoverColorHex : cover.defaultColorHex
@@ -672,7 +678,7 @@ struct NoteTemplatePickerSheet: View {
                     }
                     .padding(.horizontal)
                     Divider()
-                    Text(isWhiteboard ? "白板模板" : "纸张模板").font(.title2.bold()).padding(.horizontal)
+                    Text(LocalizedStringKey(isWhiteboard ? "白板模板" : "纸张模板")).font(.title2.bold()).padding(.horizontal)
                     gallery
 
                     // 5) Custom Imported PDF / Image Templates
@@ -760,9 +766,9 @@ struct NoteTemplatePickerSheet: View {
                     } label: {
                         HStack {
                             Image(systemName: isCurrentDefault ? "checkmark.circle.fill" : "star")
-                            Text(isCurrentDefault
-                                 ? "已设为新建\(isWhiteboard ? "白板" : "笔记")默认模板"
-                                 : "将此配置设为新建\(isWhiteboard ? "白板" : "笔记")默认模板")
+                            Text(LocalizedStringKey(isCurrentDefault
+                                 ? (isWhiteboard ? "已设为新建白板默认模板" : "已设为新建笔记默认模板")
+                                 : (isWhiteboard ? "将此配置设为新建白板默认模板" : "将此配置设为新建笔记默认模板")))
                         }
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(isCurrentDefault ? Color.markAccent : Color.primary)
@@ -780,7 +786,7 @@ struct NoteTemplatePickerSheet: View {
                 .padding(.top, 12)
             }
             .background(Color(uiColor: .systemGroupedBackground))
-            .navigationTitle(isWhiteboard ? "白板背景与网格" : "笔记本模板")
+            .navigationTitle(LocalizedStringKey(isWhiteboard ? "白板背景与网格" : "笔记本模板"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -790,7 +796,7 @@ struct NoteTemplatePickerSheet: View {
                     ToolbarItem(placement: .principal) {
                         Picker("模板分区", selection: $activeSection) {
                             ForEach(PickerSection.allCases) { sec in
-                                Text(sec.rawValue).tag(sec)
+                                Text(LocalizedStringKey(sec.rawValue)).tag(sec)
                             }
                         }
                         .pickerStyle(.segmented)
@@ -798,7 +804,7 @@ struct NoteTemplatePickerSheet: View {
                     }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(creating ? "创建" : "应用") {
+                    Button(LocalizedStringKey(creating ? "创建" : "应用")) {
                         let finalStyle = mergedDraftStyle
                         if let onApplyCover, (coverTouched || activeSection == .cover) {
                             onApplyCover(coverEnabled ? coverPreviewStyle : nil)
@@ -841,7 +847,7 @@ struct NoteTemplatePickerSheet: View {
                     onPick: { images in
                         guard let image = images.first else { return }
                         do {
-                            let item = try templateStore.importImageTemplate(image, name: "图片模板 \(templateStore.items.count + 1)")
+                            let item = try templateStore.importImageTemplate(image, name: L10nFormat("图片模板 %d", templateStore.items.count + 1))
                             draftStyle.template = .custom
                             draftStyle.customTemplateID = item.id
                         } catch {
@@ -859,6 +865,7 @@ struct NoteTemplatePickerSheet: View {
             }
         }
         .tint(Color.markAccent)
+        .appLocaleScope()
         .modifier(LargePageSheetSizingModifier())
     }
 }
@@ -940,7 +947,7 @@ struct TemplateManagerSettingsView: View {
 
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(item.name).font(.subheadline.weight(.medium))
-                                Text(item.isPDF ? "PDF 矢量模板" : "图片模板")
+                                Text(LocalizedStringKey(item.isPDF ? "PDF 矢量模板" : "图片模板"))
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
                             }
@@ -991,7 +998,7 @@ struct TemplateManagerSettingsView: View {
                 selectionLimit: 1,
                 onPick: { images in
                     guard let image = images.first else { return }
-                    do { _ = try templateStore.importImageTemplate(image, name: "相册模板 \(templateStore.items.count + 1)") }
+                    do { _ = try templateStore.importImageTemplate(image, name: L10nFormat("相册模板 %d", templateStore.items.count + 1)) }
                     catch { importError = error.localizedDescription }
                 },
                 onError: { msg in importError = msg }
@@ -1021,7 +1028,7 @@ struct TemplateManagerSettingsView: View {
             return item.name
         }
         let colorName = PaperColorPreset.presets.first { $0.hex.caseInsensitiveCompare(style.backgroundHex) == .orderedSame }?.name ?? "自定义色"
-        return "\(style.template.title) · \(colorName)"
+        return "\(L10n(style.template.title)) · \(L10n(colorName))"
     }
 }
 
@@ -1085,7 +1092,7 @@ struct PageTagsEditorSheet: View {
                     .padding(.vertical, 4)
                 }
             }
-            .navigationTitle(isWhiteboard ? "白板标签" : "第 \(pageNumber) 页标签")
+            .navigationTitle(isWhiteboard ? Text("白板标签") : Text("第 \(pageNumber) 页标签"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {

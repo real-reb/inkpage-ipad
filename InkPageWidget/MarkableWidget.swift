@@ -8,22 +8,25 @@ struct MarkableTimelineEntry: TimelineEntry {
 
 struct MarkableWidgetProvider: TimelineProvider {
     func placeholder(in context: Context) -> MarkableTimelineEntry {
-        MarkableTimelineEntry(
+        AppLanguageManager.shared.refreshFromSharedStore()
+        return MarkableTimelineEntry(
             date: Date(),
             notes: [
-                WidgetNoteEntry(id: UUID(), title: "电力系统分析笔记", folder: "专业课", pageCount: 12, isWhiteboard: false, modifiedAt: Date()),
-                WidgetNoteEntry(id: UUID(), title: "期中公式推导白板", folder: "复习", pageCount: 1, isWhiteboard: true, modifiedAt: Date().addingTimeInterval(-3600)),
-                WidgetNoteEntry(id: UUID(), title: "课堂录音速记", folder: "未分类", pageCount: 5, isWhiteboard: false, modifiedAt: Date().addingTimeInterval(-7200))
+                WidgetNoteEntry(id: UUID(), title: L10n("电力系统分析笔记"), folder: L10n("专业课"), pageCount: 12, isWhiteboard: false, modifiedAt: Date()),
+                WidgetNoteEntry(id: UUID(), title: L10n("期中公式推导白板"), folder: L10n("复习"), pageCount: 1, isWhiteboard: true, modifiedAt: Date().addingTimeInterval(-3600)),
+                WidgetNoteEntry(id: UUID(), title: L10n("课堂录音速记"), folder: L10n("未归档"), pageCount: 5, isWhiteboard: false, modifiedAt: Date().addingTimeInterval(-7200))
             ]
         )
     }
 
     func getSnapshot(in context: Context, completion: @escaping (MarkableTimelineEntry) -> Void) {
+        AppLanguageManager.shared.refreshFromSharedStore()
         let items = WidgetSharedStore.load()
         completion(MarkableTimelineEntry(date: Date(), notes: items.isEmpty ? placeholder(in: context).notes : items))
     }
 
     func getTimeline(in context: Context, completion: @escaping (Timeline<MarkableTimelineEntry>) -> Void) {
+        AppLanguageManager.shared.refreshFromSharedStore()
         let items = WidgetSharedStore.load()
         let entry = MarkableTimelineEntry(date: Date(), notes: items)
         let nextUpdate = Calendar.current.date(byAdding: .minute, value: 30, to: Date()) ?? Date().addingTimeInterval(1800)
@@ -48,6 +51,7 @@ struct MarkableWidgetEntryView: View {
                 largeView
             }
         }
+        .environment(\.locale, AppLanguageManager.shared.resolvedLocale)
         .modifier(WidgetBackgroundModifier())
     }
 
@@ -71,9 +75,15 @@ struct MarkableWidgetEntryView: View {
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.primary)
                             .lineLimit(2)
-                        Text(latest.isWhiteboard ? "无限白板" : "\(latest.pageCount) 页")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
+                        if latest.isWhiteboard {
+                            Text("无限白板")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Text("\(latest.pageCount) 页")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(8)
@@ -202,7 +212,9 @@ struct MarkableWidgetEntryView: View {
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
-                    Text("\(note.folder.isEmpty ? "未分类" : note.folder) · \(note.isWhiteboard ? "白板" : "\(note.pageCount) 页")")
+                    let folderLabel = (note.folder.isEmpty || note.folder == "未分类") ? L10n("未归档") : note.folder
+                    let typeLabel = note.isWhiteboard ? L10n("白板") : L10nFormat("%d 页", note.pageCount)
+                    Text(verbatim: "\(folderLabel) · \(typeLabel)")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -219,7 +231,7 @@ struct MarkableWidgetEntryView: View {
         }
     }
 
-    private func quickPill(title: String, icon: String, url: String) -> some View {
+    private func quickPill(title: LocalizedStringKey, icon: String, url: String) -> some View {
         Link(destination: URL(string: url)!) {
             HStack(spacing: 4) {
                 Image(systemName: icon).font(.caption2.weight(.semibold))
@@ -232,7 +244,7 @@ struct MarkableWidgetEntryView: View {
         }
     }
 
-    private func quickActionButton(title: String, icon: String, url: String) -> some View {
+    private func quickActionButton(title: LocalizedStringKey, icon: String, url: String) -> some View {
         Link(destination: URL(string: url)!) {
             HStack(spacing: 6) {
                 Image(systemName: icon).font(.caption.weight(.semibold))

@@ -109,7 +109,7 @@ struct ImageCropSheet: View {
                 ToolbarItem(placement: .principal) {
                     Picker("裁剪模式", selection: $mode) {
                         ForEach(CropMode.allCases) { item in
-                            Text(item.rawValue).tag(item)
+                            Text(LocalizedStringKey(item.rawValue)).tag(item)
                         }
                     }
                     .pickerStyle(.segmented)
@@ -462,7 +462,7 @@ struct ImageCropSheet: View {
                             aspectPreset = preset
                             applyAspectPreset(preset)
                         } label: {
-                            Text(preset.rawValue)
+                            Text(LocalizedStringKey(preset.rawValue))
                                 .font(.caption.weight(selected ? .semibold : .medium))
                                 .foregroundStyle(selected ? Color.markAccent : .primary)
                                 .padding(.horizontal, 12)

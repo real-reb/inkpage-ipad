@@ -105,7 +105,7 @@ struct ImportSheetView: View {
                         VStack(spacing: 0) {
                             if canAppendToCurrent, let current = request.currentNote {
                                 destinationRow(
-                                    title: "添加到 \"\(current.title)\"",
+                                    title: L10nFormat("添加到 \"%@\"", current.title),
                                     selected: mode == .currentNote
                                 ) {
                                     mode = .currentNote
@@ -114,7 +114,7 @@ struct ImportSheetView: View {
                             }
 
                             destinationRow(
-                                title: isSingleFile ? "创建新笔记" : "逐个创建新笔记（共 \(request.urls.count) 个）",
+                                title: isSingleFile ? L10n("创建新笔记") : L10nFormat("逐个创建新笔记（共 %d 个）", request.urls.count),
                                 selected: mode == .createNew
                             ) {
                                 mode = .createNew
@@ -123,7 +123,7 @@ struct ImportSheetView: View {
                             if isSingleFile && !appendableNotes.isEmpty {
                                 Divider().padding(.leading, 16)
                                 destinationRow(
-                                    title: "添加到现有笔记",
+                                    title: L10n("添加到现有笔记"),
                                     selected: mode == .existingNote
                                 ) {
                                     mode = .existingNote
@@ -143,9 +143,15 @@ struct ImportSheetView: View {
                                             Text("目标笔记")
                                                 .foregroundStyle(.secondary)
                                             Spacer()
-                                            Text(appendableNotes.first(where: { $0.id == selectedExistingNoteID })?.title ?? "请选择")
-                                                .lineLimit(1)
-                                                .foregroundStyle(.primary)
+                                            if let existing = appendableNotes.first(where: { $0.id == selectedExistingNoteID }) {
+                                                Text(verbatim: existing.title)
+                                                    .lineLimit(1)
+                                                    .foregroundStyle(.primary)
+                                            } else {
+                                                Text("请选择")
+                                                    .lineLimit(1)
+                                                    .foregroundStyle(.primary)
+                                            }
                                             Image(systemName: "chevron.right")
                                                 .font(.caption.weight(.semibold))
                                                 .foregroundStyle(.tertiary)
@@ -183,7 +189,7 @@ struct ImportSheetView: View {
                                 Spacer()
                                 Picker("插入位置", selection: $insertPosition) {
                                     ForEach(ImportInsertPosition.allCases) { pos in
-                                        Text(pos.rawValue).tag(pos)
+                                        Text(LocalizedStringKey(pos.rawValue)).tag(pos)
                                     }
                                 }
                                 .pickerStyle(.segmented)
@@ -208,15 +214,15 @@ struct ImportSheetView: View {
                                         marginPreset = preset
                                     } label: {
                                         if preset == marginPreset {
-                                            Label(preset.rawValue, systemImage: "checkmark")
+                                            Label(LocalizedStringKey(preset.rawValue), systemImage: "checkmark")
                                         } else {
-                                            Text(preset.rawValue)
+                                            Text(LocalizedStringKey(preset.rawValue))
                                         }
                                     }
                                 }
                             } label: {
                                 HStack(spacing: 4) {
-                                    Text(marginPreset.rawValue)
+                                    Text(LocalizedStringKey(marginPreset.rawValue))
                                         .foregroundStyle(.secondary)
                                     Image(systemName: "chevron.up.chevron.down")
                                         .font(.caption2.weight(.semibold))
@@ -284,7 +290,7 @@ struct ImportSheetView: View {
                                     Circle()
                                         .fill(folderTint(targetFolder))
                                         .frame(width: 11, height: 11)
-                                    Text(targetFolder == "未分类" ? "未归档" : targetFolder)
+                                    Text(targetFolder == "未分类" ? L10n("未归档") : targetFolder)
                                         .foregroundStyle(.primary)
                                         .lineLimit(1)
                                     Spacer()
@@ -317,10 +323,13 @@ struct ImportSheetView: View {
                                     Text("选择页面")
                                         .foregroundStyle(.primary)
                                     Spacer()
-                                    Text(selectedPages.count == totalPages
-                                         ? "全部 (\(totalPages) 页)"
-                                         : "已选 \(selectedPages.count) / \(totalPages) 页")
-                                        .foregroundStyle(.secondary)
+                                    if selectedPages.count == totalPages {
+                                        Text("全部 (\(totalPages) 页)")
+                                            .foregroundStyle(.secondary)
+                                    } else {
+                                        Text("已选 \(selectedPages.count) / \(totalPages) 页")
+                                            .foregroundStyle(.secondary)
+                                    }
                                     Image(systemName: "chevron.right")
                                         .font(.caption.weight(.semibold))
                                         .foregroundStyle(.tertiary)
@@ -378,6 +387,7 @@ struct ImportSheetView: View {
             }
         }
         .onAppear(perform: loadInitialMetadata)
+        .appLocaleScope()
     }
 
     private var filePreviewCard: some View {
@@ -582,7 +592,7 @@ private struct ImportFolderPickerView: View {
                     HStack(spacing: 10) {
                         Image(systemName: folder == "未分类" ? "tray" : "folder.fill")
                             .foregroundStyle(folder == "未分类" ? Color.secondary : Color.markAccent)
-                        Text(folder == "未分类" ? "未归档" : folder)
+                        Text(folder == "未分类" ? L10n("未归档") : folder)
                             .foregroundStyle(.primary)
                         Spacer()
                         if selectedFolder == folder {
@@ -624,7 +634,7 @@ private struct ImportExistingNotePickerView: View {
                             Text(note.title)
                                 .foregroundStyle(.primary)
                                 .lineLimit(1)
-                            Text("\(note.pageCount) 页 · \(note.folder == "未分类" ? "未归档" : note.folder)")
+                            Text("\(note.pageCount) 页 · \(note.folder == "未分类" ? L10n("未归档") : note.folder)")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -675,7 +685,7 @@ private struct ImportPageGridPicker: View {
                 .background(Color(uiColor: .secondarySystemGroupedBackground),
                             in: RoundedRectangle(cornerRadius: 10, style: .continuous))
 
-                Button(selectedPages.count == totalPages ? "全不选" : "全选") {
+                Button(LocalizedStringKey(selectedPages.count == totalPages ? "全不选" : "全选")) {
                     if selectedPages.count == totalPages {
                         selectedPages.removeAll()
                     } else {

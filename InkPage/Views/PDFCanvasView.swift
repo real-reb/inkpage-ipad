@@ -563,9 +563,16 @@ struct PDFCanvasView: UIViewRepresentable {
                 forName: .PDFViewPageChanged, object: pdfView, queue: .main
             ) { [weak self] _ in
                 guard let self, let pdfView = self.pdfView,
-                      let document = pdfView.document,
-                      let page = pdfView.currentPage else { return }
-                let index = document.index(for: page)
+                      let document = pdfView.document else { return }
+                let index: Int = {
+                    if let scroll = self.configuredScroll,
+                       let edgeIndex = self.resolvedScrollPageIndex(scrollView: scroll, pdfView: pdfView, document: document) {
+                        return edgeIndex
+                    }
+                    guard let page = pdfView.currentPage else { return NSNotFound }
+                    return document.index(for: page)
+                }()
+                guard index != NSNotFound, index >= 0, index < document.pageCount else { return }
                 self.viewModel?.pageChanged(to: index)
                 self.preloadAdjacentPages(around: index)
                 if let scroll = self.configuredScroll,
@@ -611,6 +618,9 @@ struct PDFCanvasView: UIViewRepresentable {
                 }
                 self.viewModel?.noteDidScroll(isActivelyScrolling: false)
                 self.updateCanvasZoomScales()
+                if let scroll = self.configuredScroll {
+                    self.syncCurrentPageFromScroll(scroll)
+                }
                 if let pdfView = self.pdfView {
                     self.saveReaderPosition(pdfView)
                 }
@@ -1486,7 +1496,11 @@ struct PDFCanvasView: UIViewRepresentable {
                 }
             }
             let pct = Int(min(100, round(fingerPull / max(1, threshold) * 100)))
-            pullHint.text = "    " + (next == 0 ? "滑动添加(\(pct)%)" : "松开") + (first ? "上一页" : "下一页")
+            let actionPrefix = next == 0
+                ? L10nFormat("滑动添加 (%d%%)", pct)
+                : L10n("松开")
+            let pageDirection = L10n(first ? "上一页" : "下一页")
+            pullHint.text = "    \(actionPrefix) \(pageDirection)"
         }
 
         @objc private func updateGlide(_ pan: UIPanGestureRecognizer) {
@@ -1495,6 +1509,47 @@ struct PDFCanvasView: UIViewRepresentable {
             let velocity = pan.velocity(in: scroll)
             let drag = InkCanvasView.scrollDrag(hypot(velocity.x,velocity.y))
             scroll.decelerationRate = UIScrollView.DecelerationRate(rawValue: exp(-drag/1000))
+        }
+
+        private func resolvedScrollPageIndex(scrollView: UIScrollView, pdfView: PDFView, document: PDFDocument) -> Int? {
+            let total = document.pageCount
+            guard total > 0 else { return nil }
+            if pdfView.displayDirection != .horizontal, total > 1 {
+                let minY = -scrollView.adjustedContentInset.top
+                let maxY = max(minY, scrollView.contentSize.height - scrollView.bounds.height + scrollView.adjustedContentInset.bottom)
+                let scrollableSpan = maxY - minY
+                if scrollableSpan > 24 {
+                    if scrollView.contentOffset.y >= maxY - 12 {
+                        return total - 1
+                    }
+                    if scrollView.contentOffset.y <= minY + 12 {
+                        return 0
+                    }
+                }
+                // Pick the page intersecting the vertical center of the viewport for smooth continuous tracking.
+                let centerPt = CGPoint(x: pdfView.bounds.midX, y: pdfView.bounds.midY)
+                if let centerPage = pdfView.page(for: centerPt, nearest: true) {
+                    let idx = document.index(for: centerPage)
+                    if idx != NSNotFound, idx >= 0, idx < total {
+                        return idx
+                    }
+                }
+            }
+            if let page = pdfView.currentPage {
+                let idx = document.index(for: page)
+                if idx != NSNotFound, idx >= 0, idx < total {
+                    return idx
+                }
+            }
+            return nil
+        }
+
+        private func syncCurrentPageFromScroll(_ scrollView: UIScrollView) {
+            guard let pdfView, let document = pdfView.document, let viewModel else { return }
+            guard let idx = resolvedScrollPageIndex(scrollView: scrollView, pdfView: pdfView, document: document),
+                  idx != viewModel.currentPage else { return }
+            viewModel.pageChanged(to: idx)
+            preloadAdjacentPages(around: idx)
         }
 
         private var viewportObservation: NSKeyValueObservation?
@@ -1527,6 +1582,7 @@ struct PDFCanvasView: UIViewRepresentable {
                     let isScrolling = scrollView.isDragging || scrollView.isDecelerating
                     if isScrolling {
                         self.viewModel?.noteDidScroll(isActivelyScrolling: true)
+                        self.syncCurrentPageFromScroll(scrollView)
                     }
                     let isGesturing = isScrolling || scrollView.isZooming
                     if isGesturing {

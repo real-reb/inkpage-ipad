@@ -628,7 +628,7 @@ final class EditorViewModel: ObservableObject {
                         trace.add("persist", "ok", currentPage)
                     } catch {
                         trace.add("persist", error.localizedDescription, currentPage)
-                        errorMessage = "保存批注失败：\(error.localizedDescription)"
+                        errorMessage = L10nFormat("保存批注失败：%@", error.localizedDescription)
                     }
                 }
             }
@@ -648,7 +648,7 @@ final class EditorViewModel: ObservableObject {
             trace.add("persist", "ok", currentPage)
         } catch {
             trace.add("persist", error.localizedDescription, currentPage)
-            errorMessage = "保存批注失败：\(error.localizedDescription)"
+            errorMessage = L10nFormat("保存批注失败：%@", error.localizedDescription)
         }
     }
 
@@ -776,17 +776,17 @@ final class EditorViewModel: ObservableObject {
     func resizePaper(_ style: PaperStyle, forPage page: Int?) {
         guard item.isNotebook, !item.isWhiteboard, let source = document,
               let updated = store.loadDocument(for: item), updated.pageCount == source.pageCount else {
-            errorMessage = "无法读取笔记页面。"
+            errorMessage = L10n("无法读取笔记页面。")
             return
         }
         let target = style.pageDimensions
         var revised = ink
         for index in 0..<source.pageCount where page == nil || page == index {
-            guard let original = source.page(at: index) else { errorMessage = "无法读取原页面。"; return }
+            guard let original = source.page(at: index) else { errorMessage = L10n("无法读取原页面。"); return }
             let old = original.bounds(for: .cropBox).size
             if old == target { continue }
             guard old.width > 0, old.height > 0, original.annotations.isEmpty else {
-                errorMessage = "页面尺寸无效或含原生 PDF 批注，已取消调整以保留原内容。"
+                errorMessage = L10n("页面尺寸无效或含原生 PDF 批注，已取消调整以保留原内容。")
                 return
             }
             let scale = min(target.width / old.width, target.height / old.height)
@@ -808,7 +808,7 @@ final class EditorViewModel: ObservableObject {
                 original.draw(with: .cropBox, to: cg)
             }
             guard let replacement = PDFDocument(data: data)?.page(at: 0) else {
-                errorMessage = "生成新页面失败。"
+                errorMessage = L10n("生成新页面失败。")
                 return
             }
             updated.removePage(at: index)
@@ -817,7 +817,7 @@ final class EditorViewModel: ObservableObject {
         revised.setPaperStyle(style, for: page)
         let url = store.pdfURL(for: item)
         guard let data = updated.dataRepresentation(), let previous = try? Data(contentsOf: url) else {
-            errorMessage = "无法保存新尺寸。"
+            errorMessage = L10n("无法保存新尺寸。")
             return
         }
         do {
@@ -828,7 +828,7 @@ final class EditorViewModel: ObservableObject {
                 throw error
             }
         } catch {
-            errorMessage = "调整纸张失败：\(error.localizedDescription)"
+            errorMessage = L10nFormat("调整纸张失败：%@", error.localizedDescription)
             return
         }
         snapshotPageOperationForUndo(targetPage: page ?? currentPage, originalData: previous)
@@ -915,7 +915,7 @@ final class EditorViewModel: ObservableObject {
                     }
                 }
             } catch {
-                errorMessage = "恢复页面失败：\(error.localizedDescription)"
+                errorMessage = L10nFormat("恢复页面失败：%@", error.localizedDescription)
             }
         }
         let previousInk = ink
@@ -986,14 +986,14 @@ final class EditorViewModel: ObservableObject {
     func performGestureUndo() {
         guard settings.twoFingerUndoEnabled, canUndo else { return }
         undo()
-        showGestureToast("已撤销")
+        showGestureToast(L10n("已撤销"))
     }
 
     /// Notability 3-finger tap Redo with brief non-intrusive toast.
     func performGestureRedo() {
         guard settings.twoFingerUndoEnabled, canRedo else { return }
         redo()
-        showGestureToast("已重做")
+        showGestureToast(L10n("已重做"))
     }
 
     func showGestureToast(_ message: String) {
@@ -1097,7 +1097,7 @@ final class EditorViewModel: ObservableObject {
         }
         guard let newDocument = store.insertBlankPage(in: item, after: index) else {
             if !automatic { _ = undoStack.popLast(); updateUndoFlags() }
-            errorMessage = store.errorMessage ?? "添加页面失败。"
+            errorMessage = store.errorMessage ?? L10n("添加页面失败。")
             return
         }
         if !automatic || index + 1 < pageCount { ink.insertPage(at: index + 1) }
@@ -1123,7 +1123,7 @@ final class EditorViewModel: ObservableObject {
         defer { finishTrace() }
         guard !item.isWhiteboard else { return }
         guard pageCount > 1 else {
-            errorMessage = "至少保留一页。"
+            errorMessage = L10n("至少保留一页。")
             return
         }
         guard let liveDoc = document, index >= 0, index < pageCount, index < liveDoc.pageCount else { return }
@@ -1170,7 +1170,7 @@ final class EditorViewModel: ObservableObject {
                     self.undoStack[idx].pdfData = beforeData
                 }
                 if written == nil {
-                    self.errorMessage = capturedStore.errorMessage ?? "后台保存删除页面失败。"
+                    self.errorMessage = capturedStore.errorMessage ?? L10n("后台保存删除页面失败。")
                 }
             }
         }
@@ -1189,7 +1189,7 @@ final class EditorViewModel: ObservableObject {
         guard let newDocument = store.duplicatePage(in: item, at: index) else {
             _ = undoStack.popLast()
             updateUndoFlags()
-            errorMessage = store.errorMessage ?? "复制页面失败。"
+            errorMessage = store.errorMessage ?? L10n("复制页面失败。")
             return
         }
         ink.duplicatePage(from: index, to: index + 1)
@@ -1289,7 +1289,7 @@ final class EditorViewModel: ObservableObject {
                     self.undoStack[idx].pdfData = beforeData
                 }
                 if written == nil {
-                    self.errorMessage = capturedStore.errorMessage ?? "后台保存页面顺序失败。"
+                    self.errorMessage = capturedStore.errorMessage ?? L10n("后台保存页面顺序失败。")
                 }
             }
         }
@@ -2022,7 +2022,7 @@ final class EditorViewModel: ObservableObject {
         let padded = sel.bounds.insetBy(dx: -6, dy: -6)
         let region = item.isWhiteboard ? padded : sheet.intersection(padded)
         guard !region.isEmpty, !region.isInfinite, region.width >= 1, region.height >= 1 else {
-            showGestureToast("截图区域为空")
+            showGestureToast(L10n("截图区域为空"))
             return
         }
         let dimScale = 6000.0 / max(1.0, region.width, region.height)
@@ -2033,11 +2033,11 @@ final class EditorViewModel: ObservableObject {
                                             sheet: item.isWhiteboard ? nil : sheet,
                                             highlighterStacking: settings.highlighterStacking,
                                             highlighterBlendMode: settings.highlighterBlendMode) else {
-            showGestureToast("截图失败")
+            showGestureToast(L10n("截图失败"))
             return
         }
         UIPasteboard.general.image = image
-        showGestureToast("已拷贝高清截图")
+        showGestureToast(L10n("已拷贝高清截图"))
     }
 
     // A direct object tap expands to its editable group. Clipboard items already
@@ -2230,8 +2230,8 @@ final class EditorViewModel: ObservableObject {
 
     func moveSelectedObjects(to destination: InkLayer? = nil) {
         guard let sel = selection, !sel.isEmpty else { return }
-        let layer = destination ?? InkLayer(name: "图层 \(ink.layers.count + 1)")
-        guard layer.visible, !layer.locked else { errorMessage = "请先显示并解锁目标图层"; return }
+        let layer = destination ?? InkLayer(name: L10nFormat("图层 %d", ink.layers.count + 1))
+        guard layer.visible, !layer.locked else { errorMessage = L10n("请先显示并解锁目标图层"); return }
         var content = ink.content(for: sel.pageIndex)
         func move(_ id: UUID?, selected: Bool) -> UUID? {
             selected && ink.isEditable(layerID: id) ? layer.id : id
@@ -2738,7 +2738,7 @@ final class EditorViewModel: ObservableObject {
               let selection, selection.count == 1, let id = selection.imageIDs.first,
               let snapshot = selectedImageAnnotation else { return }
         guard ink.isEditable(layerID: snapshot.layerID) else {
-            showGestureToast("该图片所在图层已锁定")
+            showGestureToast(L10n("该图片所在图层已锁定"))
             return
         }
 
@@ -2756,7 +2756,7 @@ final class EditorViewModel: ObservableObject {
 
         let sourceImageURL = store.highResImageURL(for: snapshot, in: item)
         isConvertingImageToInk = true
-        showGestureToast("正在转为墨水…")
+        showGestureToast(L10n("正在转为墨水…"))
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             var lastReportedPct = -1
@@ -2770,7 +2770,7 @@ final class EditorViewModel: ObservableObject {
                     lastReportedPct = pct
                     DispatchQueue.main.async { [weak self] in
                         guard let self, self.activeImageToInkTaskID == taskID, !cancelFlag.isCancelled else { return }
-                        self.showGestureToast("正在转为墨水 \(pct)%")
+                        self.showGestureToast(L10nFormat("正在转为墨水 %d%%", pct))
                     }
                 }
             )
@@ -2783,7 +2783,7 @@ final class EditorViewModel: ObservableObject {
 
                 guard !result.wasCancelled, self.item.id == targetDocumentID else { return }
                 guard !result.strokes.isEmpty else {
-                    self.showGestureToast("未识别到可转换的笔迹")
+                    self.showGestureToast(L10n("未识别到可转换的笔迹"))
                     return
                 }
 
@@ -2797,7 +2797,7 @@ final class EditorViewModel: ObservableObject {
                     resolvedPage = targetPageIndex
                 }
                 guard let page = resolvedPage else {
-                    self.showGestureToast("目标页面已不存在，已取消转换")
+                    self.showGestureToast(L10n("目标页面已不存在，已取消转换"))
                     return
                 }
 
@@ -2805,7 +2805,7 @@ final class EditorViewModel: ObservableObject {
                 guard let currentImage = self.ink.images(for: page).first(where: { $0.id == id }),
                       self.ink.isEditable(layerID: currentImage.layerID),
                       Self.imageMatchesConversionSnapshot(currentImage, snapshot) else {
-                    self.showGestureToast("图片已修改或图层已锁定，已取消本次转换")
+                    self.showGestureToast(L10n("图片已修改或图层已锁定，已取消本次转换"))
                     return
                 }
 
@@ -2836,7 +2836,7 @@ final class EditorViewModel: ObservableObject {
                         canvas.refresh()
                     }
                 }
-                self.showGestureToast("已转为 \(result.strokes.count) 条墨水笔迹")
+                self.showGestureToast(L10nFormat("已转为 %d 条墨水笔迹", result.strokes.count))
             }
         }
     }
@@ -2898,7 +2898,7 @@ final class EditorViewModel: ObservableObject {
     }
 
     func insertImage(_ image: UIImage) {
-        guard ink.isEditable(layerID: ink.activeLayer.id) else { errorMessage = "请先选择可编辑图层"; return }
+        guard ink.isEditable(layerID: ink.activeLayer.id) else { errorMessage = L10n("请先选择可编辑图层"); return }
         let finishTrace = traceMutation()
         defer { finishTrace() }
         let maxDimension: CGFloat = 1600
@@ -2916,7 +2916,7 @@ final class EditorViewModel: ObservableObject {
             resized = image
         }
         guard let data = resized.jpegData(compressionQuality: 0.84) else {
-            errorMessage = "图片处理失败。"
+            errorMessage = L10n("图片处理失败。")
             return
         }
 
@@ -3017,7 +3017,7 @@ final class EditorViewModel: ObservableObject {
         defer { finishTrace() }
         clearActiveLayerInteraction()
         snapshotForUndo()
-        let layer = InkLayer(name: "图层 \(ink.layers.count + 1)")
+        let layer = InkLayer(name: L10nFormat("图层 %d", ink.layers.count + 1))
         ink.layers.append(layer)
         ink.activeLayerID = layer.id
         syncLayerLocksForActiveLayer(layer.id)
@@ -3141,7 +3141,7 @@ final class EditorViewModel: ObservableObject {
         snapshotForUndo()
         preserveBottomLayer()
         let copiedLayer = InkLayer(
-            name: "\(layer.name) 副本",
+            name: L10nFormat("%@ 副本", layer.name),
             visible: layer.visible,
             locked: false,
             opacity: layer.opacity
@@ -3351,7 +3351,7 @@ final class EditorViewModel: ObservableObject {
                 results.append(SearchHit(
                     page: page,
                     snippet: text.text,
-                    source: "文本框",
+                    source: L10n("文本框"),
                     rects: [rect]
                 ))
             }
@@ -3386,7 +3386,7 @@ final class EditorViewModel: ObservableObject {
                 if !engineMatches.isEmpty {
                     let allRects = engineMatches.flatMap(\.rects)
                     let snippet = engineMatches.first?.snippet ?? trimmed
-                    let source = engineMatches.contains(where: \.usedVisionOCR) ? "PDF OCR" : "PDF 文本"
+                    let source = engineMatches.contains(where: \.usedVisionOCR) ? "PDF OCR" : L10n("PDF 文本")
                     pdfHits.append(SearchHit(page: index, snippet: snippet, source: source, rects: allRects))
                     continue
                 }
@@ -3412,7 +3412,7 @@ final class EditorViewModel: ObservableObject {
                     }
                     pdfHits.append(SearchHit(page: index,
                                  snippet: selection.string ?? trimmed,
-                                 source: "PDF 文本",
+                                 source: L10n("PDF 文本"),
                                  rects: [highlight]))
                 }
             }
@@ -3440,7 +3440,7 @@ final class EditorViewModel: ObservableObject {
                     let text = await (UserDefaults.standard.bool(forKey:"englishInk") ? DigitalInkService.english : DigitalInkService.shared).recognizeLine(line)
                     guard !Task.isCancelled, generation == searchGeneration else { return [] }
                     guard let text else { complete = false; continue }
-                    rows.append(SearchHit(page: page, snippet: text, source: "手写识别",
+                    rows.append(SearchHit(page: page, snippet: text, source: L10n("手写识别"),
                                           rects: [DigitalInkService.lineBounds(line)]))
                 }
                 if complete { recognizedPages[page] = rows }
@@ -4460,7 +4460,7 @@ final class EditorViewModel: ObservableObject {
 
     func exportCustomURLs(_ options: DocumentStore.ExportOptions) -> [URL] {
         let urls = store.exportCustomURLs(item: item, ink: ink, options: options)
-        if urls.isEmpty { errorMessage = store.errorMessage ?? "导出失败。" }
+        if urls.isEmpty { errorMessage = store.errorMessage ?? L10n("导出失败。") }
         return urls
     }
 
@@ -4472,7 +4472,7 @@ final class EditorViewModel: ObservableObject {
             item: itemSnapshot, ink: inkSnapshot, options: options, progress: progress)
         if urls.isEmpty {
             DispatchQueue.main.async { [weak self] in
-                self?.errorMessage = self?.store.errorMessage ?? "导出失败。"
+                self?.errorMessage = self?.store.errorMessage ?? L10n("导出失败。")
             }
         }
         return urls
@@ -4485,7 +4485,7 @@ final class EditorViewModel: ObservableObject {
     func export(kind: DocumentStore.ExportKind) -> URL? {
         let url = store.export(item: item, ink: ink, kind: kind, currentPage: currentPage)
         if url == nil {
-            errorMessage = store.errorMessage ?? "导出失败。"
+            errorMessage = store.errorMessage ?? L10n("导出失败。")
         }
         return url
     }
@@ -4503,7 +4503,7 @@ final class EditorViewModel: ObservableObject {
             ink.bookmarks.remove(at: index)
         } else {
             ink.bookmarks.append(PageBookmark(
-                page: page, title: "第 \(page + 1) 页"))
+                page: page, title: L10nFormat("第 %d 页", page + 1)))
             ink.bookmarks.sort { $0.page < $1.page }
         }
         persistInk()

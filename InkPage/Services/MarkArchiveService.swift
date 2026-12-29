@@ -91,16 +91,17 @@ enum MarkArchiveService {
         var errorDescription: String? {
             switch self {
             case .invalidMarkFile:
-                return "无法识别该 .mark 文件，可能已损坏或版本不兼容。"
+                return L10n("无法识别该 .mark 文件，可能已损坏或版本不兼容。")
             case .emptyBackup:
-                return "当前没有可备份的笔记或白板。"
+                return L10n("当前没有可备份的笔记或白板。")
             case .incompleteBackup(let expectedNotes, let packedNotes, let expectedAudios, let packedAudios, let failures):
-                let audioDetail = expectedAudios > 0 ? "，录音 \(packedAudios)/\(expectedAudios) 份" : ""
+                let audioDetail = expectedAudios > 0 ? L10nFormat("，录音 %d/%d 份", packedAudios, expectedAudios) : ""
                 let sample = failures.prefix(3).joined(separator: "；")
-                let suffix = sample.isEmpty ? "" : "（\(sample)\(failures.count > 3 ? " 等共 \(failures.count) 项错误" : "")）"
-                return "备份不完整，已中止导出：成功打包笔记 \(packedNotes)/\(expectedNotes) 份\(audioDetail)\(suffix)。"
+                let more = failures.count > 3 ? L10nFormat(" 等共 %d 项错误", failures.count) : ""
+                let suffix = sample.isEmpty ? "" : "（\(sample)\(more)）"
+                return L10nFormat("备份不完整，已中止导出：成功打包笔记 %d/%d 份%@%@。", packedNotes, expectedNotes, audioDetail, suffix)
             case .invalidOutputArchive(let reason):
-                return "备份文件校验失败：\(reason)"
+                return L10nFormat("备份文件校验失败：%@", L10n(reason))
             }
         }
     }
@@ -371,7 +372,7 @@ extension DocumentStore {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         guard let data = try? Data(contentsOf: url) else {
-            errorMessage = "无法读取该 .mark 文件。"
+            errorMessage = L10n("无法读取该 .mark 文件。")
             return nil
         }
         return importMarkArchiveData(data, fallbackTitle: url.deletingPathExtension().lastPathComponent,
@@ -436,7 +437,7 @@ extension DocumentStore {
             registerImportedItem(item)
             return item
         } catch {
-            errorMessage = "导入 .mark 文件失败：\(error.localizedDescription)"
+            errorMessage = L10nFormat("导入 .mark 文件失败：%@", error.localizedDescription)
             return nil
         }
     }
@@ -451,7 +452,7 @@ extension DocumentStore {
             return (imported != nil ? 1 : 0, 0, imported)
         }
         guard let entries = try? AudioArchiveExporter.readZip(from: url) else {
-            errorMessage = "无法解压备份文件。"
+            errorMessage = L10n("无法解压备份文件。")
             return (0, 0, nil)
         }
         // Single `.mark` saved with `.zip` extension

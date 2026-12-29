@@ -1,0 +1,29 @@
+/* Markable Widget English Localization */
+
+"%d 页" = "%d pages";
+"%lld 页" = "%lld pages";
+"Markable 笔记" = "Markable Notes";
+"专业课" = "Coursework";
+"复习" = "Review";
+"录音" = "Recording";
+"录音笔记" = "Recording Notes";
+"快捷笔记" = "Quick Notes";
+"快速录音" = "Quick Record";
+"快速新建笔记、无限白板或录音，一键直达最近修改的笔记。" = "Quickly create notes, infinite whiteboards, or recordings, and jump straight to recent notes.";
+"打开 Markable 创建你的第一篇笔记" = "Open Markable to create your first note";
+"打开 Markable 创建或导入笔记后，这里会自动同步最近文档。" = "Create or import notes in Markable to see your recent documents here.";
+"新建笔记" = "New Note";
+"无限白板" = "Infinite Whiteboard";
+"最近修改" = "Recently Modified";
+"最近笔记" = "Recent Notes";
+"期中公式推导白板" = "Midterm Formula Whiteboard";
+"未分类" = "Uncategorized";
+"未归档" = "Unfiled";
+"点击快速新建笔记" = "Tap to create a quick note";
+"电力系统分析笔记" = "Power Systems Analysis Notes";
+"白板" = "Whiteboard";
+"笔记" = "Note";
+"简体中文" = "Simplified Chinese";
+"繁體中文" = "Traditional Chinese";
+"课堂录音速记" = "Lecture Audio Notes";
+"跟随系统" = "System";

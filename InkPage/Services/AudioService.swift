@@ -127,13 +127,13 @@ final class AudioService: NSObject, ObservableObject {
     }
 
     private func startLiveSpeech(_ url: URL) {
-        liveTranscript = "正在自动识别语言…"
+        liveTranscript = L10n("正在自动识别语言…")
         liveResults.removeAll()
         SFSpeechRecognizer.requestAuthorization { [weak self] status in
             DispatchQueue.main.async {
                 guard let self, self.currentRecordingURL == url else { return }
                 guard status == .authorized else {
-                    self.liveTranscript = "未获语音识别授权，录音仍在继续。"
+                    self.liveTranscript = L10n("未获语音识别授权，录音仍在继续。")
                     return
                 }
                 self.attachSpeechInput(url)
@@ -146,7 +146,7 @@ final class AudioService: NSObject, ObservableObject {
         let input = inputEngine.inputNode
         let format = input.outputFormat(forBus: 0)
         guard format.channelCount > 0, format.sampleRate > 0 else {
-            liveTranscript = "实时转录不可用，将在录音结束后重试。"
+            liveTranscript = L10n("实时转录不可用，将在录音结束后重试。")
             return
         }
         let requests = automaticLocales.compactMap { language -> SFSpeechAudioBufferRecognitionRequest? in
@@ -162,7 +162,7 @@ final class AudioService: NSObject, ObservableObject {
                         self.liveResults[language] = result.bestTranscription
                         self.liveTranscript = self.liveResults.values.max { Self.score($0) < Self.score($1) }?.formattedString ?? ""
                     } else if error != nil && self.liveResults.isEmpty {
-                        self.liveTranscript = "正在录音，结束后将自动补转。"
+                        self.liveTranscript = L10n("正在录音，结束后将自动补转。")
                     }
                 }
             }
@@ -170,7 +170,7 @@ final class AudioService: NSObject, ObservableObject {
             return request
         }
         guard !requests.isEmpty else {
-            liveTranscript = "请下载设备端语音识别语言包，录音仍在继续。"
+            liveTranscript = L10n("请下载设备端语音识别语言包，录音仍在继续。")
             return
         }
         capture = inputEngine
@@ -180,7 +180,7 @@ final class AudioService: NSObject, ObservableObject {
         do { try inputEngine.start() }
         catch {
             stopLiveSpeech()
-            liveTranscript = "实时转录不可用，将在录音结束后重试。"
+            liveTranscript = L10n("实时转录不可用，将在录音结束后重试。")
         }
     }
 
@@ -415,7 +415,7 @@ final class AudioService: NSObject, ObservableObject {
             let count = liveRecordingBookmarks.count + 1
             let title = (label?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
                 ? label!.trimmingCharacters(in: .whitespacesAndNewlines)
-                : "重点 \(count)"
+                : L10nFormat("重点 %d", count)
             let mark = AudioBookmark(time: t, label: title)
             liveRecordingBookmarks.append(mark)
             return mark
@@ -426,7 +426,7 @@ final class AudioService: NSObject, ObservableObject {
         let count = currentMeta.bookmarks.count + 1
         let title = (label?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
             ? label!.trimmingCharacters(in: .whitespacesAndNewlines)
-            : "重点 \(count)"
+            : L10nFormat("重点 %d", count)
         let mark = AudioBookmark(time: t, label: title)
         currentMeta.bookmarks.append(mark)
         currentMeta.bookmarks.sort { $0.time < $1.time }
@@ -472,7 +472,7 @@ final class AudioService: NSObject, ObservableObject {
     private func requestMicPermission(_ completion: @escaping (Bool) -> Void) {
         guard Bundle.main.object(forInfoDictionaryKey: "NSMicrophoneUsageDescription") != nil else {
             DispatchQueue.main.async {
-                self.errorMessage = "应用缺少麦克风权限描述（NSMicrophoneUsageDescription），请重新构建安装。"
+                self.errorMessage = L10n("应用缺少麦克风权限描述（NSMicrophoneUsageDescription），请重新构建安装。")
                 completion(false)
             }
             return
@@ -495,7 +495,7 @@ final class AudioService: NSObject, ObservableObject {
         requestMicPermission { [weak self] granted in
             guard let self else { return }
             guard granted else {
-                self.errorMessage = "没有麦克风权限，请在 iPad「设置 → 隐私与安全性 → 麦克风」中允许 Markable。"
+                self.errorMessage = L10n("没有麦克风权限，请在 iPad「设置 → 隐私与安全性 → 麦克风」中允许 Markable。")
                 return
             }
             do {
@@ -526,7 +526,7 @@ final class AudioService: NSObject, ObservableObject {
                 let newRecorder = try AVAudioRecorder(url: url, settings: settings)
                 newRecorder.delegate = self
                 guard newRecorder.prepareToRecord(), newRecorder.record() else {
-                    self.errorMessage = "无法启动麦克风录音，请检查音频设备是否被占用。"
+                    self.errorMessage = L10n("无法启动麦克风录音，请检查音频设备是否被占用。")
                     return
                 }
                 self.recorder = newRecorder
@@ -545,7 +545,7 @@ final class AudioService: NSObject, ObservableObject {
                     self.recordingElapsed = Date().timeIntervalSince(start)
                 }
             } catch {
-                self.errorMessage = "录音启动失败：\(error.localizedDescription)"
+                self.errorMessage = L10nFormat("录音启动失败：%@", error.localizedDescription)
             }
         }
     }
@@ -621,7 +621,7 @@ final class AudioService: NSObject, ObservableObject {
             scheduleFrom(time: min(max(0, startTime), max(0, totalDuration - 0.05)), autoPlay: true)
             startPlaybackTimer()
         } catch {
-            errorMessage = "播放失败：\(error.localizedDescription)"
+            errorMessage = L10nFormat("播放失败：%@", error.localizedDescription)
         }
     }
 
@@ -821,14 +821,14 @@ final class AudioService: NSObject, ObservableObject {
         let recording = pendingSpeech.removeFirst()
         isTranscribing = true
         transcribingRecordingID = recording.id
-        transcriptStatusMessage = "正在自动识别语言…"
+        transcriptStatusMessage = L10n("正在自动识别语言…")
         SFSpeechRecognizer.requestAuthorization { [weak self] status in
             DispatchQueue.main.async {
                 guard let self else { return }
                 if status == .authorized {
                     self.recognize(recording, languages: self.automaticLocales, best: nil)
                 } else {
-                    self.finishSpeech("请在系统设置中允许语音识别。")
+                    self.finishSpeech(L10n("请在系统设置中允许语音识别。"))
                 }
             }
         }
@@ -845,13 +845,13 @@ final class AudioService: NSObject, ObservableObject {
     private func recognize(_ recording: Recording, languages: [String], best: (String, SFTranscription)?) {
         guard recordings.contains(where: { $0.id == recording.id }) else { finishSpeech(nil); return }
         guard let language = languages.first else {
-            guard let best else { finishSpeech("未识别到语音，请检查设备端语言包。"); return }
+            guard let best else { finishSpeech(L10n("未识别到语音，请检查设备端语言包。")); return }
             var current = meta(for: recording)
             current.transcript = Self.groupSegments(best.1)
             current.transcriptLocale = best.0
             current.transcribedAt = Date()
             saveMeta(current, for: recording.url)
-            finishSpeech("转录完成 · " + best.0)
+            finishSpeech(L10nFormat("转录完成 · %@", best.0))
             return
         }
         let rest = Array(languages.dropFirst())
@@ -931,7 +931,7 @@ extension AudioService: AVAudioRecorderDelegate {
     func audioRecorderEncodeErrorDidOccur(_ recorder: AVAudioRecorder, error: Error?) {
         DispatchQueue.main.async { [weak self] in
             if let error {
-                self?.errorMessage = "录音编码错误：\(error.localizedDescription)"
+                self?.errorMessage = L10nFormat("录音编码错误：%@", error.localizedDescription)
             }
             self?.stopRecording()
         }

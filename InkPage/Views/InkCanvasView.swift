@@ -4743,7 +4743,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             cfg.background.backgroundColor = textLocked ? UIColor.systemOrange.withAlphaComponent(0.16) : .clear
             lockBtn.configuration = cfg
             lockBtn.tintColor = textLocked ? .systemOrange : .label
-            lockBtn.accessibilityLabel = textLocked ? "解锁文本框" : "锁定文本框"
+            lockBtn.accessibilityLabel = L10n(textLocked ? "解锁文本框" : "锁定文本框")
         }
         editor.layer.borderColor = (textLocked ? UIColor.systemOrange : selectionTint).cgColor
         for control in editorControls {
@@ -4760,10 +4760,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let curPattern = box.paper.pattern
         let curSpacing = box.paper.spacing
 
-        let borderMenu = UIMenu(title: "边框样式", children: [
+        let borderMenu = UIMenu(title: L10n("边框样式"), children: [
             ("无边框", "无"), ("细实线", "实线"), ("虚线框", "虚线"), ("圆角卡片", "圆角"), ("左侧强调线", "强调线")
         ].map { item in
-            UIAction(title: item.0, state: curBorder == item.1 ? .on : .off) { [weak self] _ in
+            UIAction(title: L10n(item.0), state: curBorder == item.1 ? .on : .off) { [weak self] _ in
                 guard let self, let ed = self.inlineText as? BoxEditor else { return }
                 ed.paper.borderStyle = item.1 == "无" ? nil : item.1
                 if item.1 != "无" && (ed.paper.borderColor?.isEmpty ?? true) {
@@ -4778,8 +4778,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             ("青墨", "#2F7D8C"), ("炭黑", "#1C1C1E"), ("钴蓝", "#0A5CFF"),
             ("琥珀", "#D97706"), ("绯红", "#DC2626"), ("松绿", "#15803D")
         ]
-        let borderColorMenu = UIMenu(title: "边框颜色", children: borderColors.map { pair in
-            UIAction(title: pair.0, image: InkBoxIcons.colorSwatch(UIColor(hex: pair.1), size: 16),
+        let borderColorMenu = UIMenu(title: L10n("边框颜色"), children: borderColors.map { pair in
+            UIAction(title: L10n(pair.0), image: InkBoxIcons.colorSwatch(UIColor(hex: pair.1), size: 16),
                      state: curBorderColor.caseInsensitiveCompare(pair.1) == .orderedSame ? .on : .off) { [weak self] _ in
                 guard let self, let ed = self.inlineText as? BoxEditor else { return }
                 ed.paper.borderColor = pair.1
@@ -4793,11 +4793,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             ("透明背景", ""), ("纯白卡片", "#FFFFFF"), ("暖米便签", "#FFF7D6"),
             ("晴蓝便签", "#E3F2FD"), ("浅粉便签", "#FCE7F3"), ("薄荷便签", "#DCFCE7"), ("淡紫便签", "#F3E8FF")
         ]
-        let fillMenu = UIMenu(title: "背景底色", children: fills.map { pair in
+        let fillMenu = UIMenu(title: L10n("背景底色"), children: fills.map { pair in
             let swatch = pair.1.isEmpty
                 ? InkBoxIcons.colorSwatch(.clear, size: 16, hasSlash: true)
                 : InkBoxIcons.colorSwatch(UIColor(hex: pair.1), size: 16)
-            return UIAction(title: pair.0, image: swatch,
+            return UIAction(title: L10n(pair.0), image: swatch,
                             state: curFill.caseInsensitiveCompare(pair.1) == .orderedSame ? .on : .off) { [weak self] _ in
                 guard let self, let ed = self.inlineText as? BoxEditor else { return }
                 ed.paper.color = pair.1.isEmpty ? nil : pair.1
@@ -4806,8 +4806,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             }
         })
 
-        let patternMenu = UIMenu(title: "底纸纹理", children: ["空白", "横线", "方格", "点阵"].map { pat in
-            UIAction(title: pat, state: curPattern == pat ? .on : .off) { [weak self] _ in
+        let patternMenu = UIMenu(title: L10n("底纸纹理"), children: ["空白", "横线", "方格", "点阵"].map { pat in
+            UIAction(title: L10n(pat), state: curPattern == pat ? .on : .off) { [weak self] _ in
                 guard let self, let ed = self.inlineText as? BoxEditor else { return }
                 ed.paper.pattern = pat
                 self.rebuildBoxStyleMenu()
@@ -4815,16 +4815,19 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             }
         })
 
-        let spacingMenu = UIMenu(title: "纹理间距", children: [("紧凑 16pt", 16.0), ("标准 22pt", 22.0), ("宽松 30pt", 30.0)].map { item in
-            UIAction(title: item.0, state: abs(curSpacing - item.1) < 1 ? .on : .off) { [weak self] _ in
+        let spacingMenu = UIMenu(title: L10n("纹理间距"), children: [("紧凑 16pt", 16.0), ("标准 22pt", 22.0), ("宽松 30pt", 30.0)].map { item in
+            UIAction(title: L10n(item.0), state: abs(curSpacing - item.1) < 1 ? .on : .off) { [weak self] _ in
                 guard let self, let ed = self.inlineText as? BoxEditor else { return }
                 ed.paper.spacing = item.1
                 self.rebuildBoxStyleMenu()
                 self.positionText(ed)
             }
         })
+        _ = fillMenu
+        _ = patternMenu
+        _ = spacingMenu
 
-        let clearStyle = UIAction(title: "清除边框与底纸", attributes: .destructive) { [weak self] _ in
+        let clearStyle = UIAction(title: L10n("清除边框与底纸"), attributes: .destructive) { [weak self] _ in
             guard let self, let ed = self.inlineText as? BoxEditor else { return }
             ed.paper = BoxPaper(color: nil, pattern: "空白", spacing: 22, borderStyle: nil, borderColor: nil, cornerRadius: nil)
             self.rebuildBoxStyleMenu()
@@ -4832,7 +4835,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }
 
         if let styleBtn = textStyleButton {
-            styleBtn.menu = UIMenu(title: "边框样式", children: [borderMenu, borderColorMenu, clearStyle])
+            styleBtn.menu = UIMenu(title: L10n("边框样式"), children: [borderMenu, borderColorMenu, clearStyle])
             styleBtn.tintColor = box.paper.effectiveBorderStyle != "无" ? selectionTint : .label
         }
         if let paperBtn = textPaperButton {
@@ -4919,7 +4922,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let picker = UIColorPickerViewController()
         picker.supportsAlpha = false
         picker.selectedColor = initialColor
-        picker.title = target == .text ? "选择文字颜色" : "选择底纸背景色"
+        picker.title = L10n(target == .text ? "选择文字颜色" : "选择底纸背景色")
         let coordinator = TextColorPickerCoordinator(
             onSelect: { [weak self] color in
                 guard let self else { return }
@@ -4975,12 +4978,12 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
         func makeRowHeader(_ title: String) -> UILabel {
             let lbl = UILabel()
-            lbl.text = title
+            lbl.text = L10n(title)
             lbl.font = .systemFont(ofSize: 12, weight: .semibold)
             lbl.textColor = .secondaryLabel
             lbl.setContentHuggingPriority(.required, for: .horizontal)
             lbl.setContentCompressionResistancePriority(.required, for: .horizontal)
-            lbl.widthAnchor.constraint(equalToConstant: 34).isActive = true
+            lbl.widthAnchor.constraint(greaterThanOrEqualToConstant: 34).isActive = true
             return lbl
         }
 
@@ -5039,7 +5042,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 plusImg.centerXAnchor.constraint(equalTo: btn.centerXAnchor),
                 plusImg.centerYAnchor.constraint(equalTo: btn.centerYAnchor)
             ])
-            btn.accessibilityLabel = "自由选择颜色"
+            btn.accessibilityLabel = L10n("自由选择颜色")
             btn.addAction(UIAction { [weak btn] _ in
                 guard let btn else { return }
                 action(btn)
@@ -5115,7 +5118,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             let active = box.paper.pattern == pat
             let btn = UIButton(type: .system)
             var cfg = UIButton.Configuration.filled()
-            cfg.title = pat
+            cfg.title = L10n(pat)
             cfg.baseBackgroundColor = active ? selectionTint : UIColor.secondarySystemFill
             cfg.baseForegroundColor = active ? .white : .label
             cfg.cornerStyle = .capsule
@@ -5150,7 +5153,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             let active = abs(box.paper.spacing - sp) < 1.0
             let btn = UIButton(type: .system)
             var cfg = UIButton.Configuration.filled()
-            cfg.title = label
+            cfg.title = L10n(label)
             cfg.baseBackgroundColor = active ? selectionTint : UIColor.secondarySystemFill
             cfg.baseForegroundColor = active ? .white : .label
             cfg.cornerStyle = .capsule
@@ -5175,7 +5178,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         footRow.addArrangedSubview(footSpacer)
         let clearBtn = UIButton(type: .system)
         var clrCfg = UIButton.Configuration.plain()
-        clrCfg.title = "清除"
+        clrCfg.title = L10n("清除")
         clrCfg.baseForegroundColor = .systemRed
         clrCfg.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 8, bottom: 4, trailing: 4)
         clrCfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attrs in
@@ -5198,21 +5201,21 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
     private func rebuildBoxMoreMenu() {
         guard let moreBtn = textMoreButton else { return }
-        let pasteAction = UIAction(title: "粘贴文本", image: MarkActionIcon.templateUIImage(.paste, size: 17)) { [weak self] _ in
+        let pasteAction = UIAction(title: L10n("粘贴文本"), image: MarkActionIcon.templateUIImage(.paste, size: 17)) { [weak self] _ in
             guard let self, let ed = self.inlineText as? BoxEditor, !self.textLocked,
                   let str = UIPasteboard.general.string, !str.isEmpty else { return }
             ed.insertText(str)
             self.positionText(ed)
         }
-        let copyPlain = UIAction(title: "拷贝纯文本", image: MarkActionIcon.templateUIImage(.copy, size: 17)) { [weak self] _ in
+        let copyPlain = UIAction(title: L10n("拷贝纯文本"), image: MarkActionIcon.templateUIImage(.copy, size: 17)) { [weak self] _ in
             guard let text = self?.inlineText?.text, !text.isEmpty else { return }
             UIPasteboard.general.string = text
         }
-        let stackMenu = UIMenu(title: "层级位置", children: [
-            UIAction(title: "置于顶层", image: MarkActionIcon.templateUIImage(.bringToFront, size: 17)) { [weak self] _ in self?.commitTextAction(6) },
-            UIAction(title: "置于底层", image: MarkActionIcon.templateUIImage(.sendToBack, size: 17)) { [weak self] _ in self?.commitTextAction(7) }
+        let stackMenu = UIMenu(title: L10n("层级位置"), children: [
+            UIAction(title: L10n("置于顶层"), image: MarkActionIcon.templateUIImage(.bringToFront, size: 17)) { [weak self] _ in self?.commitTextAction(6) },
+            UIAction(title: L10n("置于底层"), image: MarkActionIcon.templateUIImage(.sendToBack, size: 17)) { [weak self] _ in self?.commitTextAction(7) }
         ])
-        let autoFit = UIAction(title: "自适应宽度", image: UIImage(systemName: "arrow.left.and.right")) { [weak self] _ in
+        let autoFit = UIAction(title: L10n("自适应宽度"), image: UIImage(systemName: "arrow.left.and.right")) { [weak self] _ in
             guard let self, let ed = self.inlineText as? BoxEditor, !self.textLocked else { return }
             let unit = max(0.001, self.scaleX * max(1, self.zoomRenderScale))
             if ed.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -5224,15 +5227,15 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             self.boxHeight = 0
             self.positionText(ed)
         }
-        let clearFmt = UIAction(title: "清除文字格式", image: UIImage(systemName: "eraser")) { [weak self] _ in
+        let clearFmt = UIAction(title: L10n("清除文字格式"), image: UIImage(systemName: "eraser")) { [weak self] _ in
             guard let self, let ed = self.inlineText as? BoxEditor, !self.textLocked, let model = self.textModel else { return }
             ed.clearFormatting(defaultSize: model.settings.width(for: .text), defaultColor: UIColor(hex: model.settings.colorHex(for: .text)))
             self.syncTextFormattingBar()
         }
-        let speakAction = UIAction(title: "朗读 / 停止朗读", image: UIImage(systemName: "speaker.wave.2")) { [weak self] _ in
+        let speakAction = UIAction(title: L10n("朗读 / 停止朗读"), image: UIImage(systemName: "speaker.wave.2")) { [weak self] _ in
             (self?.inlineText as? BoxEditor)?.speak()
         }
-        let saveDefault = UIAction(title: "设为新建文本框默认样式", image: UIImage(systemName: "star")) { [weak self] _ in
+        let saveDefault = UIAction(title: L10n("设为新建文本框默认样式"), image: UIImage(systemName: "star")) { [weak self] _ in
             guard let self, let ed = self.inlineText as? BoxEditor, let model = self.textModel else { return }
             let d = UserDefaults.standard
             d.set(ed.paper.color ?? "", forKey: "box.fill")
@@ -5245,23 +5248,23 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             model.settings.setColorHex(ed.currentTextColor.hexString, for: .text)
             model.settings.textBold = ed.isBold
         }
-        let savedPresets = UIMenu(title: "常用文字样式", children: (1...3).map { i -> UIMenu in
+        let savedPresets = UIMenu(title: L10n("常用文字样式"), children: (1...3).map { i -> UIMenu in
             let key = "box.font.\(i)"
-            return UIMenu(title: "样式槽位 \(i)", children: [
-                UIAction(title: "应用样式 \(i)") { [weak self] _ in
+            return UIMenu(title: L10nFormat("样式槽位 %d", i), children: [
+                UIAction(title: L10nFormat("应用样式 %d", i)) { [weak self] _ in
                     guard let self, let ed = self.inlineText as? BoxEditor, !self.textLocked,
                           let data = UserDefaults.standard.data(forKey: key),
                           let run = try? JSONDecoder().decode(BoxRun.self, from: data) else { return }
                     ed.apply { $0 = run.attributes(ed.unitScale) }
                     self.syncTextFormattingBar()
                 },
-                UIAction(title: "保存到样式 \(i)") { [weak self] _ in
+                UIAction(title: L10nFormat("保存到样式 %d", i)) { [weak self] _ in
                     guard let ed = self?.inlineText as? BoxEditor else { return }
                     var run = BoxRun(ed.activeAttributes, range: NSRange(location: 0, length: 0), base: ed.unitScale)
                     run.link = nil
                     UserDefaults.standard.set(try? JSONEncoder().encode(run), forKey: key)
                 },
-                UIAction(title: "清空样式 \(i)", attributes: .destructive) { _ in
+                UIAction(title: L10nFormat("清空样式 %d", i), attributes: .destructive) { _ in
                     UserDefaults.standard.removeObject(forKey: key)
                 }
             ])
@@ -5275,7 +5278,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private func presentLinkDialog() {
         guard let ed = inlineText as? BoxEditor, !textLocked, let vc = nearestViewController() else { return }
         let existingURL = (ed.activeAttributes[.link] as? URL)?.absoluteString ?? (ed.activeAttributes[.link] as? String) ?? ""
-        let alert = UIAlertController(title: "插入或编辑链接", message: "留空并确定可移除当前选中文本的链接", preferredStyle: .alert)
+        let alert = UIAlertController(title: L10n("插入或编辑链接"), message: L10n("留空并确定可移除当前选中文本的链接"), preferredStyle: .alert)
         alert.addTextField { tf in
             tf.placeholder = "https://example.com"
             tf.text = existingURL
@@ -5285,11 +5288,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }
         if ed.selectedRange.length == 0 {
             alert.addTextField { tf in
-                tf.placeholder = "显示文字（可选）"
+                tf.placeholder = L10n("显示文字（可选）")
             }
         }
-        alert.addAction(UIAlertAction(title: "取消", style: .cancel))
-        alert.addAction(UIAlertAction(title: "确定", style: .default) { [weak self, weak ed] _ in
+        alert.addAction(UIAlertAction(title: L10n("取消"), style: .cancel))
+        alert.addAction(UIAlertAction(title: L10n("确定"), style: .default) { [weak self, weak ed] _ in
             guard let ed else { return }
             let urlStr = alert.textFields?.first?.text ?? ""
             let titleStr = (alert.textFields?.count ?? 0) > 1 ? alert.textFields?[1].text : nil
@@ -5336,13 +5339,13 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         guard let box = inlineText as? BoxEditor else { return }
         if let presetBtn = kbPresetButton {
             var cfg = presetBtn.configuration ?? .plain()
-            cfg.title = "\(box.currentPresetTitle) ▾"
+            cfg.title = "\(L10n(box.currentPresetTitle)) ▾"
             cfg.background.backgroundColor = UIColor.secondarySystemFill
             presetBtn.configuration = cfg
         }
         if let fontBtn = kbFontButton {
             var cfg = fontBtn.configuration ?? .plain()
-            cfg.title = "\(box.currentFontDisplayName) ▾"
+            cfg.title = "\(L10n(box.currentFontDisplayName)) ▾"
             cfg.background.backgroundColor = UIColor.secondarySystemFill
             fontBtn.configuration = cfg
         }
@@ -5402,10 +5405,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         scroll.addSubview(row)
 
         // Preset selector
-        let presetBtn = makePillAccessoryButton(title: "正文 ▾", minWidth: 64)
+        let presetBtn = makePillAccessoryButton(title: "\(L10n("正文")) ▾", minWidth: 64)
         presetBtn.showsMenuAsPrimaryAction = true
-        presetBtn.menu = UIMenu(title: "段落样式", children: BoxTextPreset.allCases.map { preset in
-            UIAction(title: preset.rawValue) { [weak self] _ in
+        presetBtn.menu = UIMenu(title: L10n("段落样式"), children: BoxTextPreset.allCases.map { preset in
+            UIAction(title: L10n(preset.rawValue)) { [weak self] _ in
                 guard let self, let ed = self.inlineText as? BoxEditor, !self.textLocked else { return }
                 ed.applyPreset(preset)
                 self.syncTextFormattingBar()
@@ -5414,15 +5417,15 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         kbPresetButton = presetBtn
 
         // Font selector
-        let fontBtn = makePillAccessoryButton(title: "系统字体 ▾", minWidth: 82)
+        let fontBtn = makePillAccessoryButton(title: "\(L10n("系统字体")) ▾", minWidth: 82)
         fontBtn.showsMenuAsPrimaryAction = true
         let fontChoices: [(String, String)] = [
             ("系统字体", "系统字体"), ("苹方", "PingFangSC-Regular"), ("宋体", "STSongti-SC-Regular"),
             ("Georgia", "Georgia"), ("Helvetica Neue", "HelveticaNeue"), ("Avenir Next", "AvenirNext-Regular"),
             ("Menlo 等宽", "Menlo-Regular"), ("Courier New", "CourierNewPSMT")
         ]
-        fontBtn.menu = UIMenu(title: "选择字体", children: fontChoices.map { item in
-            UIAction(title: item.0) { [weak self] _ in
+        fontBtn.menu = UIMenu(title: L10n("选择字体"), children: fontChoices.map { item in
+            UIAction(title: L10n(item.0)) { [weak self] _ in
                 guard let self, let ed = self.inlineText as? BoxEditor, !self.textLocked else { return }
                 ed.setFontFace(item.1)
                 self.syncTextFormattingBar()
@@ -5432,12 +5435,12 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
         // Size stepper: [-] [18] [+]
         let minusBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.minus, size: 22, weight: 1.35), minWidth: 32)
-        minusBtn.accessibilityLabel = "减小字号"
+        minusBtn.accessibilityLabel = L10n("减小字号")
         minusBtn.addTarget(self, action: #selector(smallerType), for: .touchUpInside)
 
         let sizeBtn = makePillAccessoryButton(title: "18", minWidth: 38)
         sizeBtn.showsMenuAsPrimaryAction = true
-        sizeBtn.menu = UIMenu(title: "字号", children: [12, 14, 16, 18, 20, 24, 28, 36, 48].map { pt in
+        sizeBtn.menu = UIMenu(title: L10n("字号"), children: [12, 14, 16, 18, 20, 24, 28, 36, 48].map { pt in
             UIAction(title: "\(pt) pt") { [weak self] _ in
                 guard let self, let ed = self.inlineText as? BoxEditor, !self.textLocked else { return }
                 ed.fontChange { $0.withSize(CGFloat(pt) * ed.unitScale) }
@@ -5447,64 +5450,66 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         kbSizeButton = sizeBtn
 
         let plusBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.plus, size: 22, weight: 1.35), minWidth: 32)
-        plusBtn.accessibilityLabel = "增大字号"
+        plusBtn.accessibilityLabel = L10n("增大字号")
         plusBtn.addTarget(self, action: #selector(largerType), for: .touchUpInside)
 
         // Color swatch picker
         let colorBtn = makePillAccessoryButton(image: InkBoxIcons.colorSwatch(.label, size: 21), minWidth: 34)
-        colorBtn.accessibilityLabel = "文字颜色"
+        colorBtn.accessibilityLabel = L10n("文字颜色")
         colorBtn.showsMenuAsPrimaryAction = true
         let inkColors: [(String, String)] = [
             ("炭黑", "#1C1C1E"), ("石墨灰", "#52525B"), ("钴蓝", "#0A5CFF"), ("黛青", "#2F7D8C"),
             ("绯红", "#DC2626"), ("琥珀橙", "#D97706"), ("松绿", "#15803D"), ("紫罗兰", "#7C3AED"),
             ("玫红", "#DB2777"), ("纯白", "#FFFFFF")
         ]
-        colorBtn.menu = UIMenu(title: "文字颜色", children: inkColors.map { pair in
-            UIAction(title: pair.0, image: InkBoxIcons.colorSwatch(UIColor(hex: pair.1), size: 16)) { [weak self] _ in
+        var inkColorActions: [UIMenuElement] = inkColors.map { pair in
+            UIAction(title: L10n(pair.0), image: InkBoxIcons.colorSwatch(UIColor(hex: pair.1), size: 16)) { [weak self] _ in
                 self?.applyPickedTextColor(UIColor(hex: pair.1))
             }
-        } + [
-            UIAction(title: "自由选色…", image: UIImage(systemName: "paintpalette")) { [weak self, weak colorBtn] _ in
+        }
+        inkColorActions.append(
+            UIAction(title: L10n("自由选色…"), image: UIImage(systemName: "paintpalette")) { [weak self, weak colorBtn] _ in
                 guard let self, let btn = colorBtn, let ed = self.inlineText as? BoxEditor else { return }
                 let cur: UIColor = (ed.typingAttributes[.foregroundColor] as? UIColor) ?? .label
                 self.presentTextColorPicker(target: .text, sourceView: btn, initialColor: cur)
             }
-        ])
+        )
+        colorBtn.menu = UIMenu(title: L10n("文字颜色"), children: inkColorActions)
         kbColorButton = colorBtn
 
         // B / I / U / S toggles
         let boldBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.bold, size: 22, weight: 1.35), minWidth: 32)
-        boldBtn.accessibilityLabel = "粗体"
+        boldBtn.accessibilityLabel = L10n("粗体")
         boldBtn.addTarget(self, action: #selector(boldType), for: .touchUpInside)
         kbBoldButton = boldBtn
 
         let italicBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.italic, size: 22, weight: 1.35), minWidth: 32)
-        italicBtn.accessibilityLabel = "斜体"
+        italicBtn.accessibilityLabel = L10n("斜体")
         italicBtn.addTarget(self, action: #selector(italicType), for: .touchUpInside)
         kbItalicButton = italicBtn
 
         let underlineBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.underline, size: 22, weight: 1.35), minWidth: 32)
-        underlineBtn.accessibilityLabel = "下划线"
+        underlineBtn.accessibilityLabel = L10n("下划线")
         underlineBtn.addTarget(self, action: #selector(underlineType), for: .touchUpInside)
         kbUnderlineButton = underlineBtn
 
         let strikeBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.strikethrough, size: 22, weight: 1.35), minWidth: 32)
-        strikeBtn.accessibilityLabel = "删除线"
+        strikeBtn.accessibilityLabel = L10n("删除线")
         strikeBtn.addTarget(self, action: #selector(strikeType), for: .touchUpInside)
         kbStrikeButton = strikeBtn
 
         // Text background highlight menu
         let hlBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.textHighlight, size: 22, weight: 1.35), minWidth: 34)
-        hlBtn.accessibilityLabel = "文字高亮"
+        hlBtn.accessibilityLabel = L10n("文字高亮")
         hlBtn.showsMenuAsPrimaryAction = true
         let hlColors: [(String, String?)] = [
             ("无高亮", nil), ("柔黄", "#FFF099"), ("浅绿", "#BBF7D0"),
             ("晴蓝", "#BFDBFE"), ("浅粉", "#FBCFE8"), ("淡紫", "#E9D5FF")
         ]
-        hlBtn.menu = UIMenu(title: "文字高亮底色", children: hlColors.map { pair in
-            let img = pair.1.map { InkBoxIcons.colorSwatch(UIColor(hex: $0), size: 16) }
+        hlBtn.menu = UIMenu(title: L10n("文字高亮底色"), children: hlColors.map { pair -> UIAction in
+            let img: UIImage? = pair.1.map { InkBoxIcons.colorSwatch(UIColor(hex: $0), size: 16) }
                 ?? InkBoxIcons.colorSwatch(.clear, size: 16, hasSlash: true)
-            return UIAction(title: pair.0, image: img) { [weak self] _ in
+            return UIAction(title: L10n(pair.0), image: img) { [weak self] _ in
                 guard let self, let ed = self.inlineText as? BoxEditor, !self.textLocked else { return }
                 ed.setTextHighlight(pair.1)
                 self.syncTextFormattingBar()
@@ -5514,26 +5519,26 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
         // Link insertion
         let linkBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.link, size: 22, weight: 1.35), minWidth: 34)
-        linkBtn.accessibilityLabel = "插入链接"
+        linkBtn.accessibilityLabel = L10n("插入链接")
         linkBtn.addAction(UIAction { [weak self] _ in self?.presentLinkDialog() }, for: .touchUpInside)
 
         // List buttons: checklist, bullet, numbered
         let checkBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.checklist, size: 22, weight: 1.35), minWidth: 34)
-        checkBtn.accessibilityLabel = "待办清单"
+        checkBtn.accessibilityLabel = L10n("待办清单")
         checkBtn.addAction(UIAction { [weak self] _ in
             guard let self, let ed = self.inlineText as? BoxEditor, !self.textLocked else { return }
             ed.toggleListPrefix("check")
         }, for: .touchUpInside)
 
         let bulletBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.bulletList, size: 22, weight: 1.35), minWidth: 34)
-        bulletBtn.accessibilityLabel = "无序列表"
+        bulletBtn.accessibilityLabel = L10n("无序列表")
         bulletBtn.addAction(UIAction { [weak self] _ in
             guard let self, let ed = self.inlineText as? BoxEditor, !self.textLocked else { return }
             ed.toggleListPrefix("bullet")
         }, for: .touchUpInside)
 
         let numBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.numberedList, size: 22, weight: 1.35), minWidth: 34)
-        numBtn.accessibilityLabel = "有序列表"
+        numBtn.accessibilityLabel = L10n("有序列表")
         numBtn.addAction(UIAction { [weak self] _ in
             guard let self, let ed = self.inlineText as? BoxEditor, !self.textLocked else { return }
             ed.toggleListPrefix("number")
@@ -5541,14 +5546,14 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
         // Indent / Outdent
         let outdentBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.outdent, size: 22, weight: 1.35), minWidth: 34)
-        outdentBtn.accessibilityLabel = "减少缩进"
+        outdentBtn.accessibilityLabel = L10n("减少缩进")
         outdentBtn.addAction(UIAction { [weak self] _ in
             guard let self, let ed = self.inlineText as? BoxEditor, !self.textLocked else { return }
             ed.paragraph(shift: -16)
         }, for: .touchUpInside)
 
         let indentBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.indent, size: 22, weight: 1.35), minWidth: 34)
-        indentBtn.accessibilityLabel = "增加缩进"
+        indentBtn.accessibilityLabel = L10n("增加缩进")
         indentBtn.addAction(UIAction { [weak self] _ in
             guard let self, let ed = self.inlineText as? BoxEditor, !self.textLocked else { return }
             ed.paragraph(shift: 16)
@@ -5556,25 +5561,25 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
         // Alignment + Line spacing menu
         let alignBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.alignLeft, size: 22, weight: 1.35), minWidth: 34)
-        alignBtn.accessibilityLabel = "对齐与行距"
+        alignBtn.accessibilityLabel = L10n("对齐与行距")
         alignBtn.showsMenuAsPrimaryAction = true
         alignBtn.menu = UIMenu(children: [
-            UIMenu(title: "对齐方式", options: .displayInline, children: [
-                UIAction(title: "左对齐", image: InkBoxIcons.icon(.alignLeft, size: 16)) { [weak self] _ in
+            UIMenu(title: L10n("对齐方式"), options: .displayInline, children: [
+                UIAction(title: L10n("左对齐"), image: InkBoxIcons.icon(.alignLeft, size: 16)) { [weak self] _ in
                     guard let self, let ed = self.inlineText as? BoxEditor, !self.textLocked else { return }
                     ed.paragraph(.left); self.syncTextFormattingBar()
                 },
-                UIAction(title: "居中对齐", image: InkBoxIcons.icon(.alignCenter, size: 16)) { [weak self] _ in
+                UIAction(title: L10n("居中对齐"), image: InkBoxIcons.icon(.alignCenter, size: 16)) { [weak self] _ in
                     guard let self, let ed = self.inlineText as? BoxEditor, !self.textLocked else { return }
                     ed.paragraph(.center); self.syncTextFormattingBar()
                 },
-                UIAction(title: "右对齐", image: InkBoxIcons.icon(.alignRight, size: 16)) { [weak self] _ in
+                UIAction(title: L10n("右对齐"), image: InkBoxIcons.icon(.alignRight, size: 16)) { [weak self] _ in
                     guard let self, let ed = self.inlineText as? BoxEditor, !self.textLocked else { return }
                     ed.paragraph(.right); self.syncTextFormattingBar()
                 }
             ]),
-            UIMenu(title: "行距", children: [1.0, 1.25, 1.5, 2.0].map { mult in
-                UIAction(title: "\(mult)× 行距") { [weak self] _ in
+            UIMenu(title: L10n("行距"), children: [1.0, 1.25, 1.5, 2.0].map { mult -> UIAction in
+                UIAction(title: L10nFormat("%.2g× 行距", mult)) { [weak self] _ in
                     guard let self, let ed = self.inlineText as? BoxEditor, !self.textLocked else { return }
                     ed.setLineHeightMultiple(mult)
                 }
@@ -5584,7 +5589,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
         // Speak button
         let speakBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.speak, size: 22, weight: 1.35), minWidth: 34)
-        speakBtn.accessibilityLabel = "朗读文本"
+        speakBtn.accessibilityLabel = L10n("朗读文本")
         speakBtn.addAction(UIAction { [weak self] _ in
             (self?.inlineText as? BoxEditor)?.speak()
         }, for: .touchUpInside)
@@ -5602,7 +5607,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
         // Pinned right Done / Dismiss keyboard button
         let doneBtn = makePillAccessoryButton(image: InkBoxIcons.icon(.dismissKeyboard, size: 22, weight: 1.35), minWidth: 40)
-        doneBtn.accessibilityLabel = "完成编辑"
+        doneBtn.accessibilityLabel = L10n("完成编辑")
         doneBtn.tintColor = selectionTint
         doneBtn.addTarget(self, action: #selector(closeType), for: .touchUpInside)
 
@@ -5711,38 +5716,38 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             }
         }
 
-        let styleBtn = makeNotabilityButton(systemName: "pencil", label: "边框样式", pointSize: 21, menuButton: true)
+        let styleBtn = makeNotabilityButton(systemName: "pencil", label: L10n("边框样式"), pointSize: 21, menuButton: true)
         styleBtn.showsMenuAsPrimaryAction = true
         (styleBtn as? TextBoxMenuButton)?.onMenuVisibilityChanged = handleTextMenuVisibility
         textStyleButton = styleBtn
 
-        let paperBtn = makeNotabilityButton(systemName: "paintpalette", label: "文字颜色与底纸")
+        let paperBtn = makeNotabilityButton(systemName: "paintpalette", label: L10n("文字颜色与底纸"))
         paperBtn.addTarget(self, action: #selector(toggleTextPalettePopover), for: .touchUpInside)
         textPaperButton = paperBtn
 
-        let dupBtn = makeNotabilityButton(image: MarkActionIcon.templateUIImage(.duplicate, size: 27), label: "复制一份")
+        let dupBtn = makeNotabilityButton(image: MarkActionIcon.templateUIImage(.duplicate, size: 27), label: L10n("复制一份"))
         dupBtn.addAction(UIAction { [weak self] _ in self?.commitTextAction(0) }, for: .touchUpInside)
 
-        let cutBtn = makeNotabilityButton(image: MarkActionIcon.templateUIImage(.cut, size: 27), label: "剪切")
+        let cutBtn = makeNotabilityButton(image: MarkActionIcon.templateUIImage(.cut, size: 27), label: L10n("剪切"))
         cutBtn.addAction(UIAction { [weak self] _ in self?.commitTextAction(1) }, for: .touchUpInside)
 
-        let copyBtn = makeNotabilityButton(image: MarkActionIcon.templateUIImage(.copy, size: 27), label: "拷贝")
+        let copyBtn = makeNotabilityButton(image: MarkActionIcon.templateUIImage(.copy, size: 27), label: L10n("拷贝"))
         copyBtn.addAction(UIAction { [weak self] _ in self?.commitTextAction(2) }, for: .touchUpInside)
 
-        let lockBtn = makeNotabilityButton(systemName: textLocked ? "lock.fill" : "lock.open", label: "锁定文本框")
+        let lockBtn = makeNotabilityButton(systemName: textLocked ? "lock.fill" : "lock.open", label: L10n("锁定文本框"))
         lockBtn.addAction(UIAction { [weak self] _ in self?.toggleTextLock() }, for: .touchUpInside)
         textLockButton = lockBtn
 
-        let upBtn = makeNotabilityButton(image: MarkActionIcon.templateUIImage(.moveUp, size: 27), label: "上移一层")
+        let upBtn = makeNotabilityButton(image: MarkActionIcon.templateUIImage(.moveUp, size: 27), label: L10n("上移一层"))
         upBtn.addAction(UIAction { [weak self] _ in self?.commitTextAction(3) }, for: .touchUpInside)
 
-        let downBtn = makeNotabilityButton(image: MarkActionIcon.templateUIImage(.moveDown, size: 27), label: "下移一层")
+        let downBtn = makeNotabilityButton(image: MarkActionIcon.templateUIImage(.moveDown, size: 27), label: L10n("下移一层"))
         downBtn.addAction(UIAction { [weak self] _ in self?.commitTextAction(4) }, for: .touchUpInside)
 
-        let delBtn = makeNotabilityButton(systemName: "trash", label: "删除文本框", tint: .systemRed)
+        let delBtn = makeNotabilityButton(systemName: "trash", label: L10n("删除文本框"), tint: .systemRed)
         delBtn.addAction(UIAction { [weak self] _ in self?.commitTextAction(5) }, for: .touchUpInside)
 
-        let moreBtn = makeNotabilityButton(systemName: "ellipsis.circle", label: "更多操作", menuButton: true)
+        let moreBtn = makeNotabilityButton(systemName: "ellipsis.circle", label: L10n("更多操作"), menuButton: true)
         moreBtn.showsMenuAsPrimaryAction = true
         (moreBtn as? TextBoxMenuButton)?.onMenuVisibilityChanged = handleTextMenuVisibility
         textMoreButton = moreBtn
@@ -5791,7 +5796,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 control.backgroundColor = .secondarySystemBackground
                 control.layer.borderWidth = 0.6
                 control.layer.borderColor = UIColor.separator.withAlphaComponent(0.5).cgColor
-                control.accessibilityLabel = "拖动文本框"
+                control.accessibilityLabel = L10n("拖动文本框")
                 control.addTarget(self, action: #selector(toggleTextActionBarFromHandle), for: .touchUpInside)
             } else {
                 let dot = UIGraphicsImageRenderer(size: CGSize(width: 11, height: 11)).image { _ in
@@ -5800,7 +5805,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 }.withRenderingMode(.alwaysOriginal)
                 control.setImage(dot, for: .normal)
                 control.backgroundColor = .clear
-                control.accessibilityLabel = "调整文本框大小"
+                control.accessibilityLabel = L10n("调整文本框大小")
             }
             control.tintColor = selectionTint
             control.tag = index

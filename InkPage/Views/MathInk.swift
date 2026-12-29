@@ -325,7 +325,9 @@ struct WritingConversion: View {
                     }.disabled(busy || (math ? preview == nil || rendered != latex : (english ? englishText : text).isEmpty))
                 }
             }
-        }.task(id: math ? 2 : (english ? 1 : 0)) {
+        }
+        .appLocaleScope()
+        .task(id: math ? 2 : (english ? 1 : 0)) {
             busy = true
             let mode = math
             if mode && latex.isEmpty {

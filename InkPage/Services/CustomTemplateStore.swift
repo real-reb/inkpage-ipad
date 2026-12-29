@@ -80,7 +80,7 @@ final class CustomTemplateStore: ObservableObject {
             let data = try Data(contentsOf: sourceURL)
             guard let img = UIImage(data: data), let png = img.pngData() else {
                 throw NSError(domain: "CustomTemplateStore", code: 1,
-                              userInfo: [NSLocalizedDescriptionKey: "无法读取该图片作为纸张模板"])
+                              userInfo: [NSLocalizedDescriptionKey: L10n("无法读取该图片作为纸张模板")])
             }
             try png.write(to: destination, options: .atomic)
         }
@@ -88,7 +88,7 @@ final class CustomTemplateStore: ObservableObject {
         let cleanName = (name?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
             ? name!.trimmingCharacters(in: .whitespacesAndNewlines)
             : sourceURL.deletingPathExtension().lastPathComponent
-        let item = CustomTemplateItem(id: id, name: cleanName.isEmpty ? "自定义模板" : cleanName, fileName: fileName, isPDF: isPDF)
+        let item = CustomTemplateItem(id: id, name: cleanName.isEmpty ? L10n("自定义模板") : cleanName, fileName: fileName, isPDF: isPDF)
         DispatchQueue.main.async {
             self.items.insert(item, at: 0)
             self.save()
@@ -97,14 +97,14 @@ final class CustomTemplateStore: ObservableObject {
     }
 
     @discardableResult
-    func importImageTemplate(_ image: UIImage, name: String = "相册模板") throws -> CustomTemplateItem {
+    func importImageTemplate(_ image: UIImage, name: String = L10n("相册模板")) throws -> CustomTemplateItem {
         try FileManager.default.createDirectory(at: folderURL, withIntermediateDirectories: true)
         let id = UUID()
         let fileName = "\(id.uuidString).png"
         let destination = folderURL.appendingPathComponent(fileName)
         guard let png = image.pngData() else {
             throw NSError(domain: "CustomTemplateStore", code: 2,
-                          userInfo: [NSLocalizedDescriptionKey: "图片编码失败"])
+                          userInfo: [NSLocalizedDescriptionKey: L10n("图片编码失败")])
         }
         try png.write(to: destination, options: .atomic)
         let item = CustomTemplateItem(id: id, name: name, fileName: fileName, isPDF: false)

@@ -300,7 +300,7 @@ final class GlobalSearchService: ObservableObject {
             guard let self else { return }
             await MainActor.run {
                 self.isIndexingOCR = true
-                self.ocrProgressText = "正在后台索引手写与扫描 PDF（\(totalCount) 页）…"
+                self.ocrProgressText = L10nFormat("正在后台索引手写与扫描 PDF（%d 页）…", totalCount)
             }
             var completed = 0
             for job in jobs {

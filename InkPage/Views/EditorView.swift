@@ -287,7 +287,7 @@ private struct ViewportHUDOverlay: View {
                 .accessibilityLabel("缩放比例 \(hud.zoomPercentage)%，点按重置为 100%")
             }
             if let toast = hud.gestureToast {
-                Text(toast)
+                Text(LocalizedStringKey(toast))
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.primary)
                     .padding(.horizontal, 14)
@@ -352,6 +352,7 @@ private struct SwatchReorderDropDelegate: DropDelegate {
 
 private struct EditorWorkspaceView: View {
     @ObservedObject private var appTheme = AppTheme.shared
+    @ObservedObject private var appLanguage = AppLanguageManager.shared
     @AppStorage(NightPaper.enabledKey) private var nightPaperEnabled = true
     @AppStorage(NightPaper.grayKey) private var nightPaperGray = NightPaper.defaultGray
     @AppStorage("toolbarTopInset") private var toolbarTopInset = 24.0
@@ -865,7 +866,7 @@ private struct EditorWorkspaceView: View {
                     onSwitch(lastMark)
                 }
             case .failure(let error):
-                activeViewModel.errorMessage = "导入失败：\(error.localizedDescription)"
+                activeViewModel.errorMessage = L10nFormat("导入失败：%@", error.localizedDescription)
             }
         }
         .fullScreenCover(isPresented: $showingInNoteScanner) {
@@ -997,6 +998,7 @@ private struct EditorWorkspaceView: View {
                     exportPayload = ExportActivityPayload(urls: urls)
                 }
             }
+            .appLocaleScope()
             .presentationDetents([.large])
         }
 
@@ -1005,6 +1007,7 @@ private struct EditorWorkspaceView: View {
                 ImageCropSheet(annotation: target, sourceImage: uiImage) { cropRect, maskPoints in
                     activeViewModel.cropSelectedImage(cropRect: cropRect, cropMaskPoints: maskPoints)
                 }
+                .appLocaleScope()
             } else {
                 NavigationStack {
                     VStack(spacing: 12) {
@@ -1022,6 +1025,7 @@ private struct EditorWorkspaceView: View {
                         }
                     }
                 }
+                .appLocaleScope()
             }
         }
         .sheet(isPresented: $showingPhotoPicker) {
@@ -1671,7 +1675,7 @@ private struct EditorWorkspaceView: View {
                         .foregroundStyle(markup.effectiveStyles.contains(kind) ? Color.markAccent : Color.primary)
                         .frame(width: 40, height: 38)
                 }
-                .accessibilityLabel(kind.title)
+                .accessibilityLabel(Text(LocalizedStringKey(kind.title)))
             }
 
             Button {
@@ -1939,7 +1943,7 @@ private struct EditorWorkspaceView: View {
                             }
                         }
                         Button { showingSplitPicker = true } label: {
-                            Label(isSplit ? "管理双开笔记" : "双开笔记", systemImage: "rectangle.split.2x1")
+                            Label(LocalizedStringKey(isSplit ? "管理双开笔记" : "双开笔记"), systemImage: "rectangle.split.2x1")
                         }
                         if isSplit && canHorizontalSplit {
                             Button {
@@ -1948,7 +1952,7 @@ private struct EditorWorkspaceView: View {
                                     ratio = 0.5
                                 }
                             } label: {
-                                Label(splitVertical ? "切换为左右分屏" : "切换为上下分屏",
+                                Label(LocalizedStringKey(splitVertical ? "切换为左右分屏" : "切换为上下分屏"),
                                       systemImage: splitVertical ? "rectangle.split.2x1" : "rectangle.split.1x2")
                             }
                         }
@@ -1959,15 +1963,18 @@ private struct EditorWorkspaceView: View {
                         templatePickerSingleDefault = false
                         templatePickerPage = activeViewModel.currentPage
                     } label: {
-                        Label(activeViewModel.item.isWhiteboard ? "白板背景与网格…" : "纸张与模板…",
+                        Label(LocalizedStringKey(activeViewModel.item.isWhiteboard ? "白板背景与网格…" : "纸张与模板…"),
                               systemImage: "square.grid.3x3")
                     }
                     Button {
                         tagEditorPage = activeViewModel.currentPage
                     } label: {
                         let pageTags = activeViewModel.ink.tags(for: activeViewModel.currentPage)
-                        Label(pageTags.isEmpty ? "管理本页标签 (#)" : "本页标签（\(pageTags.count)）",
-                              systemImage: "number")
+                        if pageTags.isEmpty {
+                            Label("管理本页标签 (#)", systemImage: "number")
+                        } else {
+                            Label("本页标签（\(pageTags.count)）", systemImage: "number")
+                        }
                     }
                     Button {
                         withAnimation(.spring(response: 0.36, dampingFraction: 0.86, blendDuration: 0.12)) {
@@ -1985,7 +1992,7 @@ private struct EditorWorkspaceView: View {
                         Button {
                             activeViewModel.revealAllTapes(revealed: !activeViewModel.allCurrentTapesRevealed)
                         } label: {
-                            Label(activeViewModel.allCurrentTapesRevealed ? "全部遮盖胶带" : "全部揭示胶带",
+                            Label(LocalizedStringKey(activeViewModel.allCurrentTapesRevealed ? "全部遮盖胶带" : "全部揭示胶带"),
                                   systemImage: activeViewModel.allCurrentTapesRevealed ? "eye.slash" : "eye")
                         }
                     }
@@ -2002,7 +2009,7 @@ private struct EditorWorkspaceView: View {
                                 Label("单页（左右翻页）", systemImage: activeViewModel.effectiveSinglePage ? "checkmark" : "book.pages")
                             }
                         } label: {
-                            Label("视图设置（\(activeViewModel.effectiveSinglePage ? "单页" : "无缝")）",
+                            Label("视图设置（\(L10n(activeViewModel.effectiveSinglePage ? "单页" : "无缝"))）",
                                   systemImage: activeViewModel.effectiveSinglePage ? "book.pages" : "rectangle.split.1x2")
                         }
                         Menu {
@@ -2017,9 +2024,9 @@ private struct EditorWorkspaceView: View {
                                 }
                             }
                             Button { activeViewModel.toggleBookmarkCurrentPage() } label: {
-                                Label(activeViewModel.ink.bookmarks.contains {
+                                Label(LocalizedStringKey(activeViewModel.ink.bookmarks.contains {
                                           $0.page == activeViewModel.currentPage
-                                      } ? "移除本页页签" : "为本页添加页签",
+                                      } ? "移除本页页签" : "为本页添加页签"),
                                       systemImage: "bookmark")
                             }
                             Button { showingAddOutline = true } label: {
@@ -2044,7 +2051,7 @@ private struct EditorWorkspaceView: View {
                         }
                     }
                     Button(action: quickPDF) {
-                        Label(quickExporting ? "正在导出…" : "快速导出 PDF", systemImage: "square.and.arrow.up")
+                        Label(LocalizedStringKey(quickExporting ? "正在导出…" : "快速导出 PDF"), systemImage: "square.and.arrow.up")
                     }.disabled(quickExporting)
                     Button { showingExportOptions = true } label: {
                         Label("导出为…", systemImage: "square.and.arrow.up.on.square")
@@ -2064,7 +2071,7 @@ private struct EditorWorkspaceView: View {
                     Button(role: .destructive) {
                         confirmingClearPage = true
                     } label: {
-                        Label(activeViewModel.item.isWhiteboard ? "清空当前图层白板" : "清空本页批注",
+                        Label(LocalizedStringKey(activeViewModel.item.isWhiteboard ? "清空当前图层白板" : "清空本页批注"),
                               systemImage: "xmark.circle")
                     }
                     Button {
@@ -2076,12 +2083,12 @@ private struct EditorWorkspaceView: View {
                             let url = try await model.diagnosticArchive()
                             exportPayload = ExportActivityPayload(urls: [url], temporary: true)
                         } catch {
-                            model.errorMessage = "无法生成诊断日志：\(error.localizedDescription)"
+                            model.errorMessage = L10nFormat("无法生成诊断日志：%@", error.localizedDescription)
                         }
                         preparingDiagnostics = false
                         }
                     } label: {
-                        Label(preparingDiagnostics ? "正在打包…" : "导出诊断日志", systemImage: "waveform.path.ecg")
+                        Label(LocalizedStringKey(preparingDiagnostics ? "正在打包…" : "导出诊断日志"), systemImage: "waveform.path.ecg")
                     }.disabled(preparingDiagnostics)
                 }
             } label: {
@@ -2116,7 +2123,7 @@ private struct EditorWorkspaceView: View {
                         .contentShape(Capsule())
                     }
                     .buttonStyle(SelectionIconStyle())
-                    .accessibilityLabel(splitVertical ? "切换为左右分屏" : "切换为上下分屏")
+                    .accessibilityLabel(Text(LocalizedStringKey(splitVertical ? "切换为左右分屏" : "切换为上下分屏")))
                 }
 
                 Button {
@@ -2765,7 +2772,7 @@ private struct EditorWorkspaceView: View {
         .popover(isPresented: $showingVerticalWidthPopover, arrowEdge: toolbarPopoverArrowEdge) {
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
-                    Text("\(tool.title)粗细")
+                    Text("\(L10n(tool.title))粗细")
                         .font(.subheadline.weight(.semibold))
                     Spacer()
                     Text(String(format: "%.2f pt", settings.width(for: tool)))
@@ -2975,7 +2982,7 @@ private struct EditorWorkspaceView: View {
                                 .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel(activeViewModel.allCurrentTapesRevealed ? "全部遮盖" : "全部揭示")
+                        .accessibilityLabel(Text(LocalizedStringKey(activeViewModel.allCurrentTapesRevealed ? "全部遮盖" : "全部揭示")))
                     }
                 } else if tool == .shape {
                     verticalThicknessDots
@@ -2999,7 +3006,7 @@ private struct EditorWorkspaceView: View {
                                 .foregroundStyle(selected ? Color.markAccent : .primary)
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel(kind.title)
+                        .accessibilityLabel(Text(LocalizedStringKey(kind.title)))
                     }
                     if settings.shapeKind.supportsCornerStyle {
                         Divider().frame(width: 24)
@@ -3013,7 +3020,7 @@ private struct EditorWorkspaceView: View {
                                 .foregroundStyle(Color.markAccent)
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel(settings.shapeRoundedCorners ? "圆角" : "方角")
+                        .accessibilityLabel(Text(LocalizedStringKey(settings.shapeRoundedCorners ? "圆角" : "方角")))
                     }
                 } else {
                     verticalThicknessDots
@@ -3073,7 +3080,7 @@ private struct EditorWorkspaceView: View {
                     Button {
                         activeViewModel.settings.eraserMode = mode
                     } label: {
-                        Text(mode == .whole ? "整笔" : "精准")
+                        Text(LocalizedStringKey(mode == .whole ? "整笔" : "精准"))
                             .font(.system(size: 10, weight: .semibold))
                             .frame(width: 32, height: 24)
                             .background(
@@ -3125,7 +3132,7 @@ private struct EditorWorkspaceView: View {
                                 HStack(spacing: 4) {
                                     Image(systemName: mode.systemImage)
                                         .font(.caption.weight(.semibold))
-                                    Text(mode.title)
+                                    Text(LocalizedStringKey(mode.title))
                                         .font(.caption.weight(.semibold))
                                 }
                                 .padding(.horizontal, 10)
@@ -3146,7 +3153,7 @@ private struct EditorWorkspaceView: View {
                     Divider().frame(height: 22)
                     if tool == .text {
                         fontSizeSlider
-                        Button { showingBoxDefaults = true } label: { Image(systemName:"gearshape").frame(width:36,height:36) }.popover(isPresented: $showingBoxDefaults, arrowEdge: toolbarPopoverArrowEdge) { BoxDefaults(settings:$activeViewModel.settings, paper:nil).frame(width:360,height:420) }
+                        Button { showingBoxDefaults = true } label: { Image(systemName:"gearshape").frame(width:36,height:36) }.popover(isPresented: $showingBoxDefaults, arrowEdge: toolbarPopoverArrowEdge) { BoxDefaults(settings:$activeViewModel.settings, paper:nil).appLocaleScope().frame(width:360,height:420) }
                         Toggle("粗体", isOn: Binding(
                             get: { settings.textBold },
                             set: { activeViewModel.settings.textBold = $0 }
@@ -3171,7 +3178,7 @@ private struct EditorWorkspaceView: View {
                             Button {
                                 activeViewModel.revealAllTapes(revealed: !activeViewModel.allCurrentTapesRevealed)
                             } label: {
-                                Label(activeViewModel.allCurrentTapesRevealed ? "全部遮盖" : "全部揭示",
+                                Label(LocalizedStringKey(activeViewModel.allCurrentTapesRevealed ? "全部遮盖" : "全部揭示"),
                                       systemImage: activeViewModel.allCurrentTapesRevealed ? "eye.slash" : "eye")
                                     .font(.caption.weight(.semibold))
                                     .padding(.horizontal, 10)
@@ -3215,7 +3222,7 @@ private struct EditorWorkspaceView: View {
                             .foregroundStyle(selected ? Color.markAccent : .primary)
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel(kind.title)
+                    .accessibilityLabel(Text(LocalizedStringKey(kind.title)))
                 }
 
                 if settings.shapeKind.supportsCornerStyle {
@@ -3235,7 +3242,7 @@ private struct EditorWorkspaceView: View {
             .popover(isPresented: $showFilters, arrowEdge: toolbarPopoverArrowEdge) {
                 VStack(spacing:14) {
                 ForEach(["手写","荧光笔","形状","图片","文本框","胶带"],id: \.self) { kind in
-                    Toggle(kind,isOn:Binding(get:{ !activeViewModel.settings.excludedKinds.contains(kind) },set:{ enabled in
+                    Toggle(LocalizedStringKey(kind),isOn:Binding(get:{ !activeViewModel.settings.excludedKinds.contains(kind) },set:{ enabled in
                         if enabled { activeViewModel.settings.excludedKinds.remove(kind) }
                         else { activeViewModel.settings.excludedKinds.insert(kind) }
                     }))
@@ -3260,7 +3267,7 @@ private struct EditorWorkspaceView: View {
                     set: { activeViewModel.settings.eraserMode = $0 }
                 )) {
                     ForEach(EraserMode.allCases) { mode in
-                        Text(mode.title).tag(mode)
+                        Text(LocalizedStringKey(mode.title)).tag(mode)
                     }
                 }
                 .pickerStyle(.segmented)
@@ -3354,7 +3361,7 @@ private struct EditorWorkspaceView: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel(safePage < pageCount - 1 ? "下一页工具" : "返回首页工具")
+                    .accessibilityLabel(Text(LocalizedStringKey(safePage < pageCount - 1 ? "下一页工具" : "返回首页工具")))
                 }
             } else {
                 HStack(spacing: 3) {
@@ -3435,7 +3442,7 @@ private struct EditorWorkspaceView: View {
         .liquidGlass(cornerRadius: 22, interactive: false))
     }
 
-    private func cornerStyleButton(title: String, systemImage: String, rounded: Bool) -> some View {
+    private func cornerStyleButton(title: LocalizedStringKey, systemImage: String, rounded: Bool) -> some View {
         let isSelected = settings.shapeRoundedCorners == rounded
         return Button {
             activeViewModel.settings.shapeRoundedCorners = rounded
@@ -3498,7 +3505,7 @@ private struct EditorWorkspaceView: View {
                 }
                 .foregroundStyle(selected ? Color.markAccent : Color.primary)
         }
-        .accessibilityLabel(kind.title)
+        .accessibilityLabel(Text(LocalizedStringKey(kind.title)))
     }
 
     // MARK: - Per-Tool Color Swatches (Tap Selected for Palette + Drag to Reorder)
@@ -3682,7 +3689,7 @@ private struct EditorWorkspaceView: View {
         .popover(isPresented: $showingWidthFinePopover, arrowEdge: toolbarPopoverArrowEdge) {
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
-                    Text("\(tool.title)粗细")
+                    Text("\(L10n(tool.title))粗细")
                         .font(.subheadline.weight(.semibold))
                     Spacer()
                     Text(String(format: "%.2f pt", settings.width(for: tool)))
@@ -4033,7 +4040,7 @@ private struct EditorWorkspaceView: View {
         }
     }
 
-    @ViewBuilder private func lassoTextLabel(_ title: String, destructive: Bool = false) -> some View {
+    @ViewBuilder private func lassoTextLabel(_ title: LocalizedStringKey, destructive: Bool = false) -> some View {
         Text(title)
             .font(.system(size: 13.5, weight: .medium))
             .foregroundStyle(destructive ? Color.red : Color.primary)
@@ -4053,7 +4060,7 @@ private struct EditorWorkspaceView: View {
         let activeStyle = activeViewModel.selectedStrokeLineStyle
 
         VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 11) {
+            HStack(spacing: 9) {
                 ForEach(swatches, id: \.self) { hex in
                     let isSelectedColor = currentColorHex.uppercased() == hex.uppercased()
                     Button {
@@ -4087,7 +4094,7 @@ private struct EditorWorkspaceView: View {
                     supportsOpacity: false
                 )
                 .labelsHidden()
-                .frame(width: 28, height: 28)
+                .frame(width: 30, height: 30)
                 .accessibilityLabel("自定义颜色")
 
                 Button {
@@ -4099,7 +4106,7 @@ private struct EditorWorkspaceView: View {
                     Image(systemName: "eyedropper")
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(Color.markAccent)
-                        .frame(width: 28, height: 28)
+                        .frame(width: 30, height: 30)
                         .background(Circle().fill(Color.secondary.opacity(0.14)))
                         .contentShape(Circle())
                 }
@@ -4138,7 +4145,7 @@ private struct EditorWorkspaceView: View {
                             .buttonStyle(.plain)
                             .contentShape(.hoverEffect, Capsule())
                             .hoverEffect(.highlight)
-                            .accessibilityLabel(style.title)
+                            .accessibilityLabel(Text(LocalizedStringKey(style.title)))
                         }
                     }
 
@@ -4146,7 +4153,8 @@ private struct EditorWorkspaceView: View {
                         Text("粗细")
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(.secondary)
-                        Spacer()
+                            .fixedSize()
+                        Spacer(minLength: 8)
                         Button {
                             activeViewModel.adjustSelectionStrokeWidth(factor: 0.82)
                         } label: {
@@ -4166,6 +4174,7 @@ private struct EditorWorkspaceView: View {
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(.secondary)
                                 .frame(minWidth: 56, alignment: .center)
+                                .fixedSize()
                         }
 
                         Button {
@@ -4185,9 +4194,10 @@ private struct EditorWorkspaceView: View {
                 }
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
-        .frame(width: 300)
+        .padding(.horizontal, 18)
+        .padding(.vertical, 14)
+        .frame(minWidth: 348, idealWidth: 356)
+        .modifier(CompactPopoverAdaptation())
     }
 
     @ViewBuilder private var lassoFillColorPopoverContent: some View {
@@ -4215,7 +4225,7 @@ private struct EditorWorkspaceView: View {
                     Button {
                         activeViewModel.setSelectionFillStyle(tool: entry.tool)
                     } label: {
-                        Text(entry.title)
+                        Text(LocalizedStringKey(entry.title))
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(activeStyle ? Color.markAccent : .primary)
                             .frame(maxWidth: .infinity)
@@ -4348,9 +4358,9 @@ private struct EditorWorkspaceView: View {
                         case .screenshot: activeViewModel.screenshotSelection()
                         }
                     } label: {
-                        Text(action.rawValue)
+                        Text(LocalizedStringKey(action.rawValue))
                     }
-                    .accessibilityLabel(action.rawValue)
+                    .accessibilityLabel(Text(LocalizedStringKey(action.rawValue)))
                 }
             }
             .buttonStyle(SelectionActionStyle(width: 52))
@@ -4726,7 +4736,7 @@ private struct EditorWorkspaceView: View {
                                 Button {
                                     activeViewModel.alignSelectedObjects(mode)
                                 } label: {
-                                    Label(mode.title, systemImage: mode.systemImage)
+                                    Label(LocalizedStringKey(mode.title), systemImage: mode.systemImage)
                                 }
                             }
                         }
@@ -4735,13 +4745,13 @@ private struct EditorWorkspaceView: View {
                                 Button {
                                     activeViewModel.alignSelectedObjects(.distributeH)
                                 } label: {
-                                    Label(EditorViewModel.MultiObjectAlignment.distributeH.title,
+                                    Label(LocalizedStringKey(EditorViewModel.MultiObjectAlignment.distributeH.title),
                                           systemImage: EditorViewModel.MultiObjectAlignment.distributeH.systemImage)
                                 }
                                 Button {
                                     activeViewModel.alignSelectedObjects(.distributeV)
                                 } label: {
-                                    Label(EditorViewModel.MultiObjectAlignment.distributeV.title,
+                                    Label(LocalizedStringKey(EditorViewModel.MultiObjectAlignment.distributeV.title),
                                           systemImage: EditorViewModel.MultiObjectAlignment.distributeV.systemImage)
                                 }
                             }
@@ -5014,7 +5024,7 @@ private struct EditorWorkspaceView: View {
                         Button("书签页面") { sidebarSearchScope = 2 }
                     } label: {
                         HStack(spacing: 4) {
-                            Text(sidebarSearchScope == 0 ? "所有页面" : (sidebarSearchScope == 1 ? "当前页面" : "书签页面"))
+                            Text(LocalizedStringKey(sidebarSearchScope == 0 ? "所有页面" : (sidebarSearchScope == 1 ? "当前页面" : "书签页面")))
                                 .lineLimit(1)
                             Image(systemName: "chevron.down").font(.caption2)
                         }
@@ -5060,8 +5070,13 @@ private struct EditorWorkspaceView: View {
                             } label: {
                                 VStack(spacing: 3) {
                                     SearchPreview(viewModel: activeViewModel, hit: hit)
-                                    Text(activeViewModel.item.isWhiteboard ? "白板 · \(hit.source)" : "第 \(hit.page + 1) 页 · \(hit.source)")
-                                        .font(.caption.weight(.medium))
+                                    if activeViewModel.item.isWhiteboard {
+                                        Text("白板 · \(hit.source)")
+                                            .font(.caption.weight(.medium))
+                                    } else {
+                                        Text("第 \(hit.page + 1) 页 · \(hit.source)")
+                                            .font(.caption.weight(.medium))
+                                    }
                                     Text(hit.snippet)
                                         .lineLimit(1)
                                         .font(.caption2)
@@ -5080,102 +5095,135 @@ private struct EditorWorkspaceView: View {
         }
     }
 
+    private func scrollSidebarToCurrentPage(_ proxy: ScrollViewProxy, animated: Bool) {
+        guard !activeViewModel.item.isWhiteboard, activeViewModel.pageCount > 0 else { return }
+        let page = min(max(0, activeViewModel.currentPage), activeViewModel.pageCount - 1)
+        let isLastPage = page >= activeViewModel.pageCount - 1
+        let isFirstPage = page == 0
+        let targetID: AnyHashable = isLastPage ? AnyHashable("sidebarPagesBottomAnchor") : AnyHashable(activeViewModel.pageID(for: page))
+        let anchor: UnitPoint = isLastPage ? .bottom : (isFirstPage ? .top : .center)
+        if animated {
+            withAnimation(.easeInOut(duration: 0.28)) {
+                proxy.scrollTo(targetID, anchor: anchor)
+            }
+        } else {
+            proxy.scrollTo(targetID, anchor: anchor)
+        }
+    }
+
     private var sidebarPagesTab: some View {
-        ScrollView {
-            LazyVStack(spacing: 14) {
-                if activeViewModel.item.isWhiteboard {
-                    VStack(spacing: 8) {
-                        PagePreview(model: activeViewModel,page: 0).frame(width: 180)
-                        Text("无限白板（可向任意方向自由拖动扩展）")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
-                        Button {
-                            activeViewModel.resetZoom()
-                        } label: {
-                            Label("重置为 100% 比例", systemImage: "1.magnifyingglass")
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(spacing: 14) {
+                    if activeViewModel.item.isWhiteboard {
+                        VStack(spacing: 8) {
+                            PagePreview(model: activeViewModel,page: 0).frame(width: 180)
+                            Text("无限白板（可向任意方向自由拖动扩展）")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
+                            Button {
+                                activeViewModel.resetZoom()
+                            } label: {
+                                Label("重置为 100% 比例", systemImage: "1.magnifyingglass")
+                                    .font(.caption)
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                        .padding(.horizontal, 14)
+                    } else {
+                        let entries = (0..<activeViewModel.pageCount).map { PageListEntry(page: $0, id: activeViewModel.pageID(for: $0)) }
+                        ForEach(entries) { entry in
+                            let page = entry.page
+                            let isBookmarked = activeViewModel.ink.bookmarks.contains(where: { $0.page == page })
+                            VStack(spacing: 4) {
+                                ZStack(alignment: .topTrailing) {
+                                    Button { activeViewModel.goToPage(page) } label: {
+                                        PagePreview(model: activeViewModel, page: page, maxDimension: 260)
+                                            .frame(width: 168)
+                                            .clipShape(RoundedRectangle(cornerRadius: 6))
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 6)
+                                                    .stroke(page == activeViewModel.currentPage ? Color.markAccent : Color.secondary.opacity(0.3),
+                                                            lineWidth: page == activeViewModel.currentPage ? 2.4 : 1)
+                                            )
+                                    }
+                                    .buttonStyle(.plain)
+
+                                    // Notability-style per-page Page Manager menu (UUID-bound to prevent stale UIMenu index!)
+                                    Menu {
+                                        pageManagerMenuItems(for: page, pageID: entry.id, isBookmarked: isBookmarked)
+                                    } label: {
+                                        Image(systemName: "ellipsis")
+                                            .font(.system(size: 11, weight: .bold))
+                                            .foregroundStyle(.primary)
+                                            .frame(width: 26, height: 26)
+                                            .background(.ultraThinMaterial, in: Circle())
+                                            .shadow(color: .black.opacity(0.12), radius: 2, y: 1)
+                                    }
+                                    .id("\(entry.id.uuidString)-\(page)-\(activeViewModel.pageSession.uuidString)")
+                                    .padding(6)
+                                }
+
+                                HStack(spacing: 4) {
+                                    if isBookmarked {
+                                        Image(systemName: "bookmark.fill")
+                                            .font(.caption2)
+                                            .foregroundStyle(.orange)
+                                    }
+                                    Text("\(page + 1)")
+                                    let pTags = activeViewModel.ink.tags(for: page)
+                                    if let firstTag = pTags.first {
+                                        Text("#\(firstTag)\(pTags.count > 1 ? " +\(pTags.count - 1)" : "")")
+                                            .font(.system(size: 9, weight: .medium))
+                                            .foregroundStyle(Color.markAccent)
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1)
+                                            .background(Color.markAccent.opacity(0.14), in: Capsule())
+                                            .lineLimit(1)
+                                    }
+                                }
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(page == activeViewModel.currentPage
+                                                 ? Color.markAccent
+                                                 : Color.secondary)
+                            }
+                            .id(AnyHashable(entry.id))
+                            .modifier(PageDragItemModifier(model: activeViewModel, page: page, chosen: [],
+                                                           coordinateSpaceName: "sidebarPageReorder"))
+                        }
+                        Button { activeViewModel.addBlankPageAfterCurrent() } label: {
+                            Label("添加页", systemImage: "plus")
                                 .font(.caption)
                         }
-                        .buttonStyle(.bordered)
+                        .padding(.bottom, 16)
+                        .id(AnyHashable("sidebarPagesBottomAnchor"))
                     }
-                    .padding(.horizontal, 14)
-                } else {
-                    let entries = (0..<activeViewModel.pageCount).map { PageListEntry(page: $0, id: activeViewModel.pageID(for: $0)) }
-                    ForEach(entries) { entry in
-                        let page = entry.page
-                        let isBookmarked = activeViewModel.ink.bookmarks.contains(where: { $0.page == page })
-                        VStack(spacing: 4) {
-                            ZStack(alignment: .topTrailing) {
-                                Button { activeViewModel.goToPage(page) } label: {
-                                    PagePreview(model: activeViewModel, page: page, maxDimension: 260)
-                                        .frame(width: 168)
-                                        .clipShape(RoundedRectangle(cornerRadius: 6))
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: 6)
-                                                .stroke(page == activeViewModel.currentPage ? Color.teal : Color.secondary.opacity(0.3),
-                                                        lineWidth: page == activeViewModel.currentPage ? 2.4 : 1)
-                                        )
-                                }
-                                .buttonStyle(.plain)
-
-                                // Notability-style per-page Page Manager menu (UUID-bound to prevent stale UIMenu index!)
-                                Menu {
-                                    pageManagerMenuItems(for: page, pageID: entry.id, isBookmarked: isBookmarked)
-                                } label: {
-                                    Image(systemName: "ellipsis")
-                                        .font(.system(size: 11, weight: .bold))
-                                        .foregroundStyle(.primary)
-                                        .frame(width: 26, height: 26)
-                                        .background(.ultraThinMaterial, in: Circle())
-                                        .shadow(color: .black.opacity(0.12), radius: 2, y: 1)
-                                }
-                                .id("\(entry.id.uuidString)-\(page)-\(activeViewModel.pageSession.uuidString)")
-                                .padding(6)
-                            }
-
-                            HStack(spacing: 4) {
-                                if isBookmarked {
-                                    Image(systemName: "bookmark.fill")
-                                        .font(.caption2)
-                                        .foregroundStyle(.orange)
-                                }
-                                Text("\(page + 1)")
-                                let pTags = activeViewModel.ink.tags(for: page)
-                                if let firstTag = pTags.first {
-                                    Text("#\(firstTag)\(pTags.count > 1 ? " +\(pTags.count - 1)" : "")")
-                                        .font(.system(size: 9, weight: .medium))
-                                        .foregroundStyle(Color.markAccent)
-                                        .padding(.horizontal, 5)
-                                        .padding(.vertical, 1)
-                                        .background(Color.markAccent.opacity(0.14), in: Capsule())
-                                        .lineLimit(1)
-                                }
-                            }
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(page == activeViewModel.currentPage
-                                             ? Color.markAccent
-                                             : Color.secondary)
-                        }
-                        .modifier(PageDragItemModifier(model: activeViewModel, page: page, chosen: [],
-                                                       coordinateSpaceName: "sidebarPageReorder"))
-                    }
-                    Button { activeViewModel.addBlankPageAfterCurrent() } label: {
-                        Label("添加页", systemImage: "plus")
-                            .font(.caption)
-                    }
-                    .padding(.bottom, 16)
+                }
+                .coordinateSpace(name: "sidebarPageReorder")
+                .onPreferenceChange(PageTileFrameKey.self) { sidebarTileFrames = $0 }
+                .overlay {
+                    PageInsertionIndicator(frames: sidebarTileFrames, isGrid: false)
+                }
+                .onDrop(of: [PageDragContext.typeIdentifier],
+                        delegate: PageContainerDropReceiver(model: activeViewModel, frames: sidebarTileFrames, isGrid: false))
+                .animation(.spring(response: 0.32, dampingFraction: 0.86), value: activeViewModel.pageIDs)
+                .padding(.vertical, 14)
+                .frame(maxWidth: .infinity)
+            }
+            .onAppear {
+                DispatchQueue.main.async {
+                    scrollSidebarToCurrentPage(proxy, animated: false)
                 }
             }
-            .coordinateSpace(name: "sidebarPageReorder")
-            .onPreferenceChange(PageTileFrameKey.self) { sidebarTileFrames = $0 }
-            .overlay {
-                PageInsertionIndicator(frames: sidebarTileFrames, isGrid: false)
+            .onChange(of: activeViewModel.currentPage) { _ in
+                scrollSidebarToCurrentPage(proxy, animated: true)
             }
-            .onDrop(of: [PageDragContext.typeIdentifier],
-                    delegate: PageContainerDropReceiver(model: activeViewModel, frames: sidebarTileFrames, isGrid: false))
-            .animation(.spring(response: 0.32, dampingFraction: 0.86), value: activeViewModel.pageIDs)
-            .padding(.vertical, 14)
-            .frame(maxWidth: .infinity)
+            .onChange(of: activeViewModel.pageCount) { _ in
+                DispatchQueue.main.async {
+                    scrollSidebarToCurrentPage(proxy, animated: true)
+                }
+            }
         }
     }
 
@@ -5210,7 +5258,7 @@ private struct EditorWorkspaceView: View {
             }
         }
         Button { activeViewModel.toggleBookmark(pageID: pageID) } label: {
-            Label(isBookmarked ? "移除书签" : "添加书签", systemImage: isBookmarked ? "bookmark.slash" : "bookmark")
+            Label(LocalizedStringKey(isBookmarked ? "移除书签" : "添加书签"), systemImage: isBookmarked ? "bookmark.slash" : "bookmark")
         }
         Button {
             exportInitialPages = [page]
@@ -5366,7 +5414,7 @@ private struct EditorWorkspaceView: View {
     }
 
     private func switcherDisplayFolder(_ path: String) -> String {
-        (path == "未分类" || path.isEmpty) ? "未归档" : path
+        (path == "未分类" || path.isEmpty) ? L10n("未归档") : path
     }
 
     private func openSplit(_ candidate: LibraryItem, zone: SwitcherDropZone) {
@@ -5554,7 +5602,7 @@ private struct EditorWorkspaceView: View {
         .animation(.easeOut(duration: 0.65), value: visible)
     }
 
-    private func quickStripButton(title: String, icon: String, active: Bool, action: @escaping () -> Void) -> some View {
+    private func quickStripButton(title: LocalizedStringKey, icon: String, active: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 5) {
                 Image(systemName: icon)
@@ -5675,6 +5723,7 @@ private struct EditorWorkspaceView: View {
                             }
                         }
                 )
+                .appLocaleScope()
             }
 
             // 4. Floating dragged note card preview following finger
@@ -5687,7 +5736,7 @@ private struct EditorWorkspaceView: View {
                         Text(dragged.title)
                             .font(.subheadline.weight(.semibold))
                             .lineLimit(1)
-                        Text(activeZone?.title ?? "向右拖到画布释放以双开")
+                        Text(LocalizedStringKey(activeZone?.title ?? "向右拖到画布释放以双开"))
                             .font(.caption2.weight(.medium))
                             .foregroundStyle(activeZone != nil ? Color.markAccent : .secondary)
                     }
@@ -5767,7 +5816,7 @@ private struct EditorWorkspaceView: View {
                 VStack(spacing: 8) {
                     Image(systemName: zone.icon)
                         .font(.system(size: 32, weight: .semibold))
-                    Text(zone.title)
+                    Text(LocalizedStringKey(zone.title))
                         .font(.headline)
                 }
                 .foregroundStyle(Color.markAccent)
@@ -5792,10 +5841,10 @@ private struct EditorWorkspaceView: View {
                 return folder.components(separatedBy: "/").last ?? folder
             }
             switch switcherTab {
-            case "__recent__": return "最近"
-            case "__starred__": return "收藏"
-            case "__unfiled__": return "未归档"
-            default: return "所有笔记"
+            case "__recent__": return L10n("最近")
+            case "__starred__": return L10n("收藏")
+            case "__unfiled__": return L10n("未归档")
+            default: return L10n("所有笔记")
             }
         }()
         let tabItems: [(id: String, title: String)] = [
@@ -5827,7 +5876,7 @@ private struct EditorWorkspaceView: View {
                         Text(activeHeaderTitle)
                             .font(.title3.weight(.bold))
                             .lineLimit(1)
-                        Text(noteSwitcherSplitMode ? "轻点直接双开 · 向右拖出任选方向" : "轻点切换 · 向右拖出双开")
+                        Text(LocalizedStringKey(noteSwitcherSplitMode ? "轻点直接双开 · 向右拖出任选方向" : "轻点切换 · 向右拖出双开"))
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
@@ -5897,7 +5946,7 @@ private struct EditorWorkspaceView: View {
                             HStack(spacing: 4) {
                                 Image(systemName: "chevron.left")
                                     .font(.caption.weight(.semibold))
-                                Text(parentPath?.components(separatedBy: "/").last ?? "所有笔记")
+                                Text(parentPath?.components(separatedBy: "/").last ?? L10n("所有笔记"))
                                     .font(.subheadline.weight(.medium))
                             }
                             .foregroundStyle(Color.markAccent)
@@ -5918,7 +5967,7 @@ private struct EditorWorkspaceView: View {
                                     switcherSelectedFolder = nil
                                     switcherTab = tab.id
                                 } label: {
-                                    Text(tab.title)
+                                    Text(LocalizedStringKey(tab.title))
                                         .font(.subheadline.weight(isActive ? .semibold : .medium))
                                         .foregroundStyle(isActive ? Color.primary : Color.secondary)
                                         .frame(minHeight: 36)
@@ -6136,10 +6185,17 @@ private struct EditorWorkspaceView: View {
                 .font(.system(size: 14))
                 .foregroundStyle(isColorfulSelected ? .white : color)
                 .frame(width: 18)
-            Text(title)
-                .font(.body.weight((selected || isColorful) ? .semibold : .regular))
-                .foregroundStyle(isColorfulSelected ? .white : .primary)
-                .lineLimit(1)
+            if path == nil {
+                Text(LocalizedStringKey(title))
+                    .font(.body.weight((selected || isColorful) ? .semibold : .regular))
+                    .foregroundStyle(isColorfulSelected ? .white : .primary)
+                    .lineLimit(1)
+            } else {
+                Text(verbatim: title)
+                    .font(.body.weight((selected || isColorful) ? .semibold : .regular))
+                    .foregroundStyle(isColorfulSelected ? .white : .primary)
+                    .lineLimit(1)
+            }
             Spacer()
             if count > 0 {
                 Text("\(count)")
@@ -6210,7 +6266,7 @@ private struct EditorWorkspaceView: View {
         }
     }
 
-    private func switcherFilterPill(title: String, icon: String, tint: Color, active: Bool, action: @escaping () -> Void) -> some View {
+    private func switcherFilterPill(title: LocalizedStringKey, icon: String, tint: Color, active: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 4) {
                 Image(systemName: icon)
@@ -6285,7 +6341,7 @@ private struct EditorWorkspaceView: View {
                             .background(Color.blue.opacity(0.16), in: Capsule())
                             .foregroundStyle(.blue)
                     } else {
-                        Text(switcherDisplayFolder(note.folder).components(separatedBy: "/").last ?? "未归档")
+                        Text(switcherDisplayFolder(note.folder).components(separatedBy: "/").last ?? L10n("未归档"))
                             .font(.caption.weight(.medium))
                             .padding(.horizontal, 7)
                             .padding(.vertical, 2)
@@ -6293,7 +6349,7 @@ private struct EditorWorkspaceView: View {
                             .foregroundStyle(switcherFolderTint(note.folder))
                             .lineLimit(1)
                     }
-                    Text(note.modifiedAt.formatted(.dateTime.month().day()))
+                    Text(note.modifiedAt.formatted(.dateTime.month().day().locale(AppLanguageManager.shared.resolvedLocale)))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -6392,7 +6448,7 @@ private struct EditorWorkspaceView: View {
                         ratio = 0.5
                     }
                 } label: {
-                    Label(splitVertical ? "切换为左右分屏" : "切换为上下分屏",
+                    Label(LocalizedStringKey(splitVertical ? "切换为左右分屏" : "切换为上下分屏"),
                           systemImage: splitVertical ? "rectangle.split.2x1" : "rectangle.split.1x2")
                 }
             }
@@ -6715,7 +6771,7 @@ struct NotabilityBrushPopover: View {
                             )
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel(style.title)
+                        .accessibilityLabel(Text(LocalizedStringKey(style.title)))
                     }
                 }
             }
@@ -6771,7 +6827,7 @@ struct NotabilityBrushPopover: View {
                         Text("笔画稳定")
                             .font(.subheadline.weight(.semibold))
                         Spacer()
-                        Text(stabilizationLabel)
+                        Text(LocalizedStringKey(stabilizationLabel))
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                     }
@@ -6832,7 +6888,7 @@ struct NotabilityBrushPopover: View {
                         set: { viewModel.settings.highlighterBlendMode = $0 }
                     )) {
                         ForEach(HighlighterBlendMode.allCases) { mode in
-                            Text(mode.title).tag(mode)
+                            Text(LocalizedStringKey(mode.title)).tag(mode)
                         }
                     }
                     .pickerStyle(.segmented)
@@ -7064,7 +7120,7 @@ struct NotabilityBrushPopover: View {
                         .font(.subheadline.weight(.semibold))
                 }
                 Spacer()
-                Text("\(viewModel.settings.activePencilPreset?.rawValue ?? "自定义") · \(String(format: "%.2f pt", viewModel.settings.width(for: .pencil)))")
+                Text(verbatim: "\(L10n(viewModel.settings.activePencilPreset?.rawValue ?? "自定义")) · \(String(format: "%.2f pt", viewModel.settings.width(for: .pencil)))")
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
             }
@@ -7084,9 +7140,9 @@ struct NotabilityBrushPopover: View {
                     VStack {
                         Spacer()
                         HStack {
-                            Text(hasPressure ? (viewModel.settings.tiltShading ? "轻压 · 笔尖" : "轻压") : "笔尖")
+                            Text(LocalizedStringKey(hasPressure ? (viewModel.settings.tiltShading ? "轻压 · 笔尖" : "轻压") : "笔尖"))
                             Spacer()
-                            Text(hasPressure ? (viewModel.settings.tiltShading ? "重压 · 侧锋阴影" : "重压") : "侧锋阴影")
+                            Text(LocalizedStringKey(hasPressure ? (viewModel.settings.tiltShading ? "重压 · 侧锋阴影" : "重压") : "侧锋阴影"))
                         }
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary)
@@ -7102,7 +7158,7 @@ struct NotabilityBrushPopover: View {
                     Text("石墨预设")
                         .font(.caption.weight(.semibold))
                     Spacer()
-                    Text(viewModel.settings.activePencilPreset?.subtitle ?? "自定义")
+                    Text(LocalizedStringKey(viewModel.settings.activePencilPreset?.subtitle ?? "自定义"))
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
@@ -7112,7 +7168,7 @@ struct NotabilityBrushPopover: View {
                         Button {
                             viewModel.settings.applyPencilPreset(preset)
                         } label: {
-                            Text(preset.rawValue)
+                            Text(LocalizedStringKey(preset.rawValue))
                                 .font(.caption.weight(isSelected ? .semibold : .regular))
                                 .foregroundStyle(isSelected ? tealAccent : .primary)
                                 .frame(maxWidth: .infinity)
@@ -7159,7 +7215,7 @@ struct NotabilityBrushPopover: View {
         }
     }
 
-    private func compactSlider(title: String, value: Binding<Double>,
+    private func compactSlider(title: LocalizedStringKey, value: Binding<Double>,
                                range: ClosedRange<Double> = 0...1) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack {
@@ -7209,7 +7265,7 @@ private struct BoxDefaults: View {
                 BoxPaperPreview(paper: BoxPaper(color: fill, pattern: pattern, spacing: spacing))
                 ColorPicker("自定义底色",selection:Binding(get:{ Color(hex:fill.isEmpty ? "#FFFFFF" : fill) },set:{ fill = $0.hexString }),supportsOpacity:false)
                 Picker("纸张",selection:$pattern) {
-                    ForEach(["空白","横线","方格","点阵"],id:\.self) { Text($0).tag($0) }
+                    ForEach(["空白","横线","方格","点阵"],id:\.self) { Text(LocalizedStringKey($0)).tag($0) }
                 }
                 Picker("底色",selection:$fill) {
                     if !["","#FFFFFF","#FFF4BD","#DBEDFF"].contains(fill) { Text("自定义").tag(fill) }
@@ -7221,7 +7277,7 @@ private struct BoxDefaults: View {
                 Stepper("间距 \(Int(spacing)) pt",value:$spacing,in:8...60,step:1)
             }
             }
-        }.navigationTitle(paper == true ? "文本框纸" : "键入")
+        }.navigationTitle(LocalizedStringKey(paper == true ? "文本框纸" : "键入"))
     }
 }
 
@@ -7249,11 +7305,11 @@ private struct BoxPaperPreview: View {
                 HStack(spacing: 8) {
                     Text("纸张预览").font(.subheadline.weight(.medium))
                     Spacer(minLength: 0)
-                    Text("\(paper.pattern) · \(fillDescription)").font(.subheadline).foregroundStyle(.secondary)
+                    Text(verbatim: "\(L10n(paper.pattern)) · \(L10n(fillDescription))").font(.subheadline).foregroundStyle(.secondary)
                 }
                 VStack(alignment: .leading, spacing: 3) {
                     Text("纸张预览").font(.subheadline.weight(.medium))
-                    Text("\(paper.pattern) · \(fillDescription)").font(.subheadline).foregroundStyle(.secondary)
+                    Text(verbatim: "\(L10n(paper.pattern)) · \(L10n(fillDescription))").font(.subheadline).foregroundStyle(.secondary)
                 }
             }
             Canvas { context, size in
@@ -7291,6 +7347,7 @@ struct EditorSettingsSheet: View {
     @EnvironmentObject private var cloudSync: CloudSyncService
     @EnvironmentObject private var subscription: SubscriptionManager
     @ObservedObject private var appTheme = AppTheme.shared
+    @ObservedObject private var appLanguage = AppLanguageManager.shared
     @State private var themeHexDraft: String = AppTheme.shared.themeHex.replacingOccurrences(of: "#", with: "")
     @State private var themeHexError: String? = nil
     @AppStorage("autoExtendPages") private var autoExtendPages = true
@@ -7347,6 +7404,7 @@ struct EditorSettingsSheet: View {
                 panel
             }
         }
+        .appLocaleScope()
         .sheet(item: $backupExportPayload) { payload in
             ActivityView(
                 items: payload.urls,
@@ -7368,19 +7426,19 @@ struct EditorSettingsSheet: View {
                     totalNotes += r.notes
                     totalAudios += r.audios
                 }
-                backupAlertTitle = "恢复导入完成"
+                backupAlertTitle = L10n("恢复导入完成")
                 if totalNotes > 0 {
-                    let audioPart = totalAudios > 0 ? "（含 \(totalAudios) 份笔记录音）" : ""
-                    backupAlertMessage = "已成功恢复导入 \(totalNotes) 份笔记/白板\(audioPart)。"
+                    let audioPart = totalAudios > 0 ? L10nFormat("（含 %d 份笔记录音）", totalAudios) : ""
+                    backupAlertMessage = L10nFormat("已成功恢复导入 %d 份笔记/白板%@。", totalNotes, audioPart)
                 } else {
-                    backupAlertMessage = "未在所选文件中发现可导入的 .mark 或备份数据。"
+                    backupAlertMessage = L10n("未在所选文件中发现可导入的 .mark 或备份数据。")
                 }
             case .failure(let error):
-                backupAlertTitle = "导入失败"
+                backupAlertTitle = L10n("导入失败")
                 backupAlertMessage = error.localizedDescription
             }
         }
-        .alert(backupAlertTitle ?? "提示", isPresented: Binding(
+        .alert(backupAlertTitle ?? L10n("提示"), isPresented: Binding(
             get: { backupAlertMessage != nil },
             set: { if !$0 { backupAlertMessage = nil; backupAlertTitle = nil } }
         )) {
@@ -7431,7 +7489,7 @@ struct EditorSettingsSheet: View {
                                             .foregroundStyle(.white)
                                     }
                                 }
-                                Text(preset.name)
+                                Text(LocalizedStringKey(preset.name))
                                     .font(.system(size: 10, weight: isSelected ? .semibold : .regular))
                                     .foregroundStyle(isSelected ? Color.primary : Color.secondary)
                                     .lineLimit(1)
@@ -7502,7 +7560,54 @@ struct EditorSettingsSheet: View {
             themeHexDraft = valid.replacingOccurrences(of: "#", with: "")
             themeHexError = nil
         } else {
-            themeHexError = "请输入 6 位十六进制色值（如 0F57AD）"
+            themeHexError = L10n("请输入 6 位十六进制色值（如 0F57AD）")
+        }
+    }
+
+    private static func systemResolvedLanguageName() -> String {
+        switch AppLanguageManager.systemPreferredLanguageCode() {
+        case "zh-Hant": return "繁體中文"
+        case "en": return "English"
+        default: return "简体中文"
+        }
+    }
+
+    @ViewBuilder
+    private var languageSettingsSection: some View {
+        Section {
+            ForEach(AppLanguage.allCases) { option in
+                let isSelected = appLanguage.selectedLanguage == option
+                Button {
+                    appLanguage.selectedLanguage = option
+                } label: {
+                    HStack(spacing: 12) {
+                        if option == .system {
+                            Text("跟随系统")
+                                .foregroundStyle(.primary)
+                        } else {
+                            Text(verbatim: option.nativeDisplayName)
+                                .foregroundStyle(.primary)
+                        }
+                        Spacer()
+                        if option == .system {
+                            Text(verbatim: Self.systemResolvedLanguageName())
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        if isSelected {
+                            Image(systemName: "checkmark")
+                                .font(.body.weight(.semibold))
+                                .foregroundStyle(Color.markAccent)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        } header: {
+            Text("语言")
+        } footer: {
+            Text("支持简体中文、繁體中文与 English，切换后立即生效。")
         }
     }
 
@@ -7531,13 +7636,20 @@ struct EditorSettingsSheet: View {
                                 RoundedRectangle(cornerRadius: 4, style: .continuous)
                                     .strokeBorder(Color.primary.opacity(0.22), lineWidth: 0.8)
                             )
-                        Text(nightPaperGray <= 0.005 ? "纯黑" : "\(Int((nightPaperGray / NightPaper.maxGray * 100).rounded()))%")
-                            .font(.subheadline.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                            .frame(minWidth: 40, alignment: .trailing)
+                        if nightPaperGray <= 0.005 {
+                            Text("纯黑")
+                                .font(.subheadline.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .frame(minWidth: 40, alignment: .trailing)
+                        } else {
+                            Text(verbatim: "\(Int((nightPaperGray / NightPaper.maxGray * 100).rounded()))%")
+                                .font(.subheadline.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .frame(minWidth: 40, alignment: .trailing)
+                        }
                     }
                     Slider(value: $nightPaperGray, in: 0.0...NightPaper.maxGray, step: 0.01)
-                        .accessibilityLabel("深色纸张灰度")
+                        .accessibilityLabel(Text("深色纸张灰度"))
                 }
                 .padding(.vertical, 2)
             }
@@ -7545,6 +7657,7 @@ struct EditorSettingsSheet: View {
         } header: { Text("显示") } footer: {
             Text("采用统一智能反色，平滑反转纸面、PDF、笔迹与色板明暗并保留色相；拖动灰度条可在纯黑与柔和深灰之间自由调节。切回浅色或导出时恢复原色。")
         }
+        languageSettingsSection
         themeColorSettingsSection
         Section {
             Toggle("彩色文件夹", isOn: $colorfulFolders)
@@ -7581,7 +7694,7 @@ struct EditorSettingsSheet: View {
                                 Image(systemName: entry.icon)
                                     .font(.system(size: 18, weight: .medium))
                                     .frame(width: 26)
-                                Text(entry.rawValue)
+                                Text(LocalizedStringKey(entry.rawValue))
                                     .font(.system(size: 18))
                                     .fixedSize(horizontal: false, vertical: true)
                                 Spacer(minLength: 4)
@@ -7598,7 +7711,7 @@ struct EditorSettingsSheet: View {
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel(entry.rawValue)
+                        .accessibilityLabel(Text(LocalizedStringKey(entry.rawValue)))
                         .accessibilityAddTraits(pane == entry ? .isSelected : [])
                     }
                 }.padding(.horizontal, wide ? 16 : 12).padding(.top, wide ? 24 : 56)
@@ -7616,7 +7729,7 @@ struct EditorSettingsSheet: View {
                     } label: {
                         HStack(spacing: 8) {
                             PlusBadgeView(height: 18)
-                            Text(subscription.isPlusActive ? "Plus 已激活" : "升级 Plus")
+                            Text(LocalizedStringKey(subscription.isPlusActive ? "Plus 已激活" : "升级 Plus"))
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(.primary)
                             Spacer(minLength: 0)
@@ -7722,10 +7835,10 @@ struct EditorSettingsSheet: View {
                             LabeledContent("会员计划", value: subscription.planDisplayName)
                         }
                         Section {
-                            LabeledContent("崩溃 / 异常退出记录", value: "\(diagCounts.crashes) 条")
-                            LabeledContent("卡顿 / 掉帧记录", value: "\(diagCounts.hitches) 条")
-                            LabeledContent("性能采样 / 内存峰值", value: "\(diagCounts.metrics) 条 · \(String(format: "%.1f", diagCounts.peakMemoryMB)) MB")
-                            LabeledContent("本次会话操作轨迹", value: "\(diagCounts.actions) 条")
+                            LabeledContent("崩溃 / 异常退出记录") { Text("\(diagCounts.crashes) 条") }
+                            LabeledContent("卡顿 / 掉帧记录") { Text("\(diagCounts.hitches) 条") }
+                            LabeledContent("性能采样 / 内存峰值") { Text("\(diagCounts.metrics) 条 · \(String(format: "%.1f", diagCounts.peakMemoryMB)) MB") }
+                            LabeledContent("本次会话操作轨迹") { Text("\(diagCounts.actions) 条") }
 
                             Button {
                                 guard !exportingAppDiagnostics else { return }
@@ -7738,7 +7851,7 @@ struct EditorSettingsSheet: View {
                                         diagCounts = InkDiagnostics.shared.summaryCounts()
                                         backupExportPayload = ExportActivityPayload(urls: [url], temporary: true)
                                     } catch {
-                                        backupAlertTitle = "导出诊断数据失败"
+                                        backupAlertTitle = L10n("导出诊断数据失败")
                                         backupAlertMessage = error.localizedDescription
                                     }
                                 }
@@ -7777,7 +7890,7 @@ struct EditorSettingsSheet: View {
                 .environment(\.defaultMinListRowHeight, 48)
                 .scrollContentBackground(.hidden)
                 .background(Color(uiColor: .systemGroupedBackground))
-            .navigationTitle(pane.rawValue)
+            .navigationTitle(LocalizedStringKey(pane.rawValue))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 if !wide && narrowDetail != nil {
@@ -7834,7 +7947,7 @@ struct EditorSettingsSheet: View {
         let info = Bundle.main.infoDictionary
         let name = info?["CFBundleShortVersionString"] as? String ?? ""
         let build = info?["CFBundleVersion"] as? String ?? ""
-        return "版本 \(name) · Build \(build)"
+        return L10nFormat("版本 %@ · Build %@", name, build)
     }
 
     private var toolbarRows: some View {
@@ -7845,7 +7958,7 @@ struct EditorSettingsSheet: View {
                         HStack(spacing: 12) {
                             MarkTool(tool:kind).frame(width:24,height:24).opacity(isVisible ? 1 : 0.45)
                                 .foregroundStyle(isVisible ? Color.markAccent : .secondary)
-                            Text(kind.title)
+                            Text(LocalizedStringKey(kind.title))
                                 .foregroundStyle(isVisible ? .primary : .secondary)
                             Spacer()
                             Toggle("", isOn: Binding(
@@ -8156,7 +8269,7 @@ struct SearchView: View {
                         Button("书签页面") { scope = 2 }
                     } label: {
                         HStack(spacing: 4) {
-                            Text(scope == 0 ? "所有页面" : (scope == 1 ? "当前页面" : "书签页面")).lineLimit(1)
+                            Text(LocalizedStringKey(scope == 0 ? "所有页面" : (scope == 1 ? "当前页面" : "书签页面"))).lineLimit(1)
                             Image(systemName: "chevron.down").font(.caption2)
                         }.font(.subheadline.weight(.semibold)).fixedSize()
                     }.fixedSize().onChange(of: scope) { _ in viewModel.clearSearchHighlights() }
@@ -8178,8 +8291,13 @@ struct SearchView: View {
                         } label: {
                             VStack(spacing: 2) {
                                 SearchPreview(viewModel: viewModel, hit: hit)
-                                Text(viewModel.item.isWhiteboard ? "白板 · \(hit.source)" : "第 \(hit.page + 1) 页 · \(hit.source)")
-                                    .font(.caption.weight(.medium))
+                                if viewModel.item.isWhiteboard {
+                                    Text("白板 · \(hit.source)")
+                                        .font(.caption.weight(.medium))
+                                } else {
+                                    Text("第 \(hit.page + 1) 页 · \(hit.source)")
+                                        .font(.caption.weight(.medium))
+                                }
                                 Text(hit.snippet).lineLimit(1).font(.caption2).foregroundStyle(.secondary)
                             }.padding(.horizontal, 12).contentShape(Rectangle())
                         }.buttonStyle(.plain)
@@ -8272,7 +8390,7 @@ struct SearchView: View {
                 )
                 ocrHits.append(EditorViewModel.SearchHit(
                     page: page, snippet: observation.text,
-                    source: "手写识别", rects: [rect]))
+                    source: L10n("手写识别"), rects: [rect]))
             }
             viewModel.visionPages[page] = ocrHits
             receive(ocrHits.filter { $0.snippet.localizedCaseInsensitiveContains(keyword) })
@@ -8319,11 +8437,8 @@ struct SearchView: View {
 
 // MARK: - Layers Panel (Freenotes-style)
 
-private struct LayerRowFramesKey: PreferenceKey {
-    static var defaultValue: [UUID: CGRect] = [:]
-    static func reduce(value: inout [UUID: CGRect], nextValue: () -> [UUID: CGRect]) {
-        value.merge(nextValue(), uniquingKeysWith: { _, new in new })
-    }
+private final class LayerFrameTracker {
+    var frames: [UUID: CGRect] = [:]
 }
 
 struct LayersPanel: View {
@@ -8336,11 +8451,11 @@ struct LayersPanel: View {
     @State private var isSelecting = false
     @State private var selectedLayerIDs: Set<UUID> = []
     @State private var confirmingBatchDelete = false
-    @State private var rowFrames: [UUID: CGRect] = [:]
+    @State private var frameTracker = LayerFrameTracker()
     @State private var swipeAnchorID: UUID?
     @State private var swipeTargetState: Bool?
     @State private var preSwipeSelection: Set<UUID>?
-    @State private var didSwipeMove = false
+    @State private var isSwipeSelecting = false
 
     private var reversedLayers: [InkLayer] {
         Array(viewModel.ink.layers.reversed())
@@ -8365,13 +8480,14 @@ struct LayersPanel: View {
                     layerRow(layer)
                         .background(
                             GeometryReader { geo in
-                                Color.clear.preference(
-                                    key: LayerRowFramesKey.self,
-                                    value: [layer.id: geo.frame(in: .global)]
-                                )
+                                let frame = geo.frame(in: .named("layersPanelList"))
+                                Color.clear
+                                    .onAppear { frameTracker.frames[layer.id] = frame }
+                                    .onChange(of: frame) { frameTracker.frames[layer.id] = $0 }
+                                    .onDisappear { frameTracker.frames.removeValue(forKey: layer.id) }
                             }
                         )
-                        .listRowInsets(EdgeInsets(top: 5, leading: 12, bottom: 5, trailing: 12))
+                        .listRowInsets(EdgeInsets(top: 5, leading: isSelecting ? 8 : 12, bottom: 5, trailing: isSelecting ? 8 : 12))
                         .listRowSeparator(.hidden)
                         .listRowBackground(Color.clear)
                 }
@@ -8382,41 +8498,28 @@ struct LayersPanel: View {
             }
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
+            .coordinateSpace(name: "layersPanelList")
             .environment(\.editMode, .constant(isSelecting ? .active : .inactive))
-            .onPreferenceChange(LayerRowFramesKey.self) { frames in
-                let validIDs = Set(reversedLayers.map(\.id))
-                rowFrames = frames.filter { validIDs.contains($0.key) }
-            }
-            .overlay(alignment: .leading) {
-                if isSelecting {
-                    Color.clear
-                        .frame(width: 52)
-                        .contentShape(Rectangle())
-                        .gesture(
-                            DragGesture(minimumDistance: 0, coordinateSpace: .global)
-                                .onChanged { value in
-                                    let dist = hypot(value.translation.width, value.translation.height)
-                                    if !didSwipeMove && dist >= 8 {
-                                        didSwipeMove = true
-                                    }
-                                    if didSwipeMove {
-                                        handleSwipeSelect(atY: value.location.y)
-                                    }
-                                }
-                                .onEnded { value in
-                                    if !didSwipeMove {
-                                        toggleLayerSelection(atY: value.location.y)
-                                    }
-                                    didSwipeMove = false
-                                    swipeAnchorID = nil
-                                    swipeTargetState = nil
-                                    preSwipeSelection = nil
-                                }
-                        )
-                }
-            }
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 12, coordinateSpace: .named("layersPanelList"))
+                    .onChanged { value in
+                        guard isSelecting else { return }
+                        if !isSwipeSelecting {
+                            guard value.startLocation.x <= 58,
+                                  abs(value.translation.height) > abs(value.translation.width) * 1.15 else { return }
+                            isSwipeSelecting = true
+                        }
+                        handleSwipeSelect(atY: value.location.y)
+                    }
+                    .onEnded { _ in
+                        isSwipeSelecting = false
+                        swipeAnchorID = nil
+                        swipeTargetState = nil
+                        preSwipeSelection = nil
+                    }
+            )
             Divider()
-            Text(isSelecting ? "点击或在左侧勾选栏上下滑动快速多选，点击右上角合并，拖拽右侧三条杠排序。" : "仅当前选中且未锁定的图层可编辑。长按或点右上角选择按钮可拖拽排序与合并。")
+            Text(LocalizedStringKey(isSelecting ? "点击或在左侧勾选栏上下滑动快速多选，点击右上角合并，拖拽右侧三条杠排序。" : "仅当前选中且未锁定的图层可编辑。长按或点右上角选择按钮可拖拽排序与合并。"))
                 .font(.footnote)
                 .foregroundStyle(.secondary)
                 .padding(12)
@@ -8488,17 +8591,11 @@ struct LayersPanel: View {
         }
     }
 
-    private func toggleLayerSelection(atY y: CGFloat) {
-        let ordered = reversedLayers
-        guard !ordered.isEmpty else { return }
-        let hitID: UUID? = rowFrames.first(where: { y >= $0.value.minY - 6 && y <= $0.value.maxY + 6 })?.key
-            ?? rowFrames.min(by: { abs($0.value.midY - y) < abs($1.value.midY - y) })
-                .flatMap { abs($0.value.midY - y) <= 44 ? $0.key : nil }
-        guard let hitID else { return }
-        if selectedLayerIDs.contains(hitID) {
-            selectedLayerIDs.remove(hitID)
+    private func toggleSelection(for layerID: UUID) {
+        if selectedLayerIDs.contains(layerID) {
+            selectedLayerIDs.remove(layerID)
         } else {
-            selectedLayerIDs.insert(hitID)
+            selectedLayerIDs.insert(layerID)
         }
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
     }
@@ -8506,8 +8603,10 @@ struct LayersPanel: View {
     private func handleSwipeSelect(atY y: CGFloat) {
         let ordered = reversedLayers
         guard !ordered.isEmpty else { return }
-        let hitID: UUID? = rowFrames.first(where: { y >= $0.value.minY - 4 && y <= $0.value.maxY + 4 })?.key
-            ?? rowFrames.min(by: { abs($0.value.midY - y) < abs($1.value.midY - y) })?.key
+        let validIDs = Set(ordered.map(\.id))
+        let activeFrames = frameTracker.frames.filter { validIDs.contains($0.key) }
+        let hitID: UUID? = activeFrames.first(where: { y >= $0.value.minY - 4 && y <= $0.value.maxY + 4 })?.key
+            ?? activeFrames.min(by: { abs($0.value.midY - y) < abs($1.value.midY - y) })?.key
         guard let hitID else { return }
 
         if swipeAnchorID == nil {
@@ -8634,16 +8733,23 @@ struct LayersPanel: View {
         let secondaryFG: Color = active ? Color.white.opacity(0.85) : .secondary
 
         return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 10) {
+            HStack(spacing: isSelecting ? 8 : 10) {
                 if isSelecting {
-                    Image(systemName: isPicked ? "checkmark.circle.fill" : "circle")
-                        .font(.system(size: 20, weight: .regular))
-                        .foregroundStyle(isPicked ? Color.markAccent : Color.primary)
-                        .frame(width: 24, height: 24)
+                    Button {
+                        toggleSelection(for: layer.id)
+                    } label: {
+                        Image(systemName: isPicked ? "checkmark.circle.fill" : "circle")
+                            .font(.system(size: 20, weight: .regular))
+                            .foregroundStyle(isPicked ? Color.markAccent : Color.primary)
+                            .frame(width: 30, height: 34)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(Text(LocalizedStringKey(isPicked ? "取消选择图层" : "选择图层")))
                 }
 
                 layerThumbnail(for: layer)
-                    .frame(width: 54, height: 42)
+                    .frame(width: isSelecting ? 44 : 54, height: isSelecting ? 34 : 42)
                     .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -8652,9 +8758,10 @@ struct LayersPanel: View {
                     .shadow(color: .black.opacity(0.07), radius: 2, y: 1)
 
                 Text(layer.name)
-                    .font(.body.weight(active ? .medium : .regular))
+                    .font((isSelecting ? Font.subheadline : Font.body).weight(active ? .medium : .regular))
                     .foregroundStyle(primaryFG)
                     .lineLimit(1)
+                    .layoutPriority(1)
 
                 Spacer(minLength: 4)
 
@@ -8764,11 +8871,7 @@ struct LayersPanel: View {
         .contentShape(Rectangle())
         .onTapGesture {
             if isSelecting {
-                if selectedLayerIDs.contains(layer.id) {
-                    selectedLayerIDs.remove(layer.id)
-                } else {
-                    selectedLayerIDs.insert(layer.id)
-                }
+                toggleSelection(for: layer.id)
             } else {
                 viewModel.selectLayer(layer)
             }
@@ -8838,8 +8941,13 @@ struct PalettePanel: View {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(editingSlotIndex != nil ? "编辑\(tool.title)颜色" : "\(tool.title)调色盘")
-                            .font(.headline)
+                        if editingSlotIndex != nil {
+                            Text("编辑 \(L10n(tool.title)) 颜色")
+                                .font(.headline)
+                        } else {
+                            Text("\(L10n(tool.title)) 调色盘")
+                                .font(.headline)
+                        }
                         Text("各工具色板独立保存，可拖拽工具栏圆点排序")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
@@ -8988,17 +9096,23 @@ private struct PageOverview: View {
                     Image(systemName:"arrow.down.right.and.arrow.up.left").frame(width:44,height:44)
                 }.accessibilityLabel("返回侧栏").liquidGlass(cornerRadius:22)
                 Spacer()
-                Button(selecting ? "完成" : "选择") {
+                Button(LocalizedStringKey(selecting ? "完成" : "选择")) {
                     selecting.toggle()
                     chosen.removeAll()
                 }.padding(.horizontal,16).frame(height:44).liquidGlass(cornerRadius:22)
-            }.overlay(Text(selecting ? "已选 \(chosen.count) 页" : "页面").font(.headline))
+            }.overlay {
+                if selecting {
+                    Text("已选 \(chosen.count) 页").font(.headline)
+                } else {
+                    Text("页面").font(.headline)
+                }
+            }
             HStack {
                 Menu {
                     Button("所有页面") { markedOnly = false }
                     Button("书签页面") { markedOnly = true }
                 } label: {
-                    HStack { Text(markedOnly ? "书签页面" : "所有页面"); Image(systemName:"chevron.down") }
+                    HStack { Text(LocalizedStringKey(markedOnly ? "书签页面" : "所有页面")); Image(systemName:"chevron.down") }
                 }.font(.headline)
                 Spacer()
                 if busy { ProgressView() }
@@ -9414,7 +9528,7 @@ struct ExportOptionsView: View {
     @State private var isExporting = false
     @State private var showExportProgressOverlay = false
     @State private var exportProgress: Double = 0.0
-    @State private var exportStageText: String = "正在准备导出..."
+    @State private var exportStageText: String = L10n("正在准备导出...")
     @State private var exportSessionID = UUID()
 
     private let tealAccent = Color.markAccent
@@ -9430,7 +9544,7 @@ struct ExportOptionsView: View {
             Group {
                 if picking { pagePicker } else { options }
             }
-            .navigationTitle(picking ? "已选 \(selectedPages.count)/\(viewModel.pageCount)" : "导出为……")
+            .navigationTitle(picking ? L10nFormat("已选 %d/%d", selectedPages.count, viewModel.pageCount) : L10n("导出为……"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -9453,7 +9567,7 @@ struct ExportOptionsView: View {
                         }
                     }
                     .prominentGlassToolbarButton(tint: Color.markButton)
-                    .accessibilityLabel(picking ? "确认选页" : "导出")
+                    .accessibilityLabel(Text(LocalizedStringKey(picking ? "确认选页" : "导出")))
                     .disabled(isExporting || selectedPages.isEmpty)
                 }
             }
@@ -9487,7 +9601,7 @@ struct ExportOptionsView: View {
             Section {
                 Picker(selection: $exportFormat) {
                     ForEach(ExportFormat.allCases) { fmt in
-                        Text(fmt.title).tag(fmt)
+                        Text(LocalizedStringKey(fmt.title)).tag(fmt)
                     }
                 } label: { Label("格式", systemImage: "doc") }
             } header: {
@@ -9510,9 +9624,9 @@ struct ExportOptionsView: View {
                             Text("MP3").tag(true)
                             Text("M4A").tag(false)
                         }
-                        Text(exportFormat == .mark
+                        Text(LocalizedStringKey(exportFormat == .mark
                              ? ".mark 文件与录音将一起打包为 ZIP 压缩包"
-                             : "文档与录音将打包为 ZIP")
+                             : "文档与录音将打包为 ZIP"))
                             .font(.footnote).foregroundStyle(.secondary)
                     }
                 }
@@ -9524,7 +9638,11 @@ struct ExportOptionsView: View {
                         HStack {
                             Label("页面范围", systemImage: "rectangle.stack")
                             Spacer()
-                            Text(allSelected ? "全部" : rangeText).lineLimit(1)
+                            if allSelected {
+                                Text("全部").lineLimit(1)
+                            } else {
+                                Text(verbatim: rangeText).lineLimit(1)
+                            }
                             Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
                         }.foregroundStyle(.primary)
                     }
@@ -9570,7 +9688,7 @@ struct ExportOptionsView: View {
                 }
             }
             HStack {
-                Button(allSelected ? "取消全部选定" : "全部选定") {
+                Button(LocalizedStringKey(allSelected ? "取消全部选定" : "全部选定")) {
                     applySelection(allSelected ? [] : allPages)
                 }.bold()
                 Spacer()
@@ -9623,7 +9741,7 @@ struct ExportOptionsView: View {
         viewModel.trace.add("export", "pages=\(pages)", viewModel.currentPage)
         exportSessionID = session
         exportProgress = 0.04
-        exportStageText = "正在准备导出内容..."
+        exportStageText = L10n("正在准备导出内容...")
         isExporting = true
         let largeImmediately = isLikelyLargeExport(pages: pages)
         if largeImmediately {
@@ -9670,7 +9788,7 @@ struct ExportOptionsView: View {
                     withAnimation(.easeOut(duration: 0.14)) {
                         exportProgress = 1.0
                     }
-                    exportStageText = "导出完成，即将调起分享..."
+                    exportStageText = L10n("导出完成，即将调起分享...")
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.16, execute: finalize)
                 } else {
                     finalize()
@@ -9844,7 +9962,7 @@ private struct NotabilityExportProgressOverlay: View {
                     .tint(accentColor)
 
                 HStack(spacing: 8) {
-                    Text(stageText)
+                    Text(LocalizedStringKey(stageText))
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
@@ -9881,9 +9999,9 @@ private struct PDFTextSystemActionsModifier: ViewModifier {
 
     private var learnDialogTitle: String {
         let raw = (learnTerm ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !raw.isEmpty else { return "学习词条" }
+        guard !raw.isEmpty else { return L10n("学习词条") }
         let clipped = raw.count > 24 ? String(raw.prefix(24)) + "…" : raw
-        return "学习「\(clipped)」"
+        return L10nFormat("学习「%@」", clipped)
     }
 
     func body(content: Content) -> some View {
@@ -9908,6 +10026,7 @@ private struct PDFTextSystemActionsModifier: ViewModifier {
                         )
                     }
                 )
+                .appLocaleScope()
             }
             .confirmationDialog(
                 learnDialogTitle,
@@ -10134,7 +10253,8 @@ private struct DeletedNoteRow: View {
                 .shadow(color: .black.opacity(0.08), radius: 4, y: 1)
             VStack(alignment:.leading,spacing:4) {
                 Text(item.title).lineLimit(2)
-                Text(item.folder + " · " + (item.deletedAt ?? item.modifiedAt).formatted(date:.abbreviated,time:.shortened))
+                let folderLabel = (item.folder == "未分类" || item.folder.isEmpty) ? L10n("未归档") : item.folder
+                Text(verbatim: folderLabel + " · " + (item.deletedAt ?? item.modifiedAt).formatted(.dateTime.year().month().day().hour().minute().locale(AppLanguageManager.shared.resolvedLocale)))
                     .font(.caption).foregroundStyle(.secondary)
             }
             Spacer()
@@ -10148,19 +10268,25 @@ private struct DeletedNoteRow: View {
             }.value
             if !Task.isCancelled { preview = rendered }
         }
-        .alert(deleting ? "永久删除这份笔记？" : "恢复这份笔记？",isPresented:$confirm) {
+        .alert(LocalizedStringKey(deleting ? "永久删除这份笔记？" : "恢复这份笔记？"),isPresented:$confirm) {
             if deleting { Button("永久删除",role:.destructive) { library.purgeDeleted(item) } }
             else { Button("恢复") { library.restoreDeleted(item) } }
             Button("取消",role:.cancel) {}
-        } message: { Text(item.title + (deleting ? "及所有历史版本将被永久删除，无法撤销。" : "将回到笔记列表。")) }
+        } message: {
+            if deleting {
+                Text("\(item.title) 及所有历史版本将被永久删除，无法撤销。")
+            } else {
+                Text("\(item.title) 将回到笔记列表。")
+            }
+        }
     }
 }
 
 private struct Preference: View {
-    let title:String
+    let title:LocalizedStringKey
     let inverted:Bool
     @AppStorage private var value:Bool
-    init(_ title:String,_ key:String,_ inverted:Bool = false) {
+    init(_ title:LocalizedStringKey,_ key:String,_ inverted:Bool = false) {
         self.title = title
         self.inverted = inverted
         _value = AppStorage(wrappedValue:false,key)
@@ -10192,7 +10318,7 @@ private struct WritingPreferences:View {
                 Preference("擦除后切回上一工具","autoReturnPen")
                 Picker("荧光笔混合模式", selection: $settings.highlighterBlendMode) {
                     ForEach(HighlighterBlendMode.allCases) { mode in
-                        Text(mode.title).tag(mode)
+                        Text(LocalizedStringKey(mode.title)).tag(mode)
                     }
                 }
             }
@@ -10214,11 +10340,21 @@ enum EditorDefaults {
     }
     static func title(board:Bool) -> String {
         let d = UserDefaults.standard
+        let defaultBase = board ? "新白板" : "笔记"
         let base = d.string(forKey:board ? "boardTitle" : "noteTitle")?.trimmingCharacters(in:.whitespacesAndNewlines) ?? ""
-        let name = base.isEmpty ? (board ? "新白板" : "笔记") : base
+        let name = (base.isEmpty || base == defaultBase) ? L10n(defaultBase) : base
         let now = Date()
-        let parts = [(d.string(forKey:"titleDate") ?? "后置",now.formatted(date:.long,time:.omitted)),
-                     (d.string(forKey:"titleTime") ?? "无",now.formatted(date:.omitted,time:.shortened))]
+        let activeLocale = AppLanguageManager.shared.resolvedLocale
+        let dateFormatter = DateFormatter()
+        dateFormatter.locale = activeLocale
+        dateFormatter.dateStyle = .long
+        dateFormatter.timeStyle = .none
+        let timeFormatter = DateFormatter()
+        timeFormatter.locale = activeLocale
+        timeFormatter.dateStyle = .none
+        timeFormatter.timeStyle = .short
+        let parts = [(d.string(forKey:"titleDate") ?? "后置", dateFormatter.string(from: now)),
+                     (d.string(forKey:"titleTime") ?? "无", timeFormatter.string(from: now))]
         func group(_ position:String) -> [String] { parts.filter { $0.0 == position }.map { $0.1 } }
         return (group("前置") + [name] + group("后置")).joined(separator:" ")
     }
@@ -10241,9 +10377,9 @@ private struct TitlePreferences:View {
             }
         }.navigationTitle("默认标题")
     }
-    private func position(_ label:String,_ selection:Binding<String>) -> some View {
+    private func position(_ label:LocalizedStringKey,_ selection:Binding<String>) -> some View {
         Picker(label,selection:selection) {
-            ForEach(["无","前置","后置"],id:\.self) { Text($0).tag($0) }
+            ForEach(["无","前置","后置"],id:\.self) { Text(LocalizedStringKey($0)).tag($0) }
         }
     }
 }
@@ -10253,8 +10389,8 @@ private struct TemplatePreferences:View {
     @AppStorage("boardTemplate") private var board = PageTemplate.dotted
     var body:some View {
         Form {
-            Picker("笔记",selection:$note) { ForEach(PageTemplate.allCases) { Text($0.title).tag($0) } }
-            Picker("白板",selection:$board) { ForEach(PageTemplate.allCases) { Text($0.title).tag($0) } }
+            Picker("笔记",selection:$note) { ForEach(PageTemplate.allCases) { Text(LocalizedStringKey($0.title)).tag($0) } }
+            Picker("白板",selection:$board) { ForEach(PageTemplate.allCases) { Text(LocalizedStringKey($0.title)).tag($0) } }
         }.navigationTitle("默认模板")
     }
 }
@@ -10719,13 +10855,10 @@ private struct NotabilityEyedropperOverlay: View {
                 x: min(max(6, session.globalLocation.x - frame.minX), safeW - 6),
                 y: min(max(6, session.globalLocation.y - frame.minY), safeH - 6)
             )
-            let loupeSize: CGFloat = 108
-            let loupeFlipBelow = localCrosshair.y < (topInset + 145)
-            let loupeOffsetY: CGFloat = loupeFlipBelow ? 86 : -86
-            let loupePos = CGPoint(
-                x: min(max(loupeSize * 0.5 + 10, localCrosshair.x), safeW - loupeSize * 0.5 - 10),
-                y: min(max(loupeSize * 0.5 + topInset + 56, localCrosshair.y + loupeOffsetY), safeH - loupeSize * 0.5 - 12)
-            )
+            // Keep the magnifying loupe centered directly on the sampled point (like native iPadOS / Notability)
+            // with zero vertical flip discontinuity so dragging near the top bar NEVER teleports!
+            let loupeSize: CGFloat = 116
+            let loupePos = localCrosshair
             let sampledColor = Color(hex: session.sampledHex)
 
             ZStack(alignment: .top) {
@@ -10738,8 +10871,9 @@ private struct NotabilityEyedropperOverlay: View {
                                 if dragMode == nil {
                                     let loupeGlobal = CGPoint(x: frame.minX + loupePos.x, y: frame.minY + loupePos.y)
                                     let dLoupe = hypot(value.startLocation.x - loupeGlobal.x, value.startLocation.y - loupeGlobal.y)
-                                    let dCross = hypot(value.startLocation.x - session.globalLocation.x, value.startLocation.y - session.globalLocation.y)
-                                    if dLoupe <= 72 || dCross <= 44 {
+                                    if dLoupe <= 84 {
+                                        // Grabbing anywhere on/near the loupe moves it smoothly 1:1 with zero initial jump,
+                                        // allowing the user to hold the bottom rim without covering the center pixel box.
                                         dragMode = .relative(startCrosshair: session.globalLocation)
                                     } else {
                                         dragMode = .direct
@@ -10769,15 +10903,7 @@ private struct NotabilityEyedropperOverlay: View {
                             }
                     )
 
-                // Exact pixel crosshair reticle + stem
-                Circle()
-                    .strokeBorder(Color.white, lineWidth: 2.2)
-                    .background(Circle().strokeBorder(Color.black.opacity(0.55), lineWidth: 1))
-                    .frame(width: 16, height: 16)
-                    .position(localCrosshair)
-                    .allowsHitTesting(false)
-
-                // Magnified draggable Notability-style loupe
+                // Magnified draggable Notability-style loupe centered directly on the sampled pixel
                 ZStack {
                     if let cgLoupe = session.snapshot?.loupeCGImage(atGlobalPoint: session.globalLocation, loupeDiameterPt: loupeSize, zoom: 5.0) {
                         Image(decorative: cgLoupe, scale: 1.0)

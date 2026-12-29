@@ -84,7 +84,7 @@ struct PhotoLibraryPicker: UIViewControllerRepresentable {
             group.notify(queue: .main) { [parent] in
                 let ordered = box.loaded.sorted { $0.0 < $1.0 }.map(\.1)
                 if ordered.isEmpty {
-                    parent.onError?(box.firstError ?? "无法读取所选相册图片，请确认图片已从 iCloud 下载到本地。")
+                    parent.onError?(box.firstError ?? L10n("无法读取所选相册图片，请确认图片已从 iCloud 下载到本地。"))
                 } else {
                     parent.onPick(ordered)
                 }

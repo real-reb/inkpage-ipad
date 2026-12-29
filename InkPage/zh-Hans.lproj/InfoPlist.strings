@@ -1,0 +1,9 @@
+/* Markable zh-Hans InfoPlist Localization */
+
+"CFBundleDisplayName" = "Markable";
+"CFBundleName" = "Markable";
+"NSMicrophoneUsageDescription" = "Markable 使用麦克风录制与笔记同步的录音。";
+"NSPhotoLibraryUsageDescription" = "Markable 从照片图库读取并插入图片到笔记。";
+"NSPhotoLibraryAddUsageDescription" = "Markable 将导出的笔记图片保存到系统相册。";
+"NSCameraUsageDescription" = "Markable 使用相机扫描纸质文档导入为笔记。";
+"NSSpeechRecognitionUsageDescription" = "Markable 使用语音识别将录音转写为文字。";

@@ -95,7 +95,7 @@ struct BackupSettingsPane: View {
 
                 Picker("备份格式", selection: $cloudSync.backupFormat) {
                     ForEach(MarkBackupFormat.allCases) { fmt in
-                        Text(fmt.title).tag(fmt)
+                        Text(LocalizedStringKey(fmt.title)).tag(fmt)
                     }
                 }
 
@@ -121,9 +121,9 @@ struct BackupSettingsPane: View {
             } header: {
                 Text("iCloud 同步与备份格式")
             } footer: {
-                Text(cloudSync.statusFootnote.isEmpty
+                Text(LocalizedStringKey(cloudSync.statusFootnote.isEmpty
                      ? "笔记与白板默认以原生 .mark 格式无损备份（也可切换为 PDF）；含录音的笔记会将 .mark/PDF 与录音文件打包在同一个文件夹中。"
-                     : cloudSync.statusFootnote)
+                     : cloudSync.statusFootnote))
             }
             .onAppear {
                 cloudSync.refreshAvailability()
@@ -132,16 +132,22 @@ struct BackupSettingsPane: View {
             // Status Overview Section
             Section("同步状态") {
                 LabeledContent("会员权益") {
-                    Text(subscription.isPlusActive ? "Markable Plus（已解锁）" : "基础版")
+                    Text(LocalizedStringKey(subscription.isPlusActive ? "Markable Plus（已解锁）" : "基础版"))
                         .foregroundStyle(subscription.isPlusActive ? accent : .secondary)
                 }
                 LabeledContent("iCloud 账户") {
-                    Text(cloudSync.iCloudAccountSignedIn ? "已登录" : "未登录")
+                    Text(LocalizedStringKey(cloudSync.iCloudAccountSignedIn ? "已登录" : "未登录"))
                         .foregroundStyle(cloudSync.iCloudAccountSignedIn ? .primary : .secondary)
                 }
-                LabeledContent("本地笔记数", value: "\(library.items.count) 份")
+                LabeledContent("本地笔记数") {
+                    Text("\(library.items.count) 份")
+                        .foregroundStyle(.secondary)
+                }
                 if cloudSync.isEnabled && cloudSync.syncedNoteCount > 0 {
-                    LabeledContent("云端同步数", value: "\(cloudSync.syncedNoteCount) 份")
+                    LabeledContent("云端同步数") {
+                        Text("\(cloudSync.syncedNoteCount) 份")
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
 
@@ -203,7 +209,7 @@ struct BackupSettingsPane: View {
                 await MainActor.run {
                     isExportingBackup = false
                     Self.logger.error("Manual backup export failed: \(error.localizedDescription, privacy: .public)")
-                    backupAlertTitle = "备份失败"
+                    backupAlertTitle = L10n("备份失败")
                     backupAlertMessage = error.localizedDescription
                 }
             }
@@ -302,17 +308,17 @@ struct SubscriptionManagementPane: View {
         } header: {
             Text("当前计划")
         } footer: {
-            Text("当前状态：\(subscription.entitlementSource.rawValue)。已接入 iOS 原生 StoreKit 订阅管理与 iCloud 会员权益同步。")
+            Text("当前状态：\(L10n(subscription.entitlementSource.rawValue))。已接入 iOS 原生 StoreKit 订阅管理与 iCloud 会员权益同步。")
         }
         .offerCodeRedemption(isPresented: $subscription.isPresentingCodeRedemption) { result in
             if case .failure(let error) = result {
-                subscription.alertTitle = "兑换代码"
+                subscription.alertTitle = L10n("兑换代码")
                 subscription.alertMessage = error.localizedDescription
             } else {
                 Task { await subscription.refreshEntitlements(userInitiated: false) }
             }
         }
-        .alert(subscription.alertTitle ?? "提示", isPresented: Binding(
+        .alert(subscription.alertTitle ?? L10n("提示"), isPresented: Binding(
             get: { subscription.alertMessage != nil },
             set: { if !$0 { subscription.alertMessage = nil; subscription.alertTitle = nil } }
         )) {
@@ -355,7 +361,7 @@ struct PlusPlanDetailView: View {
                     PlusBadgeView(height: 58)
                     Text("Markable Plus")
                         .font(.title2.weight(.bold))
-                    Text(subscription.isPlusActive ? "当前已激活 Plus 全部权益" : "升级解锁全部高级功能")
+                    Text(LocalizedStringKey(subscription.isPlusActive ? "当前已激活 Plus 全部权益" : "升级解锁全部高级功能"))
                         .font(.subheadline)
                         .foregroundStyle(accent)
                         .padding(.horizontal, 12)
@@ -374,9 +380,9 @@ struct PlusPlanDetailView: View {
                             .foregroundStyle(item.color)
                             .frame(width: 28)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(item.title)
+                            Text(LocalizedStringKey(item.title))
                                 .font(.subheadline.weight(.semibold))
-                            Text(item.desc)
+                            Text(LocalizedStringKey(item.desc))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }

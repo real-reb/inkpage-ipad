@@ -57,15 +57,16 @@ final class SubscriptionManager: ObservableObject {
 
     var subtitleText: String {
         if let renewalDate {
-            return "您的订阅将于 \(Self.formatChineseDate(renewalDate)) 自动续订"
+            return L10nFormat("您的订阅将于 %@ 自动续订", Self.formatLocalizedDate(renewalDate))
         }
-        return "您的 Markable Plus 会员已激活（默认 Plus 权益 · 支持 iCloud 云同步）"
+        return L10n("您的 Markable Plus 会员已激活（默认 Plus 权益 · 支持 iCloud 云同步）")
     }
 
-    static func formatChineseDate(_ date: Date) -> String {
+    static func formatLocalizedDate(_ date: Date) -> String {
         let f = DateFormatter()
-        f.locale = Locale(identifier: "zh_CN")
-        f.dateFormat = "yyyy年M月d日"
+        f.locale = AppLanguageManager.shared.resolvedLocale
+        f.dateStyle = .long
+        f.timeStyle = .none
         return f.string(from: date)
     }
 
@@ -227,11 +228,11 @@ final class SubscriptionManager: ObservableObject {
         }
         NSUbiquitousKeyValueStore.default.synchronize()
         await refreshEntitlements(userInitiated: false)
-        alertTitle = "恢复购买"
+        alertTitle = L10n("恢复购买")
         if syncedAppStore {
-            alertMessage = "已完成 App Store 订阅同步，您的 Markable Plus 会员与 iCloud 权益处于激活状态。"
+            alertMessage = L10n("已完成 App Store 订阅同步，您的 Markable Plus 会员与 iCloud 权益处于激活状态。")
         } else {
-            alertMessage = "已同步本地与 iCloud 权益，您的 Markable Plus 默认会员已激活。"
+            alertMessage = L10n("已同步本地与 iCloud 权益，您的 Markable Plus 默认会员已激活。")
         }
     }
 
@@ -251,19 +252,19 @@ final class SubscriptionManager: ObservableObject {
                 if case .verified(let tx) = verification {
                     await tx.finish()
                     await refreshEntitlements(userInitiated: false)
-                    alertTitle = "订阅成功"
-                    alertMessage = "感谢订阅 Markable Plus，所有权益已同步至 iCloud。"
+                    alertTitle = L10n("订阅成功")
+                    alertMessage = L10n("感谢订阅 Markable Plus，所有权益已同步至 iCloud。")
                 }
             case .userCancelled:
                 break
             case .pending:
-                alertTitle = "等待批准"
-                alertMessage = "订阅请求正在等待处理，完成后会自动激活。"
+                alertTitle = L10n("等待批准")
+                alertMessage = L10n("订阅请求正在等待处理，完成后会自动激活。")
             @unknown default:
                 break
             }
         } catch {
-            alertTitle = "无法完成购买"
+            alertTitle = L10n("无法完成购买")
             alertMessage = error.localizedDescription
         }
     }
@@ -289,16 +290,16 @@ final class CloudSyncService: ObservableObject {
 
         var label: String {
             switch self {
-            case .disabled: return "未开启"
-            case .idle: return "已就绪"
-            case .syncing: return "正在与 iCloud 同步…"
+            case .disabled: return L10n("未开启")
+            case .idle: return L10n("已就绪")
+            case .syncing: return L10n("正在与 iCloud 同步…")
             case .synced(let date):
                 let f = RelativeDateTimeFormatter()
-                f.locale = Locale(identifier: "zh_CN")
+                f.locale = AppLanguageManager.shared.resolvedLocale
                 f.unitsStyle = .short
-                return "已同步 · \(f.localizedString(for: date, relativeTo: Date()))"
-            case .unavailable(let reason): return reason
-            case .failed(let msg): return "同步异常：\(msg)"
+                return L10nFormat("已同步 · %@", f.localizedString(for: date, relativeTo: Date()))
+            case .unavailable(let reason): return L10n(reason)
+            case .failed(let msg): return L10nFormat("同步异常：%@", msg)
             }
         }
     }

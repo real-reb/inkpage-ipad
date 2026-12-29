@@ -10,6 +10,7 @@ struct InkPageApp: App {
     @StateObject private var cloudSync = CloudSyncService()
     @StateObject private var subscription = SubscriptionManager()
     @ObservedObject private var appTheme = AppTheme.shared
+    @ObservedObject private var appLanguage = AppLanguageManager.shared
 
     /// Immediately synchronizes UIKit windows and all presented system popups/sheets/alerts/menus
     /// with the selected Light/Dark/System appearance mode.
@@ -61,6 +62,8 @@ struct InkPageApp: App {
                 .environmentObject(store)
                 .environmentObject(cloudSync)
                 .environmentObject(subscription)
+                .environmentObject(appLanguage)
+                .environment(\.locale, appLanguage.resolvedLocale)
                 .tint(Color(uiColor: AppTheme.accentUIColor))
                 .id(appTheme.themeHex.isEmpty ? "default" : "root")
                 .onAppear {
@@ -156,6 +159,7 @@ struct InkPageApp: App {
                             store.externalReloadNoteID = (item.id, targetPage, UUID())
                         }
                     }
+                    .appLocaleScope()
                 }
         }
     }

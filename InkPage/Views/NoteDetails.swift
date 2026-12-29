@@ -60,9 +60,9 @@ struct NoteDetails: View {
                                                 try store.restoreRevisionInPlace(revision, for: item)
                                                 revisions = store.revisions(item)
                                                 onRestoredInPlace?()
-                                                message = "已成功恢复到 \(revision.date.formatted(date: .abbreviated, time: .standard)) 的版本。"
+                                                message = L10nFormat("已成功恢复到 %@ 的版本。", revision.date.formatted(date: .abbreviated, time: .standard))
                                             } catch {
-                                                message = "恢复失败：" + error.localizedDescription
+                                                message = L10nFormat("恢复失败：%@", error.localizedDescription)
                                             }
                                             selectedRevision = nil
                                         } label: {
@@ -78,9 +78,9 @@ struct NoteDetails: View {
                                         Button {
                                             do {
                                                 let title = try store.recoverRevision(revision)
-                                                message = "已恢复副本到笔记库：\(title)"
+                                                message = L10nFormat("已恢复副本到笔记库：%@", title)
                                             } catch {
-                                                message = "恢复失败：" + error.localizedDescription
+                                                message = L10nFormat("恢复失败：%@", error.localizedDescription)
                                             }
                                             selectedRevision = nil
                                         } label: {
@@ -118,18 +118,18 @@ struct NoteDetails: View {
                 } else {
                     Section {
                         infoRow(title: "名称", value: item.title)
-                        infoRow(title: "类型", value: item.isWhiteboard ? "无限白板" : (item.isNotebook ? "手写笔记本" : "PDF 文档"))
-                        infoRow(title: "文件夹", value: item.folder == "未分类" ? "未归档" : item.folder)
+                        infoRow(title: "类型", value: L10n(item.isWhiteboard ? "无限白板" : (item.isNotebook ? "手写笔记本" : "PDF 文档")))
+                        infoRow(title: "文件夹", value: item.folder == "未分类" ? L10n("未归档") : item.folder)
                         if !item.isWhiteboard {
-                            infoRow(title: "页数", value: "\(item.pageCount) 页")
+                            infoRow(title: "页数", value: L10nFormat("%d 页", item.pageCount))
                         }
-                        infoRow(title: "历史版本数", value: "\(store.revisions(item).count) 个（保留 30 天）")
+                        infoRow(title: "历史版本数", value: L10nFormat("%d 个（保留 30 天）", store.revisions(item).count))
                         infoRow(title: "创建时间", value: item.createdAt.formatted(date: .abbreviated, time: .standard))
                         infoRow(title: "修改时间", value: item.modifiedAt.formatted(date: .abbreviated, time: .standard))
                     }
                 }
             }
-            .navigationTitle(history ? "版本历史" : "笔记信息")
+            .navigationTitle(LocalizedStringKey(history ? "版本历史" : "笔记信息"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
@@ -146,16 +146,17 @@ struct NoteDetails: View {
                 Button("好") {}
             }
         }
+        .appLocaleScope()
     }
 
     /// Explicit primary foreground colors on both label and value so iOS List never dims text to unreadable gray.
-    private func infoRow(title: String, value: String) -> some View {
+    private func infoRow(title: LocalizedStringKey, value: String) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 12) {
             Text(title)
                 .font(.body.weight(.medium))
                 .foregroundStyle(Color.primary)
             Spacer(minLength: 16)
-            Text(value)
+            Text(verbatim: value)
                 .font(.body)
                 .foregroundStyle(Color.primary)
                 .multilineTextAlignment(.trailing)
@@ -165,6 +166,7 @@ struct NoteDetails: View {
 
     private func relativeLabel(for date: Date) -> String {
         let formatter = RelativeDateTimeFormatter()
+        formatter.locale = AppLanguageManager.shared.resolvedLocale
         formatter.unitsStyle = .full
         return formatter.localizedString(for: date, relativeTo: Date())
     }

@@ -15,7 +15,7 @@ struct AudioNotesView: View {
     @State private var isEditingList = false
 
     private var rateDisplayName: String {
-        abs(audio.playbackRate - 1.0) < 0.02 ? "正常" : audio.formattedPlaybackRate
+        abs(audio.playbackRate - 1.0) < 0.02 ? L10n("正常") : audio.formattedPlaybackRate
     }
 
     var body: some View {
@@ -148,7 +148,7 @@ struct AudioNotesView: View {
                                     Button {
                                         audio.setPlaybackRate(rate)
                                     } label: {
-                                        let label = abs(rate - 1.0) < 0.02 ? "正常 (1.0x)" : String(format: "%.2gx", rate)
+                                        let label = abs(rate - 1.0) < 0.02 ? L10n("正常 (1.0x)") : String(format: "%.2gx", rate)
                                         if abs(audio.playbackRate - rate) < 0.04 {
                                             Label(label, systemImage: "checkmark")
                                         } else {
@@ -250,7 +250,7 @@ struct AudioNotesView: View {
                 }
                 ToolbarItem(placement: .primaryAction) {
                     if !audio.recordings.isEmpty {
-                        Button(isEditingList ? "完成" : "编辑") {
+                        Button(LocalizedStringKey(isEditingList ? "完成" : "编辑")) {
                             armedID = nil
                             isEditingList.toggle()
                         }
@@ -274,6 +274,7 @@ struct AudioNotesView: View {
             }.padding(28).presentationDetents([.height(240)])
         }
         .tint(Color.markAccent)
+        .appLocaleScope()
     }
 
     private func formatTime(_ seconds: TimeInterval) -> String {
@@ -290,10 +291,13 @@ private struct AudioRecordButtonLabel: View {
         HStack(spacing: 8) {
             Image(systemName: isRecording ? "stop.circle.fill" : "record.circle")
                 .font(.body.weight(.semibold))
-            Text(isRecording
-                 ? "停止录音（\(String(format: "%02d:%02d", max(0, Int(clock.recordingElapsed)) / 60, max(0, Int(clock.recordingElapsed)) % 60))）"
-                 : "开始新录音")
-                .font(.subheadline.weight(.semibold))
+            if isRecording {
+                Text("停止录音（\(String(format: "%02d:%02d", max(0, Int(clock.recordingElapsed)) / 60, max(0, Int(clock.recordingElapsed)) % 60))）")
+                    .font(.subheadline.weight(.semibold))
+            } else {
+                Text("开始新录音")
+                    .font(.subheadline.weight(.semibold))
+            }
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 11)
@@ -316,7 +320,7 @@ struct AudioTuningView: View {
                         Button {
                             audio.applyTuningPreset(preset)
                         } label: {
-                            Text(preset.rawValue)
+                            Text(LocalizedStringKey(preset.rawValue))
                                 .font(.subheadline.weight(.medium))
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 9)
@@ -353,7 +357,7 @@ struct AudioTuningView: View {
         .navigationBarTitleDisplayMode(.inline)
     }
 
-    private func eqSlider(title: String, value: Binding<Double>) -> some View {
+    private func eqSlider(title: LocalizedStringKey, value: Binding<Double>) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
                 Text(title).font(.subheadline)
@@ -391,9 +395,9 @@ struct TranscriptSidebarView: View {
 
     private func recordingIndexTitle(_ rec: AudioService.Recording) -> String {
         if let idx = audio.recordings.firstIndex(where: { $0.id == rec.id }) {
-            return "录音 \(audio.recordings.count - idx)"
+            return L10nFormat("录音 %d", audio.recordings.count - idx)
         }
-        return "录音"
+        return L10n("录音")
     }
 
     var body: some View {
@@ -578,7 +582,7 @@ struct TranscriptSidebarView: View {
                         Image(systemName: "captions.bubble")
                             .font(.system(size: 32))
                             .foregroundStyle(.secondary)
-                        Text(audio.isTranscribing ? "正在转录…" : "暂无字幕")
+                        Text(LocalizedStringKey(audio.isTranscribing ? "正在转录…" : "暂无字幕"))
                             .font(.subheadline.weight(.medium))
                         Text("使用 iOS 设备端 Speech 框架免费生成时间戳字幕，点任意句子即可跳转音频与同步笔迹。")
                             .font(.caption)
@@ -700,13 +704,21 @@ struct FloatingAudioBarView: View {
                 Button {
                     _ = audio.addBookmark()
                 } label: {
-                    Label("打点\(audio.liveRecordingBookmarks.isEmpty ? "" : " (\(audio.liveRecordingBookmarks.count))")",
-                          systemImage: "bookmark.fill")
-                        .font(.caption.weight(.semibold))
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .background(Color.orange.opacity(0.18), in: Capsule())
-                        .foregroundStyle(.orange)
+                    if audio.liveRecordingBookmarks.isEmpty {
+                        Label("打点", systemImage: "bookmark.fill")
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(Color.orange.opacity(0.18), in: Capsule())
+                            .foregroundStyle(.orange)
+                    } else {
+                        Label("打点 (\(audio.liveRecordingBookmarks.count))", systemImage: "bookmark.fill")
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(Color.orange.opacity(0.18), in: Capsule())
+                            .foregroundStyle(.orange)
+                    }
                 }
                 .buttonStyle(.plain)
                 Button {
@@ -816,7 +828,7 @@ struct FloatingAudioBarView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(audio.voiceEnhancementEnabled ? "已开启人声降噪" : "开启人声降噪")
+                .accessibilityLabel(Text(LocalizedStringKey(audio.voiceEnhancementEnabled ? "已开启人声降噪" : "开启人声降噪")))
 
                 Button {
                     onToggleTranscript()

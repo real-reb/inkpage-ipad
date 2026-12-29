@@ -1185,14 +1185,14 @@ final class BoxEditor: UITextView {
 
     func tools() -> UIMenu {
         func action(_ title: String, _ fn: @escaping (BoxEditor) -> Void) -> UIAction {
-            UIAction(title: title) { [weak self] _ in if let self { fn(self) } }
+            UIAction(title: L10n(title)) { [weak self] _ in if let self { fn(self) } }
         }
         let fonts = ["系统字体", "PingFang SC", "Georgia", "Helvetica Neue", "Avenir Next", "Menlo", "Courier New"].map { face in
             action(face) { $0.setFontFace(face) }
         }
         let styles = (1...3).map { i -> UIMenu in
             let key = "box.font.\(i)"
-            return UIMenu(title: "常用样式 \(i)", children: [
+            return UIMenu(title: L10nFormat("常用样式 %d", i), children: [
                 action("应用") { editor in
                     guard let data = UserDefaults.standard.data(forKey: key), let run = try? JSONDecoder().decode(BoxRun.self, from: data) else { return }
                     editor.apply { $0 = run.attributes(editor.unitScale) }
@@ -1206,9 +1206,9 @@ final class BoxEditor: UITextView {
             ])
         }
         return UIMenu(children: [
-            UIMenu(title: "字体", children: fonts),
-            UIMenu(title: "常用样式", children: styles),
-            UIMenu(title: "段落", children: [
+            UIMenu(title: L10n("字体"), children: fonts),
+            UIMenu(title: L10n("常用样式"), children: styles),
+            UIMenu(title: L10n("段落"), children: [
                 action("左对齐") { $0.paragraph(.left) }, action("居中") { $0.paragraph(.center) }, action("右对齐") { $0.paragraph(.right) },
                 action("增加缩进") { $0.paragraph(shift: 16) }, action("减少缩进") { $0.paragraph(shift: -16) }
             ]),

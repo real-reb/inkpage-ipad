@@ -902,7 +902,7 @@ final class WebPDFConverter: NSObject, WKNavigationDelegate {
 
     func pdf(fromHTML html: String, baseDirectory: URL?,
              progress: @escaping (String) -> Void) async -> Data? {
-        progress("正在排版…")
+        progress(L10n("正在排版…"))
         settleDelay = 0.8
         margins = UIEdgeInsets(top: 36, left: 36, bottom: 36, right: 36)
         pageSize = CGSize(width: 595, height: 842)
@@ -916,9 +916,9 @@ final class WebPDFConverter: NSObject, WKNavigationDelegate {
         // 1) Native OOXML `.docx` converter: preserves page size, margins, explicit page breaks,
         //    headings, tables, in-flow images, math, and clean non-underlined TOC without QuickLook drift!
         if ext == "docx" || (ext == "doc" && Self.isPKZipFile(url)) {
-            progress("正在解析 Word 文档…")
+            progress(L10n("正在解析 Word 文档…"))
             if let converted = DocxHTMLConverter.convert(url: url) {
-                progress("正在排版生成 PDF…")
+                progress(L10n("正在排版生成 PDF…"))
                 settleDelay = 0.9
                 pageSize = converted.pageSize
                 margins = converted.margins
@@ -931,7 +931,7 @@ final class WebPDFConverter: NSObject, WKNavigationDelegate {
 
         // 2) Legacy binary `.doc`, `.ppt/.pptx`, `.xls/.xlsx` via WebKit with true A4 printable width
         //    and post-load DOM/CSS cleanup so floating shapes never overlap text and fonts stay true-scale.
-        progress("正在打开文档…")
+        progress(L10n("正在打开文档…"))
         settleDelay = 1.8
         if ext == "ppt" || ext == "pptx" {
             pageSize = CGSize(width: 842, height: 474)   // 16:9 slides, landscape

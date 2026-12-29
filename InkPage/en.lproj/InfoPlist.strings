@@ -1,0 +1,9 @@
+/* Markable en InfoPlist Localization */
+
+"CFBundleDisplayName" = "Markable";
+"CFBundleName" = "Markable";
+"NSMicrophoneUsageDescription" = "Markable uses the microphone to record audio synced with your notes.";
+"NSPhotoLibraryUsageDescription" = "Markable reads images from your photo library to insert into notes.";
+"NSPhotoLibraryAddUsageDescription" = "Markable saves exported note images to your photo library.";
+"NSCameraUsageDescription" = "Markable uses the camera to scan paper documents and import them as notes.";
+"NSSpeechRecognitionUsageDescription" = "Markable uses speech recognition to transcribe recordings into text.";

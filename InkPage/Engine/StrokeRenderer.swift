@@ -3127,10 +3127,10 @@ enum StrokeRenderer {
             context.addLine(to: CGPoint(x: rect.maxX - 14, y: bottomY))
             context.strokePath()
 
-            drawTemplateLabel("主题 / 日期", at: CGPoint(x: rect.minX + 20, y: rect.minY + 18), color: labelColor, size: 10)
-            drawTemplateLabel("线索 / 关键词", at: CGPoint(x: rect.minX + 20, y: headerY + 8), color: labelColor, size: 9.5)
-            drawTemplateLabel("课堂笔记", at: CGPoint(x: cueX + 12, y: headerY + 8), color: labelColor, size: 9.5)
-            drawTemplateLabel("总结复盘", at: CGPoint(x: rect.minX + 20, y: bottomY + 7), color: labelColor, size: 9.5)
+            drawTemplateLabel(L10n("主题 / 日期"), at: CGPoint(x: rect.minX + 20, y: rect.minY + 18), color: labelColor, size: 10)
+            drawTemplateLabel(L10n("线索 / 关键词"), at: CGPoint(x: rect.minX + 20, y: headerY + 8), color: labelColor, size: 9.5)
+            drawTemplateLabel(L10n("课堂笔记"), at: CGPoint(x: cueX + 12, y: headerY + 8), color: labelColor, size: 9.5)
+            drawTemplateLabel(L10n("总结复盘"), at: CGPoint(x: rect.minX + 20, y: bottomY + 7), color: labelColor, size: 9.5)
 
         case .twoColumn:
             // Mistake / Study Two-Column Layout: Left (Question / Source) | Right (Solution / Reflection)
@@ -3157,8 +3157,8 @@ enum StrokeRenderer {
             context.addLine(to: CGPoint(x: midX, y: rect.maxY - 14))
             context.strokePath()
 
-            drawTemplateLabel("原题 / 要点", at: CGPoint(x: rect.minX + 20, y: rect.minY + 18), color: labelColor, size: 10)
-            drawTemplateLabel("解析 / 错因反思", at: CGPoint(x: midX + 14, y: rect.minY + 18), color: labelColor, size: 10)
+            drawTemplateLabel(L10n("原题 / 要点"), at: CGPoint(x: rect.minX + 20, y: rect.minY + 18), color: labelColor, size: 10)
+            drawTemplateLabel(L10n("解析 / 错因反思"), at: CGPoint(x: midX + 14, y: rect.minY + 18), color: labelColor, size: 10)
 
         case .ebbinghaus:
             // Ebbinghaus Spaced Repetition Review Table (1d, 2d, 4d, 7d, 15d, 30d)
@@ -3166,11 +3166,11 @@ enum StrokeRenderer {
             let topY = rect.minY + 56
             let tableW = rect.width - marginX * 2
             let contentColW = tableW * 0.46
-            let cycles = ["1天", "2天", "4天", "7天", "15天", "30天"]
+            let cycles = ["1天", "2天", "4天", "7天", "15天", "30天"].map { L10n($0) }
             let cycleW = (tableW - contentColW) / CGFloat(cycles.count)
             let rowH = max(24, spacing)
 
-            drawTemplateLabel("艾宾浩斯遗忘曲线复习表", at: CGPoint(x: rect.minX + marginX, y: rect.minY + 20), color: strongAxisColor, size: 12)
+            drawTemplateLabel(L10n("艾宾浩斯遗忘曲线复习表"), at: CGPoint(x: rect.minX + marginX, y: rect.minY + 20), color: strongAxisColor, size: 12)
 
             // Outer frame & header row
             context.setStrokeColor(strongAxisColor.withAlphaComponent(0.45).cgColor)
@@ -3183,7 +3183,7 @@ enum StrokeRenderer {
             context.addLine(to: CGPoint(x: rect.maxX - marginX, y: headerBottom))
             context.strokePath()
 
-            drawTemplateLabel("知识点 / 章节", at: CGPoint(x: rect.minX + marginX + 8, y: topY + 7), color: labelColor, size: 9.5)
+            drawTemplateLabel(L10n("知识点 / 章节"), at: CGPoint(x: rect.minX + marginX + 8, y: topY + 7), color: labelColor, size: 9.5)
             for (idx, title) in cycles.enumerated() {
                 let cx = rect.minX + marginX + contentColW + CGFloat(idx) * cycleW
                 context.setStrokeColor(lineColor.cgColor)

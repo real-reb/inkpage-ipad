@@ -15,10 +15,10 @@ enum AudioArchiveExporter {
 
         var errorDescription: String? {
             switch self {
-            case .readerSetupFailed: return "无法读取录音音频轨道。"
-            case .lameInitFailed: return "MP3 编码器初始化失败。"
-            case .zipWriteFailed: return "创建导出压缩包失败。"
-            case .zipReadFailed: return "无法解析压缩包或 .mark 文件。"
+            case .readerSetupFailed: return L10n("无法读取录音音频轨道。")
+            case .lameInitFailed: return L10n("MP3 编码器初始化失败。")
+            case .zipWriteFailed: return L10n("创建导出压缩包失败。")
+            case .zipReadFailed: return L10n("无法解析压缩包或 .mark 文件。")
             }
         }
     }
