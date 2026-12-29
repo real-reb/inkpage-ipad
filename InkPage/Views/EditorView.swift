@@ -287,7 +287,7 @@ private struct ViewportHUDOverlay: View {
                 .accessibilityLabel("缩放比例 \(hud.zoomPercentage)%，点按重置为 100%")
             }
             if let toast = hud.gestureToast {
-                Text(toast)
+                Text(LocalizedStringKey(toast))
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.primary)
                     .padding(.horizontal, 14)
@@ -961,6 +961,10 @@ private struct EditorWorkspaceView: View {
             translateShareText: $translateShareText,
             activeViewModel: activeViewModel,
             onWebSearch: presentWebSearch(for:)
+        ))
+        .modifier(EditorOnboardingModifier(
+            activeViewModel: activeViewModel,
+            showingBrushPopover: showingBrushPopover
         ))
         .onChange(of:activeViewModel.focusToken) { _ in focused.toggle() }
         .onChange(of:activeViewModel.switchToken) { _ in
@@ -2057,6 +2061,7 @@ private struct EditorWorkspaceView: View {
                     }
                     Button { history = true } label: { Label("版本历史", systemImage: "clock.arrow.circlepath") }
                     Button { details = true } label: { Label("笔记信息", systemImage: "info.circle") }
+                    Button { OnboardingTourManager.shared.openShowcase() } label: { Label("功能概览与新手引导", systemImage: "questionmark.circle") }
                     Button { showingGlobalSettings = true } label: { Label("笔记设置", systemImage: "gearshape") }
                 }
 
@@ -2168,6 +2173,7 @@ private struct EditorWorkspaceView: View {
         .padding(.horizontal, 8)
         .padding(.vertical, 5)
         .liquidGlass(cornerRadius: 999, interactive: true)
+        .onboardingAnchor(.editorTopRightCapsule)
         .popover(isPresented: $showingLayers) {
             LayersPanel(viewModel: activeViewModel)
                 .frame(width: 340, height: 480)
@@ -3463,6 +3469,15 @@ private struct EditorWorkspaceView: View {
 
     private func toolButton(_ kind: ToolKind) -> some View {
         let selected = tool == kind
+        let primaryBrushTool = settings.visibleOrderedTools.first(where: {
+            $0 == .calligraphyBrush || $0 == .aeroPen || $0 == .fountainPen
+        }) ?? .calligraphyBrush
+        let anchorID: OnboardingAnchorID? = {
+            if kind == primaryBrushTool { return .editorBrushTools }
+            if kind == .lasso { return .editorLassoTool }
+            if kind == .tape { return .editorTapeTool }
+            return nil
+        }()
         return Button {
             if selected {
                 if kind.hasSecondaryOptionsRow {
@@ -3498,7 +3513,8 @@ private struct EditorWorkspaceView: View {
                 }
                 .foregroundStyle(selected ? Color.markAccent : Color.primary)
         }
-        .accessibilityLabel(kind.title)
+        .modifier(OptionalOnboardingAnchorModifier(anchorID: anchorID))
+        .accessibilityLabel(Text(LocalizedStringKey(kind.title)))
     }
 
     // MARK: - Per-Tool Color Swatches (Tap Selected for Palette + Drag to Reorder)
@@ -4348,9 +4364,9 @@ private struct EditorWorkspaceView: View {
                         case .screenshot: activeViewModel.screenshotSelection()
                         }
                     } label: {
-                        Text(action.rawValue)
+                        Text(LocalizedStringKey(action.rawValue))
                     }
-                    .accessibilityLabel(action.rawValue)
+                    .accessibilityLabel(Text(LocalizedStringKey(action.rawValue)))
                 }
             }
             .buttonStyle(SelectionActionStyle(width: 52))
@@ -4726,7 +4742,7 @@ private struct EditorWorkspaceView: View {
                                 Button {
                                     activeViewModel.alignSelectedObjects(mode)
                                 } label: {
-                                    Label(mode.title, systemImage: mode.systemImage)
+                                    Label(LocalizedStringKey(mode.title), systemImage: mode.systemImage)
                                 }
                             }
                         }
@@ -4735,13 +4751,13 @@ private struct EditorWorkspaceView: View {
                                 Button {
                                     activeViewModel.alignSelectedObjects(.distributeH)
                                 } label: {
-                                    Label(EditorViewModel.MultiObjectAlignment.distributeH.title,
+                                    Label(LocalizedStringKey(EditorViewModel.MultiObjectAlignment.distributeH.title),
                                           systemImage: EditorViewModel.MultiObjectAlignment.distributeH.systemImage)
                                 }
                                 Button {
                                     activeViewModel.alignSelectedObjects(.distributeV)
                                 } label: {
-                                    Label(EditorViewModel.MultiObjectAlignment.distributeV.title,
+                                    Label(LocalizedStringKey(EditorViewModel.MultiObjectAlignment.distributeV.title),
                                           systemImage: EditorViewModel.MultiObjectAlignment.distributeV.systemImage)
                                 }
                             }
@@ -5694,7 +5710,7 @@ private struct EditorWorkspaceView: View {
                         Text(dragged.title)
                             .font(.subheadline.weight(.semibold))
                             .lineLimit(1)
-                        Text(activeZone?.title ?? "向右拖到画布释放以双开")
+                        Text(LocalizedStringKey(activeZone?.title ?? "向右拖到画布释放以双开"))
                             .font(.caption2.weight(.medium))
                             .foregroundStyle(activeZone != nil ? Color.markAccent : .secondary)
                     }
@@ -5774,7 +5790,7 @@ private struct EditorWorkspaceView: View {
                 VStack(spacing: 8) {
                     Image(systemName: zone.icon)
                         .font(.system(size: 32, weight: .semibold))
-                    Text(zone.title)
+                    Text(LocalizedStringKey(zone.title))
                         .font(.headline)
                 }
                 .foregroundStyle(Color.markAccent)
@@ -6839,7 +6855,7 @@ struct NotabilityBrushPopover: View {
                         set: { viewModel.settings.highlighterBlendMode = $0 }
                     )) {
                         ForEach(HighlighterBlendMode.allCases) { mode in
-                            Text(mode.title).tag(mode)
+                            Text(LocalizedStringKey(mode.title)).tag(mode)
                         }
                     }
                     .pickerStyle(.segmented)
@@ -7109,7 +7125,7 @@ struct NotabilityBrushPopover: View {
                     Text("石墨预设")
                         .font(.caption.weight(.semibold))
                     Spacer()
-                    Text(viewModel.settings.activePencilPreset?.subtitle ?? "自定义")
+                    Text(LocalizedStringKey(viewModel.settings.activePencilPreset?.subtitle ?? "自定义"))
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
@@ -7119,7 +7135,7 @@ struct NotabilityBrushPopover: View {
                         Button {
                             viewModel.settings.applyPencilPreset(preset)
                         } label: {
-                            Text(preset.rawValue)
+                            Text(LocalizedStringKey(preset.rawValue))
                                 .font(.caption.weight(isSelected ? .semibold : .regular))
                                 .foregroundStyle(isSelected ? tealAccent : .primary)
                                 .frame(maxWidth: .infinity)
@@ -7438,7 +7454,7 @@ struct EditorSettingsSheet: View {
                                             .foregroundStyle(.white)
                                     }
                                 }
-                                Text(preset.name)
+                                Text(LocalizedStringKey(preset.name))
                                     .font(.system(size: 10, weight: isSelected ? .semibold : .regular))
                                     .foregroundStyle(isSelected ? Color.primary : Color.secondary)
                                     .lineLimit(1)
@@ -7731,6 +7747,14 @@ struct EditorSettingsSheet: View {
                             if !CompetitionBuild.isEnabled {
                                 LabeledContent("会员计划", value: subscription.planDisplayName)
                             }
+                            Button {
+                                dismiss()
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                                    OnboardingTourManager.shared.openShowcase()
+                                }
+                            } label: {
+                                Label("功能概览与新手引导", systemImage: "sparkles")
+                            }
                         }
                         Section {
                             LabeledContent("崩溃 / 异常退出记录", value: "\(diagCounts.crashes) 条")
@@ -7788,7 +7812,7 @@ struct EditorSettingsSheet: View {
                 .environment(\.defaultMinListRowHeight, 48)
                 .scrollContentBackground(.hidden)
                 .background(Color(uiColor: .systemGroupedBackground))
-            .navigationTitle(pane.rawValue)
+            .navigationTitle(LocalizedStringKey(pane.rawValue))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 if !wide && narrowDetail != nil {
@@ -7856,7 +7880,7 @@ struct EditorSettingsSheet: View {
                         HStack(spacing: 12) {
                             MarkTool(tool:kind).frame(width:24,height:24).opacity(isVisible ? 1 : 0.45)
                                 .foregroundStyle(isVisible ? Color.markAccent : .secondary)
-                            Text(kind.title)
+                            Text(LocalizedStringKey(kind.title))
                                 .foregroundStyle(isVisible ? .primary : .secondary)
                             Spacer()
                             Toggle("", isOn: Binding(
@@ -9498,7 +9522,7 @@ struct ExportOptionsView: View {
             Section {
                 Picker(selection: $exportFormat) {
                     ForEach(ExportFormat.allCases) { fmt in
-                        Text(fmt.title).tag(fmt)
+                        Text(LocalizedStringKey(fmt.title)).tag(fmt)
                     }
                 } label: { Label("格式", systemImage: "doc") }
             } header: {
@@ -9855,7 +9879,7 @@ private struct NotabilityExportProgressOverlay: View {
                     .tint(accentColor)
 
                 HStack(spacing: 8) {
-                    Text(stageText)
+                    Text(LocalizedStringKey(stageText))
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
@@ -9878,6 +9902,60 @@ private struct NotabilityExportProgressOverlay: View {
             .shadow(color: .black.opacity(isDark ? 0.48 : 0.18), radius: 28, y: 14)
             .padding(.horizontal, 24)
         }
+    }
+}
+
+private struct OptionalOnboardingAnchorModifier: ViewModifier {
+    let anchorID: OnboardingAnchorID?
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if let anchorID {
+            content.onboardingAnchor(anchorID)
+        } else {
+            content
+        }
+    }
+}
+
+private struct EditorOnboardingModifier: ViewModifier {
+    @ObservedObject var activeViewModel: EditorViewModel
+    let showingBrushPopover: Bool
+    @ObservedObject private var tour = OnboardingTourManager.shared
+
+    func body(content: Content) -> some View {
+        content
+            .overlayPreferenceValue(OnboardingAnchorKey.self) { anchors in
+                OnboardingCoachOverlay(anchors: anchors, inEditor: true, tour: tour)
+            }
+            .sheet(isPresented: $tour.showingShowcase) {
+                OnboardingShowcaseView(
+                    inEditor: true,
+                    onStartInteractiveTour: {
+                        tour.startInteractiveTour(fromInsideEditor: true)
+                    },
+                    onOpenDemoNote: nil
+                )
+                .presentationDetents([.large])
+            }
+            .onAppear {
+                tour.notifyEnteredEditor(inkVersion: activeViewModel.inkVersion)
+            }
+            .onChange(of: activeViewModel.inkVersion) { newVal in
+                tour.notifyInkVersionChanged(newVal)
+            }
+            .onChange(of: activeViewModel.settings.selectedTool) { newTool in
+                tour.notifyToolOrPopoverInteracted(tool: newTool)
+            }
+            .onChange(of: showingBrushPopover) { open in
+                if open {
+                    tour.notifyToolOrPopoverInteracted(tool: activeViewModel.settings.selectedTool, openedBrushPopover: true)
+                }
+            }
+            .onChange(of: activeViewModel.selection != nil) { hasSel in
+                if hasSel {
+                    tour.notifySelectionCreated()
+                }
+            }
     }
 }
 
@@ -10203,7 +10281,7 @@ private struct WritingPreferences:View {
                 Preference("擦除后切回上一工具","autoReturnPen")
                 Picker("荧光笔混合模式", selection: $settings.highlighterBlendMode) {
                     ForEach(HighlighterBlendMode.allCases) { mode in
-                        Text(mode.title).tag(mode)
+                        Text(LocalizedStringKey(mode.title)).tag(mode)
                     }
                 }
             }
@@ -10226,7 +10304,7 @@ enum EditorDefaults {
     static func title(board:Bool) -> String {
         let d = UserDefaults.standard
         let base = d.string(forKey:board ? "boardTitle" : "noteTitle")?.trimmingCharacters(in:.whitespacesAndNewlines) ?? ""
-        let name = base.isEmpty ? (board ? "新白板" : "笔记") : base
+        let name = base.isEmpty ? NSLocalizedString(board ? "新白板" : "笔记", comment: "") : base
         let now = Date()
         let parts = [(d.string(forKey:"titleDate") ?? "后置",now.formatted(date:.long,time:.omitted)),
                      (d.string(forKey:"titleTime") ?? "无",now.formatted(date:.omitted,time:.shortened))]
@@ -10254,7 +10332,7 @@ private struct TitlePreferences:View {
     }
     private func position(_ label:String,_ selection:Binding<String>) -> some View {
         Picker(label,selection:selection) {
-            ForEach(["无","前置","后置"],id:\.self) { Text($0).tag($0) }
+            ForEach(["无","前置","后置"],id:\.self) { Text(LocalizedStringKey($0)).tag($0) }
         }
     }
 }
@@ -10264,8 +10342,8 @@ private struct TemplatePreferences:View {
     @AppStorage("boardTemplate") private var board = PageTemplate.dotted
     var body:some View {
         Form {
-            Picker("笔记",selection:$note) { ForEach(PageTemplate.allCases) { Text($0.title).tag($0) } }
-            Picker("白板",selection:$board) { ForEach(PageTemplate.allCases) { Text($0.title).tag($0) } }
+            Picker("笔记",selection:$note) { ForEach(PageTemplate.allCases) { Text(LocalizedStringKey($0.title)).tag($0) } }
+            Picker("白板",selection:$board) { ForEach(PageTemplate.allCases) { Text(LocalizedStringKey($0.title)).tag($0) } }
         }.navigationTitle("默认模板")
     }
 }

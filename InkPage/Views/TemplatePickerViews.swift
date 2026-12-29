@@ -222,12 +222,12 @@ struct NoteTemplatePickerSheet: View {
             .frame(maxWidth: .infinity)
             .frame(height: 236)
             VStack(spacing: 4) {
-                Text(draftStyle.template.title)
+                Text(LocalizedStringKey(draftStyle.template.title))
                     .font(.headline)
                     .lineLimit(1)
                     .minimumScaleFactor(0.85)
                 if !isWhiteboard {
-                    Text("\(draftStyle.sheetSize ?? "A4") · \(draftStyle.landscape == true ? "横向" : "纵向")")
+                    Text("\(draftStyle.sheetSize ?? "A4") · \(NSLocalizedString(draftStyle.landscape == true ? "横向" : "纵向", comment: ""))")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
@@ -299,7 +299,7 @@ struct NoteTemplatePickerSheet: View {
                                         )
                                     )
                                     .shadow(color: .black.opacity(0.08), radius: 2, y: 1)
-                                Text(preset.name)
+                                Text(LocalizedStringKey(preset.name))
                                     .font(.caption2)
                                     .foregroundStyle(active ? Color.markAccent : .secondary)
                             }
@@ -361,7 +361,7 @@ struct NoteTemplatePickerSheet: View {
             ForEach(TemplateCategory.allCases) { category in
                 let items = templates.filter { $0.category == category && $0 != .lined }
                 if !items.isEmpty {
-                    Text(category.rawValue).font(.headline)
+                    Text(LocalizedStringKey(category.rawValue)).font(.headline)
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: colMin), spacing: 16)], spacing: 16) {
                         ForEach(items) { template in
                             tile(template, title: template.title)
@@ -439,10 +439,10 @@ struct NoteTemplatePickerSheet: View {
             .frame(maxWidth: .infinity)
             .frame(height: 236)
             VStack(spacing: 4) {
-                Text(coverEnabled ? selectedCoverStyle.title : "未启用封面")
+                Text(LocalizedStringKey(coverEnabled ? selectedCoverStyle.title : "未启用封面"))
                     .font(.headline)
                     .lineLimit(1)
-                Text("\(draftStyle.sheetSize ?? "A4") · \(draftStyle.landscape == true ? "横向" : "纵向")")
+                Text("\(draftStyle.sheetSize ?? "A4") · \(NSLocalizedString(draftStyle.landscape == true ? "横向" : "纵向", comment: ""))")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
@@ -534,7 +534,7 @@ struct NoteTemplatePickerSheet: View {
             ForEach(CoverCategory.allCases) { category in
                 let items = CoverStyle.allCases.filter { $0.category == category }
                 if !items.isEmpty {
-                    Text(category.rawValue).font(.headline)
+                    Text(LocalizedStringKey(category.rawValue)).font(.headline)
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: galleryColumnMinWidth), spacing: 16)], spacing: 16) {
                         ForEach(items) { cover in
                             let previewHex = (cover == selectedCoverStyle) ? selectedCoverColorHex : cover.defaultColorHex
@@ -790,7 +790,7 @@ struct NoteTemplatePickerSheet: View {
                     ToolbarItem(placement: .principal) {
                         Picker("模板分区", selection: $activeSection) {
                             ForEach(PickerSection.allCases) { sec in
-                                Text(sec.rawValue).tag(sec)
+                                Text(LocalizedStringKey(sec.rawValue)).tag(sec)
                             }
                         }
                         .pickerStyle(.segmented)

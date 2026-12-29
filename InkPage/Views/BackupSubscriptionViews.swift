@@ -95,7 +95,7 @@ struct BackupSettingsPane: View {
 
                 Picker("备份格式", selection: $cloudSync.backupFormat) {
                     ForEach(MarkBackupFormat.allCases) { fmt in
-                        Text(fmt.title).tag(fmt)
+                        Text(LocalizedStringKey(fmt.title)).tag(fmt)
                     }
                 }
 

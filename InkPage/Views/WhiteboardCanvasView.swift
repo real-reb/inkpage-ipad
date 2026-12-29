@@ -37,7 +37,7 @@ struct WhiteboardCanvasView: UIViewRepresentable {
         style.image = UIImage(systemName:"scope")
         style.cornerStyle = .capsule
         let center = UIButton(configuration:style)
-        center.accessibilityLabel = "回到白板中心"
+        center.accessibilityLabel = NSLocalizedString("回到白板中心", comment: "")
         center.isHidden = true
         center.translatesAutoresizingMaskIntoConstraints = false
         center.addTarget(context.coordinator,action:#selector(Coordinator.recenter),for:.touchUpInside)

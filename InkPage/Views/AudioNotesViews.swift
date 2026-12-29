@@ -316,7 +316,7 @@ struct AudioTuningView: View {
                         Button {
                             audio.applyTuningPreset(preset)
                         } label: {
-                            Text(preset.rawValue)
+                            Text(LocalizedStringKey(preset.rawValue))
                                 .font(.subheadline.weight(.medium))
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 9)

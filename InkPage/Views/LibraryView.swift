@@ -103,6 +103,7 @@ struct LibraryView: View {
     @Environment(\.colorScheme) private var colorScheme
     @EnvironmentObject private var store: DocumentStore
     @ObservedObject private var searchIndex = GlobalSearchService.shared
+    @ObservedObject private var onboardingTour = OnboardingTourManager.shared
     @State private var showingImporter = false
     @State private var pendingImportRequest: ImportRequest?
     @State private var pendingMarkdownURLs: [URL] = []
@@ -316,7 +317,7 @@ struct LibraryView: View {
                         tab = option
                         selectedItemIDs.removeAll()
                     } label: {
-                        Text(option.rawValue).font(.headline)
+                        Text(LocalizedStringKey(option.rawValue)).font(.headline)
                             .foregroundStyle(option == tab ? Color.primary : Color.secondary)
                             .frame(minHeight: 44)
                             .overlay(alignment: .bottom) {
@@ -566,6 +567,12 @@ struct LibraryView: View {
             }
             .onAppear {
                 searchIndex.refreshIndex(for: store.items, store: store, runBackgroundOCR: true)
+                if !CommandLine.arguments.contains("-InkPageListCheck") {
+                    onboardingTour.triggerFirstLaunchShowcaseIfNeeded()
+                }
+            }
+            .overlayPreferenceValue(OnboardingAnchorKey.self) { anchors in
+                OnboardingCoachOverlay(anchors: anchors, inEditor: false, tour: onboardingTour)
             }
             .onChange(of: store.items.count) { _ in
                 searchIndex.refreshIndex(for: store.items, store: store, runBackgroundOCR: true)
@@ -685,6 +692,21 @@ struct LibraryView: View {
             }
             .sheet(isPresented: $showingSettings) {
                 LibrarySettingsSheet()
+            }
+            .sheet(isPresented: $onboardingTour.showingShowcase) {
+                OnboardingShowcaseView(
+                    inEditor: false,
+                    onStartInteractiveTour: {
+                        if openQuickItem { openQuickItem = false }
+                        isHome = true
+                        selectedFolder = nil
+                        onboardingTour.startInteractiveTour(fromInsideEditor: false)
+                    },
+                    onOpenDemoNote: {
+                        openNew(store.demoItem())
+                    }
+                )
+                .presentationDetents([.large])
             }
             .sheet(item: $libraryInfoTarget) { target in
                 NoteDetails(item: target, store: store, history: false)
@@ -1073,8 +1095,21 @@ struct LibraryView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel("手势与使用技巧")
                 .popover(isPresented: $showingTips) {
-                    QuickTipsPopover()
-                        .frame(width: min(340, max(280, layoutWidth - 32)))
+                    QuickTipsPopover(
+                        onStartTour: {
+                            showingTips = false
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+                                onboardingTour.startInteractiveTour(fromInsideEditor: false)
+                            }
+                        },
+                        onOpenShowcase: {
+                            showingTips = false
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+                                onboardingTour.openShowcase()
+                            }
+                        }
+                    )
+                    .frame(width: min(360, max(280, layoutWidth - 32)))
                 }
             }
             .padding(.horizontal, 12)
@@ -1493,9 +1528,9 @@ struct LibraryView: View {
                                         sortMode = mode
                                     } label: {
                                         if sortMode == mode {
-                                            Label(mode.rawValue, systemImage: "checkmark")
+                                            Label(LocalizedStringKey(mode.rawValue), systemImage: "checkmark")
                                         } else {
-                                            Text(mode.rawValue)
+                                            Text(LocalizedStringKey(mode.rawValue))
                                         }
                                     }
                                 }
@@ -1706,7 +1741,7 @@ struct LibraryView: View {
                                     openNew(hit.item, page: hit.pageIndex)
                                 } label: {
                                     HStack(spacing: 12) {
-                                        Label(hit.kind.rawValue, systemImage: hit.kind.systemImage)
+                                        Label(LocalizedStringKey(hit.kind.rawValue), systemImage: hit.kind.systemImage)
                                             .font(.caption2.weight(.semibold))
                                             .padding(.horizontal, 9)
                                             .padding(.vertical, 5)
@@ -1847,12 +1882,12 @@ struct LibraryView: View {
                             .frame(width: 34, height: 34)
                             .background(Color.markAccent.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(card.title)
+                            Text(LocalizedStringKey(card.title))
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(.primary)
                                 .lineLimit(1)
                             if !isUltraNarrow {
-                                Text(card.subtitle)
+                                Text(LocalizedStringKey(card.subtitle))
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
@@ -2166,6 +2201,7 @@ struct LibraryView: View {
         .frame(width: targetWidth, height: targetHeight)
         .modifier(LibraryNewButtonGlassModifier(themeHex: appTheme.themeHex, isDark: colorScheme == .dark))
         .id("new-btn-\(appTheme.themeHex)-\(colorScheme == .dark ? 1 : 0)-\(iconOnly ? 1 : 0)-\(isCompactHeader ? 1 : 0)")
+        .onboardingAnchor(.libraryNewButton)
         .accessibilityLabel("新建")
     }
 
@@ -2712,7 +2748,7 @@ private final class NewCreationUIButton: UIView {
         iconView.tintColor = .white
         iconView.isUserInteractionEnabled = false
 
-        titleLabel.text = "新建"
+        titleLabel.text = NSLocalizedString("新建", comment: "")
         titleLabel.textColor = .white
         titleLabel.isUserInteractionEnabled = false
 
@@ -2776,22 +2812,22 @@ private final class NewCreationUIButton: UIView {
     private func makeRowItems() -> [CreationMenuOverlayView.RowItem] {
         let symCfg = UIImage.SymbolConfiguration(pointSize: 16, weight: .regular)
         return [
-            .init(title: "无限白板",
+            .init(title: NSLocalizedString("无限白板", comment: ""),
                   icon: UIImage(systemName: "rectangle.dashed", withConfiguration: symCfg),
                   hasDividerAfter: false) { [weak self] in self?.onCreateWhiteboard?() },
-            .init(title: "新建笔记（选纸张）",
+            .init(title: NSLocalizedString("新建笔记（选纸张）", comment: ""),
                   icon: UIImage(systemName: "doc.badge.plus", withConfiguration: symCfg),
                   hasDividerAfter: true) { [weak self] in self?.onCreateNotebookPicker?() },
-            .init(title: "导入文件",
+            .init(title: NSLocalizedString("导入文件", comment: ""),
                   icon: UIImage(systemName: "square.and.arrow.down", withConfiguration: symCfg),
                   hasDividerAfter: false) { [weak self] in self?.onImportFile?() },
-            .init(title: "从相册导入图片",
+            .init(title: NSLocalizedString("从相册导入图片", comment: ""),
                   icon: UIImage(systemName: "photo.on.rectangle", withConfiguration: symCfg),
                   hasDividerAfter: false) { [weak self] in self?.onImportPhoto?() },
-            .init(title: "相机扫描文档",
+            .init(title: NSLocalizedString("相机扫描文档", comment: ""),
                   icon: UIImage(systemName: "doc.viewfinder", withConfiguration: symCfg),
                   hasDividerAfter: true) { [weak self] in self?.onScanDocument?() },
-            .init(title: "新建文件夹",
+            .init(title: NSLocalizedString("新建文件夹", comment: ""),
                   icon: UIImage(systemName: "folder.badge.plus", withConfiguration: symCfg),
                   hasDividerAfter: false) { [weak self] in self?.onCreateFolder?() }
         ]
@@ -3019,10 +3055,41 @@ private struct LibrarySettingsSheet: View {
 }
 
 private struct QuickTipsPopover: View {
+    var onStartTour: (() -> Void)? = nil
+    var onOpenShowcase: (() -> Void)? = nil
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("使用与手势指南")
                 .font(.headline)
+
+            if onStartTour != nil || onOpenShowcase != nil {
+                HStack(spacing: 8) {
+                    if let onStartTour {
+                        Button(action: onStartTour) {
+                            Label("分步交互引导", systemImage: "hand.point.up.left.fill")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Color.white)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 8)
+                                .background(Color.markAccent, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    if let onOpenShowcase {
+                        Button(action: onOpenShowcase) {
+                            Label("功能概览", systemImage: "sparkles")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Color.markAccent)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 8)
+                                .background(Color.markAccent.opacity(0.14), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                Divider()
+            }
             tipRow(icon: "scribble.variable", title: "笔刷防抖与样式",
                    detail: "在笔记中点击笔刷栏右侧的波浪线按钮（或再次点按当前笔），即可调整样式与防抖。")
             tipRow(icon: "pencil.tip.crop.circle", title: "Apple Pencil 快捷橡皮",

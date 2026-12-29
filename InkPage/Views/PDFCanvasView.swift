@@ -1486,7 +1486,11 @@ struct PDFCanvasView: UIViewRepresentable {
                 }
             }
             let pct = Int(min(100, round(fingerPull / max(1, threshold) * 100)))
-            pullHint.text = "    " + (next == 0 ? "滑动添加(\(pct)%)" : "松开") + (first ? "上一页" : "下一页")
+            let actionPrefix = next == 0
+                ? String(format: NSLocalizedString("滑动添加 (%d%%)", comment: ""), pct)
+                : NSLocalizedString("松开", comment: "")
+            let pageDirection = NSLocalizedString(first ? "上一页" : "下一页", comment: "")
+            pullHint.text = "    \(actionPrefix) \(pageDirection)"
         }
 
         @objc private func updateGlide(_ pan: UIPanGestureRecognizer) {

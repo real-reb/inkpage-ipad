@@ -183,7 +183,7 @@ struct ImportSheetView: View {
                                 Spacer()
                                 Picker("插入位置", selection: $insertPosition) {
                                     ForEach(ImportInsertPosition.allCases) { pos in
-                                        Text(pos.rawValue).tag(pos)
+                                        Text(LocalizedStringKey(pos.rawValue)).tag(pos)
                                     }
                                 }
                                 .pickerStyle(.segmented)
@@ -208,15 +208,15 @@ struct ImportSheetView: View {
                                         marginPreset = preset
                                     } label: {
                                         if preset == marginPreset {
-                                            Label(preset.rawValue, systemImage: "checkmark")
+                                            Label(LocalizedStringKey(preset.rawValue), systemImage: "checkmark")
                                         } else {
-                                            Text(preset.rawValue)
+                                            Text(LocalizedStringKey(preset.rawValue))
                                         }
                                     }
                                 }
                             } label: {
                                 HStack(spacing: 4) {
-                                    Text(marginPreset.rawValue)
+                                    Text(LocalizedStringKey(marginPreset.rawValue))
                                         .foregroundStyle(.secondary)
                                     Image(systemName: "chevron.up.chevron.down")
                                         .font(.caption2.weight(.semibold))
