@@ -977,8 +977,14 @@ struct PDFCanvasView: UIViewRepresentable {
                     }
                 }
                 self.externalErasedPages.insert(targetPage)
+                if allowCrossForward {
+                    for (otherPage, otherCanvas) in self.canvases where otherPage != targetPage {
+                        otherCanvas.clearEraserCursor()
+                    }
+                }
                 let modified = targetCanvas.applyExternalEraser(
-                    from: prevPoint, to: targetPoint, settings: settings, allowCrossPageForward: allowCrossForward)
+                    from: prevPoint, to: targetPoint, settings: settings,
+                    allowCrossPageForward: allowCrossForward, showCursor: allowCrossForward)
                 if modified {
                     self.syncCrossPageOverflow(useLiveEraseContent: true, immediateEraseRefresh: true)
                 }

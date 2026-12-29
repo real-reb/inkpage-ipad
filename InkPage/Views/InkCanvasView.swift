@@ -43,10 +43,12 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             paperView = nil
             if enabled, let ref = page?.pageRef {
                 let view = NightPDF(ref,frame:bounds.isEmpty ? CGRect(origin:.zero,size:pageSize) : bounds)
+                view.layer.zPosition = -20
                 insertSubview(view,at:0)
                 paperView = view
             }
         }
+        updateSeamHairlineLayer()
         invalidateSelectionDragCaches()
         clearNavigationLayer()
         invalidateCache()
@@ -444,12 +446,14 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let visible = showTopSeamHairline && !isInfiniteWhiteboard && bounds.width > 0
         seamHairlineLayer.isHidden = !visible
         if visible {
-            // 1.0pt page-space hairline anchored strictly inside `y >= 0` of this page (zPosition = -10),
+            // 1.0pt page-space hairline anchored strictly inside `y >= 0` of this page (zPosition = -1,
+            // strictly above NightPDF paperView at -20 and strictly beneath staticInkLayer/ink at >= 0),
             // so elevating either page during cross-page lasso/drag NEVER covers half the line or alters gap width!
             let lineH = max(1.0 / max(zoomRenderScale, 1.0), 1.0 * max(scaleY, 0.5))
             seamHairlineLayer.frame = CGRect(x: 0, y: 0, width: bounds.width, height: lineH)
-            seamHairlineLayer.backgroundColor = (night
-                ? UIColor.white.withAlphaComponent(0.18)
+            let darkSurface = night || paperStyle.isDarkBackground
+            seamHairlineLayer.backgroundColor = (darkSurface
+                ? UIColor.white.withAlphaComponent(0.28)
                 : UIColor.black.withAlphaComponent(0.145)).cgColor
         }
         CATransaction.commit()
@@ -903,8 +907,13 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             context.restoreGState()
         }
     }
+    func clearEraserCursor() {
+        eraserCenter = nil
+        updateEraserCursorLayer(center: nil, settings: nil)
+    }
+
     @discardableResult
-    func applyExternalEraser(from prevPoint: CGPoint?, to point: CGPoint, settings: ToolSettings, allowCrossPageForward: Bool = false) -> Bool {
+    func applyExternalEraser(from prevPoint: CGPoint?, to point: CGPoint, settings: ToolSettings, allowCrossPageForward: Bool = false, showCursor: Bool = true) -> Bool {
         if !isErasing {
             isErasing = true
             seamBridgeLayer.isHidden = true
@@ -914,7 +923,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         if let prevPoint {
             previousEraserPoint = prevPoint
         }
-        let result = applyEraser(at: point, settings: settings, allowCrossPageForward: allowCrossPageForward)
+        let result = applyEraser(at: point, settings: settings, allowCrossPageForward: allowCrossPageForward, showCursor: showCursor)
         return result.modified
     }
     func finishExternalEraser() {
@@ -2406,7 +2415,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         seamBridgeLayer.zPosition = 2
         layer.insertSublayer(seamBridgeLayer, above: staticInkLayer)
         seamHairlineLayer.isHidden = true
-        seamHairlineLayer.zPosition = -10
+        seamHairlineLayer.zPosition = -1
         layer.insertSublayer(seamHairlineLayer, below: staticInkLayer)
         surface.layer.addSublayer(navigationLayer)
         layer.addSublayer(dragLayer)
@@ -10610,15 +10619,21 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             var batchModified = false
             var batchFullRedraw = false
             var lastLocalCenter: CGPoint?
+            var crossedToOtherPage = false
             for touch in coalesced {
                 let loc = touch.location(in: self)
                 if !isInfiniteWhiteboard, !bounds.contains(loc),
                    let cross = onCrossPageLookup?(loc, self), cross.pageIndex != pageIndex {
+                    crossedToOtherPage = true
+                    lastLocalCenter = nil
                     let prevCrossPt = externalCrossErasePrevPoints[cross.pageIndex]
                     externalCrossErasePrevPoints[cross.pageIndex] = cross.pagePoint
                     onCrossPageErasePoint?(cross.pageIndex, prevCrossPt, cross.pagePoint, settings, true)
                 } else {
-                    externalCrossErasePrevPoints.removeAll()
+                    if !externalCrossErasePrevPoints.isEmpty {
+                        externalCrossErasePrevPoints.removeAll()
+                        onCrossPageNeighbors?(self)?.forEach { $0.clearEraserCursor() }
+                    }
                     let pt = pagePoint(from: loc)
                     lastLocalCenter = pt
                     let res = applyEraser(at: pt, settings: settings, deferDisplay: true)
@@ -10634,6 +10649,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             }
             if let lastLocalCenter {
                 updateEraserCursorLayer(center: lastLocalCenter, settings: settings)
+            } else if crossedToOtherPage {
+                clearEraserCursor()
             }
             return
         case .lasso:
@@ -12431,10 +12448,12 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
 
     @discardableResult
-    private func applyEraser(at center: CGPoint, settings: ToolSettings, deferDisplay: Bool = false, allowCrossPageForward: Bool = true) -> (modified: Bool, damage: CGRect, fullRedraw: Bool) {
+    private func applyEraser(at center: CGPoint, settings: ToolSettings, deferDisplay: Bool = false, allowCrossPageForward: Bool = true, showCursor: Bool = true) -> (modified: Bool, damage: CGRect, fullRedraw: Bool) {
         let prev = previousEraserPoint
         previousEraserPoint = center
-        eraserCenter = center
+        if showCursor {
+            eraserCenter = center
+        }
         let radius = settings.width(for: .eraser) / 2
 
         // Forward eraser touches onto ANY neighbor-owned cross-page stroke or tape protruding onto this page!
@@ -12569,7 +12588,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             }
         }
         guard strokeModified || tapeRemoved || markupRemoved else {
-            if !deferDisplay {
+            if !deferDisplay && showCursor {
                 updateEraserCursorLayer(center: center, settings: settings)
             }
             return (false, .null, false)
@@ -12583,7 +12602,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }
         if !deferDisplay {
             flushEraserDisplay(damage: damage, fullRedraw: needsFull)
-            updateEraserCursorLayer(center: center, settings: settings)
+            if showCursor {
+                updateEraserCursorLayer(center: center, settings: settings)
+            }
         }
         return (true, damage, needsFull)
     }

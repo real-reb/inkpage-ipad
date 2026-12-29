@@ -9,6 +9,7 @@ final class InkStream {
         var widthIntegral = 0.0
         var length = 0.0
         var nibDamper = FlowBezierNibDamper(defaultDegrees: 35.0)
+        var history: [(point: InkPoint, length: Double)] = []
     }
     private var prefix: [(CGRect, CGPath, [CGPath], [BakedInkNode])] = []
     private(set) var deposits: [CGPath] = []
@@ -601,12 +602,23 @@ final class InkStream {
         let tangentSpan = (profiled || varHighlighter) ? max(0.8, stroke.baseWidth * 1.15) : max(1.2, stroke.baseWidth * 1.15)
         let cornerProbe = max(1.0, stroke.baseWidth * 2.2)
         let calDirTau = max(0.85, stroke.baseWidth * 0.52)
+        // Seamless cross-chunk causal history so `strideSize = 40` chunk boundaries never clamp lookback
+        // windows or reset calligraphy direction/velocity (eliminating periodic sawtooth width notches).
+        let hist = state.history
+        let histCount = hist.count
+        @inline(__always) func nodePoint(_ gIdx: Int) -> InkPoint {
+            gIdx < histCount ? hist[gIdx].point : points[gIdx - histCount]
+        }
+        @inline(__always) func nodeLength(_ gIdx: Int) -> Double {
+            gIdx < histCount ? hist[gIdx].length : lengths[gIdx - histCount]
+        }
         for (i, p) in points.enumerated() {
             var currentPointAzimuth = p.azimuth
+            let gi = histCount + i
             // Physical arc-length window for tangent & velocity kills sub-point micro-jitter sawteeth!
-            var lo = i
-            while lo > 0 && (lengths[i] - lengths[lo]) < tangentSpan { lo -= 1 }
-            let a = points[lo]
+            var lo = gi
+            while lo > 0 && (lengths[i] - nodeLength(lo)) < tangentSpan { lo -= 1 }
+            let a = nodePoint(lo)
             let segDist = i == 0 ? 0.0 : max(0.0, lengths[i] - lengths[i - 1])
             let rawV: Double
             let direction: Double
@@ -614,20 +626,24 @@ final class InkStream {
                 // Strictly causal backward arc-length velocity & arc-smoothed tangent for calligraphy:
                 // zero lookahead so already-drawn ink never changes width or chisel angle as new samples arrive.
                 let rawDir: Double
-                if lo < i {
+                if lo < gi {
                     let dt = max(0.002, p.time - a.time)
-                    rawV = max(0.0, lengths[i] - lengths[lo]) / dt
+                    rawV = max(0.0, lengths[i] - nodeLength(lo)) / dt
                     rawDir = atan2(p.y - a.y, p.x - a.x)
                 } else {
                     rawV = 0.0
-                    rawDir = (stroke.nibAngleDegrees ?? 45.0) * .pi / 180.0
+                    rawDir = state.direction ?? ((stroke.nibAngleDegrees ?? 45.0) * .pi / 180.0)
                 }
-                if let prevDir = state.direction, segDist > 0 {
-                    let alpha = 1.0 - exp(-segDist / calDirTau)
-                    let diff = atan2(sin(rawDir - prevDir), cos(rawDir - prevDir))
-                    let nextDir = prevDir + diff * alpha
-                    state.direction = nextDir
-                    direction = nextDir
+                if let prevDir = state.direction {
+                    if segDist > 0 {
+                        let alpha = 1.0 - exp(-segDist / calDirTau)
+                        let diff = atan2(sin(rawDir - prevDir), cos(rawDir - prevDir))
+                        let nextDir = prevDir + diff * alpha
+                        state.direction = nextDir
+                        direction = nextDir
+                    } else {
+                        direction = prevDir
+                    }
                 } else {
                     state.direction = rawDir
                     direction = rawDir
@@ -697,13 +713,15 @@ final class InkStream {
                     }
                     currentPointAzimuth = calNib
                     var bendMod = 0.0
-                    var cLo = i
-                    while cLo > 0 && (lengths[i] - lengths[cLo]) < cornerProbe { cLo -= 1 }
-                    var cMid = i
-                    while cMid > cLo && (lengths[i] - lengths[cMid]) < cornerProbe * 0.5 { cMid -= 1 }
-                    if cLo < cMid && cMid < i {
-                        let u1x = points[cMid].x - points[cLo].x, u1y = points[cMid].y - points[cLo].y
-                        let u2x = p.x - points[cMid].x, u2y = p.y - points[cMid].y
+                    var cLo = gi
+                    while cLo > 0 && (lengths[i] - nodeLength(cLo)) < cornerProbe { cLo -= 1 }
+                    var cMid = gi
+                    while cMid > cLo && (lengths[i] - nodeLength(cMid)) < cornerProbe * 0.5 { cMid -= 1 }
+                    if cLo < cMid && cMid < gi {
+                        let pLo = nodePoint(cLo)
+                        let pMid = nodePoint(cMid)
+                        let u1x = pMid.x - pLo.x, u1y = pMid.y - pLo.y
+                        let u2x = p.x - pMid.x, u2y = p.y - pMid.y
                         let m1 = hypot(u1x, u1y), m2 = hypot(u2x, u2y)
                         if m1 > 0.12 && m2 > 0.12 {
                             let ang = acos(BrushMath.clamp((u1x * u2x + u1y * u2y) / (m1 * m2), -1, 1))
@@ -772,11 +790,13 @@ final class InkStream {
                 if taperStrength > 0.02 && lengths[i] > touchdownGuard && p.pressure < 0.38 {
                     var cPrior = p
                     var cTravel = 0.0
-                    for j in stride(from: i - 1, through: 0, by: -1) {
-                        let cand = points[j]
-                        cTravel += hypot(cPrior.x - cand.x, cPrior.y - cand.y)
-                        cPrior = cand
-                        if cTravel >= max(1.4, stroke.baseWidth * 1.8) || (p.time - cPrior.time) >= 0.04 { break }
+                    if gi > 0 {
+                        for j in stride(from: gi - 1, through: 0, by: -1) {
+                            let cand = nodePoint(j)
+                            cTravel += hypot(cPrior.x - cand.x, cPrior.y - cand.y)
+                            cPrior = cand
+                            if cTravel >= max(1.4, stroke.baseWidth * 1.8) || (p.time - cPrior.time) >= 0.04 { break }
+                        }
                     }
                     let cDrop = max(0.0, cPrior.pressure - p.pressure)
                     let cEndSpd = (cTravel / max(0.004, p.time - cPrior.time)) * (1.8 / max(0.35, stroke.baseWidth))
@@ -916,6 +936,22 @@ final class InkStream {
             }
             widths.append(max(min(0.25, stroke.baseWidth * 0.42), w))
         }
+        let keepSpan = max(tangentSpan, cornerProbe, max(1.4, stroke.baseWidth * 1.8)) + 1.0
+        let cutoffLen = state.length - keepSpan
+        var nextHistory: [(point: InkPoint, length: Double)] = []
+        nextHistory.reserveCapacity(32)
+        for h in hist where h.length >= cutoffLen {
+            nextHistory.append(h)
+        }
+        if points.count >= 2 {
+            for idx in 0..<(points.count - 1) where lengths[idx] >= cutoffLen {
+                nextHistory.append((points[idx], lengths[idx]))
+            }
+            if nextHistory.isEmpty {
+                nextHistory.append((points[points.count - 2], lengths[points.count - 2]))
+            }
+        }
+        state.history = nextHistory
         if stroke.tool == .inkFeather && stroke.inkVersion != 6 {
             grain = featherDeposits(stroke, points: points, widths: widths)
         }

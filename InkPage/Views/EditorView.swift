@@ -10415,7 +10415,14 @@ struct ExportOptionsView: View {
                 if exportFormat != .mark {
                     Toggle(isOn: $includeBackground) { Label("包含背景文件", systemImage: "square.grid.3x3") }
                     Toggle(isOn: $includeNotes) { Label("包含手写与批注", systemImage: "pencil.tip") }
-                    Toggle(isOn: $includeTape) { Label("包含胶带", systemImage: "rectangle.fill") }
+                    Toggle(isOn: $includeTape) {
+                        Label {
+                            Text("包含胶带")
+                        } icon: {
+                            TapeToolIcon(bodyColor: tealAccent, accentColor: tealAccent, isDark: false)
+                                .frame(width: 22, height: 22)
+                        }
+                    }
                 }
                 if audioCount > 0 {
                     Toggle(isOn: $includeAudio) { Label("包含录音", systemImage: "mic") }

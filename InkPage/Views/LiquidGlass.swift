@@ -1984,7 +1984,7 @@ private struct LassoToolIcon: View {
 }
 
 /// 胶带工具图标（保持原胶带座外框，内部滚芯圆环与拉出条带跟随主题色切换）
-private struct TapeToolIcon: View {
+struct TapeToolIcon: View {
     let bodyColor: Color
     let accentColor: Color
     let isDark: Bool
