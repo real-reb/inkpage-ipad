@@ -810,45 +810,6 @@ struct LibraryView: View {
                     renameFolderTarget = nil
                 }
             }
-            .alert(
-                confirmingBatchDelete
-                    ? "删除 \(max(1, selectedItemIDs.count)) 份笔记？"
-                    : "删除「\(deleteTarget?.title ?? "")」？",
-                isPresented: Binding(
-                    get: { deleteTarget != nil || confirmingBatchDelete },
-                    set: { if !$0 { deleteTarget = nil; confirmingBatchDelete = false } }
-                )
-            ) {
-                Button(
-                    confirmingBatchDelete
-                        ? "删除 \(max(1, selectedItemIDs.count)) 份笔记"
-                        : "删除",
-                    role: .destructive
-                ) {
-                    let count = confirmingBatchDelete ? max(1, selectedItemIDs.count) : 1
-                    InkDiagnostics.shared.recordAction("delete_note", detail: "count=\(count)")
-                    if confirmingBatchDelete {
-                        let targets = store.items.filter { selectedItemIDs.contains($0.id) }
-                        for item in targets { store.delete(item) }
-                        selectedItemIDs.removeAll()
-                        isSelecting = false
-                        confirmingBatchDelete = false
-                    } else if let target = deleteTarget {
-                        store.delete(target)
-                        deleteTarget = nil
-                    }
-                }
-                Button("取消", role: .cancel) {
-                    deleteTarget = nil
-                    confirmingBatchDelete = false
-                }
-            } message: {
-                if confirmingBatchDelete {
-                    Text("已选中的 \(max(1, selectedItemIDs.count)) 份笔记和批注将移入「最近删除」，可在设置中恢复。")
-                } else {
-                    Text("将此笔记和批注移入「最近删除」，可在设置中恢复。")
-                }
-            }
             .alert("提示", isPresented: Binding(
                 get: { store.errorMessage != nil },
                 set: { if !$0 { store.errorMessage = nil } }
@@ -880,7 +841,100 @@ struct LibraryView: View {
                 Text("转 PDF 会渲染标题、表格、代码块与 LaTeX 公式；原样导入保留源码文本，可编辑。")
             }
             .overlay {
-                if let convertingMessage {
+                if deleteTarget != nil || confirmingBatchDelete {
+                    ZStack {
+                        Color.black.opacity(0.32)
+                            .ignoresSafeArea()
+                            .onTapGesture {
+                                withAnimation(.easeOut(duration: 0.16)) {
+                                    deleteTarget = nil
+                                    confirmingBatchDelete = false
+                                }
+                            }
+                        VStack(spacing: 14) {
+                            Group {
+                                if confirmingBatchDelete {
+                                    Text("删除 \(max(1, selectedItemIDs.count)) 份笔记？")
+                                } else {
+                                    Text("删除「\(deleteTarget?.title ?? "")」？")
+                                }
+                            }
+                            .font(.headline.weight(.semibold))
+                            .multilineTextAlignment(.center)
+                            .foregroundStyle(.primary)
+
+                            if confirmingBatchDelete {
+                                Text("已选中的 \(max(1, selectedItemIDs.count)) 份笔记和批注将移入「最近删除」，可在设置中恢复。")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                                    .multilineTextAlignment(.center)
+                            } else {
+                                Text("将此笔记和批注移入「最近删除」，可在设置中恢复。")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                                    .multilineTextAlignment(.center)
+                            }
+
+                            HStack(spacing: 10) {
+                                Button {
+                                    withAnimation(.easeOut(duration: 0.16)) {
+                                        deleteTarget = nil
+                                        confirmingBatchDelete = false
+                                    }
+                                } label: {
+                                    Text("取消")
+                                        .font(.system(size: 16, weight: .medium))
+                                        .foregroundStyle(.primary)
+                                        .frame(maxWidth: .infinity)
+                                        .frame(height: 44)
+                                        .background(Color.primary.opacity(0.08), in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+
+                                Button {
+                                    let count = confirmingBatchDelete ? max(1, selectedItemIDs.count) : 1
+                                    InkDiagnostics.shared.recordAction("delete_note", detail: "count=\(count)")
+                                    if confirmingBatchDelete {
+                                        let targets = store.items.filter { selectedItemIDs.contains($0.id) }
+                                        store.delete(targets)
+                                        selectedItemIDs.removeAll()
+                                        isSelecting = false
+                                        confirmingBatchDelete = false
+                                    } else if let target = deleteTarget {
+                                        store.delete(target)
+                                        deleteTarget = nil
+                                    }
+                                } label: {
+                                    Group {
+                                        if confirmingBatchDelete {
+                                            Text("删除 \(max(1, selectedItemIDs.count)) 份笔记")
+                                        } else {
+                                            Text("删除")
+                                        }
+                                    }
+                                    .font(.system(size: 16, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: 44)
+                                    .background(Color.red, in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(.top, 4)
+                        }
+                        .padding(.horizontal, 22)
+                        .padding(.vertical, 22)
+                        .frame(width: 332)
+                        .background(.ultraThickMaterial, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 24, style: .continuous)
+                                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
+                        )
+                        .shadow(color: .black.opacity(0.22), radius: 28, y: 12)
+                        .transition(.scale(scale: 0.94).combined(with: .opacity))
+                    }
+                    .zIndex(100)
+                } else if let convertingMessage {
                     ZStack {
                         Color.black.opacity(0.25).ignoresSafeArea()
                         VStack(spacing: 14) {

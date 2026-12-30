@@ -328,10 +328,10 @@ final class EditorViewModel: ObservableObject {
     }
 
     @discardableResult
-    private func bumpPageRevision(_ page: Int) -> UInt64 {
+    private func bumpPageRevision(_ page: Int, bumpPreview: Bool = true) -> UInt64 {
         let next = (pageRevisions[page] ?? 0) &+ 1
         pageRevisions[page] = next
-        if page >= 0 && page < pageIDs.count {
+        if bumpPreview && page >= 0 && page < pageIDs.count {
             let id = pageIDs[page]
             pageIDPreviewRevisions[id] = (pageIDPreviewRevisions[id] ?? 0) &+ 1
         }
@@ -1203,30 +1203,42 @@ final class EditorViewModel: ObservableObject {
         redoStack.removeAll()
         updateUndoFlags()
 
-        // 1. Instant in-memory PDFDocument removal (<1ms, zero main-thread disk I/O)
+        // 1. Instant in-memory PDFDocument removal (<1ms, zero main-thread disk I/O or JSON encode)
         liveDoc.removePage(at: index)
         ink.removePage(at: index)
         pageCount = liveDoc.pageCount
         item.pageCount = liveDoc.pageCount
-        withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+        withAnimation(.spring(response: 0.24, dampingFraction: 0.90)) {
             if index < pageIDs.count { pageIDs.remove(at: index) }
             syncPageIDs(to: pageCount)
         }
         clearSelection()
         clearSearchHighlights()
-        // Keep unaffected page thumbnails warm while refreshing PDFCanvas overlays
-        bumpAllPageRevisions(preservePreviewRevisions: true)
+        // Only bump revisions for pages at/after `index` whose indices shifted; pages before `index`
+        // stay 100% warm in staticInkLayer & sidebar thumbnails without redundant redraws!
+        if index < pageCount {
+            for p in index..<pageCount {
+                _ = bumpPageRevision(p, bumpPreview: false)
+            }
+        }
         inkVersion += 1
-        persistInk()
-        goToPage(min(index, max(0, pageCount - 1)))
+        // Cache immediately in memory and defer JSON disk write asynchronously on `encodingQueue`
+        // (eliminates 80-400ms synchronous main-thread JSON/index/widget stall on page delete!).
+        store.cacheInkInMemory(ink, for: item)
+        scheduleSave()
+        if index < currentPage {
+            currentPage = max(0, currentPage - 1)
+        } else if index == currentPage || currentPage >= pageCount {
+            goToPage(min(index, max(0, pageCount - 1)))
+        }
 
-        // 2. Capture undo PDF snapshot & persist deleted page on background serial IO queue
+        // 2. Single-read undo snapshot capture & background PDF disk write on serial IO queue
         let capturedItem = item
         let capturedStore = store
         let pdfURL = store.pdfURL(for: item)
         pdfIOQueue.async { [weak self] in
             let beforeData = try? Data(contentsOf: pdfURL)
-            let written = capturedStore.deletePage(in: capturedItem, at: index)
+            let written = capturedStore.deletePage(in: capturedItem, at: index, preloadedData: beforeData)
             PDFThumbnailDocumentCache.shared.invalidate(url: pdfURL)
             DispatchQueue.main.async {
                 guard let self else { return }

@@ -1171,6 +1171,25 @@ final class DocumentStore: ObservableObject {
         updateDeletionIndex(items.filter { $0.id != item.id },[copy] + recentlyDeleted)
     }
 
+    func delete(_ targets: [LibraryItem]) {
+        guard !targets.isEmpty else { return }
+        let targetIDs = Set(targets.map(\.id))
+        let now = Date()
+        var removed: [LibraryItem] = []
+        var kept: [LibraryItem] = []
+        kept.reserveCapacity(items.count)
+        for var entry in items {
+            if targetIDs.contains(entry.id) {
+                entry.deletedAt = now
+                removed.append(entry)
+            } else {
+                kept.append(entry)
+            }
+        }
+        guard !removed.isEmpty else { return }
+        updateDeletionIndex(kept, removed + recentlyDeleted)
+    }
+
     func purgeDeleted(_ item:LibraryItem) {
         guard let removed = recentlyDeleted.first(where:{ $0.id == item.id }),
               !items.contains(where:{ $0.id == item.id }) else { return }
@@ -1580,12 +1599,13 @@ final class DocumentStore: ObservableObject {
         return loadDocument(for: item)
     }
 
-    func deletePage(in item: LibraryItem, at index: Int) -> PDFDocument? {
+    func deletePage(in item: LibraryItem, at index: Int, preloadedData: Data? = nil) -> PDFDocument? {
         guard !item.isWhiteboard,
-              let document = loadDocument(for: item), document.pageCount > 1 else { return nil }
+              let document = preloadedData.flatMap(PDFDocument.init(data:)) ?? loadDocument(for: item),
+              document.pageCount > 1, index >= 0, index < document.pageCount else { return nil }
         document.removePage(at: index)
         guard write(document, for: item) else { return nil }
-        return loadDocument(for: item)
+        return document
     }
 
     private func write(_ document: PDFDocument, for item: LibraryItem) -> Bool {

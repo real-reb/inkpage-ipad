@@ -985,7 +985,8 @@ final class MetalLiveInkView: UIView {
         }
         if !added.isEmpty {
             let bytes = count * MemoryLayout<InkGPUVertex>.stride
-            let needed = bytes + added.count * MemoryLayout<InkGPUVertex>.stride
+            let addedBytes = added.count * MemoryLayout<InkGPUVertex>.stride
+            let needed = bytes + addedBytes
             if needed > (committedBuffer?.length ?? 0) {
                 guard let next = device.makeBuffer(length: max(65536, needed * 2), options: .storageModeShared) else { return false }
                 if let old = committedBuffer, bytes > 0 {
@@ -993,9 +994,10 @@ final class MetalLiveInkView: UIView {
                 }
                 committedBuffer = next
             }
-            added.withUnsafeBytes { raw in
-                committedBuffer!.contents().advanced(by: bytes).copyMemory(from: raw.baseAddress!, byteCount: raw.count)
-            }
+            guard let targetBuf = committedBuffer else { return false }
+            // Direct C-bridged `memcpy` avoids Swift `withUnsafeBytes` rethrows closure outlining
+            // (which triggers an Apple ARM64 `swifterror` x21 clobber SIGSEGV in Release builds).
+            memcpy(targetBuf.contents().advanced(by: bytes), added, addedBytes)
             count += added.count
         }
         return true
@@ -1054,9 +1056,7 @@ final class MetalLiveInkView: UIView {
                 memcpy(buf.contents(), existing.contents(), committedBytes)
             }
             if !tail.isEmpty {
-                tail.withUnsafeBytes { raw in
-                    buf.contents().advanced(by: committedBytes).copyMemory(from: raw.baseAddress!, byteCount: raw.count)
-                }
+                memcpy(buf.contents().advanced(by: committedBytes), tail, tail.count * stride)
             }
             sealedBuffer = buf
         }
@@ -1323,13 +1323,13 @@ final class MetalLiveInkView: UIView {
                         if !tail.isEmpty {
                             let bytes = tail.count * MemoryLayout<InkGPUVertex>.stride
                             if bytes < 4096 {
-                                tail.withUnsafeBytes { sEnc.setVertexBytes($0.baseAddress!, length: bytes, index: 0) }
+                                sEnc.setVertexBytes(tail, length: bytes, index: 0)
                                 sEnc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: tail.count)
                             } else {
                                 let slot = availableTails.firstIndex { $0.length >= bytes }
                                 if let buffer = slot.map({ availableTails.remove(at: $0) }) ??
                                     device.makeBuffer(length: max(32768, bytes), options: .storageModeShared) {
-                                    tail.withUnsafeBytes { buffer.contents().copyMemory(from: $0.baseAddress!, byteCount: bytes) }
+                                    memcpy(buffer.contents(), tail, bytes)
                                     sEnc.setVertexBuffer(buffer, offset: 0, index: 0)
                                     sEnc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: tail.count)
                                     rentedTailBuffer = buffer
@@ -1479,7 +1479,7 @@ final class MetalLiveInkView: UIView {
                     if !tail.isEmpty {
                         let bytes = tail.count * MemoryLayout<InkGPUVertex>.stride
                         if bytes < 4096 {
-                            tail.withUnsafeBytes { encoder.setVertexBytes($0.baseAddress!, length: bytes, index: 0) }
+                            encoder.setVertexBytes(tail, length: bytes, index: 0)
                             encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: tail.count)
                         } else if let alreadyRented = rentedTailBuffer {
                             encoder.setVertexBuffer(alreadyRented, offset: 0, index: 0)
@@ -1488,7 +1488,7 @@ final class MetalLiveInkView: UIView {
                             let slot = availableTails.firstIndex { $0.length >= bytes }
                             if let buffer = slot.map({ availableTails.remove(at: $0) }) ??
                                 device.makeBuffer(length: max(32768, bytes), options: .storageModeShared) {
-                                tail.withUnsafeBytes { buffer.contents().copyMemory(from: $0.baseAddress!, byteCount: bytes) }
+                                memcpy(buffer.contents(), tail, bytes)
                                 encoder.setVertexBuffer(buffer, offset: 0, index: 0)
                                 encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: tail.count)
                                 rentedTailBuffer = buffer
@@ -1972,7 +1972,7 @@ final class MetalLaserView: UIView {
             var bakedBuf: MTLBuffer? = nil
             if bytes >= 4096, let (device, _, _) = MetalLiveInkView.sharedResources,
                let buf = device.makeBuffer(length: bytes, options: .storageModeShared) {
-                activeVertices.withUnsafeBytes { buf.contents().copyMemory(from: $0.baseAddress!, byteCount: bytes) }
+                memcpy(buf.contents(), activeVertices, bytes)
                 bakedBuf = buf
             }
             committedStrokes.append(ColoredLaserStroke(
@@ -2090,7 +2090,7 @@ final class MetalLaserView: UIView {
                 encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: stroke.vertexCount)
             } else if !stroke.vertices.isEmpty {
                 let bytes = stroke.vertices.count * MemoryLayout<InkGPUVertex>.stride
-                stroke.vertices.withUnsafeBytes { encoder.setVertexBytes($0.baseAddress!, length: bytes, index: 0) }
+                encoder.setVertexBytes(stroke.vertices, length: bytes, index: 0)
                 encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: stroke.vertices.count)
             }
         }
@@ -2099,7 +2099,7 @@ final class MetalLaserView: UIView {
             encoder.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
             let bytes = activeVertices.count * MemoryLayout<InkGPUVertex>.stride
             if bytes < 4096 {
-                activeVertices.withUnsafeBytes { encoder.setVertexBytes($0.baseAddress!, length: bytes, index: 0) }
+                encoder.setVertexBytes(activeVertices, length: bytes, index: 0)
                 encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: activeVertices.count)
             } else {
                 if activeVertexBuffer == nil || activeVertexBufferCapacity < bytes {
@@ -2108,7 +2108,7 @@ final class MetalLaserView: UIView {
                     activeVertexBufferCapacity = activeVertexBuffer != nil ? cap : 0
                 }
                 if let buf = activeVertexBuffer {
-                    activeVertices.withUnsafeBytes { buf.contents().copyMemory(from: $0.baseAddress!, byteCount: bytes) }
+                    memcpy(buf.contents(), activeVertices, bytes)
                     encoder.setVertexBuffer(buf, offset: 0, index: 0)
                     encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: activeVertices.count)
                 }
