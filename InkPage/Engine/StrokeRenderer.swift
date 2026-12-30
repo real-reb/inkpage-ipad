@@ -1214,12 +1214,15 @@ enum StrokeRenderer {
 
     /// Stamps only the incremental tail segments `[startIndex ..< points.count]` into a CGContext
     /// (O(1) per 120Hz frame regardless of total stroke length or repeated overlapping scribbling).
+    /// Applies the exact same `minStep` spatial spacing as `buildTapeRibbonGeometry` so live preview
+    /// matches lifted tape 1:1 with zero outer blur inflation or post-lift shrinkage.
     static func stampIncrementalTapeSegments(
         points: [InkPoint],
         from startIndex: Int,
         width rawWidth: Double,
         usesPencilAngle: Bool,
         lastNib: inout CGPoint?,
+        lastAccepted: inout CGPoint?,
         into context: CGContext
     ) -> CGRect {
         let count = points.count
@@ -1229,10 +1232,11 @@ enum StrokeRenderer {
         let nibThickness = max(2.8, width * 0.22)
         let nibRadius = nibThickness * 0.5
         let halfSpan = max(0.0, halfW - nibRadius)
+        let minStep: CGFloat = max(1.2, width * 0.10)
 
         let path = CGMutablePath()
         let firstSeg = max(0, startIndex)
-        var prevPt = points[firstSeg].cgPoint
+        var prevPt = lastAccepted ?? points[firstSeg].cgPoint
         var prevNib: CGPoint = {
             if let existing = lastNib { return existing }
             if usesPencilAngle {
@@ -1246,16 +1250,19 @@ enum StrokeRenderer {
         }()
         var prevL = CGPoint(x: prevPt.x + prevNib.x * halfSpan, y: prevPt.y + prevNib.y * halfSpan)
         var prevR = CGPoint(x: prevPt.x - prevNib.x * halfSpan, y: prevPt.y - prevNib.y * halfSpan)
-        if firstSeg == 0 {
+        if lastAccepted == nil {
+            lastAccepted = prevPt
             addTapeSegmentBar(path, prevL, prevR, halfThick: nibRadius)
             addTapeOctagonDisc(path, center: prevL, r: nibRadius)
             addTapeOctagonDisc(path, center: prevR, r: nibRadius)
         }
-        var stampedBox = CGRect.null
+        var didStamp = false
         for i in (firstSeg + 1)..<count {
             let curPt = points[i].cgPoint
             let dx = curPt.x - prevPt.x, dy = curPt.y - prevPt.y
             let segLen = hypot(dx, dy)
+            if segLen < minStep && i < count - 1 { continue }
+            if segLen < 0.5 { continue }
             var v: CGPoint
             if usesPencilAngle {
                 let az = CGFloat(points[i].azimuth)
@@ -1274,21 +1281,25 @@ enum StrokeRenderer {
             let curL = CGPoint(x: curPt.x + curNib.x * halfSpan, y: curPt.y + curNib.y * halfSpan)
             let curR = CGPoint(x: curPt.x - curNib.x * halfSpan, y: curPt.y - curNib.y * halfSpan)
             addTapeConvexHullWithOffset(path, prevL, prevR, curL, curR, r: nibRadius)
-            addTapeOctagonDisc(path, center: curL, r: nibRadius)
-            addTapeOctagonDisc(path, center: curR, r: nibRadius)
+            if prevNib.x * curNib.x + prevNib.y * curNib.y < 0.94 || i == count - 1 {
+                addTapeOctagonDisc(path, center: curL, r: nibRadius)
+                addTapeOctagonDisc(path, center: curR, r: nibRadius)
+            }
             prevPt = curPt
             prevNib = curNib
             prevL = curL
             prevR = curR
+            lastAccepted = curPt
+            didStamp = true
         }
         lastNib = prevNib
+        guard didStamp || firstSeg == 0 else { return .null }
         let b = path.boundingBoxOfPath
         guard !b.isNull, !b.isEmpty else { return .null }
-        stampedBox = b
         context.addPath(path)
         context.setFillColor(gray: 1, alpha: 1)
         context.fillPath(using: .winding)
-        return stampedBox
+        return b
     }
 
     /// Composites a live tape directly from its incremental Alpha-8 silhouette mask in O(1) time
@@ -1345,6 +1356,8 @@ enum StrokeRenderer {
         }
 
         // 1) Soft paper drop shadows
+        context.saveGState()
+        context.interpolationQuality = .high
         for tier in tapeShadowTiers(offset: shadowOffset, blur: shadowBlur, alpha: shadowAlpha) {
             let shifted = alignedWorld.offsetBy(dx: tier.ox, dy: tier.oy)
             context.saveGState()
@@ -1360,6 +1373,7 @@ enum StrokeRenderer {
         context.setFillColor(base.withAlphaComponent(1.0).cgColor)
         context.fill(alignedWorld)
         drawTapeStripes(in: alignedWorld, origin: stripeOrigin, width: width, context: context)
+        context.restoreGState()
         context.restoreGState()
     }
 
@@ -1438,31 +1452,26 @@ enum StrokeRenderer {
             return a + diff * t
         }
         var nodes: [TapeNode] = dedup.map { TapeNode(x: CGFloat($0.x), y: CGFloat($0.y), az: CGFloat($0.azimuth)) }
-        // Single deterministic Chaikin corner-cutting pass (NEVER destructively fold or discard earlier nodes!).
+        // Interpolatory non-shrinking midpoint subdivision (Catmull-Rom) preserves EVERY deduped vertex
+        // with 0.00pt inward shrinkage on lift while keeping bends silky smooth!
         if nodes.count >= 3 {
-            var next: [TapeNode] = []
-            next.reserveCapacity(nodes.count * 2)
-            next.append(nodes[0])
+            var smooth: [TapeNode] = [nodes[0]]
+            smooth.reserveCapacity(nodes.count * 2)
             for i in 0..<(nodes.count - 1) {
-                let a = nodes[i]
-                let b = nodes[i + 1]
-                if i > 0 {
-                    next.append(TapeNode(
-                        x: a.x * 0.75 + b.x * 0.25,
-                        y: a.y * 0.75 + b.y * 0.25,
-                        az: lerpAngle(a.az, b.az, 0.25)
-                    ))
+                let p0 = nodes[max(0, i - 1)]
+                let p1 = nodes[i]
+                let p2 = nodes[i + 1]
+                let p3 = nodes[min(nodes.count - 1, i + 2)]
+                let segLen = hypot(p2.x - p1.x, p2.y - p1.y)
+                if segLen > max(2.2, width * 0.16) {
+                    // Catmull-Rom at t = 0.5: 0.5625*(p1+p2) - 0.0625*(p0+p3) (zero corner shrinkage!)
+                    let mx = 0.5625 * (p1.x + p2.x) - 0.0625 * (p0.x + p3.x)
+                    let my = 0.5625 * (p1.y + p2.y) - 0.0625 * (p0.y + p3.y)
+                    smooth.append(TapeNode(x: mx, y: my, az: lerpAngle(p1.az, p2.az, 0.5)))
                 }
-                if i < nodes.count - 2 {
-                    next.append(TapeNode(
-                        x: a.x * 0.25 + b.x * 0.75,
-                        y: a.y * 0.25 + b.y * 0.75,
-                        az: lerpAngle(a.az, b.az, 0.75)
-                    ))
-                }
+                smooth.append(p2)
             }
-            next.append(nodes[nodes.count - 1])
-            nodes = next
+            nodes = smooth
         }
         let maxSegLen = max(4.2, width * 0.26)
         var dense: [TapeNode] = [nodes[0]]
@@ -2075,6 +2084,9 @@ enum StrokeRenderer {
 
     static func graphiteSwatch(width:CGFloat, color:Color, density:Double = 0.82) -> some View {
         let clampedDensity = BrushMath.clamp(density, 0.2, 1.0)
+        let highBoost = BrushMath.smoothstep(0.56, 1.00, clampedDensity)
+        let swatchOpacity = BrushMath.clamp(BrushMath.lerp(0.72 * clampedDensity, 0.94, highBoost), 0.14, 0.96)
+        let bandOffset = highBoost > 0.55 ? 32 : 24
         return Canvas { context,size in
             let d = min(11,max(1.6,width))
             let level = 0
@@ -2083,8 +2095,8 @@ enum StrokeRenderer {
             for i in 0...steps {
                 let x = d/2 + CGFloat(i)*((size.width-d)/CGFloat(max(1,steps)))
                 let transform = CGAffineTransform(a:d,b:0,c:0,d:d,tx:x,ty:size.height/2)
-                let stamp = Path(dust[24 + ((i*5) & 7)]).applying(transform)
-                context.fill(stamp,with:.color(color.opacity(0.72 * clampedDensity)))
+                let stamp = Path(dust[bandOffset + ((i*5) & 7)]).applying(transform)
+                context.fill(stamp,with:.color(color.opacity(swatchOpacity)))
             }
         }.frame(width:26,height:16)
     }
@@ -2115,10 +2127,18 @@ enum StrokeRenderer {
                 let wFactor = (variablePressure ? (0.68 + 0.72 * f) : 1.0) * (1.0 + 0.85 * tilt)
                 let d = baseW * CGFloat(wFactor)
                 let effectiveF = BrushMath.clamp(f * (1.0 - 0.32 * tilt), 0.05, 1.0)
-                let band = min(4, Int(effectiveF * 5))
+                let simAlt = (1.0 - tilt) * (.pi / 2.0)
+                let app = BrushMath.pencilStampAppearance(
+                    density: clampedDensity,
+                    hasPressure: variablePressure,
+                    shapedFactor: effectiveF,
+                    inkVersion: 11,
+                    tiltShading: tiltShading,
+                    altitude: simAlt
+                )
+                let band = app.band
                 let key = band * 8 + ((i * 5) & 7)
-                let tiltAir = 1.0 - 0.34 * tilt
-                let alpha = (variablePressure ? (0.10 + 0.52 * f) : 0.56) * clampedDensity * tiltAir
+                let alpha = app.baseAlpha
                 let transform = CGAffineTransform(a: d, b: 0, c: 0, d: d, tx: x, ty: y)
                 let stamp = Path(dust[key]).applying(transform)
                 context.fill(stamp, with: .color(color.opacity(BrushMath.clamp(alpha, 0.04, 0.95))))
@@ -2263,33 +2283,23 @@ enum StrokeRenderer {
         let soft = stroke.inkVersion == 9 || stroke.inkVersion == 11
         func stamp(_ p:InkPoint, _ index:Int, _ direction: Double? = nil) {
             guard clip.contains(p.cgPoint) else { return }
+            let hasP = BrushMath.pencilHasPressure(stroke)
             let f = BrushMath.pencilPressureFactor(for: stroke, pressure: p.pressure)
-            let band = soft ? min(4,Int(f * 5)) : min(7,Int(f * 8))
+            let app = BrushMath.pencilStampAppearance(
+                density: stroke.pencilOpacity,
+                hasPressure: hasP,
+                shapedFactor: f,
+                inkVersion: stroke.inkVersion,
+                tiltShading: stroke.tiltShading ?? true,
+                altitude: p.altitude
+            )
+            let band = app.band
             let profile = BrushMath.pencilAngleProfile(for: stroke, point: p, direction: direction)
             var hash = UInt32(truncatingIfNeeded:index) &+ (stroke.graphiteSeed ?? 0)
             hash = (hash ^ (hash >> 16)) &* 0x7feb352d
             hash = (hash ^ (hash >> 15)) &* 0x846ca68b
             let key = band * 8 + Int(hash >> 29)
-            let baseAlpha: Double
-            let isGoodNotesPencil = stroke.inkVersion == 11
-            let tilt = (stroke.tiltShading ?? true)
-                ? BrushMath.clamp(1.0 - p.altitude / (Double.pi / 2), 0, 1) : 0
-            let tiltAir = 1.0 - 0.24 * tilt
-            if stroke.pencilOpacity != nil || !BrushMath.pencilHasPressure(stroke) {
-                let density = BrushMath.clamp(stroke.pencilOpacity ?? 1.0, 0.2, 1.0)
-                if !BrushMath.pencilHasPressure(stroke) {
-                    baseAlpha = (isGoodNotesPencil ? 0.48 : (soft ? 0.56 : 0.68)) * density * tiltAir
-                } else if isGoodNotesPencil {
-                    baseAlpha = (0.11 + 0.44 * pow(f, 1.30)) * density * tiltAir
-                } else {
-                    baseAlpha = (soft ? (0.10 + 0.52 * f) : (0.13 + 0.77 * f)) * density
-                }
-            } else if isGoodNotesPencil {
-                baseAlpha = (0.11 + 0.44 * pow(f, 1.30)) * tiltAir
-            } else {
-                baseAlpha = soft ? (0.12 + 0.48 * f) : (0.13 + 0.77 * f)
-            }
-            let finalAlpha = BrushMath.clamp(baseAlpha * profile.alphaScale, 0.04, 0.96)
+            let finalAlpha = BrushMath.clamp(app.baseAlpha * profile.alphaScale, 0.04, 0.98)
             context.setAlpha(CGFloat(finalAlpha) * opacity * (p.time > cursor ? 0.22 : 1))
             let rx = profile.rx, ry = profile.ry
             let isAngled = abs(rx - ry) > 1e-4 || abs(profile.angle) > 1e-4
@@ -2313,8 +2323,10 @@ enum StrokeRenderer {
             context.fillPath()
             context.restoreGState()
         }
-        stamp(first,0)
         let step = max(0.04,stroke.baseWidth * (level == 3 ? 0.25 : (level == 0 ? 0.25 : 0.22)))
+        if BrushMath.pencilDashAllowsStamp(style: stroke.lineStyle, arcDist: 0.0, baseWidth: stroke.baseWidth, step: step) {
+            stamp(first,0)
+        }
         var next = step
         var idx = 1
         if let stream, stream.step != step {
@@ -2350,6 +2362,10 @@ enum StrokeRenderer {
             let count = max(0, Int(floor((length-next)/step)) + 1)
             if count > 0 && segment.intersects(clip) {
                 for j in 0..<count {
+                    let stampIdx = idx + j
+                    if !BrushMath.pencilDashAllowsStamp(style: stroke.lineStyle, arcDist: Double(stampIdx) * step, baseWidth: stroke.baseWidth, step: step) {
+                        continue
+                    }
                     let t = (next + Double(j)*step)/length
                     var p = a
                     p.x += dx*t
@@ -2358,7 +2374,7 @@ enum StrokeRenderer {
                     p.altitude += (b.altitude-a.altitude)*t
                     p.azimuth += (b.azimuth-a.azimuth)*t
                     p.time += (b.time-a.time)*t
-                    stamp(p,idx+j,atan2(dy,dx))
+                    stamp(p,stampIdx,atan2(dy,dx))
                 }
             }
             next += Double(count)*step-length
@@ -2390,18 +2406,17 @@ enum StrokeRenderer {
             return
         }
 
-        // 1b) Dashed, dotted, or uniform style overrides must execute before pencil/calligraphy/bakedSpine branches
-        // so lasso-restyling calligraphy, aeroPen, ballpoint, or pencil strokes always renders cleanly.
-        if let style = stroke.lineStyle,
-           (style == .dashed || style == .dotted || (style == .uniform && stroke.tool != .pencil && stroke.tool != .inkFeather)) {
+        // 1b) Dashed, dotted, or uniform style overrides must execute before calligraphy/bakedSpine branches
+        // so lasso-restyling calligraphy, aeroPen, ballpoint, or highlighter strokes always renders cleanly.
+        // Note: `.pencil` handles `.dashed`/`.dotted` natively inside `drawDust` to preserve graphite grain & pressure!
+        if let style = stroke.lineStyle, stroke.tool != .pencil,
+           (style == .dashed || style == .dotted || (style == .uniform && stroke.tool != .inkFeather)) {
             let alpha: CGFloat
             switch stroke.tool {
             case .highlighter:
                 alpha = stroke.highlighterOpacity ?? 0.38
             case .ballpoint:
                 alpha = 0.96
-            case .pencil:
-                alpha = CGFloat(BrushMath.clamp(stroke.pencilOpacity ?? 0.72, 0.15, 1.0))
             default:
                 alpha = 1.0
             }
@@ -2712,7 +2727,7 @@ enum StrokeRenderer {
         let opBucket = Int((BrushMath.clamp(opacity, 0.05, 1.0) * 20.0).rounded())
         let wBucket = Int((BrushMath.clamp(contourWidth, 0.8, 14.0) * 4.0).rounded())
         let seedBucket = seed & 0x0F
-        let key = "v70_hd_dust_\(hex)_\(seedBucket)_\(wBucket)_\(opBucket)" as NSString
+        let key = "v71_hd_dust_\(hex)_\(seedBucket)_\(wBucket)_\(opBucket)" as NSString
         if let cached = graphiteFillImages.object(forKey: key) {
             return cached
         }
@@ -2745,7 +2760,9 @@ enum StrokeRenderer {
         ]
 
         var rng = SplitMix64(seed: UInt64(seedBucket) &* 0x9E37_79B9_7F4A_7C15 ^ 0x51A7_D057)
-        let densityScale = BrushMath.clamp(opacity, 0.08, 1.0)
+        let rawDensityScale = BrushMath.clamp(opacity, 0.08, 1.0)
+        let fillHighBoost = BrushMath.smoothstep(0.56, 1.00, rawDensityScale)
+        let densityScale = BrushMath.lerp(rawDensityScale, 1.28, fillHighBoost)
         let twoPi = Double.pi * 2.0
 
         @inline(__always)

@@ -89,6 +89,7 @@ final class InkStream {
     private var cursor = 0
     private var state = State()
     private let strideSize = 40
+    var committedCursor: Int { cursor }
 
     func color(_ stroke: InkStroke) -> CGColor {
         let alpha: CGFloat

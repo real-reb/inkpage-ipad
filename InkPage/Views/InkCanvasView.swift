@@ -173,6 +173,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 return
             }
             if selection != nil { updateOutline() }
+            if isMovingSelection && handle == nil && dragLayer.contents != nil && !dragLayerBasePageArea.isNull {
+                translateDrag(moveOffset)
+            }
             if let editor = inlineText { positionText(editor) }
             return
         }
@@ -189,6 +192,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             return
         }
         if selection != nil { updateOutline() }
+        if isMovingSelection && handle == nil && dragLayer.contents != nil && !dragLayerBasePageArea.isNull {
+            translateDrag(moveOffset)
+        }
         if let editor = inlineText { positionText(editor) }
     }
 
@@ -199,8 +205,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             // Keep text box floating bar visible during pan & zoom; only hide resize handles when locked.
             if isNavigatingWhiteboard {
                 if let touch = activeTouch, touch.type == .direct, lockedTool == .lasso {
+                    let wasShapeEdit = isShapeVertexEditMode
                     touchesCancelled([touch], with: nil)
-                    if let selection { adoptSelection(selection) }
+                    if let selection { adoptSelection(selection, enterShapeVertexEdit: wasShapeEdit) }
                 }
                 for part in [outline, selectionFrame, knobs, rotationIcon] as [CALayer] { part.isHidden = true }
             }
@@ -1440,6 +1447,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let hadDeferredShape = deferShapePreviewClear
         deferShapePreviewClear = false
         let hasStaleShape = hadDeferredShape || shapePreviewLayer.path != nil || shapePreviewLayer.fillColor != nil || shapePreviewLayer.isHidden
+        dragLayerBasePageArea = .null
         guard dragLayer.contents != nil || !dragLayer.isHidden || hasStaleShape else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -2234,15 +2242,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
 
     private func showLiveInk(_ tool:ToolKind, settings:ToolSettings) -> Bool {
-        // Zero-stall Metal live ink for solid & variable-width pens/highlighters/inkFeather,
-        // PLUS graphite pencil on Metal Whiteboard (matching MetalWhiteboardView's wbPencilFragment 1:1
-        // so lifting the pencil NEVER shifts grain texture in Dark or Light mode, and avoids CPU surface RAM spikes!).
-        let gpuTools: [ToolKind] = usesMetalWhiteboard
-            ? [.aeroPen, .calligraphyBrush, .fountainPen, .ballpoint, .highlighter, .inkFeather, .pencil]
-            : [.aeroPen, .calligraphyBrush, .fountainPen, .ballpoint, .highlighter, .inkFeather]
+        // Zero-stall Metal live ink across ALL drawing brushes (including graphite `.pencil` on BOTH
+        // Metal Whiteboard AND PDF/paged notes, and ALL line styles `.uniform`/`.variable`/`.dashed`/`.dotted`).
+        let gpuTools: [ToolKind] = [.aeroPen, .calligraphyBrush, .fountainPen, .ballpoint, .highlighter, .inkFeather, .pencil]
         guard !cpuOnly, window != nil, !livePoints.isEmpty, gpuTools.contains(tool) else { return false }
-        let style = settings.lineStyle(for: tool)
-        guard style == .uniform || style == .variable else { return false }
         if gpuInk == nil {
             let view = MetalLiveInkView()
             view.isHidden = true
@@ -2282,6 +2285,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private var filterY = OneEuroFilter()
     private var filterPressure = OneEuroFilter()
     private var flowFilter = FlowBezierFilter()
+    private var tipPredictor = KinematicTipPredictor()
+    private var behindTipSmoothedCount: Int = 0
+    private var estimatedPointIndices: [NSNumber: Int] = [:]
+    private var peakStrokeForce: Double = 0.08
+    private var liveWorldBounds: CGRect = .null
     private var stabilizerX: Double?
     private var stabilizerY: Double?
     private var stabilizerTime: TimeInterval?
@@ -2378,6 +2386,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private var liveTapeDirtyWorldRect: CGRect = .null
     private var liveTapeFlushedCount: Int = 0
     private var liveTapeLastNib: CGPoint?
+    private var liveTapeLastAccepted: CGPoint?
     private var liveTapeUsesPencil: Bool = false
     private var liveTapeMaskCachedImage: CGImage?
     private var liveTapeMaskNeedsImageRefresh: Bool = false
@@ -2388,6 +2397,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         liveTapeDirtyWorldRect = .null
         liveTapeFlushedCount = 0
         liveTapeLastNib = nil
+        liveTapeLastAccepted = nil
         liveTapeUsesPencil = false
         liveTapeMaskCachedImage = nil
         liveTapeMaskNeedsImageRefresh = false
@@ -2407,10 +2417,12 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             height: abs(br.y - tl.y) + pad * 2
         )
         guard worldRect.width > 1, worldRect.height > 1 else { return nil }
+        // Native Retina pixel resolution (up to 3072px, ~5.5MB 8-bit grayscale) eliminates upscaling
+        // outer-edge blur during live tape drawing and matches committed `drawTape` sharpness 1:1.
         let screenScale = min(2.0, window?.screen.scale ?? UIScreen.main.scale)
         let rawPxW = viewBounds.width * screenScale
         let rawPxH = viewBounds.height * screenScale
-        let maxSide: CGFloat = 1536.0
+        let maxSide: CGFloat = 3072.0
         let down = min(1.0, maxSide / max(1.0, max(rawPxW, rawPxH)))
         let pxW = max(16, Int(ceil(rawPxW * down)))
         let pxH = max(16, Int(ceil(rawPxH * down)))
@@ -2435,6 +2447,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         liveTapeDirtyWorldRect = .null
         liveTapeFlushedCount = 0
         liveTapeLastNib = nil
+        liveTapeLastAccepted = nil
         return ctx
     }
 
@@ -2466,6 +2479,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             width: tapeWidth,
             usesPencilAngle: liveTapeUsesPencil,
             lastNib: &liveTapeLastNib,
+            lastAccepted: &liveTapeLastAccepted,
             into: ctx
         )
         liveTapeFlushedCount = tapePoints.count
@@ -4018,10 +4032,16 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private var editingShapeBase: InkStroke?
     private var editingShapeUpdatedStroke: InkStroke?
     private var editingShapePoints: [InkPoint] = []
+    /// True ONLY when a single shape was directly tapped (finger or Pencil in Lasso tool) to edit its
+    /// vertex control points; drawing a lasso loop around a shape keeps standard lasso mode (`false`).
+    private var isShapeVertexEditMode: Bool = false
+    private var editShapeLineLockedAxis: AlignmentGuideEngine.GuideLine.Orientation? = nil
+    private var dragLayerBasePageArea: CGRect = .null
 
-    /// Returns the selected shape stroke when selection is a single shape (enables Notability-style vertex handles).
+    /// Returns the selected shape stroke when selection is in direct tap-to-edit vertex mode.
     private var selectedSingleShape: InkStroke? {
-        guard let sel = selection,
+        guard isShapeVertexEditMode,
+              let sel = selection,
               sel.strokeIDs.count == 1,
               sel.textIDs.isEmpty, sel.imageIDs.isEmpty, sel.tapeIDs.isEmpty,
               let id = sel.strokeIDs.first,
@@ -4122,8 +4142,26 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             } else {
                 out.endBinding = snapRes.snapped?.binding
             }
-            let a = vertexIndex == 0 ? snapRes.point : (base.startBinding.flatMap { ObjectAnchorEngine.resolveBinding($0, in: content)?.point } ?? handles[0])
-            let b = vertexIndex == 1 ? snapRes.point : (base.endBinding.flatMap { ObjectAnchorEngine.resolveBinding($0, in: content)?.point } ?? handles[1])
+            let fixedA = base.startBinding.flatMap { ObjectAnchorEngine.resolveBinding($0, in: content)?.point } ?? handles[0]
+            let fixedB = base.endBinding.flatMap { ObjectAnchorEngine.resolveBinding($0, in: content)?.point } ?? handles[1]
+            let fixedPt = vertexIndex == 0 ? fixedB : fixedA
+            var movedPt = snapRes.point
+            if snapRes.snapped == nil {
+                let prevAxis = editShapeLineLockedAxis
+                let aligned = AlignmentGuideEngine.snapDetectedLineEndpoint(from: fixedPt, to: movedPt, lockedAxis: prevAxis)
+                editShapeLineLockedAxis = aligned.lockedAxis
+                if aligned.lockedAxis != nil && aligned.lockedAxis != prevAxis {
+                    if activeTouch?.type == .pencil { pencilPulse(completed: false) }
+                    else { alignHaptic.selectionChanged() }
+                }
+                movedPt = aligned.point
+                renderAlignmentGuides(aligned.guide.map { [$0] } ?? [])
+            } else {
+                editShapeLineLockedAxis = nil
+                clearAlignmentGuides()
+            }
+            let a = vertexIndex == 0 ? movedPt : fixedA
+            let b = vertexIndex == 1 ? movedPt : fixedB
             out.points = makePts([a, b])
             return out
         case .curve:
@@ -4218,8 +4256,26 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             } else {
                 out.endBinding = snapRes.snapped?.binding
             }
-            let a = vertexIndex == 0 ? snapRes.point : (base.startBinding.flatMap { ObjectAnchorEngine.resolveBinding($0, in: content)?.point } ?? handles[0])
-            let b = vertexIndex == 1 ? snapRes.point : (base.endBinding.flatMap { ObjectAnchorEngine.resolveBinding($0, in: content)?.point } ?? handles[1])
+            let fixedA = base.startBinding.flatMap { ObjectAnchorEngine.resolveBinding($0, in: content)?.point } ?? handles[0]
+            let fixedB = base.endBinding.flatMap { ObjectAnchorEngine.resolveBinding($0, in: content)?.point } ?? handles[1]
+            let fixedPt = vertexIndex == 0 ? fixedB : fixedA
+            var movedPt = snapRes.point
+            if snapRes.snapped == nil {
+                let prevAxis = editShapeLineLockedAxis
+                let aligned = AlignmentGuideEngine.snapDetectedLineEndpoint(from: fixedPt, to: movedPt, lockedAxis: prevAxis)
+                editShapeLineLockedAxis = aligned.lockedAxis
+                if aligned.lockedAxis != nil && aligned.lockedAxis != prevAxis {
+                    if activeTouch?.type == .pencil { pencilPulse(completed: false) }
+                    else { alignHaptic.selectionChanged() }
+                }
+                movedPt = aligned.point
+                renderAlignmentGuides(aligned.guide.map { [$0] } ?? [])
+            } else {
+                editShapeLineLockedAxis = nil
+                clearAlignmentGuides()
+            }
+            let a = vertexIndex == 0 ? movedPt : fixedA
+            let b = vertexIndex == 1 ? movedPt : fixedB
             out.points = makePts(InkGeometry.shapePoints(kind: .arrow, from: a, to: b))
             return out
         case .triangle:
@@ -4400,11 +4456,30 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         for stroke in content.strokes where stroke.shapeKind != nil || stroke.tool == .shape {
             if let sel, sel.strokeIDs.contains(stroke.id) { continue }
             guard isEditable(stroke.layerID) else { continue }
-            let r = InkGeometry.strokeBounds(stroke)
-            if let clipWorld, !r.intersects(clipWorld) { continue }
+            // Use exact geometric centerline bounds (no stroke-width padding) so alignment guides
+            // pass dead-center through lines/shapes instead of offset by half stroke width.
+            let r = InkGeometry.bounds(of: stroke.points.map(\.cgPoint))
+            if let clipWorld, !r.insetBy(dx: -8, dy: -8).intersects(clipWorld) { continue }
             rects.append(r)
         }
         return rects
+    }
+
+    /// Returns true geometric bounds for alignment snapping (unpadded centerline for shapes/lines,
+    /// standard bounds for mixed/freehand selections) so preview lines align dead-center.
+    private func alignmentMovingBounds(for sel: LassoSelection) -> CGRect {
+        if sel.textIDs.isEmpty && sel.imageIDs.isEmpty && sel.tapeIDs.isEmpty && !sel.strokeIDs.isEmpty {
+            let selectedStrokes = content.strokes.filter { sel.strokeIDs.contains($0.id) }
+            if !selectedStrokes.isEmpty && selectedStrokes.allSatisfy({ $0.shapeKind != nil || $0.tool == .shape }) {
+                var box = CGRect.null
+                for s in selectedStrokes {
+                    let b = InkGeometry.bounds(of: s.points.map(\.cgPoint))
+                    if !b.isNull { box = box.isNull ? b : box.union(b) }
+                }
+                if !box.isNull { return box }
+            }
+        }
+        return sel.bounds
     }
 
     private func renderAlignmentGuides(_ guides: [AlignmentGuideEngine.GuideLine]) {
@@ -4566,7 +4641,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
     private func rotatableSelectionCorners(_ sel: LassoSelection) -> [CGPoint]? {
         if let img = imageCorners(sel) { return img }
-        guard sel.count == 1, sel.strokeIDs.count == 1,
+        guard isShapeVertexEditMode,
+              sel.count == 1, sel.strokeIDs.count == 1,
               let id = sel.strokeIDs.first else { return nil }
         let stroke = content.strokes.first(where: { $0.id == id })
             ?? textModel?.ink.content(for: pageIndex).strokes.first(where: { $0.id == id })
@@ -6312,7 +6388,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 candidates: alignmentCandidates,
                 pageBounds: alignmentPageBounds,
                 template: template,
-                zoomScale: effectiveAlignZoomScale
+                zoomScale: effectiveAlignZoomScale,
+                paperStyle: paperStyle,
+                isInfiniteWhiteboard: isInfiniteWhiteboard
             )
             textOrigin = CGPoint(x: rawOrigin.x + snap.delta.x, y: rawOrigin.y + snap.delta.y)
             renderAlignmentGuides(snap.guides)
@@ -7700,6 +7778,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             selection = nil
+            isShapeVertexEditMode = false
+            dragLayerBasePageArea = .null
             lassoPolygon = []
             orientedSelectionCorners = nil
             selectionCumulativeAngle = 0
@@ -7728,7 +7808,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         if notify { onSelectionChanged?(nil) }
     }
 
-    func adoptSelection(_ newSelection: LassoSelection?) {
+    func adoptSelection(_ newSelection: LassoSelection?, enterShapeVertexEdit: Bool = true) {
         selectionCommitState = .none
         forceClearShapePreviewLayer()
         invalidateSelectionDragCaches()
@@ -7736,6 +7816,17 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             selection = newSelection
+            dragLayerBasePageArea = .null
+            if let newSelection, enterShapeVertexEdit,
+               newSelection.strokeIDs.count == 1,
+               newSelection.textIDs.isEmpty, newSelection.imageIDs.isEmpty, newSelection.tapeIDs.isEmpty,
+               let sid = newSelection.strokeIDs.first,
+               let st = content.strokes.first(where: { $0.id == sid }) ?? textModel?.ink.content(for: pageIndex).strokes.first(where: { $0.id == sid }),
+               (st.tool == .shape || st.shapeKind != nil), st.points.count >= 2 {
+                isShapeVertexEditMode = true
+            } else {
+                isShapeVertexEditMode = false
+            }
             dragLayer.removeAllAnimations()
             dragLayer.isHidden = true
             dragLayer.contents = nil
@@ -8099,9 +8190,15 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         return hitShapeVertexIndex(at: pt) != nil || hitTestsActiveSelection(pt)
     }
 
-    /// True if `pagePt` lies inside the active lasso loop or its padded selection bounds.
+    /// True if `pagePt` lies inside the active lasso loop, its padded selection bounds, or along a selected shape/line.
     func hitTestsActiveSelection(_ pagePt: CGPoint) -> Bool {
         guard let sel = selection, !sel.isEmpty else { return false }
+        if let shape = selectedSingleShape {
+            if controlHit(pagePt) != nil { return true }
+            let lineHitRadius = max(18.0 / Double(max(scaleX * zoomRenderScale, 0.25)), 12.0)
+            if BrushMath.strokeHit(shape, center: pagePt, radius: lineHitRadius) { return true }
+            return InkGeometry.pointInPolygon(pagePt, polygon: lassoPolygon)
+        }
         if rotatableSingleSelected { return controlHit(pagePt) != nil || InkGeometry.pointInPolygon(pagePt, polygon: lassoPolygon) }
         return controlHit(pagePt) != nil || sel.bounds.insetBy(dx: -14, dy: -14).contains(pagePt)
             || InkGeometry.pointInPolygon(pagePt, polygon: lassoPolygon)
@@ -8562,7 +8659,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         } else if snapPreview == nil, !usingGPU, !livePoints.isEmpty, currentTool.isDrawingTool {
             let stroke = NightPaper.stroke(makeStroke(points: livePoints, tool: currentTool, settings: settings),night)
             let activeAlpha = CGFloat(layers.first(where: { $0.id == activeLayerID })?.opacity ?? 1)
-            if currentTool == .pencil && stroke.lineStyle != .dashed && stroke.lineStyle != .dotted {
+            if currentTool == .pencil {
                 StrokeRenderer.drawDust(stroke,context:context,opacity:activeAlpha,stream:dustStream)
             } else if stroke.lineStyle == .dashed || stroke.lineStyle == .dotted {
                 context.saveGState()
@@ -8848,19 +8945,42 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             }
             if let prev = beam.samples.last, sample.timestamp-strokeStartTime <= prev.time { continue }
             guard let p = inkPoint(from:sample,settings:settings,filtered:true) else { continue }
+            let rawLoc = pagePoint(from: sample.preciseLocation(in: self))
+            let rawForce = sample.type == .pencil && sample.maximumPossibleForce > 0
+                ? BrushMath.clamp(Double(sample.force / sample.maximumPossibleForce), 0.03, 1.0)
+                : 0.5
+            tipPredictor.ingestRaw(x: Double(rawLoc.x), y: Double(rawLoc.y), timestamp: sample.timestamp, rawForce: rawForce)
+            lastRawPoint = InkPoint(x: Double(rawLoc.x), y: Double(rawLoc.y), pressure: p.pressure, altitude: p.altitude, azimuth: p.azimuth, time: p.time)
             if let prev = beam.samples.last, hypot(p.x-prev.x,p.y-prev.y)*scaleX*zoomRenderScale < minStepScreen { continue }
             if isDot { beam.samples.removeAll(keepingCapacity:true) }
             beam.samples.append(p)
             appended = true
         }
         guard appended || (!beam.metalPrepared && beam.rim.superlayer == nil && !beam.samples.isEmpty) else { return }
-        renderCurrentBeam(isPencil: pencil, settings: settings)
+        renderCurrentBeam(isPencil: pencil, settings: settings, lastSample: touches.last)
     }
 
-    private func renderCurrentBeam(isPencil pencil: Bool, settings: ToolSettings) {
+    private func renderCurrentBeam(isPencil pencil: Bool, settings: ToolSettings, lastSample: UITouch? = nil) {
         guard let beam, let head = beam.samples.last else { return }
         let isDot = settings.laserMode == .dot
         let diameter = laserDiameter(settings) / scaleX
+        var laserPreds: [InkPoint] = []
+        if let rawTip = lastRawPoint, let touch = lastSample, touch.phase == .moved || touch.phase == .began {
+            let pixelScale = Double(max(0.01, scaleX * zoomRenderScale))
+            let screenHz = Double(max(60, window?.screen.maximumFramesPerSecond ?? 60))
+            let syntheticHistory = beam.samples.count >= 2 ? beam.samples : [head, head]
+            laserPreds = tipPredictor.predict(
+                tool: .laserPointer,
+                filteredPoints: syntheticHistory,
+                rawTip: rawTip,
+                instantaneousForce: 0.5,
+                osPredicted: [],
+                pixelScale: pixelScale,
+                screenHz: screenHz,
+                lastTouchTimestamp: touch.timestamp,
+                targetPresentationTimestamp: nil
+            )
+        }
 
         // Scheme A: Single-pass Metal SDF analytic bloom (zero offscreen shadow blur, 120fps locked)
         if let laserView = ensureMetalLaserView() {
@@ -8876,12 +8996,15 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             }
             let ok: Bool
             if isDot {
-                let dotW = pencil ? FlowBezier.baseWidth(w0: Double(diameter), pressure: head.pressure, velocity: 0, flex: settings.aeroFlex) : Double(diameter)
-                ok = laserView.updateDot(at: head, diameter: CGFloat(dotW), color: color,
+                let displayHead = laserPreds.last ?? lastRawPoint ?? head
+                let dotW = pencil ? FlowBezier.baseWidth(w0: Double(diameter), pressure: displayHead.pressure, velocity: 0, flex: settings.aeroFlex) : Double(diameter)
+                ok = laserView.updateDot(at: displayHead, diameter: CGFloat(dotW), color: color,
                                          area: area, density: density, origin: origin, sx: scaleX, sy: scaleY)
             } else if beam.samples.count == 1 {
                 let w = pencil ? FlowBezier.baseWidth(w0: Double(diameter), pressure: head.pressure, velocity: 0, flex: settings.aeroFlex) : Double(diameter)
-                ok = laserView.updateTrail(points: [head], widths: [w], color: color,
+                let initPts = [head] + laserPreds
+                let initWidths = Array(repeating: w, count: initPts.count)
+                ok = laserView.updateTrail(points: initPts, widths: initWidths, color: color,
                                            area: area, density: density, origin: origin, sx: scaleX, sy: scaleY)
             } else {
                 let end = beam.samples.count - 1
@@ -8890,8 +9013,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 var rawPts = [InkPoint]()
                 var rawWidths = [Double]()
                 let count = end - start + 1
-                rawPts.reserveCapacity(count)
-                rawWidths.reserveCapacity(count)
+                rawPts.reserveCapacity(count + laserPreds.count)
+                rawWidths.reserveCapacity(count + laserPreds.count)
                 for i in start...end {
                     let pt = slice.points[i - slice.offset]
                     rawPts.append(pt)
@@ -8905,8 +9028,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 let newStable = max(start, end - 6)
                 let rawLockSegs = max(0, newStable - start)
                 var subdividedLockSegs = 0
-                tailPts.reserveCapacity(rawPts.count * 2)
-                tailWidths.reserveCapacity(rawWidths.count * 2)
+                tailPts.reserveCapacity((rawPts.count + laserPreds.count) * 2)
+                tailWidths.reserveCapacity((rawWidths.count + laserPreds.count) * 2)
                 if rawPts.count >= 3 {
                     tailPts.append(rawPts[0])
                     tailWidths.append(rawWidths[0])
@@ -8934,6 +9057,12 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     tailPts = rawPts
                     tailWidths = rawWidths
                     subdividedLockSegs = rawLockSegs
+                }
+                if !laserPreds.isEmpty, let lastW = tailWidths.last {
+                    for pred in laserPreds {
+                        tailPts.append(pred)
+                        tailWidths.append(lastW)
+                    }
                 }
                 if let nextPrefixVerts = laserView.updateTrailTail(
                     prefixVertexCount: beam.metalStableVerts,
@@ -9604,6 +9733,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         dragLayer.setAffineTransform(.identity)
         dragLayer.magnificationFilter = .trilinear
         dragLayer.minificationFilter = .trilinear
+        dragLayerBasePageArea = area
         dragLayer.frame = viewRect(fromPage: area)
         dragLayer.contents = previewCGImage
         CATransaction.commit()
@@ -9619,6 +9749,13 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let transform = CGAffineTransform(translationX: delta.x * scaleX, y: delta.y * scaleY)
         let keepPreview = !isMovingSelection && hasDeferredSelectionCommit
         if !keepPreview {
+            // Re-anchor `dragLayer` base geometry to the live camera viewport so whiteboard smart
+            // auto-scroll moves `dragLayer` 1:1 with `outline`/`selectionFrame` (0.000px drift!).
+            if isInfiniteWhiteboard && !dragLayerBasePageArea.isNull && dragLayer.contents != nil {
+                let baseRect = viewRect(fromPage: dragLayerBasePageArea)
+                dragLayer.bounds = CGRect(origin: .zero, size: baseRect.size)
+                dragLayer.position = CGPoint(x: baseRect.midX, y: baseRect.midY)
+            }
             dragLayer.setAffineTransform(transform)
         }
         for part in [outline, selectionFrame, knobs, rotationIcon] as [CALayer] {
@@ -10081,6 +10218,15 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private func syncLiveCrossPageSpillover(settings: ToolSettings) {
         guard !isInfiniteWhiteboard else { return }
         let tool = lockedTool ?? settings.selectedTool
+        // O(1) page-interior fast-exit: skip projecting all stroke points to neighbor PDF pages
+        // whenever the stroke stays comfortably inside the current page's margins.
+        if snapPreview == nil && crossPageCanvases.isEmpty && !liveWorldBounds.isNull {
+            let margin = max(16.0, CGFloat(settings.width(for: tool)) + 12.0)
+            let pageRect = CGRect(origin: .zero, size: pageSize)
+            if pageRect.contains(liveWorldBounds.insetBy(dx: -margin, dy: -margin)) {
+                return
+            }
+        }
         let activeStroke: InkStroke?
         if let snapped = snapPreview {
             activeStroke = snapped
@@ -10368,6 +10514,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     activeTouch = touch
                     lockedTool = .lasso
                     activeShapeVertexIndex = vIdx
+                    editShapeLineLockedAxis = nil
                     editingShapeBase = shape
                     editingShapeUpdatedStroke = shape
                     editingShapePoints = shape.points
@@ -10551,6 +10698,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }
         cpuOnly = false
         filterX.reset(); filterY.reset(); filterPressure.reset(); flowFilter.reset()
+        tipPredictor.reset()
+        behindTipSmoothedCount = 0
+        estimatedPointIndices.removeAll(keepingCapacity: true)
+        peakStrokeForce = 0.08
+        liveWorldBounds = .null
         stabilizerX = nil; stabilizerY = nil; stabilizerTime = nil
         lastRawPoint = nil
         livePoints = []
@@ -10705,6 +10857,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     other.holdExternalLaserFade()
                 }
             }
+            tipPredictor.reset()
             beam = Beam()
             drawBeam([touch],settings:settings)
             return
@@ -10933,13 +11086,15 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 if handle != nil { previewTransform(at: point); return }
                 let rawOffset = CGPoint(x: point.x - moveStart.x, y: point.y - moveStart.y)
                 if let sel = selection, !sel.isEmpty {
-                    let movingRect = sel.bounds.offsetBy(dx: rawOffset.x, dy: rawOffset.y)
+                    let movingRect = alignmentMovingBounds(for: sel).offsetBy(dx: rawOffset.x, dy: rawOffset.y)
                     let snap = AlignmentGuideEngine.snapMove(
                         movingRect: movingRect,
                         candidates: alignmentCandidates,
                         pageBounds: alignmentPageBounds,
                         template: template,
-                        zoomScale: effectiveAlignZoomScale
+                        zoomScale: effectiveAlignZoomScale,
+                        paperStyle: paperStyle,
+                        isInfiniteWhiteboard: isInfiniteWhiteboard
                     )
                     moveOffset = CGPoint(x: rawOffset.x + snap.delta.x, y: rawOffset.y + snap.delta.y)
                     renderAlignmentGuides(snap.guides)
@@ -11172,41 +11327,38 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 return
             }
             append(touch: active, event: event, settings: settings)
-            // Stabilization-scaled behind-tip smoothing: 0% is 100% raw; higher stabilization scales
-            // window, passes & corner-preserving blend so 0% vs 100% is unmistakably distinct with zero tip lag.
+            // Single-pass incremental behind-tip stabilization: each interior point is smoothed ONCE
+            // before GPU prefix sealing (never mutating frozen vertices or shifting dashed/dotted gaps!).
             let stabLevel = BrushMath.clamp(settings.stabilization(for: currentTool), 0, 1)
-            if stabLevel >= 0.02 && livePoints.count >= 4 {
-                let passes = stabLevel < 0.32 ? 1 : (stabLevel < 0.65 ? 2 : (stabLevel < 0.88 ? 3 : 4))
-                let window = min(livePoints.count - 2, 4 + Int(round(stabLevel * 12.0)))
-                let startIdx = max(1, livePoints.count - 1 - window)
+            let activeLineStyle = settings.lineStyle(for: currentTool)
+            let isDashedStyle = (activeLineStyle == .dashed || activeLineStyle == .dotted)
+            if stabLevel >= 0.02 && !isDashedStyle && livePoints.count >= 4 {
+                let lockedFloor = usingGPU ? (gpuInk?.unsealedPointFloor ?? 0) : 0
+                let startIdx = max(1, max(behindTipSmoothedCount, lockedFloor))
                 let endIdx = livePoints.count - 2
-                let baseBlend = 0.20 + 0.52 * stabLevel
+                let baseBlend = 0.22 + 0.56 * stabLevel
                 if startIdx <= endIdx {
-                    var current = livePoints
-                    for _ in 0..<passes {
-                        var smoothed = current
-                        for idx in startIdx...endIdx {
-                            let prev = current[idx - 1]
-                            let cur = current[idx]
-                            let next = current[idx + 1]
-                            let v1x = cur.x - prev.x, v1y = cur.y - prev.y
-                            let v2x = next.x - cur.x, v2y = next.y - cur.y
-                            let m1 = hypot(v1x, v1y), m2 = hypot(v2x, v2y)
-                            var cornerScale = 1.0
-                            if m1 > 0.2, m2 > 0.2 {
-                                let cosA = (v1x * v2x + v1y * v2y) / (m1 * m2)
-                                if cosA < 0.25 { cornerScale = 0.10 }
-                                else if cosA < 0.60 { cornerScale = 0.42 }
-                            }
-                            let blend = baseBlend * cornerScale
-                            let midX = 0.25 * prev.x + 0.50 * cur.x + 0.25 * next.x
-                            let midY = 0.25 * prev.y + 0.50 * cur.y + 0.25 * next.y
-                            smoothed[idx].x = cur.x + (midX - cur.x) * blend
-                            smoothed[idx].y = cur.y + (midY - cur.y) * blend
+                    let snap = livePoints
+                    for idx in startIdx...endIdx {
+                        let prev = snap[idx - 1]
+                        let cur = snap[idx]
+                        let next = snap[idx + 1]
+                        let v1x = cur.x - prev.x, v1y = cur.y - prev.y
+                        let v2x = next.x - cur.x, v2y = next.y - cur.y
+                        let m1 = hypot(v1x, v1y), m2 = hypot(v2x, v2y)
+                        var cornerScale = 1.0
+                        if m1 > 0.2, m2 > 0.2 {
+                            let cosA = (v1x * v2x + v1y * v2y) / (m1 * m2)
+                            if cosA < 0.25 { cornerScale = 0.10 }
+                            else if cosA < 0.60 { cornerScale = 0.42 }
                         }
-                        current = smoothed
+                        let blend = baseBlend * cornerScale
+                        let midX = 0.25 * prev.x + 0.50 * cur.x + 0.25 * next.x
+                        let midY = 0.25 * prev.y + 0.50 * cur.y + 0.25 * next.y
+                        livePoints[idx].x = cur.x + (midX - cur.x) * blend
+                        livePoints[idx].y = cur.y + (midY - cur.y) * blend
                     }
-                    livePoints = current
+                    behindTipSmoothedCount = endIdx + 1
                 }
             }
             // Seamless cross-page live projection: project the SINGLE unclipped `livePoints` polyline
@@ -11341,6 +11493,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 // Apply updated shape points locally BEFORE notifying model/drag-end so the very next render
                 // never flashes 1 frame of the stale pre-drag shape!
                 activeShapeVertexIndex = nil
+                editShapeLineLockedAxis = nil
+                clearAlignmentGuides()
                 editingShapeBase = nil
                 editingShapeUpdatedStroke = nil
                 let committedPoints = editingShapePoints
@@ -12113,6 +12267,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         if result.isEmpty {
             // Empty region is still a selection: 拷贝 screenshots it.
             result.bounds = InkGeometry.bounds(of: lassoPolygon)
+            isShapeVertexEditMode = false
             textModel?.selectionCanvas = self
             selection = result
             onSelectionChanged?(result)
@@ -12121,8 +12276,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             if !boxes.isEmpty {
                 result.bounds = boxes.reduce(CGRect.null) { $0.union($1) }
             }
+            // Encircling a shape with the lasso ALWAYS keeps standard lasso selection (NOT tap-to-edit shape mode).
+            isShapeVertexEditMode = false
             textModel?.newlyInsertedSelectionIDs.removeAll()
-            if let corners = rotatableSelectionCorners(result) {
+            if let corners = imageCorners(result) {
                 rectangleOutline = true
                 lassoPolygon = corners
                 orientedSelectionCorners = Array(corners.prefix(4))
@@ -12176,14 +12333,114 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
     // MARK: Stroke sampling
 
+    /// Asynchronously backfills true hardware Pencil `force / altitude / azimuth / roll` when iPadOS
+    /// delivers estimated-property updates, strictly restricted to unsealed live tail vertices so
+    /// already-frozen committed geometry NEVER shifts.
+    override func touchesEstimatedPropertiesUpdated(_ touches: Set<UITouch>) {
+        guard !estimatedPointIndices.isEmpty, !livePoints.isEmpty else { return }
+        let lockedFloor = usingGPU ? (gpuInk?.unsealedPointFloor ?? 0) : 0
+        var updated = false
+        for sample in touches {
+            guard let key = sample.estimationUpdateIndex,
+                  let idx = estimatedPointIndices[key] else { continue }
+            if sample.estimatedPropertiesExpectingUpdates.isEmpty {
+                estimatedPointIndices.removeValue(forKey: key)
+            }
+            guard idx >= lockedFloor, idx < livePoints.count else { continue }
+            if !sample.estimatedProperties.contains(.force), sample.type == .pencil, sample.maximumPossibleForce > 0 {
+                livePoints[idx].pressure = BrushMath.clamp(Double(sample.force / sample.maximumPossibleForce), 0.03, 1.0)
+                updated = true
+            }
+            if !sample.estimatedProperties.contains(.altitude) {
+                livePoints[idx].altitude = Double(sample.altitudeAngle)
+                updated = true
+            }
+            if !sample.estimatedProperties.contains(.azimuth) {
+                var az = Double(sample.azimuthAngle(in: self))
+                if #available(iOS 17.5, *), sample.type == .pencil, lockedTool == .pencil {
+                    az += Double(sample.rollAngle)
+                }
+                livePoints[idx].azimuth = az
+                updated = true
+            }
+        }
+        if updated, let tool = lockedTool, tool.isDrawingTool {
+            let settings = settingsProvider()
+            _ = showLiveInk(tool, settings: settings)
+        }
+    }
+
+    /// Computes the sustained pressed stroke-body tangent & speed over `4..14pt` of history prior to
+    /// lift unloading, immune to penultimate airborne piezo-relaxation hooks.
+    private func sustainedStrokeBodyVector(viewScale: Double) -> (dx: Double, dy: Double, len: Double, speedPt: Double)? {
+        guard livePoints.count >= 2 else { return nil }
+        let endIdx = livePoints.count - 1
+        var anchorIdx = max(0, endIdx - 1)
+        var bestIdx = anchorIdx
+        var accPt = 0.0
+        while anchorIdx > 0 && accPt < 14.0 {
+            let a = livePoints[anchorIdx - 1], b = livePoints[anchorIdx]
+            accPt += hypot(b.x - a.x, b.y - a.y) * viewScale
+            anchorIdx -= 1
+            if accPt >= 3.5 { bestIdx = anchorIdx }
+        }
+        let head = livePoints[endIdx]
+        let tail = livePoints[bestIdx]
+        let dx = head.x - tail.x
+        let dy = head.y - tail.y
+        let len = hypot(dx, dy)
+        guard len > 1e-4 else { return nil }
+        let dt = max(0.002, head.time - tail.time)
+        return (dx, dy, len, (len * viewScale) / dt)
+    }
+
     private func append(touch: UITouch, event: UIEvent?, settings: ToolSettings) {
         predictions.removeAll(keepingCapacity: true)
         let coalesced = event?.coalescedTouches(for: touch) ?? [touch]
+        let viewScale = Double(max(0.01, scaleX * zoomRenderScale))
+        let isCal = (lockedTool == .calligraphyBrush)
+
         for sample in coalesced {
             if let last = livePoints.last, sample.timestamp - strokeStartTime <= last.time { continue }
-            // A Pencil lift can report an airborne position well after the final contact.
-            // Reject true airborne teleports or backward spikes, while preserving normal 60Hz/120Hz lifts,
-            // curved Chinese stroke endings/hooks, and fast flicks (including at high PDF zoom).
+            let sampleRawForce: Double = (sample.type == .pencil && sample.maximumPossibleForce > 0)
+                ? BrushMath.clamp(Double(sample.force / sample.maximumPossibleForce), 0.0, 1.0)
+                : 0.5
+            if sample.phase != .ended && sample.phase != .cancelled {
+                peakStrokeForce = max(peakStrokeForce, sampleRawForce)
+            }
+
+            // Piezo strain-gauge unload hook cutoff: on `touch.phase == .ended`, Apple Pencil often emits
+            // 1-2 penultimate `.moved` coalesced samples with dropping force (< 0.065) while the hand is
+            // already swinging sideways/backwards toward the next stroke (`diag_B45CECE7` 12-45pt hooks).
+            if touch.type == .pencil, touch.phase == .ended, !livePoints.isEmpty,
+               sample.phase != .ended, sample.phase != .cancelled,
+               let prevRaw = lastRawPoint,
+               (touch.timestamp - sample.timestamp) <= 0.020 {
+                let isUnloading = sampleRawForce < 0.065 || (sampleRawForce < 0.11 && sampleRawForce < peakStrokeForce * 0.24)
+                if isUnloading {
+                    let p = pagePoint(from: sample.preciseLocation(in: self))
+                    let dx = Double(p.x) - prevRaw.x
+                    let dy = Double(p.y) - prevRaw.y
+                    let stepLen = hypot(dx, dy)
+                    let stepPt = stepLen * viewScale
+                    let dt = max(0.0005, sample.timestamp - strokeStartTime - prevRaw.time)
+                    let stepSpeedPt = stepPt / dt
+                    if let body = sustainedStrokeBodyVector(viewScale: viewScale), stepLen > 1e-4 {
+                        let cosBody = (dx * body.dx + dy * body.dy) / (stepLen * body.len)
+                        if cosBody < 0.68 || stepPt > (isCal ? 5.5 : 3.5) || stepSpeedPt > max(body.speedPt * 1.45, 750.0) {
+                            if var tr = activePathTrace {
+                                tr.liftAction = String(format: "unload_hook_cut(%.2fpt)", stepPt)
+                                activePathTrace = tr
+                            }
+                            InkDiagnostics.shared.record("lift unload_hook_cut pt=\(String(format: "%.2f", stepPt)) cos=\(String(format: "%.2f", cosBody)) force=\(String(format: "%.3f", sampleRawForce))")
+                            break
+                        }
+                    }
+                }
+            }
+
+            // Strict forward-only `.ended` / zero-force lift gate: eliminates 12-45pt airborne adhesion hooks
+            // toward the next character on pen & calligraphy lifts while preserving clean forward tips.
             if touch.type == .pencil, !livePoints.isEmpty,
                sample.phase == .ended || sample.phase == .cancelled ||
                (touch.phase == .ended && (sample.timestamp >= touch.timestamp || sample.force <= 0)) {
@@ -12191,37 +12448,25 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                    let last = livePoints.last,
                    let prevRaw = lastRawPoint {
                     let p = pagePoint(from: sample.preciseLocation(in: self))
-                    let viewScale = Double(max(0.01, scaleX * zoomRenderScale))
                     let dt = sample.timestamp - strokeStartTime - prevRaw.time
                     let dx = Double(p.x) - prevRaw.x
                     let dy = Double(p.y) - prevRaw.y
                     let stepLen = hypot(dx, dy)
                     let stepPt = stepLen * viewScale
                     let liftSpeedPt = dt > 0.0005 ? (stepPt / dt) : Double.infinity
+                    let maxLiftStepPt = isCal ? 4.2 : 2.6
                     let acceptLift: Bool
-                    if livePoints.count >= 2 {
-                        let anchor = livePoints[max(0, livePoints.count - 3)]
-                        let inDX = prevRaw.x - anchor.x
-                        let inDY = prevRaw.y - anchor.y
-                        let inLen = hypot(inDX, inDY)
-                        let inDT = max(0.001, prevRaw.time - anchor.time)
-                        let inSpeedPt = (inLen * viewScale) / inDT
-                        let cosA = (inLen > 1e-4 && stepLen > 1e-4)
-                            ? (dx * inDX + dy * inDY) / (stepLen * inLen)
-                            : 1.0
-                        let isCal = (lockedTool == .calligraphyBrush)
-                        let shortLift = dt > 0.0005 && dt <= 0.048 && stepPt >= 0.25 && stepPt <= (isCal ? 22.0 : 8.5) &&
-                            cosA >= (isCal ? -0.95 : 0.10) && liftSpeedPt <= max(inSpeedPt * (isCal ? 4.2 : 2.6), isCal ? 1900.0 : 950.0)
-                        let flickLift = dt > 0.0005 && dt <= (isCal ? 0.045 : 0.042) && stepPt > (isCal ? 22.0 : 8.5) && stepPt <= (isCal ? 48.0 : 16.0) &&
-                            cosA >= (isCal ? 0.10 : 0.40) && liftSpeedPt <= max(inSpeedPt * (isCal ? 3.2 : 2.1), isCal ? 2600.0 : 1250.0)
-                        acceptLift = shortLift || flickLift
+                    if let body = sustainedStrokeBodyVector(viewScale: viewScale), stepLen > 1e-4 {
+                        let cosBody = (dx * body.dx + dy * body.dy) / (stepLen * body.len)
+                        let minCos = isCal ? 0.76 : 0.82
+                        let maxSpeed = max(body.speedPt * (isCal ? 1.45 : 1.25), isCal ? 780.0 : 560.0)
+                        acceptLift = dt > 0.0005 && dt <= 0.016 && stepPt >= 0.25 && stepPt <= maxLiftStepPt
+                            && cosBody >= minCos && liftSpeedPt <= maxSpeed
                     } else {
-                        let isCal = (lockedTool == .calligraphyBrush)
-                        acceptLift = dt > 0.0005 && dt <= 0.048 && stepPt >= 0.25 && stepPt <= (isCal ? 18.0 : 6.5) &&
-                            liftSpeedPt <= (isCal ? 1600.0 : 850.0)
+                        acceptLift = dt > 0.0005 && dt <= 0.014 && stepPt >= 0.25 && stepPt <= (isCal ? 3.2 : 2.0)
+                            && liftSpeedPt <= (isCal ? 680.0 : 480.0)
                     }
                     if acceptLift {
-                        let isCal = (lockedTool == .calligraphyBrush)
                         var tipAz = Double(sample.azimuthAngle(in: self))
                         if #available(iOS 17.5, *), sample.type == .pencil, lockedTool == .pencil {
                             tipAz += Double(sample.rollAngle)
@@ -12229,53 +12474,39 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                         var tip = InkPoint(
                             x: Double(p.x),
                             y: Double(p.y),
-                            pressure: isCal ? 0.03 : max(0.03, min(last.pressure, last.pressure * 0.85)),
+                            pressure: isCal ? 0.03 : max(0.03, min(last.pressure, last.pressure * 0.65)),
                             altitude: Double(sample.altitudeAngle),
                             azimuth: tipAz,
                             time: sample.timestamp - strokeStartTime
                         )
                         lastRawPoint = tip
-                        // Bridge any remaining filter lag smoothly to the accepted lift tip (preserving sharp hooks & flicks).
-                        let lagX = tip.x - last.x
-                        let lagY = tip.y - last.y
-                        let lagPt = hypot(lagX, lagY) * viewScale
-                        if lagPt > 2.5 {
-                            let steps = isCal ? min(4, max(2, Int(ceil(lagPt / 6.0)))) : 2
-                            for sIdx in 1..<steps {
-                                let frac = Double(sIdx) / Double(steps)
-                                let mid = InkPoint(
-                                    x: last.x + lagX * frac,
-                                    y: last.y + lagY * frac,
-                                    pressure: last.pressure + (tip.pressure - last.pressure) * frac,
-                                    altitude: last.altitude + (tip.altitude - last.altitude) * frac,
-                                    azimuth: tip.azimuth,
-                                    time: last.time + (tip.time - last.time) * frac
-                                )
-                                livePoints.append(mid)
-                            }
-                        }
                         tip.time = max(tip.time, (livePoints.last?.time ?? 0) + 0.0005)
                         livePoints.append(tip)
+                        liveWorldBounds = liveWorldBounds.isNull
+                            ? CGRect(x: tip.x, y: tip.y, width: 0.01, height: 0.01)
+                            : liveWorldBounds.union(CGRect(x: tip.x, y: tip.y, width: 0.01, height: 0.01))
                         if var tr = activePathTrace {
                             tr.liftAction = String(format: "coalesced_accept(%.2fpt)", stepPt)
                             activePathTrace = tr
                         }
                         continue
                     }
-                    let gap = hypot(p.x-last.x,p.y-last.y) * scaleX * zoomRenderScale
+                    let gap = hypot(p.x - last.x, p.y - last.y) * scaleX * zoomRenderScale
                     if var tr = activePathTrace {
                         tr.liftAction = String(format: "coalesced_ignore(%.2fpt)", gap)
                         activePathTrace = tr
                     }
-                    InkDiagnostics.shared.record("lift ignored_pt=\(gap) force=\(sample.force) dt_ms=\((sample.timestamp-strokeStartTime-last.time)*1000)")
+                    InkDiagnostics.shared.record("lift ignored_pt=\(gap) force=\(sample.force) dt_ms=\((sample.timestamp - strokeStartTime - last.time) * 1000)")
                 } else if let last = livePoints.last {
                     let p = pagePoint(from: sample.preciseLocation(in: self))
-                    let gap = hypot(p.x-last.x,p.y-last.y) * scaleX * zoomRenderScale
-                    InkDiagnostics.shared.record("lift ignored_pt=\(gap) force=\(sample.force) dt_ms=\((sample.timestamp-strokeStartTime-last.time)*1000)")
+                    let gap = hypot(p.x - last.x, p.y - last.y) * scaleX * zoomRenderScale
+                    InkDiagnostics.shared.record("lift ignored_pt=\(gap) force=\(sample.force) dt_ms=\((sample.timestamp - strokeStartTime - last.time) * 1000)")
                 }
                 continue
             }
             if let point = inkPoint(from: sample, settings: settings, filtered: true) {
+                let location = pagePoint(from: sample.preciseLocation(in: self))
+                tipPredictor.ingestRaw(x: Double(location.x), y: Double(location.y), timestamp: sample.timestamp, rawForce: sampleRawForce)
                 if let last = livePoints.last,
                    hypot(point.x - last.x, point.y - last.y) * scaleX * zoomRenderScale < 0.15 {
                     continue
@@ -12289,34 +12520,36 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     real.pressure = BrushMath.clamp(point.pressure, last.pressure - dropLimit, last.pressure + riseLimit)
                 }
                 var raw = real
-                let location = pagePoint(from:sample.preciseLocation(in:self))
                 raw.x = location.x
                 raw.y = location.y
                 lastRawPoint = raw
+                let newIdx = livePoints.count
                 livePoints.append(real)
+                liveWorldBounds = liveWorldBounds.isNull
+                    ? CGRect(x: real.x, y: real.y, width: 0.01, height: 0.01)
+                    : liveWorldBounds.union(CGRect(x: real.x, y: real.y, width: 0.01, height: 0.01))
+                if let estKey = sample.estimationUpdateIndex, !sample.estimatedPropertiesExpectingUpdates.isEmpty {
+                    estimatedPointIndices[estKey] = newIdx
+                }
             }
         }
-        // On lift, only close tiny residual smoothing lag (<= 4.5pt) so strokes NEVER jump rightward on lift!
+        // On lift, only close tiny forward residual smoothing lag (<= 2.4pt) aligned with sustained body tangent.
         if touch.phase == .ended, lockedTool != .pencil,
            let raw = lastRawPoint, let filtered = livePoints.last, livePoints.count >= 2 {
-            let viewScale = Double(max(0.01, scaleX * zoomRenderScale))
             let dx = raw.x - filtered.x
             let dy = raw.y - filtered.y
-            let lagPt = hypot(dx, dy) * viewScale
+            let dLen = hypot(dx, dy)
+            let lagPt = dLen * viewScale
             let restGap = touch.timestamp - strokeStartTime - raw.time
-            if lagPt >= 0.25 && lagPt <= 4.5 && restGap <= 0.050 {
-                let prev = livePoints[livePoints.count - 2]
-                let vx = filtered.x - prev.x
-                let vy = filtered.y - prev.y
-                let vLen = hypot(vx, vy)
-                let dLen = hypot(dx, dy)
-                let align = (vLen > 1e-4 && dLen > 1e-4) ? (dx * vx + dy * vy) / (dLen * vLen) : 1.0
-                if align >= 0.15 {
+            if lagPt >= 0.25 && lagPt <= 2.4 && restGap <= 0.022,
+               let body = sustainedStrokeBodyVector(viewScale: viewScale), dLen > 1e-4 {
+                let align = (dx * body.dx + dy * body.dy) / (dLen * body.len)
+                if align >= 0.72 {
                     let endTime = max(filtered.time + 0.001, raw.time)
                     livePoints.append(InkPoint(
                         x: raw.x,
                         y: raw.y,
-                        pressure: max(0.03, filtered.pressure * 0.80),
+                        pressure: max(0.03, filtered.pressure * 0.55),
                         altitude: raw.altitude,
                         azimuth: raw.azimuth,
                         time: endTime
@@ -12328,91 +12561,34 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 }
             }
         }
-        let isCal = (lockedTool == .calligraphyBrush)
-        let minPredCount = isCal ? 2 : 3
-        guard touch.type == .pencil, touch.phase == .moved,
-              let predicted = event?.predictedTouches(for: touch), livePoints.count >= minPredCount,
-              let tip = lastRawPoint, let filteredTip = livePoints.last else { return }
-        let pixelScale = Double(max(0.01, scaleX * zoomRenderScale))
-        let b = livePoints[livePoints.count - 2]
-        // Use instantaneous raw Pencil force to detect pen lift before the pressure filter lags,
-        // preventing rightward prediction tails from snapping left on lift across all pens (especially at 60Hz).
-        let rawForce = touch.maximumPossibleForce > 0
+        // Zero-Lag Ink v3 Universal Transient Predictor (ALL brushes: C1 Hermite filter-lag bridge +
+        // VSync-targeted Curvature-Holt + UIKit predictedTouches hybrid; never mutates committed `livePoints`).
+        guard touch.phase == .moved, livePoints.count >= 2,
+              let tip = lastRawPoint else { return }
+        let rawForce = (touch.type == .pencil && touch.maximumPossibleForce > 0)
             ? BrushMath.clamp(Double(touch.force / touch.maximumPossibleForce), 0.0, 1.0)
             : tip.pressure
-        let effectiveP = min(tip.pressure, rawForce)
-        let release = BrushMath.clamp((b.pressure - effectiveP) / max(0.05, b.pressure), 0, 1)
-        // For calligraphy brush, bridge small stabilizer lag (<= 3.0pt) up to the raw nib, fading cleanly on lift.
-        if isCal && effectiveP >= 0.05 && release < 0.55 {
-            let lagX = tip.x - filteredTip.x
-            let lagY = tip.y - filteredTip.y
-            let lagDist = hypot(lagX, lagY) * pixelScale
-            if lagDist > 0.25 {
-                let cap = min(lagDist, 3.0 * (1.0 - release))
-                let ratio = cap / lagDist
-                var bridge = tip
-                bridge.x = filteredTip.x + lagX * ratio
-                bridge.y = filteredTip.y + lagY * ratio
-                bridge.pressure = max(effectiveP, filteredTip.pressure * 0.92)
-                predictions.append(bridge)
-            }
-        }
-        let dx = tip.x - b.x, dy = tip.y - b.y
-        let distance = hypot(dx, dy)
-        let alignment: Double
-        if livePoints.count >= 3 {
-            let a = livePoints[livePoints.count - 3]
-            let prevDist = hypot(b.x - a.x, b.y - a.y)
-            let dot = dx * (b.x - a.x) + dy * (b.y - a.y)
-            guard distance > 0.05, dot > 0.72 * distance * prevDist else { return }
-            alignment = dot / max(0.000001, distance * prevDist)
-        } else {
-            guard distance > 0.05 else { return }
-            alignment = 1.0
-        }
-        let speed = distance * pixelScale / max(0.001, tip.time - b.time)
         let screenHz = Double(max(60, window?.screen.maximumFramesPerSecond ?? 60))
-        let horizon: Double
-        let maxPredPt: Double
-        if isCal {
-            horizon = min(0.012, 0.85 / screenHz)
-            maxPredPt = 3.2
-        } else if lockedTool == .aeroPen || lockedTool == .fountainPen || lockedTool == .ballpoint {
-            horizon = min(0.011, 0.75 / screenHz)
-            maxPredPt = 2.8
-        } else {
-            horizon = min(0.008, 0.55 / screenHz)
-            maxPredPt = 1.8
-        }
-        let limit = min(distance * 1.15, BrushMath.clamp(speed * horizon, 0.8, maxPredPt) / pixelScale)
-        // Reduce visible corrections on corners and before lift across ALL pens. Only the
-        // transient tail uses prediction, never the stored samples.
-        let straight = BrushMath.clamp((alignment - 0.72) / 0.26, 0, 1)
-        let confidence = straight * (1.0 - release)
-        let lowPThreshold = isCal ? 0.08 : 0.14
-        let reach = (effectiveP < lowPThreshold ? min(limit, 1.0 / pixelScale) : limit) * confidence
-        guard reach * pixelScale > 0.2 else { return }
-        guard effectiveP >= 0.05 else { return }
-        let anchor = filteredTip
-        for sample in predicted.prefix(3) {
-            guard var p = inkPoint(from: sample, settings: settings, filtered: false),
-                  p.time > tip.time, p.time - tip.time <= horizon else { break }
-            let x = p.x - tip.x, y = p.y - tip.y
-            let d = hypot(x, y)
-            guard d > 0.01, x * dx + y * dy > 0.78 * d * distance else { break }
-            let ratio = min(1, reach / d)
-            p.x = tip.x + x * ratio
-            p.y = tip.y + y * ratio
-            // Limit the entire visible extension (from tip for calligraphy, or including filter lag for other pens).
-            let extensionLength = hypot(p.x - anchor.x, p.y - anchor.y)
-            if extensionLength > reach {
-                p.x = anchor.x + (p.x - anchor.x) * reach / extensionLength
-                p.y = anchor.y + (p.y - anchor.y) * reach / extensionLength
+        var osPredicted: [InkPoint] = []
+        if touch.type == .pencil, let predicted = event?.predictedTouches(for: touch) {
+            osPredicted.reserveCapacity(min(4, predicted.count))
+            for sample in predicted.prefix(4) {
+                if let pt = inkPoint(from: sample, settings: settings, filtered: false), pt.time > tip.time {
+                    osPredicted.append(pt)
+                }
             }
-            p.pressure = tip.pressure
-            predictions.append(p)
-            if ratio < 1 || extensionLength >= reach { break }
         }
+        predictions = tipPredictor.predict(
+            tool: lockedTool ?? settings.selectedTool,
+            filteredPoints: livePoints,
+            rawTip: tip,
+            instantaneousForce: rawForce,
+            osPredicted: osPredicted,
+            pixelScale: viewScale,
+            screenHz: screenHz,
+            lastTouchTimestamp: touch.timestamp,
+            targetPresentationTimestamp: gpuInk?.nextTargetPresentationTimestamp
+        )
     }
 
     private func inkPoint(from touch: UITouch, settings: ToolSettings, filtered: Bool) -> InkPoint? {

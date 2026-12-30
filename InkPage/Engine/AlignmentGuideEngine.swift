@@ -52,9 +52,11 @@ enum AlignmentGuideEngine {
         candidates: [CGRect],
         pageBounds: CGRect?,
         template: PageTemplate,
-        zoomScale: CGFloat
+        zoomScale: CGFloat,
+        paperStyle: PaperStyle? = nil,
+        isInfiniteWhiteboard: Bool = false
     ) -> MoveSnapResult {
-        guard isEnabled, !movingRect.isNull, !movingRect.isEmpty else {
+        guard isEnabled, !movingRect.isNull else {
             return MoveSnapResult(delta: .zero, guides: [], snappedX: false, snappedY: false, snapKeyX: nil, snapKeyY: nil)
         }
         let threshold = 6.0 / max(zoomScale, 0.25)
@@ -72,6 +74,8 @@ enum AlignmentGuideEngine {
 
         let mMinX = movingRect.minX, mMidX = movingRect.midX, mMaxX = movingRect.maxX
         let mMinY = movingRect.minY, mMidY = movingRect.midY, mMaxY = movingRect.maxY
+        let isThinX = movingRect.width < 10.0
+        let isThinY = movingRect.height < 10.0
 
         // 1) Page centerlines (for paged PDF / Notebook documents)
         if let page = pageBounds, !page.isEmpty {
@@ -101,15 +105,36 @@ enum AlignmentGuideEngine {
             }
         }
 
-        // 2) Neighboring objects: left / center / right & top / middle / bottom alignment
+        // 2) Neighboring objects: left / center / right & top / middle / bottom alignment.
+        // Thin lines (`width < 10` or `height < 10`) snap exclusively by their true geometric center
+        // so the alignment guide always runs dead-center through the line instead of offset by stroke padding.
         for (idx, c) in candidates.enumerated() {
-            let xPairs: [(CGFloat, CGFloat, GuideLine.Style, String)] = [
-                (c.minX, mMinX, .edgeSolid, "l-l"),
-                (c.maxX, mMaxX, .edgeSolid, "r-r"),
-                (c.minX, mMaxX, .edgeSolid, "l-r"),
-                (c.maxX, mMinX, .edgeSolid, "r-l"),
-                (c.midX, mMidX, .centerDashed, "cx-cx")
-            ]
+            let cThinX = c.width < 10.0
+            let cThinY = c.height < 10.0
+            let xPairs: [(CGFloat, CGFloat, GuideLine.Style, String)]
+            if isThinX {
+                xPairs = cThinX
+                    ? [(c.midX, mMidX, .centerDashed, "cx-cx")]
+                    : [
+                        (c.midX, mMidX, .centerDashed, "cx-cx"),
+                        (c.minX, mMidX, .edgeSolid, "l-cx"),
+                        (c.maxX, mMidX, .edgeSolid, "r-cx")
+                    ]
+            } else if cThinX {
+                xPairs = [
+                    (c.midX, mMidX, .centerDashed, "cx-cx"),
+                    (c.midX, mMinX, .edgeSolid, "cx-l"),
+                    (c.midX, mMaxX, .edgeSolid, "cx-r")
+                ]
+            } else {
+                xPairs = [
+                    (c.midX, mMidX, .centerDashed, "cx-cx"),
+                    (c.minX, mMinX, .edgeSolid, "l-l"),
+                    (c.maxX, mMaxX, .edgeSolid, "r-r"),
+                    (c.minX, mMaxX, .edgeSolid, "l-r"),
+                    (c.maxX, mMinX, .edgeSolid, "r-l")
+                ]
+            }
             for (targetX, sourceX, style, tag) in xPairs {
                 let d = targetX - sourceX
                 let ad = abs(d)
@@ -137,13 +162,30 @@ enum AlignmentGuideEngine {
                 }
             }
 
-            let yPairs: [(CGFloat, CGFloat, GuideLine.Style, String)] = [
-                (c.minY, mMinY, .edgeSolid, "t-t"),
-                (c.maxY, mMaxY, .edgeSolid, "b-b"),
-                (c.minY, mMaxY, .edgeSolid, "t-b"),
-                (c.maxY, mMinY, .edgeSolid, "b-t"),
-                (c.midY, mMidY, .centerDashed, "cy-cy")
-            ]
+            let yPairs: [(CGFloat, CGFloat, GuideLine.Style, String)]
+            if isThinY {
+                yPairs = cThinY
+                    ? [(c.midY, mMidY, .centerDashed, "cy-cy")]
+                    : [
+                        (c.midY, mMidY, .centerDashed, "cy-cy"),
+                        (c.minY, mMidY, .edgeSolid, "t-cy"),
+                        (c.maxY, mMidY, .edgeSolid, "b-cy")
+                    ]
+            } else if cThinY {
+                yPairs = [
+                    (c.midY, mMidY, .centerDashed, "cy-cy"),
+                    (c.midY, mMinY, .edgeSolid, "cy-t"),
+                    (c.midY, mMaxY, .edgeSolid, "cy-b")
+                ]
+            } else {
+                yPairs = [
+                    (c.midY, mMidY, .centerDashed, "cy-cy"),
+                    (c.minY, mMinY, .edgeSolid, "t-t"),
+                    (c.maxY, mMaxY, .edgeSolid, "b-b"),
+                    (c.minY, mMaxY, .edgeSolid, "t-b"),
+                    (c.maxY, mMinY, .edgeSolid, "b-t")
+                ]
+            }
             for (targetY, sourceY, style, tag) in yPairs {
                 let d = targetY - sourceY
                 let ad = abs(d)
@@ -281,28 +323,124 @@ enum AlignmentGuideEngine {
             }
         }
 
-        // 4) Optional paper grid/ruled-line snapping (28pt template grid)
-        if snapToGridEnabled && template != .none {
-            let spacing: CGFloat = 28.0
-            let gridThreshold = min(threshold, 5.0 / max(zoomScale, 0.3))
-            if (template == .grid || template == .dotted) && bestDistX > threshold {
-                let offset = template == .dotted ? spacing * 0.5 : 0
-                let nearestMinX = round((mMinX - offset) / spacing) * spacing + offset
-                let d = nearestMinX - mMinX
-                if abs(d) < gridThreshold {
-                    bestDistX = abs(d)
-                    bestDX = d
-                    snapKeyX = "grid.x.\(Int(round(nearestMinX)))"
+        // 4) Paper grid / dot-lattice / ruled-line snapping (exact match to `StrokeRenderer.drawTemplate`
+        //    and `MetalWhiteboardView.wbTemplateFragment` spacing & origin, prioritizing true object CENTER).
+        let effTemplate = (paperStyle?.template == .none ? template : (paperStyle?.template ?? template))
+        if snapToGridEnabled && effTemplate != .none {
+            let spacing = CGFloat(max(12.0, min(64.0, paperStyle?.lineSpacing ?? 28.0)))
+            let gridThreshold = min(threshold, 6.0 / max(zoomScale, 0.3))
+            let originX: CGFloat
+            let originY: CGFloat
+            if isInfiniteWhiteboard || pageBounds == nil {
+                // `MetalWhiteboardView.wbTemplateFragment` places lined, grid, and dotted lattices at exact `k * spacing`.
+                originX = 0
+                originY = 0
+            } else if let page = pageBounds {
+                switch effTemplate {
+                case .grid:
+                    originX = page.minX + page.width.truncatingRemainder(dividingBy: spacing) * 0.5
+                    originY = page.minY + page.height.truncatingRemainder(dividingBy: spacing) * 0.5
+                case .dotted:
+                    originX = page.minX + max(spacing * 0.5, page.width.truncatingRemainder(dividingBy: spacing) * 0.5)
+                    originY = page.minY + max(spacing * 0.5, page.height.truncatingRemainder(dividingBy: spacing) * 0.5)
+                case .lined:
+                    let narrow = UserDefaults.standard.bool(forKey: "narrowMargins")
+                    originX = page.minX
+                    originY = page.minY + (narrow ? max(38, round(page.height * 0.048)) : max(58, round(page.height * 0.072)))
+                default:
+                    originX = page.minX
+                    originY = page.minY
+                }
+            } else {
+                originX = 0
+                originY = 0
+            }
+
+            if (effTemplate == .grid || effTemplate == .dotted) && bestDistX > threshold {
+                let xAnchors: [(CGFloat, GuideLine.Style, CGFloat, String)] = isThinX
+                    ? [(mMidX, .centerDashed, 0.0, "cx")]
+                    : [
+                        (mMidX, .centerDashed, 0.0, "cx"),
+                        (mMinX, .edgeSolid, 1.0, "min"),
+                        (mMaxX, .edgeSolid, 1.0, "max")
+                    ]
+                var bestGridScoreX = gridThreshold + 10.0
+                var bestGridDX: CGFloat = 0
+                var bestGridDistX = gridThreshold + 0.001
+                var bestGridTargetX: CGFloat = 0
+                var bestGridStyleX: GuideLine.Style = .centerDashed
+                var bestGridTagX = "cx"
+                for (anchorX, style, bias, tag) in xAnchors {
+                    let targetX = round((anchorX - originX) / spacing) * spacing + originX
+                    let d = targetX - anchorX
+                    let ad = abs(d)
+                    if ad < gridThreshold && (ad + bias) < bestGridScoreX {
+                        bestGridScoreX = ad + bias
+                        bestGridDistX = ad
+                        bestGridDX = d
+                        bestGridTargetX = targetX
+                        bestGridStyleX = style
+                        bestGridTagX = tag
+                    }
+                }
+                if bestGridDistX < gridThreshold {
+                    bestDistX = bestGridDistX
+                    bestDX = bestGridDX
+                    snapKeyX = "grid.x.\(bestGridTagX).\(Int(round(bestGridTargetX)))"
+                    xGuides = [GuideLine(
+                        orientation: .vertical,
+                        style: bestGridStyleX,
+                        start: CGPoint(x: bestGridTargetX, y: mMinY - pad * 1.4),
+                        end: CGPoint(x: bestGridTargetX, y: mMaxY + pad * 1.4)
+                    )]
                 }
             }
             if bestDistY > threshold {
-                let offset = template == .dotted ? spacing * 0.5 : 0
-                let nearestMinY = round((mMinY - offset) / spacing) * spacing + offset
-                let d = nearestMinY - mMinY
-                if abs(d) < gridThreshold {
-                    bestDistY = abs(d)
-                    bestDY = d
-                    snapKeyY = "grid.y.\(Int(round(nearestMinY)))"
+                let yAnchors: [(CGFloat, GuideLine.Style, CGFloat, String)]
+                if isThinY {
+                    yAnchors = [(mMidY, .centerDashed, 0.0, "cy")]
+                } else if effTemplate == .lined {
+                    yAnchors = [
+                        (mMaxY, .edgeSolid, 0.0, "base"),
+                        (mMidY, .centerDashed, 0.5, "cy"),
+                        (mMinY, .edgeSolid, 1.0, "top")
+                    ]
+                } else {
+                    yAnchors = [
+                        (mMidY, .centerDashed, 0.0, "cy"),
+                        (mMinY, .edgeSolid, 1.0, "min"),
+                        (mMaxY, .edgeSolid, 1.0, "max")
+                    ]
+                }
+                var bestGridScoreY = gridThreshold + 10.0
+                var bestGridDY: CGFloat = 0
+                var bestGridDistY = gridThreshold + 0.001
+                var bestGridTargetY: CGFloat = 0
+                var bestGridStyleY: GuideLine.Style = .centerDashed
+                var bestGridTagY = "cy"
+                for (anchorY, style, bias, tag) in yAnchors {
+                    let targetY = round((anchorY - originY) / spacing) * spacing + originY
+                    let d = targetY - anchorY
+                    let ad = abs(d)
+                    if ad < gridThreshold && (ad + bias) < bestGridScoreY {
+                        bestGridScoreY = ad + bias
+                        bestGridDistY = ad
+                        bestGridDY = d
+                        bestGridTargetY = targetY
+                        bestGridStyleY = style
+                        bestGridTagY = tag
+                    }
+                }
+                if bestGridDistY < gridThreshold {
+                    bestDistY = bestGridDistY
+                    bestDY = bestGridDY
+                    snapKeyY = "grid.y.\(bestGridTagY).\(Int(round(bestGridTargetY)))"
+                    yGuides = [GuideLine(
+                        orientation: .horizontal,
+                        style: bestGridStyleY,
+                        start: CGPoint(x: mMinX - pad * 1.4, y: bestGridTargetY),
+                        end: CGPoint(x: mMaxX + pad * 1.4, y: bestGridTargetY)
+                    )]
                 }
             }
         }

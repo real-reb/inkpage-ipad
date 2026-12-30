@@ -489,7 +489,6 @@ final class MetalWhiteboardView: UIView {
     private static func isDirectVectorStroke(_ stroke: InkStroke) -> Bool {
         guard !stroke.points.isEmpty else { return false }
         if stroke.tool == .shape || stroke.shapeKind != nil || stroke.shapeFilled == true || stroke.isFillOnlyRegion == true { return false }
-        if let style = stroke.lineStyle, style == .dashed || style == .dotted { return false }
         return true
     }
 
@@ -649,8 +648,10 @@ final class MetalWhiteboardView: UIView {
         let padding = max(4.5, min(6.5, stroke.baseWidth * 0.55))
         var times = [Float]()
         let isPencil = (stroke.tool == .pencil)
-        if isPencil && (stroke.lineStyle == nil || stroke.lineStyle == .variable || stroke.lineStyle == .uniform) {
+        if isPencil {
             MetalLiveInkView.appendAllPencilDustStamps(for: stroke, into: &vertices, times: &times)
+        } else if stroke.lineStyle == .dashed || stroke.lineStyle == .dotted {
+            MetalLiveInkView.appendAllDashedCapsules(for: stroke, padding: padding, into: &vertices, times: &times)
         } else if let spine = stroke.bakedSpine, spine.count >= 2,
                   (stroke.lineStyle == nil || stroke.lineStyle == .variable) {
             let totalDur = max(0.01, (stroke.points.last?.time ?? 0) - (stroke.points.first?.time ?? 0))

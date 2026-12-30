@@ -39,6 +39,7 @@ final class MetalLiveInkView: UIView {
         let b: Float
         let alpha: Float
         let grain: Float
+        let worldBounds: CGRect
     }
 
     static let sharedResources: (device: MTLDevice, queue: MTLCommandQueue, livePipeline: MTLRenderPipelineState)? = {
@@ -71,8 +72,17 @@ final class MetalLiveInkView: UIView {
         var step = 0.0
     }
 
+    private struct DashedLiveCursor {
+        var processedSegments = 0
+        var phase = 0.0
+        var isDotted = false
+        var baseWidth = 0.0
+    }
+
     private var stream = InkStream()
     private var pencilCursor = PencilDustLiveCursor()
+    private var dashedCursor = DashedLiveCursor()
+    private var isDashedLive = false
     private var queuedStrokes: [QueuedStroke] = []
     private var committedBuffer: MTLBuffer?
     private var count = 0
@@ -86,8 +96,12 @@ final class MetalLiveInkView: UIView {
     private var activeRGB = SIMD3<Float>(0, 0, 0)
     private var activeAlpha: Float = 1.0
     private var activeGrain: Float = 0.0
+    private var activeWorldBounds: CGRect = .null
+    private var dashedArcPhase: Double = 0.0
     private var link: CADisplayLink?
     private var hasPresented = false
+    private var hasPendingFrame = false
+    private var warmLeaseUntil: CFTimeInterval = 0
     private var frontDrawableIsClean = true
     private var needsEmptyClearPass = false
     private var pendingPresentCallbacks: [() -> Void] = []
@@ -97,6 +111,20 @@ final class MetalLiveInkView: UIView {
     var fallback: (() -> Void)?
 
     var activeStream: InkStream { stream }
+
+    /// Exposes the exact upcoming hardware VSync scanout timestamp when the ProMotion display link is warm.
+    var nextTargetPresentationTimestamp: CFTimeInterval? {
+        guard let link, !link.isPaused else { return nil }
+        let ts = link.targetTimestamp
+        return ts > CACurrentMediaTime() ? ts : nil
+    }
+
+    /// Minimum `livePoints` index whose geometry has NOT yet been frozen into `committedBuffer`.
+    var unsealedPointFloor: Int {
+        if isPencilStroke { return pencilCursor.processedPoints }
+        if isDashedLive { return dashedCursor.processedSegments }
+        return stream.committedCursor
+    }
 
     var hasQueuedOrActiveStrokes: Bool {
         !queuedStrokes.isEmpty || count > 0 || !tail.isEmpty
@@ -111,18 +139,24 @@ final class MetalLiveInkView: UIView {
     }
 
     func stopScheduling() {
+        hasPendingFrame = false
+        warmLeaseUntil = 0
         link?.invalidate()
         link = nil
     }
 
     func resetUnsealedActiveStroke() {
         isPencilStroke = false
+        isDashedLive = false
         committedBuffer = nil
         count = 0
         activeAlpha = 1.0
         activeGrain = 0.0
+        activeWorldBounds = .null
+        dashedArcPhase = 0.0
         stream = InkStream()
         pencilCursor = PencilDustLiveCursor()
+        dashedCursor = DashedLiveCursor()
         tail.removeAll(keepingCapacity: true)
         lastCommittedPoint = nil
         lastCommittedWidth = nil
@@ -211,35 +245,23 @@ final class MetalLiveInkView: UIView {
     /// Computes exact per-stamp key & alpha identical to `StrokeRenderer.drawDust`, and appends a degenerate-separated
     /// triangle-strip quad of half-size `r = width * 0.64` (graphite granule size scales proportionally with brush width!).
     private static func emitPencilDustStamp(_ p: InkPoint, index: Int, stroke: InkStroke, direction: Double? = nil, into out: inout [InkGPUVertex], endTimes: inout [Float]?) {
-        let soft = stroke.inkVersion == 9 || stroke.inkVersion == 11
+        let hasP = BrushMath.pencilHasPressure(stroke)
         let f = BrushMath.pencilPressureFactor(for: stroke, pressure: p.pressure)
-        let band = soft ? min(4, Int(f * 5)) : min(7, Int(f * 8))
+        let app = BrushMath.pencilStampAppearance(
+            density: stroke.pencilOpacity,
+            hasPressure: hasP,
+            shapedFactor: f,
+            inkVersion: stroke.inkVersion,
+            tiltShading: stroke.tiltShading ?? true,
+            altitude: p.altitude
+        )
+        let band = app.band
         let profile = BrushMath.pencilAngleProfile(for: stroke, point: p, direction: direction)
         var hash = UInt32(truncatingIfNeeded: index) &+ (stroke.graphiteSeed ?? 0)
         hash = (hash ^ (hash >> 16)) &* 0x7feb352d
         hash = (hash ^ (hash >> 15)) &* 0x846ca68b
         let key = min(63, max(0, band * 8 + Int(hash >> 29)))
-
-        let baseAlpha: Double
-        let isGoodNotesPencil = stroke.inkVersion == 11
-        let tilt = (stroke.tiltShading ?? true)
-            ? BrushMath.clamp(1.0 - p.altitude / (Double.pi / 2), 0, 1) : 0
-        let tiltAir = 1.0 - 0.24 * tilt
-        if stroke.pencilOpacity != nil || !BrushMath.pencilHasPressure(stroke) {
-            let density = BrushMath.clamp(stroke.pencilOpacity ?? 1.0, 0.2, 1.0)
-            if !BrushMath.pencilHasPressure(stroke) {
-                baseAlpha = (isGoodNotesPencil ? 0.48 : (soft ? 0.56 : 0.68)) * density * tiltAir
-            } else if isGoodNotesPencil {
-                baseAlpha = (0.11 + 0.44 * pow(f, 1.30)) * density * tiltAir
-            } else {
-                baseAlpha = (soft ? (0.10 + 0.52 * f) : (0.13 + 0.77 * f)) * density
-            }
-        } else if isGoodNotesPencil {
-            baseAlpha = (0.11 + 0.44 * pow(f, 1.30)) * tiltAir
-        } else {
-            baseAlpha = soft ? (0.12 + 0.48 * f) : (0.13 + 0.77 * f)
-        }
-        let finalAlpha = BrushMath.clamp(baseAlpha * profile.alphaScale, 0.04, 0.96)
+        let finalAlpha = BrushMath.clamp(app.baseAlpha * profile.alphaScale, 0.04, 0.98)
 
         let rx = Float(profile.rx), ry = Float(profile.ry)
         let ca = Float(cos(profile.angle)), sa = Float(sin(profile.angle))
@@ -270,12 +292,15 @@ final class MetalLiveInkView: UIView {
     }
 
     /// Walks a complete finished `InkStroke` and builds brush-scaled `drawDust` GPU stamp quads (for `MetalWhiteboardView`).
+    /// Supports `.uniform`, `.variable`, `.dashed`, and `.dotted` identically to `StrokeRenderer.drawDust`.
     static func appendAllPencilDustStamps(for stroke: InkStroke, into out: inout [InkGPUVertex], times: inout [Float]) {
         guard let first = stroke.points.first else { return }
         let level = stroke.inkVersion == 11 ? 3 : (stroke.inkVersion == 8 ? StrokeRenderer.dustTier(for: stroke.baseWidth) : 0)
         let step = max(0.04, stroke.baseWidth * (level == 3 ? 0.25 : (level == 0 ? 0.25 : 0.22)))
         var optTimes: [Float]? = times
-        emitPencilDustStamp(first, index: 0, stroke: stroke, into: &out, endTimes: &optTimes)
+        if BrushMath.pencilDashAllowsStamp(style: stroke.lineStyle, arcDist: 0.0, baseWidth: stroke.baseWidth, step: step) {
+            emitPencilDustStamp(first, index: 0, stroke: stroke, into: &out, endTimes: &optTimes)
+        }
         var next = step
         var idx = 1
         for i in 1..<stroke.points.count {
@@ -284,21 +309,63 @@ final class MetalLiveInkView: UIView {
             let length = hypot(dx, dy)
             guard length > 0, length.isFinite else { continue }
             while next <= length {
-                let t = next / length
-                let sample = InkPoint(
-                    x: a.x + dx * t,
-                    y: a.y + dy * t,
-                    pressure: a.pressure + (b.pressure - a.pressure) * t,
-                    altitude: a.altitude + (b.altitude - a.altitude) * t,
-                    azimuth: a.azimuth + (b.azimuth - a.azimuth) * t,
-                    time: a.time + (b.time - a.time) * t
-                )
-                emitPencilDustStamp(sample, index: idx, stroke: stroke, direction: atan2(dy, dx), into: &out, endTimes: &optTimes)
+                if BrushMath.pencilDashAllowsStamp(style: stroke.lineStyle, arcDist: Double(idx) * step, baseWidth: stroke.baseWidth, step: step) {
+                    let t = next / length
+                    let sample = InkPoint(
+                        x: a.x + dx * t,
+                        y: a.y + dy * t,
+                        pressure: a.pressure + (b.pressure - a.pressure) * t,
+                        altitude: a.altitude + (b.altitude - a.altitude) * t,
+                        azimuth: a.azimuth + (b.azimuth - a.azimuth) * t,
+                        time: a.time + (b.time - a.time) * t
+                    )
+                    emitPencilDustStamp(sample, index: idx, stroke: stroke, direction: atan2(dy, dx), into: &out, endTimes: &optTimes)
+                }
                 next += step
                 idx += 1
             }
             next -= length
         }
+        if let updated = optTimes { times = updated }
+    }
+
+    /// Evaluates one deterministic Catmull-Rom segment `points[segIdx] -> points[segIdx + 1]` identically to
+    /// `BrushMath.resample` so live GPU dashed/dotted strokes, committed `MetalWhiteboardView`, and CPU `StrokeRenderer`
+    /// never shift dash/dot gaps as new points arrive or upon pen lift.
+    static func catmullRomSegment(_ points: [InkPoint], segIndex: Int, step: Double) -> [InkPoint] {
+        let p0 = points[max(segIndex - 1, 0)]
+        let p1 = points[segIndex]
+        let p2 = points[segIndex + 1]
+        let p3 = points[min(segIndex + 2, points.count - 1)]
+        let distance = hypot(p2.x - p1.x, p2.y - p1.y)
+        let subdivisions = max(1, min(24, Int(ceil(distance / max(step, 0.5)))))
+        var out = [InkPoint]()
+        out.reserveCapacity(subdivisions + 1)
+        out.append(p1)
+        for s in 1...subdivisions {
+            let t = Double(s) / Double(subdivisions)
+            out.append(BrushMath.catmullRom(p0, p1, p2, p3, t))
+        }
+        return out
+    }
+
+    /// Builds complete committed GPU dashed/dotted capsules matching `StrokeRenderer.drawStyledPath` 1:1.
+    static func appendAllDashedCapsules(for stroke: InkStroke, padding: Double, into out: inout [InkGPUVertex], times: inout [Float]) {
+        guard !stroke.points.isEmpty else { return }
+        let isDotted = (stroke.lineStyle == .dotted)
+        let step = max(1.4, stroke.baseWidth * 0.25)
+        let resampled = BrushMath.resample(stroke.points, step: step)
+        var optTimes: [Float]? = times
+        _ = appendDashedCapsules(
+            resampled,
+            baseWidth: stroke.baseWidth,
+            isDotted: isDotted,
+            padding: padding,
+            startPhase: 0.0,
+            emitInitialDot: true,
+            into: &out,
+            endTimes: &optTimes
+        )
         if let updated = optTimes { times = updated }
     }
 
@@ -312,14 +379,17 @@ final class MetalLiveInkView: UIView {
 
     /// Per-segment GoodNotes-calibrated graphite density weight (pressure + tilt airy relief) stored in `shape.w`.
     static func pencilAlphaWeight(for stroke: InkStroke, pressure: Double, altitude: Double = .pi / 2) -> Float {
-        let tilt = (stroke.tiltShading ?? true)
-            ? BrushMath.clamp(1.0 - altitude / (Double.pi / 2), 0, 1) : 0
-        let tiltAir = 1.0 - 0.26 * tilt
-        if !BrushMath.pencilHasPressure(stroke) {
-            return Float(BrushMath.clamp(0.62 * tiltAir, 0.08, 0.74))
-        }
+        let hasP = BrushMath.pencilHasPressure(stroke)
         let f = BrushMath.pencilPressureFactor(for: stroke, pressure: pressure)
-        return Float(BrushMath.clamp((0.11 + 0.65 * pow(f, 1.22)) * tiltAir, 0.06, 0.78))
+        let app = BrushMath.pencilStampAppearance(
+            density: stroke.pencilOpacity,
+            hasPressure: hasP,
+            shapedFactor: f,
+            inkVersion: stroke.inkVersion,
+            tiltShading: stroke.tiltShading ?? true,
+            altitude: altitude
+        )
+        return Float(BrushMath.clamp(app.baseAlpha, 0.06, 0.96))
     }
 
     /// Collapses collinear sub-0.35pt micro-segments emitted during slow drawing into clean tapered capsules,
@@ -507,6 +577,137 @@ final class MetalLiveInkView: UIView {
         }
     }
 
+    /// Emits exact round-capped GPU SDF capsules for `.dashed` and `.dotted` strokes across all brushes,
+    /// matching `StrokeRenderer` / `InkStream` dash intervals `[max(4.5, w*2.8), max(3.5, w*2.2)]`
+    /// and dot intervals `[0.01, max(3.5, w*2.2)]` 1:1 while preserving phase continuity across streaming chunks.
+    @discardableResult
+    static func appendDashedCapsules(
+        _ points: [InkPoint],
+        baseWidth: Double,
+        isDotted: Bool,
+        padding: Double,
+        startPhase: Double = 0.0,
+        emitInitialDot: Bool = true,
+        into out: inout [InkGPUVertex],
+        endTimes: inout [Float]?
+    ) -> Double {
+        guard !points.isEmpty else { return startPhase }
+        let w = max(0.25, baseWidth)
+        let dashLen = isDotted ? 0.01 : max(4.5, w * 2.8)
+        let gapLen = max(3.5, w * 2.2)
+        let cycle = dashLen + gapLen
+        var phase = startPhase.truncatingRemainder(dividingBy: cycle)
+        if phase < 0 { phase += cycle }
+
+        @inline(__always)
+        func interp(_ a: InkPoint, _ b: InkPoint, _ t: Double) -> InkPoint {
+            InkPoint(
+                x: a.x + (b.x - a.x) * t,
+                y: a.y + (b.y - a.y) * t,
+                pressure: a.pressure + (b.pressure - a.pressure) * t,
+                altitude: a.altitude + (b.altitude - a.altitude) * t,
+                azimuth: a.azimuth + (b.azimuth - a.azimuth) * t,
+                time: a.time + (b.time - a.time) * t
+            )
+        }
+
+        if isDotted {
+            if emitInitialDot && phase < 1e-4 {
+                appendCapsules([points[0]], [w], padding: padding, into: &out)
+                endTimes?.append(Float(points[0].time))
+            }
+            guard points.count >= 2 else { return phase }
+            var nextDotDist = phase < 1e-4 ? cycle : (cycle - phase)
+            for i in 1..<points.count {
+                let a = points[i - 1], b = points[i]
+                let segLen = hypot(b.x - a.x, b.y - a.y)
+                guard segLen > 1e-6, segLen.isFinite else { continue }
+                while nextDotDist <= segLen {
+                    let t = nextDotDist / segLen
+                    let pt = interp(a, b, t)
+                    appendCapsules([pt], [w], padding: padding, into: &out)
+                    endTimes?.append(Float(pt.time))
+                    nextDotDist += cycle
+                }
+                nextDotDist -= segLen
+                phase = (phase + segLen).truncatingRemainder(dividingBy: cycle)
+            }
+            return phase
+        }
+
+        if points.count == 1 {
+            if phase < dashLen {
+                appendCapsules([points[0]], [w], padding: padding, into: &out)
+                endTimes?.append(Float(points[0].time))
+            }
+            return phase
+        }
+
+        var activeRun: [InkPoint] = []
+        if phase < dashLen {
+            activeRun.append(points[0])
+        }
+        func flushRun() {
+            guard !activeRun.isEmpty else { return }
+            let simplified: [InkPoint]
+            if activeRun.count > 2 {
+                let (sp, _) = simplifyLiveCapsules(activeRun, Array(repeating: w, count: activeRun.count), baseWidth: w)
+                simplified = sp
+            } else {
+                simplified = activeRun
+            }
+            appendCapsules(simplified, Array(repeating: w, count: simplified.count), padding: padding, into: &out)
+            if endTimes != nil {
+                let segs = max(1, simplified.count - 1)
+                let tVal = Float(simplified.last?.time ?? 0)
+                for _ in 0..<segs { endTimes?.append(tVal) }
+            }
+            activeRun.removeAll(keepingCapacity: true)
+        }
+
+        for i in 1..<points.count {
+            let a = points[i - 1], b = points[i]
+            let segLen = hypot(b.x - a.x, b.y - a.y)
+            guard segLen > 1e-6, segLen.isFinite else { continue }
+            var pos = 0.0
+            while pos < segLen - 1e-6 {
+                let remSeg = segLen - pos
+                if phase < dashLen {
+                    let remDash = dashLen - phase
+                    if remSeg < remDash - 1e-6 {
+                        activeRun.append(b)
+                        phase += remSeg
+                        pos = segLen
+                    } else {
+                        pos += remDash
+                        let endPt = interp(a, b, BrushMath.clamp(pos / segLen, 0, 1))
+                        activeRun.append(endPt)
+                        flushRun()
+                        phase = dashLen
+                    }
+                } else {
+                    let remGap = cycle - phase
+                    if remSeg < remGap - 1e-6 {
+                        phase += remSeg
+                        pos = segLen
+                    } else {
+                        pos += remGap
+                        let startPt = interp(a, b, BrushMath.clamp(pos / segLen, 0, 1))
+                        phase = 0.0
+                        activeRun.removeAll(keepingCapacity: true)
+                        activeRun.append(startPt)
+                    }
+                }
+            }
+        }
+        if activeRun.count >= 2 {
+            flushRun()
+        } else if activeRun.count == 1 && emitInitialDot && out.isEmpty {
+            flushRun()
+        }
+        return phase
+    }
+
     /// Extracts flat RGB + effective stroke alpha for any brush (safe even for CGPattern-backed brushes like InkFeather).
     static func resolvedRGBA(for stroke: InkStroke, layerOpacity: CGFloat = 1.0) -> (r: Float, g: Float, b: Float, a: CGFloat) {
         let base = UIColor(hex: stroke.colorHex)
@@ -524,7 +725,11 @@ final class MetalLiveInkView: UIView {
         case .ballpoint:
             strokeAlpha = 0.96
         case .pencil:
-            strokeAlpha = CGFloat(BrushMath.clamp(stroke.pencilOpacity ?? 1.0, 0.2, 1.0))
+            if stroke.lineStyle == .dashed || stroke.lineStyle == .dotted {
+                strokeAlpha = CGFloat(BrushMath.clamp(stroke.pencilOpacity ?? 0.72, 0.15, 1.0))
+            } else {
+                strokeAlpha = CGFloat(BrushMath.clamp(stroke.pencilOpacity ?? 1.0, 0.2, 1.0))
+            }
         case .inkFeather:
             if stroke.inkVersion == 6 {
                 let density = BrushMath.clamp(stroke.flowInkDensity ?? 0.89, 0, 1)
@@ -602,16 +807,27 @@ final class MetalLiveInkView: UIView {
         let clampedDensity = min(density, 4096.0 / max(area.width, area.height, 1.0))
 
         let rgba = Self.resolvedRGBA(for: stroke, layerOpacity: layerOpacity)
+        let isDashedOrDotted = (stroke.lineStyle == .dashed || stroke.lineStyle == .dotted)
         isPencilStroke = (stroke.tool == .pencil)
+        isDashedLive = (!isPencilStroke && isDashedOrDotted)
         activeRGB = SIMD3<Float>(rgba.r, rgba.g, rgba.b)
         activeAlpha = Float(isPencilStroke ? layerOpacity : rgba.a)
-        if stroke.tool == .inkFeather {
+        if stroke.tool == .inkFeather && !isDashedOrDotted {
             activeGrain = Float(BrushMath.clamp(stroke.flowFeatherGrain ?? (stroke.inkVersion == 6 ? 0.44 : 0.35), 0, 1))
         } else {
             activeGrain = 0.0
         }
 
         let padding = Double(2.25 / max(clampedDensity * min(sx, sy), 0.01))
+        var worldBox = InkGeometry.strokeBounds(stroke)
+        for p in predictions {
+            let ptBox = CGRect(x: p.x, y: p.y, width: 0, height: 0)
+            worldBox = worldBox.isNull ? ptBox : worldBox.union(ptBox)
+        }
+        if !worldBox.isNull {
+            let padW = CGFloat(max(8.0, stroke.baseWidth * 1.8 + padding * 2.0))
+            activeWorldBounds = worldBox.insetBy(dx: -padW, dy: -padW)
+        }
         var added = [InkGPUVertex]()
         tail.removeAll(keepingCapacity: true)
         if isPencilStroke {
@@ -623,7 +839,9 @@ final class MetalLiveInkView: UIView {
             }
             var noTimes: [Float]? = nil
             if pencilCursor.processedPoints == 0, let first = stroke.points.first {
-                Self.emitPencilDustStamp(first, index: 0, stroke: stroke, into: &added, endTimes: &noTimes)
+                if BrushMath.pencilDashAllowsStamp(style: stroke.lineStyle, arcDist: 0.0, baseWidth: stroke.baseWidth, step: step) {
+                    Self.emitPencilDustStamp(first, index: 0, stroke: stroke, into: &added, endTimes: &noTimes)
+                }
                 pencilCursor.processedPoints = 1
             }
             while pencilCursor.processedPoints < stroke.points.count {
@@ -633,15 +851,17 @@ final class MetalLiveInkView: UIView {
                 let length = hypot(dx, dy)
                 if length > 0 && length.isFinite {
                     while pencilCursor.next <= length {
-                        let t = pencilCursor.next / length
-                        let sample = InkPoint(
-                            x: a.x + dx * t, y: a.y + dy * t,
-                            pressure: a.pressure + (b.pressure - a.pressure) * t,
-                            altitude: a.altitude + (b.altitude - a.altitude) * t,
-                            azimuth: a.azimuth + (b.azimuth - a.azimuth) * t,
-                            time: a.time + (b.time - a.time) * t
-                        )
-                        Self.emitPencilDustStamp(sample, index: pencilCursor.index, stroke: stroke, direction: atan2(dy, dx), into: &added, endTimes: &noTimes)
+                        if BrushMath.pencilDashAllowsStamp(style: stroke.lineStyle, arcDist: Double(pencilCursor.index) * step, baseWidth: stroke.baseWidth, step: step) {
+                            let t = pencilCursor.next / length
+                            let sample = InkPoint(
+                                x: a.x + dx * t, y: a.y + dy * t,
+                                pressure: a.pressure + (b.pressure - a.pressure) * t,
+                                altitude: a.altitude + (b.altitude - a.altitude) * t,
+                                azimuth: a.azimuth + (b.azimuth - a.azimuth) * t,
+                                time: a.time + (b.time - a.time) * t
+                            )
+                            Self.emitPencilDustStamp(sample, index: pencilCursor.index, stroke: stroke, direction: atan2(dy, dx), into: &added, endTimes: &noTimes)
+                        }
                         pencilCursor.next += step
                         pencilCursor.index += 1
                     }
@@ -657,21 +877,75 @@ final class MetalLiveInkView: UIView {
                     let length = hypot(dx, dy)
                     if length > 0 && length.isFinite {
                         while predNext <= length {
-                            let t = predNext / length
-                            let sample = InkPoint(
-                                x: prev.x + dx * t, y: prev.y + dy * t,
-                                pressure: prev.pressure + (b.pressure - prev.pressure) * t,
-                                altitude: prev.altitude + (b.altitude - prev.altitude) * t,
-                                azimuth: prev.azimuth + (b.azimuth - prev.azimuth) * t,
-                                time: prev.time + (b.time - prev.time) * t
-                            )
-                            Self.emitPencilDustStamp(sample, index: predIdx, stroke: stroke, direction: atan2(dy, dx), into: &tail, endTimes: &noTimes)
+                            if BrushMath.pencilDashAllowsStamp(style: stroke.lineStyle, arcDist: Double(predIdx) * step, baseWidth: stroke.baseWidth, step: step) {
+                                let t = predNext / length
+                                let sample = InkPoint(
+                                    x: prev.x + dx * t, y: prev.y + dy * t,
+                                    pressure: prev.pressure + (b.pressure - prev.pressure) * t,
+                                    altitude: prev.altitude + (b.altitude - prev.altitude) * t,
+                                    azimuth: prev.azimuth + (b.azimuth - prev.azimuth) * t,
+                                    time: prev.time + (b.time - prev.time) * t
+                                )
+                                Self.emitPencilDustStamp(sample, index: predIdx, stroke: stroke, direction: atan2(dy, dx), into: &tail, endTimes: &noTimes)
+                            }
                             predNext += step
                             predIdx += 1
                         }
                         predNext -= length
                     }
                     prev = b
+                }
+            }
+        } else if isDashedOrDotted {
+            // Strictly causal Catmull-Rom segment freezing: segment `i -> i+1` only depends on `i-1, i, i+1, i+2`,
+            // so once point `i+2` exists, segment `i -> i+1` and its dash/dot phase are 100% immutable forever
+            // (already-drawn dashes/dots NEVER crawl or shift when new samples arrive or on pen lift!).
+            let bw = stroke.baseWidth
+            let isDotted = (stroke.lineStyle == .dotted)
+            let step = max(1.4, bw * 0.25)
+            let pts = stroke.points
+            if dashedCursor.baseWidth != bw || dashedCursor.isDotted != isDotted || pts.count < dashedCursor.processedSegments + 1 {
+                dashedCursor = DashedLiveCursor(processedSegments: 0, phase: 0.0, isDotted: isDotted, baseWidth: bw)
+                count = 0
+            }
+            var noTimes: [Float]? = nil
+            let safeFreezeSegs = max(0, pts.count - 2)
+            while dashedCursor.processedSegments < safeFreezeSegs {
+                let segPts = Self.catmullRomSegment(pts, segIndex: dashedCursor.processedSegments, step: step)
+                let isStart = (dashedCursor.processedSegments == 0)
+                dashedCursor.phase = Self.appendDashedCapsules(
+                    segPts, baseWidth: bw, isDotted: isDotted, padding: padding,
+                    startPhase: dashedCursor.phase, emitInitialDot: isStart, into: &added, endTimes: &noTimes
+                )
+                dashedCursor.processedSegments += 1
+            }
+            var tailPhase = dashedCursor.phase
+            if pts.count == 1 {
+                if predictions.isEmpty {
+                    _ = Self.appendDashedCapsules(
+                        pts, baseWidth: bw, isDotted: isDotted, padding: padding,
+                        startPhase: 0.0, emitInitialDot: true, into: &tail, endTimes: &noTimes
+                    )
+                } else {
+                    let combined = pts + predictions
+                    _ = Self.appendDashedCapsules(
+                        combined, baseWidth: bw, isDotted: isDotted, padding: padding,
+                        startPhase: 0.0, emitInitialDot: true, into: &tail, endTimes: &noTimes
+                    )
+                }
+            } else {
+                // Render the remaining unsealed tail segment(s) + transient predictions from `tailPhase`.
+                let tailSource = predictions.isEmpty ? pts : (pts + predictions)
+                let lastSegIdx = tailSource.count - 2
+                if dashedCursor.processedSegments <= lastSegIdx {
+                    for segIdx in dashedCursor.processedSegments...lastSegIdx {
+                        let segPts = Self.catmullRomSegment(tailSource, segIndex: segIdx, step: step)
+                        let isStart = (segIdx == 0 && dashedCursor.processedSegments == 0)
+                        tailPhase = Self.appendDashedCapsules(
+                            segPts, baseWidth: bw, isDotted: isDotted, padding: padding,
+                            startPhase: tailPhase, emitInitialDot: isStart, into: &tail, endTimes: &noTimes
+                        )
+                    }
                 }
             }
         } else {
@@ -735,13 +1009,15 @@ final class MetalLiveInkView: UIView {
             return false
         }
         needsEmptyClearPass = false
-        let hz = Double(max(60, window?.screen.maximumFramesPerSecond ?? 60))
-        let minInterval = 0.55 / hz
         let now = CACurrentMediaTime()
+        warmLeaseUntil = now + 0.28
+        scheduleDisplayLink()
+        let hz = Double(max(60, window?.screen.maximumFramesPerSecond ?? 60))
+        let minInterval = 0.80 / hz
         if !hasPresented || isHidden || (now - lastPresentTime) >= minInterval {
             presentFrame(allowEmptyClear: false, syncWithTransaction: false)
         } else {
-            scheduleDisplayLink()
+            hasPendingFrame = true
         }
         return true
     }
@@ -785,6 +1061,7 @@ final class MetalLiveInkView: UIView {
             sealedBuffer = buf
         }
         queuedStrokes.removeAll { $0.id == id }
+        let sealedBounds = activeWorldBounds
         let entry = QueuedStroke(
             id: id,
             buffer: sealedBuffer,
@@ -795,7 +1072,8 @@ final class MetalLiveInkView: UIView {
             g: activeRGB.y,
             b: activeRGB.z,
             alpha: activeAlpha,
-            grain: activeGrain
+            grain: activeGrain,
+            worldBounds: sealedBounds
         )
         queuedStrokes.append(entry)
         resetUnsealedActiveStroke()
@@ -859,12 +1137,58 @@ final class MetalLiveInkView: UIView {
     }
 
     private func scheduleDisplayLink() {
-        guard link == nil else { return }
+        if let existing = link {
+            if existing.isPaused { existing.isPaused = false }
+            return
+        }
         let tick = CADisplayLink(target: self, selector: #selector(handleDisplayLinkTick))
         let hz = Float(window?.screen.maximumFramesPerSecond ?? 60)
         tick.preferredFrameRateRange = CAFrameRateRange(minimum: min(60, hz), maximum: hz, preferred: hz)
         tick.add(to: .main, forMode: .common)
         link = tick
+    }
+
+    private func screenScissorAndQuad(for worldRect: CGRect, targetSize: CGSize) -> (scissor: MTLScissorRect, quad: [QuadVertex])? {
+        let texW = Int(targetSize.width)
+        let texH = Int(targetSize.height)
+        guard !worldRect.isNull, !worldRect.isInfinite, texW > 0, texH > 0 else { return nil }
+        let x0 = Float(worldRect.minX) * transformVec.x + transformVec.z
+        let x1 = Float(worldRect.maxX) * transformVec.x + transformVec.z
+        let yA = Float(worldRect.minY) * transformVec.y + transformVec.w
+        let yB = Float(worldRect.maxY) * transformVec.y + transformVec.w
+        let ndcMinX = max(-1.0, min(x0, x1))
+        let ndcMaxX = min( 1.0, max(x0, x1))
+        let ndcMinY = max(-1.0, min(yA, yB))
+        let ndcMaxY = min( 1.0, max(yA, yB))
+        guard ndcMaxX > ndcMinX, ndcMaxY > ndcMinY else { return nil }
+
+        let padPx = 4
+        let rawMinPxX = Int(floor( Double(ndcMinX * 0.5 + 0.5) * Double(texW))) - padPx
+        let rawMaxPxX = Int(ceil(  Double(ndcMaxX * 0.5 + 0.5) * Double(texW))) + padPx
+        let rawMinPxY = Int(floor( Double(0.5 - ndcMaxY * 0.5) * Double(texH))) - padPx
+        let rawMaxPxY = Int(ceil(  Double(0.5 - ndcMinY * 0.5) * Double(texH))) + padPx
+        let sx0 = max(0, min(texW - 1, rawMinPxX))
+        let sy0 = max(0, min(texH - 1, rawMinPxY))
+        let sx1 = max(sx0 + 1, min(texW, rawMaxPxX))
+        let sy1 = max(sy0 + 1, min(texH, rawMaxPxY))
+
+        let u0 = Float(sx0) / Float(texW)
+        let u1 = Float(sx1) / Float(texW)
+        let v0 = Float(sy0) / Float(texH)
+        let v1 = Float(sy1) / Float(texH)
+        let qx0 = u0 * 2.0 - 1.0
+        let qx1 = u1 * 2.0 - 1.0
+        let qyTop = 1.0 - v0 * 2.0
+        let qyBot = 1.0 - v1 * 2.0
+
+        let scissor = MTLScissorRect(x: sx0, y: sy0, width: sx1 - sx0, height: sy1 - sy0)
+        let quad: [QuadVertex] = [
+            QuadVertex(pos: SIMD2<Float>(qx0, qyBot), uv: SIMD2<Float>(u0, v1)),
+            QuadVertex(pos: SIMD2<Float>(qx1, qyBot), uv: SIMD2<Float>(u1, v1)),
+            QuadVertex(pos: SIMD2<Float>(qx0, qyTop), uv: SIMD2<Float>(u0, v0)),
+            QuadVertex(pos: SIMD2<Float>(qx1, qyTop), uv: SIMD2<Float>(u1, v0))
+        ]
+        return (scissor, quad)
     }
 
     private var requiresTransactionSync: Bool {
@@ -878,12 +1202,15 @@ final class MetalLiveInkView: UIView {
     }
 
     @objc private func handleDisplayLinkTick() {
-        presentFrame(allowEmptyClear: needsEmptyClearPass)
+        if hasPendingFrame || needsEmptyClearPass {
+            presentFrame(allowEmptyClear: needsEmptyClearPass)
+        } else if !hasQueuedOrActiveStrokes && CACurrentMediaTime() >= warmLeaseUntil {
+            stopScheduling()
+        }
     }
 
     private func presentFrame(allowEmptyClear: Bool = false, syncWithTransaction: Bool = false) {
-        link?.invalidate()
-        link = nil
+        hasPendingFrame = false
         let hasActive = (count > 0 || !tail.isEmpty)
         let hasContent = !queuedStrokes.isEmpty || hasActive
         let doEmptyClear = !hasContent && (allowEmptyClear || needsEmptyClearPass)
@@ -909,13 +1236,13 @@ final class MetalLiveInkView: UIView {
         // for continuous 120Hz writing frames, remain strictly non-blocking!
         let waitDeadline: DispatchTime = syncWithTransaction ? (.now() + .milliseconds(16)) : .now()
         guard frameSemaphore.wait(timeout: waitDeadline) == .success else {
-            if doEmptyClear { needsEmptyClearPass = true }
+            if doEmptyClear { needsEmptyClearPass = true } else { hasPendingFrame = true }
             scheduleDisplayLink()
             return
         }
         guard let drawable = metal.nextDrawable() else {
             frameSemaphore.signal()
-            if doEmptyClear { needsEmptyClearPass = true }
+            if doEmptyClear { needsEmptyClearPass = true } else { hasPendingFrame = true }
             scheduleDisplayLink()
             return
         }
@@ -927,21 +1254,34 @@ final class MetalLiveInkView: UIView {
         }
 
         var rentedTailBuffer: MTLBuffer?
-        let activeNeedsUnion = hasActive && !isPencilStroke
+        let targetSize = CGSize(width: drawable.texture.width, height: drawable.texture.height)
+        let fullScissor = MTLScissorRect(x: 0, y: 0, width: max(1, Int(targetSize.width)), height: max(1, Int(targetSize.height)))
+
+        // Zero-Scratch Opaque Direct `.max` Fast-Path:
+        // When rendering a single 100% opaque grain-free active stroke (aeroPen / calligraphyBrush / fountainPen)
+        // or single opaque queued stroke onto an empty transparent drawable, `.max` blending directly into `drawable.texture`
+        // produces bit-for-bit identical RGBA pixels while eliminating 100% of offscreen 22.4MB scratch texture traffic!
+        let directOpaqueActive = queuedStrokes.isEmpty && hasActive && !isPencilStroke && activeAlpha >= 0.999 && activeGrain <= 0.02
+        let directOpaqueSingleQueued = !hasActive && queuedStrokes.count == 1 && !queuedStrokes[0].isPencil && !queuedStrokes[0].isTranslucent && queuedStrokes[0].alpha >= 0.999 && queuedStrokes[0].grain <= 0.02
+
+        let activeNeedsUnion = hasActive && !isPencilStroke && !directOpaqueActive
         var scratchSlotByQueuedIndex = [Int: Int]()
+        var scratchClipBySlot = [Int: (scissor: MTLScissorRect, quad: [QuadVertex])]()
         var activeScratchSlot: Int?
         var nextScratchSlot = 0
-        let targetSize = CGSize(width: drawable.texture.width, height: drawable.texture.height)
 
         if hasContent, Self.quadPipeline != nil {
-            for (idx, q) in queuedStrokes.enumerated() where !q.isPencil && (q.isTranslucent || nextScratchSlot < 4) {
+            for (idx, q) in queuedStrokes.enumerated() where !q.isPencil && !directOpaqueSingleQueued && (q.isTranslucent || nextScratchSlot < 4) {
                 guard let tex = scratchTexture(at: nextScratchSlot, size: targetSize, device: device) else { continue }
+                let clipInfo = screenScissorAndQuad(for: q.worldBounds, targetSize: targetSize)
+                if !q.worldBounds.isNull && clipInfo == nil { continue }
                 let sPass = MTLRenderPassDescriptor()
                 sPass.colorAttachments[0].texture = tex
                 sPass.colorAttachments[0].loadAction = .clear
                 sPass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0)
                 sPass.colorAttachments[0].storeAction = .store
                 if let sEnc = command.makeRenderCommandEncoder(descriptor: sPass) {
+                    if let clipInfo { sEnc.setScissorRect(clipInfo.scissor) }
                     sEnc.setRenderPipelineState(unionPipeline)
                     var u = Uniforms(
                         transform: transformVec,
@@ -954,47 +1294,53 @@ final class MetalLiveInkView: UIView {
                     sEnc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: q.vertexCount)
                     sEnc.endEncoding()
                     scratchSlotByQueuedIndex[idx] = nextScratchSlot
+                    if let clipInfo { scratchClipBySlot[nextScratchSlot] = clipInfo }
                     nextScratchSlot += 1
                 }
             }
             if activeNeedsUnion, let tex = scratchTexture(at: nextScratchSlot, size: targetSize, device: device) {
-                let sPass = MTLRenderPassDescriptor()
-                sPass.colorAttachments[0].texture = tex
-                sPass.colorAttachments[0].loadAction = .clear
-                sPass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0)
-                sPass.colorAttachments[0].storeAction = .store
-                if let sEnc = command.makeRenderCommandEncoder(descriptor: sPass) {
-                    sEnc.setRenderPipelineState(unionPipeline)
-                    var u = Uniforms(
-                        transform: transformVec,
-                        color: SIMD4<Float>(activeRGB.x, activeRGB.y, activeRGB.z, 1.0),
-                        style: SIMD4<Float>(activeGrain, 1.0, 0, 0)
-                    )
-                    sEnc.setVertexBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 1)
-                    sEnc.setFragmentBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 1)
-                    if let committedBuffer, count > 0 {
-                        sEnc.setVertexBuffer(committedBuffer, offset: 0, index: 0)
-                        sEnc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: count)
-                    }
-                    if !tail.isEmpty {
-                        let bytes = tail.count * MemoryLayout<InkGPUVertex>.stride
-                        if bytes < 4096 {
-                            tail.withUnsafeBytes { sEnc.setVertexBytes($0.baseAddress!, length: bytes, index: 0) }
-                            sEnc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: tail.count)
-                        } else {
-                            let slot = availableTails.firstIndex { $0.length >= bytes }
-                            if let buffer = slot.map({ availableTails.remove(at: $0) }) ??
-                                device.makeBuffer(length: max(32768, bytes), options: .storageModeShared) {
-                                tail.withUnsafeBytes { buffer.contents().copyMemory(from: $0.baseAddress!, byteCount: bytes) }
-                                sEnc.setVertexBuffer(buffer, offset: 0, index: 0)
+                let clipInfo = screenScissorAndQuad(for: activeWorldBounds, targetSize: targetSize)
+                if activeWorldBounds.isNull || clipInfo != nil {
+                    let sPass = MTLRenderPassDescriptor()
+                    sPass.colorAttachments[0].texture = tex
+                    sPass.colorAttachments[0].loadAction = .clear
+                    sPass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0)
+                    sPass.colorAttachments[0].storeAction = .store
+                    if let sEnc = command.makeRenderCommandEncoder(descriptor: sPass) {
+                        if let clipInfo { sEnc.setScissorRect(clipInfo.scissor) }
+                        sEnc.setRenderPipelineState(unionPipeline)
+                        var u = Uniforms(
+                            transform: transformVec,
+                            color: SIMD4<Float>(activeRGB.x, activeRGB.y, activeRGB.z, 1.0),
+                            style: SIMD4<Float>(activeGrain, 1.0, 0, 0)
+                        )
+                        sEnc.setVertexBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 1)
+                        sEnc.setFragmentBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 1)
+                        if let committedBuffer, count > 0 {
+                            sEnc.setVertexBuffer(committedBuffer, offset: 0, index: 0)
+                            sEnc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: count)
+                        }
+                        if !tail.isEmpty {
+                            let bytes = tail.count * MemoryLayout<InkGPUVertex>.stride
+                            if bytes < 4096 {
+                                tail.withUnsafeBytes { sEnc.setVertexBytes($0.baseAddress!, length: bytes, index: 0) }
                                 sEnc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: tail.count)
-                                rentedTailBuffer = buffer
+                            } else {
+                                let slot = availableTails.firstIndex { $0.length >= bytes }
+                                if let buffer = slot.map({ availableTails.remove(at: $0) }) ??
+                                    device.makeBuffer(length: max(32768, bytes), options: .storageModeShared) {
+                                    tail.withUnsafeBytes { buffer.contents().copyMemory(from: $0.baseAddress!, byteCount: bytes) }
+                                    sEnc.setVertexBuffer(buffer, offset: 0, index: 0)
+                                    sEnc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: tail.count)
+                                    rentedTailBuffer = buffer
+                                }
                             }
                         }
+                        sEnc.endEncoding()
+                        activeScratchSlot = nextScratchSlot
+                        if let clipInfo { scratchClipBySlot[nextScratchSlot] = clipInfo }
+                        nextScratchSlot += 1
                     }
-                    sEnc.endEncoding()
-                    activeScratchSlot = nextScratchSlot
-                    nextScratchSlot += 1
                 }
             }
         }
@@ -1022,7 +1368,8 @@ final class MetalLiveInkView: UIView {
                 QuadVertex(pos: SIMD2<Float>( 1,  1), uv: SIMD2<Float>(1, 0))
             ]
             let identityVec = SIMD4<Float>(1, 1, 0, 0)
-            var currentPipeTag = 0 // 1=alphaStroke, 2=pencil, 3=quad
+            var currentPipeTag = 0 // 1=alphaStroke, 2=pencil, 3=quad, 4=directUnion
+            var scissorIsClipped = false
 
             for (idx, q) in queuedStrokes.enumerated() {
                 if let slot = scratchSlotByQueuedIndex[idx],
@@ -1034,16 +1381,29 @@ final class MetalLiveInkView: UIView {
                         encoder.setFragmentSamplerState(qSamp, index: 0)
                         currentPipeTag = 3
                     }
+                    let clip = scratchClipBySlot[slot]
+                    if let clip {
+                        encoder.setScissorRect(clip.scissor)
+                        scissorIsClipped = true
+                    } else if scissorIsClipped {
+                        encoder.setScissorRect(fullScissor)
+                        scissorIsClipped = false
+                    }
+                    let quadVerts = clip?.quad ?? fullNDCQuad
                     var qu = QuadUniforms(transform: identityVec, tint: SIMD4<Float>(1, 1, 1, q.alpha))
-                    encoder.setVertexBytes(fullNDCQuad, length: MemoryLayout<QuadVertex>.stride * 4, index: 0)
+                    encoder.setVertexBytes(quadVerts, length: MemoryLayout<QuadVertex>.stride * 4, index: 0)
                     encoder.setVertexBytes(&qu, length: MemoryLayout<QuadUniforms>.stride, index: 1)
                     encoder.setFragmentBytes(&qu, length: MemoryLayout<QuadUniforms>.stride, index: 1)
                     encoder.setFragmentTexture(scratchTextures[slot], index: 0)
                     encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
                 } else {
-                    let wantTag = q.isPencil ? 2 : 1
+                    if scissorIsClipped {
+                        encoder.setScissorRect(fullScissor)
+                        scissorIsClipped = false
+                    }
+                    let wantTag = directOpaqueSingleQueued ? 4 : (q.isPencil ? 2 : 1)
                     if currentPipeTag != wantTag {
-                        encoder.setRenderPipelineState(q.isPencil ? pencilPipe : alphaPipe)
+                        encoder.setRenderPipelineState(wantTag == 4 ? unionPipeline : (q.isPencil ? pencilPipe : alphaPipe))
                         if q.isPencil, let pencilAtlas {
                             encoder.setFragmentTexture(pencilAtlas.texture, index: 0)
                             encoder.setFragmentSamplerState(pencilAtlas.sampler, index: 0)
@@ -1074,16 +1434,29 @@ final class MetalLiveInkView: UIView {
                         encoder.setFragmentSamplerState(qSamp, index: 0)
                         currentPipeTag = 3
                     }
+                    let clip = scratchClipBySlot[slot]
+                    if let clip {
+                        encoder.setScissorRect(clip.scissor)
+                        scissorIsClipped = true
+                    } else if scissorIsClipped {
+                        encoder.setScissorRect(fullScissor)
+                        scissorIsClipped = false
+                    }
+                    let quadVerts = clip?.quad ?? fullNDCQuad
                     var qu = QuadUniforms(transform: identityVec, tint: SIMD4<Float>(1, 1, 1, activeAlpha))
-                    encoder.setVertexBytes(fullNDCQuad, length: MemoryLayout<QuadVertex>.stride * 4, index: 0)
+                    encoder.setVertexBytes(quadVerts, length: MemoryLayout<QuadVertex>.stride * 4, index: 0)
                     encoder.setVertexBytes(&qu, length: MemoryLayout<QuadUniforms>.stride, index: 1)
                     encoder.setFragmentBytes(&qu, length: MemoryLayout<QuadUniforms>.stride, index: 1)
                     encoder.setFragmentTexture(scratchTextures[slot], index: 0)
                     encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
                 } else {
-                    let wantTag = isPencilStroke ? 2 : 1
+                    if scissorIsClipped {
+                        encoder.setScissorRect(fullScissor)
+                        scissorIsClipped = false
+                    }
+                    let wantTag = directOpaqueActive ? 4 : (isPencilStroke ? 2 : 1)
                     if currentPipeTag != wantTag {
-                        encoder.setRenderPipelineState(isPencilStroke ? pencilPipe : alphaPipe)
+                        encoder.setRenderPipelineState(wantTag == 4 ? unionPipeline : (isPencilStroke ? pencilPipe : alphaPipe))
                         if isPencilStroke, let pencilAtlas {
                             encoder.setFragmentTexture(pencilAtlas.texture, index: 0)
                             encoder.setFragmentSamplerState(pencilAtlas.sampler, index: 0)
