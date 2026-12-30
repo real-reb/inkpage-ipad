@@ -52,7 +52,7 @@ enum BrushMath {
         density rawDensity: Double?,
         hasPressure: Bool,
         shapedFactor f: Double,
-        inkVersion: Int,
+        inkVersion: Int?,
         tiltShading: Bool,
         altitude: Double
     ) -> (band: Int, baseAlpha: Double) {
