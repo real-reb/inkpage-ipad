@@ -25,6 +25,7 @@
 ")默认模板" = ") Default Template";
 "+ 新建" = "+ New";
 ".mark 文件与录音将一起打包为 ZIP 压缩包" = "The .mark file and recordings will be packaged as a ZIP archive";
+".ntb 文件导出完成" = ".ntb export complete";
 "1 - %lld 页" = "Pages 1 – %lld";
 "15天" = "15 Days";
 "1天" = "1 Day";
@@ -49,6 +50,7 @@
 "Markdown 转 PDF 失败：%@" = "Failed to convert Markdown to PDF: %@";
 "Menlo 等宽" = "Menlo Monospaced";
 "M月d日 HH:mm" = "MMM d HH:mm";
+"Notability 通用 .ntb 格式：保留矢量笔迹、形状、胶带、文本框、图片、PDF 底图、白板与同步录音，可在 Notability 与 Markable 之间互导编辑。" = "Notability .ntb format: preserves vector ink, shapes, tape, text boxes, images, PDF backgrounds, whiteboards, and synced audio for editing across Notability and Markable.";
 "PDF 文件生成完成" = "PDF file generated";
 "PDF 文本" = "PDF Text";
 "PDF 文档" = "PDF Document";
@@ -112,6 +114,7 @@
 "仅当前选中且未锁定的图层可编辑。长按或点右上角选择按钮可拖拽排序与合并。" = "Only the selected, unlocked layer is editable. Long-press or tap Select at top right to reorder and merge.";
 "仅当前页（第 %lld 页）" = "Current Page Only (Page %lld)";
 "仅擦荧光笔" = "Erase Highlighter Only";
+"从 .mark / .ntb 或备份压缩包导入恢复" = "Import or Restore from .mark / .ntb / Backup ZIP";
 "从 .mark 文件或备份压缩包导入恢复" = "Import and restore from a .mark file or backup archive";
 "从「文件」导入 PDF / 图片模板" = "Import PDF / Image Template from Files";
 "从「相册」导入图片模板" = "Import Image Template from Photos";
@@ -281,6 +284,7 @@
 "合并选中图层" = "Merge Selected Layers";
 "同步异常：%@" = "Sync error: %@";
 "同步录音回放与音频导出" = "Synced Recording Playback & Audio Export";
+"同步录音将直接内嵌在 .ntb 文件中" = "Synced audio recordings will be embedded directly inside the .ntb file";
 "同步状态" = "Sync Status";
 "名称" = "Name";
 "名称 A-Z" = "Name A–Z";
@@ -383,6 +387,7 @@
 "对齐方式" = "Alignment";
 "导入" = "Import";
 "导入 .mark 文件失败：%@" = "Failed to import .mark file: %@";
+"导入 .ntb 文件失败：%@" = "Failed to import .ntb file: %@";
 "导入 PDF / 图片" = "Import PDF / Image";
 "导入与导出" = "Import & Export";
 "导入到 Markable" = "Import to Markable";
@@ -392,6 +397,7 @@
 "导入选项" = "Import Options";
 "导出" = "Export";
 "导出 .mark 文件失败：%@" = "Failed to export .mark file: %@";
+"导出 .ntb 文件失败：%@" = "Failed to export .ntb file: %@";
 "导出 PDF 失败。" = "Failed to export PDF.";
 "导出 PNG 失败。" = "PNG export failed.";
 "导出 ZIP 包含 manifest.json、crash/、performance/、events/（含崩溃堆栈、主线程卡顿、加载耗时、内存峰值及最近 800 条操作轨迹），不含笔记正文、笔迹或 PDF 原文件。" = "The exported ZIP contains manifest.json, crash/, performance/, and events/ (crash stacks, main-thread stalls, load times, peak memory, and the last 800 actions). It contains no note text, ink, or original PDFs.";
@@ -580,6 +586,7 @@
 "拷贝纯文本" = "Copy Plain Text";
 "拼写检查" = "Spell Check";
 "按住右侧拖拽手柄 ≡ 即可快速调整工具顺序，或通过开关隐藏不常用工具（至少保留 1 个显示工具）。" = "Drag the ≡ handle on the right to reorder tools, or hide tools you rarely use (keep at least 1 visible).";
+"按文件夹层级备份所有笔记与白板（可选 .mark 无损源文件、Notability .ntb 或 PDF）；开启“备份包含录音”时会自动保留同步录音。" = "Back up all notes and whiteboards by folder hierarchy (lossless .mark, Notability .ntb, or PDF). Synced recordings are preserved when \"Include Audio in Backup\" is enabled.";
 "按文件夹层级备份所有笔记与白板（可选 .mark 无损源文件或 PDF）；若笔记包含录音且已开启“备份包含录音”，将把 .mark/PDF 与录音文件一起放在同名文件夹内备份。" = "Backs up all notes and whiteboards by folder hierarchy (lossless .mark or PDF). If a note has recordings and “Include Recordings in Backup” is on, the .mark/PDF and audio files are backed up together in a folder of the same name.";
 "挑选纸张与封面" = "Choose paper and a cover";
 "排序与管理" = "Sort & Manage";
@@ -675,6 +682,7 @@
 "无法解压备份文件。" = "Couldn't unzip the backup file.";
 "无法解析压缩包或 .mark 文件。" = "Couldn't parse the archive or .mark file.";
 "无法识别该 .mark 文件，可能已损坏或版本不兼容。" = "Couldn't recognize this .mark file; it may be damaged or from an incompatible version.";
+"无法识别该 .ntb 文件，可能已损坏或格式不受支持。" = "Unable to recognize this .ntb file. It may be corrupted or unsupported.";
 "无法读取 %@。" = "Unable to read %@.";
 "无法读取原页面。" = "Couldn't read the original page.";
 "无法读取图片数据" = "Couldn't Read Image Data";
@@ -682,6 +690,7 @@
 "无法读取所选相册图片，请确认图片已从 iCloud 下载到本地。" = "Couldn't read the selected photo. Make sure it has downloaded from iCloud to this device.";
 "无法读取笔记页面。" = "Couldn't read the note pages.";
 "无法读取该 .mark 文件。" = "Couldn't read this .mark file.";
+"无法读取该 .ntb 文件。" = "Unable to read this .ntb file.";
 "无法读取该图片作为纸张模板" = "Couldn't read this image as a paper template";
 "无法转换 %@，文件可能损坏或格式不受支持。" = "Unable to convert %@. The file may be corrupted or unsupported.";
 "无缝" = "Seamless";
@@ -741,6 +750,7 @@
 "未命名" = "Untitled";
 "未命名笔记" = "Untitled Note";
 "未在所选文件中发现可导入的 .mark 或备份数据。" = "No importable .mark or backup data was found in the selected file.";
+"未在所选文件中发现可导入的 .mark、.ntb 或备份数据。" = "No importable .mark, .ntb, or backup data found in the selected files.";
 "未在标题、PDF、手写、标签或转写中找到「%@」" = "No matches for \"%@\" in titles, PDFs, handwriting, tags, or transcripts";
 "未开启" = "Off";
 "未归档" = "Unfiled";
@@ -799,6 +809,7 @@
 "正在以 %d×%d 渲染高清白板..." = "Rendering HD whiteboard at %d×%d...";
 "正在写入 PDF 文件..." = "Writing PDF file...";
 "正在写入 PDF 文档..." = "Writing PDF document...";
+"正在准备 Notability (.ntb) 导出数据..." = "Preparing Notability (.ntb) export...";
 "正在准备导出..." = "Preparing export...";
 "正在准备导出内容..." = "Preparing export...";
 "正在准备导出内容与图层..." = "Preparing export content and layers...";
@@ -807,6 +818,7 @@
 "正在导入 %@…" = "Importing %@…";
 "正在导出…" = "Exporting…";
 "正在封装 ZIP 导出压缩包..." = "Creating ZIP export archive...";
+"正在封装同步录音资源..." = "Embedding synced audio recordings...";
 "正在录音" = "Recording";
 "正在录音，结束后将自动补转。" = "Recording; transcription will run automatically when it ends.";
 "正在打包 .mark 原生工程文件..." = "Packaging native .mark project...";
@@ -817,9 +829,12 @@
 "正在排版生成 PDF…" = "Typesetting and generating PDF…";
 "正在整理矢量笔迹与图层结构..." = "Organizing vector strokes and layers...";
 "正在智能解析公式结构…" = "Analyzing formula structure…";
+"正在构建页面与背景资源..." = "Building pages and background assets...";
 "正在渲染白板矢量笔迹与媒体内容..." = "Rendering whiteboard vector ink & media...";
 "正在渲染第 %d 页内容（%d/%d）..." = "Rendering page %d (%d/%d)...";
 "正在渲染第 %d 页高清图像（%d/%d）..." = "Rendering HD image for page %d (%d/%d)...";
+"正在渲染缩略图并封装 .ntb..." = "Rendering thumbnail and packaging .ntb...";
+"正在生成 noteBundle 二进制数据..." = "Generating noteBundle binary data...";
 "正在编码第 %d 页 PNG（%d/%d）..." = "Encoding PNG for page %d (%d/%d)...";
 "正在编码高清 PNG 图像文件..." = "Encoding high-resolution PNG...";
 "正在自动识别语言…" = "Detecting language…";
@@ -831,6 +846,7 @@
 "正在转为墨水…" = "Converting to ink…";
 "正在转录…" = "Transcribing…";
 "正在转换 %@…" = "Converting %@…";
+"正在转换第 %d/%d 页矢量笔迹与元素..." = "Converting vector ink & items on page %d/%d...";
 "正在转码录音 %d/%d (MP3)..." = "Transcoding recording %d/%d (MP3)...";
 "正在高质量渲染笔迹、底图与媒体资源" = "Rendering ink, backgrounds, and media in high quality";
 "正常" = "Normal";
@@ -1001,6 +1017,7 @@
 "笔画稳定" = "Stroke Stabilization";
 "笔记" = "Note";
 "笔记与录音时间轴精准联动，支持 MP3 压缩包导出" = "Precise note-audio timeline sync with MP3 archive export";
+"笔记与白板默认以原生 .mark 格式无损备份（也可切换为 Notability .ntb 或 PDF）；含录音的笔记会将 .mark/PDF 与录音文件打包在同一个文件夹中，.ntb 则直接内嵌录音。" = "Notes and whiteboards default to lossless native .mark backup (or switch to Notability .ntb or PDF). Notes with audio group .mark/PDF with audio files in one folder, while .ntb embeds audio directly.";
 "笔记与白板默认以原生 .mark 格式无损备份（也可切换为 PDF）；含录音的笔记会将 .mark/PDF 与录音文件打包在同一个文件夹中。" = "Notes and whiteboards are backed up losslessly in the native .mark format by default (PDF is also available). Notes with recordings bundle the .mark/PDF and audio files in one folder.";
 "笔记信息" = "Note Info";
 "笔记本模板" = "Notebook Template";
@@ -1145,6 +1162,7 @@
 "试一试：点击工具栏画笔或波浪样式按钮" = "Try it: Tap a pen or the wave style button on the toolbar";
 "试一试：点按右上角「+ 新建」打开或创建笔记" = "Try it: Tap “+ New” at the top right to create or open a note";
 "试一试：点选套索工具，并尝试圈选刚才的笔迹" = "Try it: Select Lasso and circle your stroke";
+"该 .ntb 文件缺少有效的笔记数据（noteBundle）。" = "This .ntb file is missing valid note data (noteBundle).";
 "该图片所在图层已锁定" = "The layer containing this image is locked";
 "该文件体积较大，正在全力导出..." = "This file is large; exporting at full speed...";
 "语言" = "Language";

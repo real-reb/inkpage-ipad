@@ -14,18 +14,21 @@ extension UTType {
 
 enum MarkBackupFormat: String, CaseIterable, Identifiable {
     case mark = "mark"
+    case ntb = "ntb"
     case pdf = "pdf"
 
     var id: String { rawValue }
     var title: String {
         switch self {
         case .mark: return "Markable (.mark)"
+        case .ntb: return "Notability (.ntb)"
         case .pdf: return "PDF (.pdf)"
         }
     }
     var shortLabel: String {
         switch self {
         case .mark: return ".mark"
+        case .ntb: return ".ntb"
         case .pdf: return "PDF"
         }
     }
@@ -220,12 +223,18 @@ enum MarkArchiveService {
 
             let ink = store.loadInk(for: item)
             let audioURLs = store.audioRecordingFiles(for: item)
-            let bundleAudioFolder = includeAudio && !audioURLs.isEmpty
+            let bundleAudioFolder = format != .ntb && includeAudio && !audioURLs.isEmpty
             if bundleAudioFolder {
                 expectedAudios += audioURLs.count
             }
 
-            let docExt = format == .mark ? "mark" : "pdf"
+            let docExt: String = {
+                switch format {
+                case .mark: return "mark"
+                case .ntb: return "ntb"
+                case .pdf: return "pdf"
+                }
+            }()
             let payload: Data
             if format == .mark {
                 let pdfData: Data?
@@ -250,6 +259,25 @@ enum MarkArchiveService {
                     payload = try buildMarkData(item: item, ink: ink, pdfData: pdfData, hasAudio: !audioURLs.isEmpty)
                 } catch {
                     let msg = "笔记《\(item.title)》构建 .mark 失败: \(error.localizedDescription)"
+                    logger.error("\(msg, privacy: .public)")
+                    failures.append(msg)
+                    continue
+                }
+            } else if format == .ntb {
+                let pdfData = item.isWhiteboard ? nil : (try? Data(contentsOf: store.pdfURL(for: item)))
+                do {
+                    payload = try NTBArchiveService.buildNTBData(
+                        item: item,
+                        ink: ink,
+                        store: store,
+                        pdfData: pdfData,
+                        audioURLs: includeAudio ? audioURLs : [],
+                        includeNotes: true,
+                        includeTape: true,
+                        includeBackground: true
+                    )
+                } catch {
+                    let msg = "笔记《\(item.title)》构建 .ntb 失败: \(error.localizedDescription)"
                     logger.error("\(msg, privacy: .public)")
                     failures.append(msg)
                     continue
@@ -352,7 +380,13 @@ enum MarkArchiveService {
 
         let stamp = DateFormatter()
         stamp.dateFormat = "yyyyMMdd-HHmmss"
-        let tag = format == .mark ? "MARK" : "PDF"
+        let tag: String = {
+            switch format {
+            case .mark: return "MARK"
+            case .ntb: return "NTB"
+            case .pdf: return "PDF"
+            }
+        }()
         let uniqueID = UUID().uuidString.prefix(8)
         let outURL = fm.temporaryDirectory
             .appendingPathComponent("Markable-Backup-\(tag)-\(stamp.string(from: Date()))-\(uniqueID).zip")
@@ -451,9 +485,20 @@ extension DocumentStore {
             let imported = importMarkArchive(from: url)
             return (imported != nil ? 1 : 0, 0, imported)
         }
+        if ext == "ntb" {
+            let imported = importNTBArchive(from: url)
+            let hasAudio = imported.map { !audioRecordingFiles(for: $0).isEmpty } ?? false
+            return (imported != nil ? 1 : 0, hasAudio ? 1 : 0, imported)
+        }
         guard let entries = try? AudioArchiveExporter.readZip(from: url) else {
             errorMessage = L10n("无法解压备份文件。")
             return (0, 0, nil)
+        }
+        // Single `.ntb` saved with `.zip` extension
+        if entries["noteBundle"] != nil, let raw = try? Data(contentsOf: url) {
+            let imported = importNTBArchiveData(raw, fallbackTitle: url.deletingPathExtension().lastPathComponent)
+            let hasAudio = imported.map { !audioRecordingFiles(for: $0).isEmpty } ?? false
+            return (imported != nil ? 1 : 0, hasAudio ? 1 : 0, imported)
         }
         // Single `.mark` saved with `.zip` extension
         if entries["manifest.json"] != nil && entries["ink.json"] != nil,
@@ -486,6 +531,13 @@ extension DocumentStore {
                         if !pairedAudio.isEmpty { audioCount += 1 }
                         lastItem = imported
                     }
+                } else if entry.filePath.lowercased().hasSuffix(".ntb") {
+                    if let imported = importNTBArchiveData(fileData, fallbackTitle: entry.title,
+                                                           targetFolder: entry.folder) {
+                        notesCount += 1
+                        if !audioRecordingFiles(for: imported).isEmpty { audioCount += 1 }
+                        lastItem = imported
+                    }
                 } else if entry.filePath.lowercased().hasSuffix(".pdf") {
                     let tempPDF = FileManager.default.temporaryDirectory.appendingPathComponent("\(MarkArchiveService.safeFilename(entry.title)).pdf")
                     try? fileData.write(to: tempPDF, options: .atomic)
@@ -508,7 +560,15 @@ extension DocumentStore {
             return (notesCount, audioCount, lastItem)
         }
 
-        // Fallback: scan any `.mark` files (and sibling audio files in the same folder) inside an arbitrary ZIP
+        // Fallback: scan any `.mark` or `.ntb` files inside an arbitrary ZIP
+        for (path, ntbData) in entries.sorted(by: { $0.key < $1.key }) where path.lowercased().hasSuffix(".ntb") {
+            let title = ((path as NSString).lastPathComponent as NSString).deletingPathExtension
+            if let imported = importNTBArchiveData(ntbData, fallbackTitle: title) {
+                notesCount += 1
+                if !audioRecordingFiles(for: imported).isEmpty { audioCount += 1 }
+                lastItem = imported
+            }
+        }
         for (path, markData) in entries.sorted(by: { $0.key < $1.key }) where path.lowercased().hasSuffix(".mark") {
             let parentDir = (path as NSString).deletingLastPathComponent
             let prefix = parentDir.isEmpty ? "" : (parentDir + "/")

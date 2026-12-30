@@ -603,19 +603,20 @@ struct LibraryView: View {
                 searchIndex.refreshIndex(for: store.items, store: store, runBackgroundOCR: true)
             }
             .fileImporter(isPresented: $showingImporter,
-                          allowedContentTypes: [.pdf, .markableDocument]
+                          allowedContentTypes: [.pdf, .markableDocument, .notabilityNTB]
                               + ["md", "markdown", "ppt", "pptx", "doc", "docx"]
                                   .compactMap { UTType(filenameExtension: $0) },
                           allowsMultipleSelection: true) { result in
                 switch result {
                 case .success(let urls):
                     let markURLs = urls.filter { $0.pathExtension.lowercased() == "mark" }
+                    let ntbURLs = urls.filter { $0.pathExtension.lowercased() == "ntb" }
                     let mdURLs = urls.filter { ["md", "markdown"].contains($0.pathExtension.lowercased()) }
                     let officeURLs = urls.filter {
                         ["ppt", "pptx", "doc", "docx"].contains($0.pathExtension.lowercased())
                     }
                     let pdfURLs = urls.filter {
-                        !["mark", "md", "markdown", "ppt", "pptx", "doc", "docx"]
+                        !["mark", "ntb", "md", "markdown", "ppt", "pptx", "doc", "docx"]
                             .contains($0.pathExtension.lowercased())
                     }
                     if !officeURLs.isEmpty {
@@ -627,10 +628,15 @@ struct LibraryView: View {
                             uniquingKeysWith: { first, _ in first })
                         pendingMarkdownURLs = DocumentStore.stageIncomingURLs(mdURLs)
                     }
-                    var lastMark: LibraryItem?
+                    var lastImported: LibraryItem?
                     for url in markURLs {
                         if let imported = store.importMarkArchive(from: url, targetFolder: selectedFolder) {
-                            lastMark = imported
+                            lastImported = imported
+                        }
+                    }
+                    for url in ntbURLs {
+                        if let imported = store.importNTBArchive(from: url, targetFolder: selectedFolder) {
+                            lastImported = imported
                         }
                     }
                     if !pdfURLs.isEmpty {
@@ -642,9 +648,9 @@ struct LibraryView: View {
                                 defaultFolder: selectedFolder ?? "未分类"
                             )
                         }
-                    } else if let lastMark {
+                    } else if let lastImported {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                            openNew(lastMark)
+                            openNew(lastImported)
                         }
                     }
                 case .failure(let error):
@@ -1961,7 +1967,7 @@ struct LibraryView: View {
             ("无限白板", "自由延伸画布", "rectangle.dashed", {
                 openNew(store.createWhiteboard(template: EditorDefaults.template(board: true), folder: folder))
             }),
-            ("导入文件", "PDF / Office / .mark", "square.and.arrow.down", { showingImporter = true }),
+            ("导入文件", "PDF / .ntb / .mark", "square.and.arrow.down", { showingImporter = true }),
             ("录音笔记", "边记边同步转写", "mic.fill", {
                 openNew(store.createNotebook(template: EditorDefaults.template(board: false), folder: folder), record: true)
             })

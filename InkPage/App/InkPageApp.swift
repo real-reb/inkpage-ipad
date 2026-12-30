@@ -137,6 +137,10 @@ struct InkPageApp: App {
                         if let imported = store.importMarkArchive(from: url) {
                             store.pendingOpenItemID = imported.id
                         }
+                    } else if ext == "ntb" {
+                        if let imported = store.importNTBArchive(from: url) {
+                            store.pendingOpenItemID = imported.id
+                        }
                     } else if ext == "pdf" {
                         // PDF shared from Files / other apps ("用 Markable 打开") -> present unified Import Sheet!
                         let staged = DocumentStore.stageIncomingURLs([url])

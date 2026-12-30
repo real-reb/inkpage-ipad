@@ -727,11 +727,17 @@ final class CloudSyncService: ObservableObject {
             let baseName = MarkArchiveService.safeFilename(item.title)
             let ink = store.loadInk(for: item)
             let audioURLs = store.audioRecordingFiles(for: item)
-            let withAudioFolder = includeAudio && !audioURLs.isEmpty
+            let withAudioFolder = format != .ntb && includeAudio && !audioURLs.isEmpty
             let targetDir = withAudioFolder ? folderURL.appendingPathComponent(baseName, isDirectory: true) : folderURL
             try? fm.createDirectory(at: targetDir, withIntermediateDirectories: true)
 
-            let ext = format == .mark ? "mark" : "pdf"
+            let ext: String = {
+                switch format {
+                case .mark: return "mark"
+                case .ntb: return "ntb"
+                case .pdf: return "pdf"
+                }
+            }()
             let docFile = targetDir.appendingPathComponent("\(baseName).\(ext)")
             let existingMod = (try? docFile.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
             if existingMod < item.modifiedAt {
@@ -739,6 +745,20 @@ final class CloudSyncService: ObservableObject {
                     let pdfData = item.isWhiteboard ? nil : (try? Data(contentsOf: store.pdfURL(for: item)))
                     if let markData = try? MarkArchiveService.buildMarkData(item: item, ink: ink, pdfData: pdfData, hasAudio: !audioURLs.isEmpty) {
                         try? markData.write(to: docFile, options: .atomic)
+                    }
+                } else if format == .ntb {
+                    let pdfData = item.isWhiteboard ? nil : (try? Data(contentsOf: store.pdfURL(for: item)))
+                    if let ntbData = try? NTBArchiveService.buildNTBData(
+                        item: item,
+                        ink: ink,
+                        store: store,
+                        pdfData: pdfData,
+                        audioURLs: includeAudio ? audioURLs : [],
+                        includeNotes: true,
+                        includeTape: true,
+                        includeBackground: true
+                    ) {
+                        try? ntbData.write(to: docFile, options: .atomic)
                     }
                 } else if let pdfURL = store.exportFlattenedPDF(item: item, ink: ink) {
                     if let pdfData = try? Data(contentsOf: pdfURL) {

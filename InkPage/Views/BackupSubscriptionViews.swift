@@ -122,7 +122,7 @@ struct BackupSettingsPane: View {
                 Text("iCloud 同步与备份格式")
             } footer: {
                 Text(LocalizedStringKey(cloudSync.statusFootnote.isEmpty
-                     ? "笔记与白板默认以原生 .mark 格式无损备份（也可切换为 PDF）；含录音的笔记会将 .mark/PDF 与录音文件打包在同一个文件夹中。"
+                     ? "笔记与白板默认以原生 .mark 格式无损备份（也可切换为 Notability .ntb 或 PDF）；含录音的笔记会将 .mark/PDF 与录音文件打包在同一个文件夹中，.ntb 则直接内嵌录音。"
                      : cloudSync.statusFootnote))
             }
             .onAppear {
@@ -170,12 +170,12 @@ struct BackupSettingsPane: View {
                 Button {
                     showingRestoreImporter = true
                 } label: {
-                    Label("从 .mark 文件或备份压缩包导入恢复", systemImage: "arrow.down.doc")
+                    Label("从 .mark / .ntb 或备份压缩包导入恢复", systemImage: "arrow.down.doc")
                 }
             } header: {
                 Text("手动备份与恢复")
             } footer: {
-                Text("按文件夹层级备份所有笔记与白板（可选 .mark 无损源文件或 PDF）；若笔记包含录音且已开启“备份包含录音”，将把 .mark/PDF 与录音文件一起放在同名文件夹内备份。")
+                Text("按文件夹层级备份所有笔记与白板（可选 .mark 无损源文件、Notability .ntb 或 PDF）；开启“备份包含录音”时会自动保留同步录音。")
             }
         }
     }

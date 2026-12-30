@@ -1796,6 +1796,7 @@ final class DocumentStore: ObservableObject {
         var includeBackground = true
         var asPNG = false
         var asMark = false
+        var asNTB = false
         var includeAudio = false
         var audioAsMP3 = true
     }
@@ -1821,6 +1822,26 @@ final class DocumentStore: ObservableObject {
         let docShare = hasAudio ? 0.80 : 0.96
         let docProgress: (Double, String) -> Void = { frac, stage in
             progress?(min(max(frac, 0), 1) * docShare, stage)
+        }
+
+        if options.asNTB {
+            do {
+                let ntbURL = try NTBArchiveService.exportNTBFile(
+                    item: item,
+                    ink: ink,
+                    store: self,
+                    includeNotes: options.includeNotes,
+                    includeTape: options.includeTape,
+                    includeBackground: options.includeBackground,
+                    includeAudio: options.includeAudio,
+                    pages: item.isWhiteboard ? nil : options.pages,
+                    progress: progress
+                )
+                return [ntbURL]
+            } catch {
+                errorMessageOnMain(L10nFormat("导出 .ntb 文件失败：%@", error.localizedDescription))
+                return []
+            }
         }
 
         let baseURLs: [URL]

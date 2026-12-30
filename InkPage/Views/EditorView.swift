@@ -868,20 +868,25 @@ private struct EditorWorkspaceView: View {
             }
         }
         .fileImporter(isPresented: $showingInNoteImporter,
-                      allowedContentTypes: [.pdf, .markableDocument],
+                      allowedContentTypes: [.pdf, .markableDocument, .notabilityNTB],
                       allowsMultipleSelection: true) { result in
-            guard !activeViewModel.item.isWhiteboard else { return }
             switch result {
             case .success(let urls):
                 let markURLs = urls.filter { $0.pathExtension.lowercased() == "mark" }
-                let pdfURLs = urls.filter { $0.pathExtension.lowercased() != "mark" }
-                var lastMark: LibraryItem?
+                let ntbURLs = urls.filter { $0.pathExtension.lowercased() == "ntb" }
+                let pdfURLs = urls.filter { !["mark", "ntb"].contains($0.pathExtension.lowercased()) }
+                var lastImported: LibraryItem?
                 for url in markURLs {
                     if let imported = store.importMarkArchive(from: url, targetFolder: activeViewModel.item.folder) {
-                        lastMark = imported
+                        lastImported = imported
                     }
                 }
-                if !pdfURLs.isEmpty {
+                for url in ntbURLs {
+                    if let imported = store.importNTBArchive(from: url, targetFolder: activeViewModel.item.folder) {
+                        lastImported = imported
+                    }
+                }
+                if !pdfURLs.isEmpty && !activeViewModel.item.isWhiteboard {
                     let staged = DocumentStore.stageIncomingURLs(pdfURLs)
                     if !staged.isEmpty {
                         pendingInNoteImport = ImportRequest(
@@ -890,8 +895,8 @@ private struct EditorWorkspaceView: View {
                             defaultFolder: activeViewModel.item.folder
                         )
                     }
-                } else if let lastMark {
-                    onSwitch(lastMark)
+                } else if let lastImported {
+                    onSwitch(lastImported)
                 }
             case .failure(let error):
                 activeViewModel.errorMessage = L10nFormat("导入失败：%@", error.localizedDescription)
@@ -7923,7 +7928,7 @@ struct EditorSettingsSheet: View {
         }
         .fileImporter(
             isPresented: $showingBackupRestoreImporter,
-            allowedContentTypes: [.markableDocument, .zip],
+            allowedContentTypes: [.markableDocument, .notabilityNTB, .zip],
             allowsMultipleSelection: true
         ) { result in
             switch result {
@@ -7940,7 +7945,7 @@ struct EditorSettingsSheet: View {
                     let audioPart = totalAudios > 0 ? L10nFormat("（含 %d 份笔记录音）", totalAudios) : ""
                     backupAlertMessage = L10nFormat("已成功恢复导入 %d 份笔记/白板%@。", totalNotes, audioPart)
                 } else {
-                    backupAlertMessage = L10n("未在所选文件中发现可导入的 .mark 或备份数据。")
+                    backupAlertMessage = L10n("未在所选文件中发现可导入的 .mark、.ntb 或备份数据。")
                 }
             case .failure(let error):
                 backupAlertTitle = L10n("导入失败")
@@ -10309,12 +10314,14 @@ struct ExportOptionsView: View {
         case pdf = 0
         case png = 1
         case mark = 2
+        case ntb = 3
         var id: Int { rawValue }
         var title: String {
             switch self {
             case .pdf: return "PDF"
             case .png: return "PNG"
             case .mark: return "Markable (.mark)"
+            case .ntb: return "Notability (.ntb)"
             }
         }
     }
@@ -10409,6 +10416,8 @@ struct ExportOptionsView: View {
             } footer: {
                 if exportFormat == .mark {
                     Text("Markable 原生 .mark 格式：无损保存全部矢量笔迹、图层、文本框、图片、白板与原 PDF，重新导入后可继续编辑。")
+                } else if exportFormat == .ntb {
+                    Text("Notability 通用 .ntb 格式：保留矢量笔迹、形状、胶带、文本框、图片、PDF 底图、白板与同步录音，可在 Notability 与 Markable 之间互导编辑。")
                 }
             }
             Section("更多选项") {
@@ -10427,13 +10436,17 @@ struct ExportOptionsView: View {
                 if audioCount > 0 {
                     Toggle(isOn: $includeAudio) { Label("包含录音", systemImage: "mic") }
                     if includeAudio {
-                        Picker("录音格式", selection: $audioAsMP3) {
-                            Text("MP3").tag(true)
-                            Text("M4A").tag(false)
+                        if exportFormat != .ntb {
+                            Picker("录音格式", selection: $audioAsMP3) {
+                                Text("MP3").tag(true)
+                                Text("M4A").tag(false)
+                            }
                         }
-                        Text(LocalizedStringKey(exportFormat == .mark
-                             ? ".mark 文件与录音将一起打包为 ZIP 压缩包"
-                             : "文档与录音将打包为 ZIP"))
+                        Text(LocalizedStringKey(exportFormat == .ntb
+                             ? "同步录音将直接内嵌在 .ntb 文件中"
+                             : (exportFormat == .mark
+                                ? ".mark 文件与录音将一起打包为 ZIP 压缩包"
+                                : "文档与录音将打包为 ZIP")))
                             .font(.footnote).foregroundStyle(.secondary)
                     }
                 }
@@ -10458,6 +10471,12 @@ struct ExportOptionsView: View {
         }
         .environment(\.defaultMinListRowHeight, 52)
         .disabled(isExporting)
+        .onChange(of: exportFormat) { fmt in
+            if fmt == .ntb {
+                includeTape = true
+                if audioCount > 0 { includeAudio = true }
+            }
+        }
     }
 
     private var pagePicker: some View {
@@ -10506,7 +10525,7 @@ struct ExportOptionsView: View {
     }
 
     private func isLikelyLargeExport(pages: [Int]) -> Bool {
-        if exportFormat == .mark {
+        if exportFormat == .mark || exportFormat == .ntb {
             let strokeCount = viewModel.ink.pages.values.reduce(0) { $0 + $1.count }
             let imageCount = viewModel.ink.imagePages.values.reduce(0) { $0 + $1.count }
             let pdfBytes = (try? FileManager.default.attributesOfItem(
@@ -10539,6 +10558,7 @@ struct ExportOptionsView: View {
         options.includeBackground = includeBackground
         options.asPNG = exportFormat == .png
         options.asMark = exportFormat == .mark
+        options.asNTB = exportFormat == .ntb
         options.includeAudio = includeAudio && audioCount > 0
         options.audioAsMP3 = audioAsMP3
 
