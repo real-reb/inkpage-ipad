@@ -1136,15 +1136,14 @@ enum StrokeRenderer {
 
     private static func addTapeOctagonDisc(_ path: CGMutablePath, center c: CGPoint, r: CGFloat) {
         guard r > 0.25 else { return }
-        let s = r * 0.70710678
+        // Smooth 16-gon disc eliminates 45° octagonal shadow sawtooth at zoomed-in views.
+        let steps = 16
+        let stepAng = (2.0 * CGFloat.pi) / CGFloat(steps)
         path.move(to: CGPoint(x: c.x + r, y: c.y))
-        path.addLine(to: CGPoint(x: c.x + s, y: c.y + s))
-        path.addLine(to: CGPoint(x: c.x,     y: c.y + r))
-        path.addLine(to: CGPoint(x: c.x - s, y: c.y + s))
-        path.addLine(to: CGPoint(x: c.x - r, y: c.y))
-        path.addLine(to: CGPoint(x: c.x - s, y: c.y - s))
-        path.addLine(to: CGPoint(x: c.x,     y: c.y - r))
-        path.addLine(to: CGPoint(x: c.x + s, y: c.y - s))
+        for k in 1..<steps {
+            let a = CGFloat(k) * stepAng
+            path.addLine(to: CGPoint(x: c.x + r * cos(a), y: c.y + r * sin(a)))
+        }
         path.closeSubpath()
     }
 
@@ -1261,8 +1260,9 @@ enum StrokeRenderer {
             let curPt = points[i].cgPoint
             let dx = curPt.x - prevPt.x, dy = curPt.y - prevPt.y
             let segLen = hypot(dx, dy)
-            if segLen < minStep && i < count - 1 { continue }
-            if segLen < 0.5 { continue }
+            // Strictly enforce `minStep` before stamping into the persistent mask so noisy 0.5pt
+            // micro-steps NEVER jitter `curNib` and bake sawtooth shadow teeth into the live tape!
+            if segLen < minStep { continue }
             var v: CGPoint
             if usesPencilAngle {
                 let az = CGFloat(points[i].azimuth)
@@ -1273,7 +1273,7 @@ enum StrokeRenderer {
                 v = prevNib
             }
             if v.x * prevNib.x + v.y * prevNib.y < 0 { v = CGPoint(x: -v.x, y: -v.y) }
-            let blend: CGFloat = usesPencilAngle ? 0.35 : 0.20
+            let blend: CGFloat = usesPencilAngle ? 0.40 : 0.28
             let sx = prevNib.x * blend + v.x * (1.0 - blend)
             let sy = prevNib.y * blend + v.y * (1.0 - blend)
             let sl = hypot(sx, sy)
@@ -1281,7 +1281,7 @@ enum StrokeRenderer {
             let curL = CGPoint(x: curPt.x + curNib.x * halfSpan, y: curPt.y + curNib.y * halfSpan)
             let curR = CGPoint(x: curPt.x - curNib.x * halfSpan, y: curPt.y - curNib.y * halfSpan)
             addTapeConvexHullWithOffset(path, prevL, prevR, curL, curR, r: nibRadius)
-            if prevNib.x * curNib.x + prevNib.y * curNib.y < 0.94 || i == count - 1 {
+            if prevNib.x * curNib.x + prevNib.y * curNib.y < 0.94 {
                 addTapeOctagonDisc(path, center: curL, r: nibRadius)
                 addTapeOctagonDisc(path, center: curR, r: nibRadius)
             }

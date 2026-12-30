@@ -275,11 +275,27 @@ private final class NTBFlatBufferBuilder {
             fieldOffs.append((idx, dataOff))
             dataOff += bytes.count
         }
-        let tableSize = dataOff
+        let tableSize = (dataOff + 1) & ~1
+        let nfields = (sorted.last?.0 ?? -1) + 1
+        let vtableSize = 4 + max(0, nfields) * 2
+        var offMap: [Int: UInt16] = [:]
+        for (idx, off) in fieldOffs { offMap[idx] = UInt16(off) }
+
+        // Write vtable BEFORE table (positive soffset, canonical FlatBuffers layout)
+        // and guarantee 2-byte VOffset alignment so Swift FlatBuffers Verifier.visitTable
+        // never throws FlatbuffersErrors.missAlignedPointer (Error 0).
+        align(2)
+        let vp = buf.count
+        appendU16(UInt16(vtableSize))
+        appendU16(UInt16(tableSize))
+        for fi in 0..<max(0, nfields) {
+            appendU16(offMap[fi] ?? 0)
+        }
 
         align(maxAlign)
         let tp = buf.count
-        buf.append(contentsOf: [0, 0, 0, 0]) // placeholder soffset
+        let soffset = Int32(tp - vp)
+        appendU32(UInt32(bitPattern: soffset))
 
         for (k, (_, bytes)) in sorted.enumerated() {
             let off = fieldOffs[k].1
@@ -287,21 +303,6 @@ private final class NTBFlatBufferBuilder {
             buf.append(contentsOf: bytes)
         }
         while buf.count < tp + tableSize { buf.append(0) }
-
-        // Write vtable right after table (negative soffset).
-        let vp = buf.count
-        let nfields = (sorted.last?.0 ?? -1) + 1
-        let vtableSize = 4 + max(0, nfields) * 2
-        appendU16(UInt16(vtableSize))
-        appendU16(UInt16(tableSize))
-        var offMap: [Int: UInt16] = [:]
-        for (idx, off) in fieldOffs { offMap[idx] = UInt16(off) }
-        for fi in 0..<max(0, nfields) {
-            appendU16(offMap[fi] ?? 0)
-        }
-
-        let soffset = Int32(tp - vp)
-        writeI32(soffset, at: tp)
         return tp
     }
 
@@ -340,8 +341,12 @@ private final class NTBFlatBufferBuilder {
         return pos
     }
 
-    func writeStructVector(_ bytes: [UInt8], elementSize: Int) -> Int {
-        align(4)
+    func writeStructVector(_ bytes: [UInt8], elementSize: Int, elementAlign: Int = 4) -> Int {
+        let req = max(4, elementAlign)
+        let rem = (buf.count + 4) % req
+        if rem != 0 {
+            buf.append(contentsOf: repeatElement(UInt8(0), count: req - rem))
+        }
         let pos = buf.count
         let count = elementSize > 0 ? bytes.count / elementSize : 0
         appendU32(UInt32(count))
@@ -364,6 +369,7 @@ private final class NTBFlatBufferBuilder {
     }
 
     func finish(root: Int) -> Data {
+        align(8)
         writeU32(UInt32(root), at: 0)
         return Data(buf)
     }
@@ -554,7 +560,7 @@ enum NTBArchiveService {
     private static let noteNormalizedPDFHeight: CGFloat = 841.89105
     private static let ntbPencilWidthScale: Double = 0.45 / 0.68
     private static let ntbContentInsetRatio: CGFloat = 1.0 / 38.4
-    private static let ntbBundleVersion: UInt32 = 0x0080_0012
+    private static let ntbBundleVersion: UInt16 = 0x001B // Notability 16.16.2 schema version (27)
 
     enum NTBError: LocalizedError {
         case invalidNTBFile
@@ -2377,6 +2383,7 @@ enum NTBArchiveService {
                 width: setupW,
                 height: setupH,
                 pageCount: 1,
+                isWhiteboard: true,
                 pdfHash: nil,
                 pdfSize: 0,
                 cropBoxes: []
@@ -2392,6 +2399,7 @@ enum NTBArchiveService {
                 width: Float(noteNormalizedPDFWidth),
                 height: Float(noteNormalizedPDFWidth) * pdfCropBoxes[0].1 / max(1, pdfCropBoxes[0].0),
                 pageCount: count,
+                isWhiteboard: false,
                 pdfHash: pdfHash,
                 pdfSize: UInt32(pdfBytes.count),
                 cropBoxes: pdfCropBoxes
@@ -2414,6 +2422,7 @@ enum NTBArchiveService {
                 width: setupW,
                 height: setupH,
                 pageCount: count,
+                isWhiteboard: false,
                 pdfHash: nil,
                 pdfSize: 0,
                 cropBoxes: []
@@ -2803,10 +2812,11 @@ enum NTBArchiveService {
         // 5) Assemble final noteBundle FlatBuffer
         progress?(0.88, L10n("正在生成 noteBundle 二进制数据..."))
         let noteUUID = item.id
-        var guidBytes = [UInt8](repeating: 0, count: 16)
-        withUnsafeBytes(of: noteUUID.uuid) { raw in
-            for i in 0..<16 { guidBytes[i] = raw[i] }
-        }
+        let u = noteUUID.uuid
+        let guidBytes: [UInt8] = [
+            u.0, u.1, u.2, u.3, u.4, u.5, u.6, u.7,
+            u.8, u.9, u.10, u.11, u.12, u.13, u.14, u.15
+        ]
         let deviceIDStr = "_" + NTBEncode.hexString(Array(NTBEncode.sha512(Data(guidBytes)).prefix(16)))
 
         let rootFB = NTBFlatBufferBuilder(reserveRootOffset: true)
@@ -2816,7 +2826,7 @@ enum NTBArchiveService {
             (4, NTBEncode.u64(nowMs)),
             (5, [0, 0, 0, 0]),
             (6, [0, 0, 0, 0]),
-            (7, NTBEncode.u32(ntbBundleVersion))
+            (7, NTBEncode.u16(ntbBundleVersion))
         ])
         let devUpper = rootFB.writeString(deviceIDStr)
         let devLower = rootFB.writeString(deviceIDStr)
@@ -2946,6 +2956,7 @@ enum NTBArchiveService {
         width: Float,
         height: Float,
         pageCount: UInt32,
+        isWhiteboard: Bool = false,
         pdfHash: [UInt8]?,
         pdfSize: UInt32,
         cropBoxes: [(Float, Float)]
@@ -2954,7 +2965,9 @@ enum NTBArchiveService {
         let op = writeOpWrapper(fb, entity: entity, tsMs: tsMs, pt: ptCreatePage)
         var fields: [(Int, [UInt8])] = []
         if let prev { fields.append((0, NTBEncode.df(prev))) }
-        if pageCount > 1 { fields.append((2, NTBEncode.u32(pageCount))) }
+        if pageCount > 1 || (prev == nil && !isWhiteboard) {
+            fields.append((2, NTBEncode.u32(pageCount)))
+        }
 
         if let hash = pdfHash {
             fields.append((1, [0, 0, 0, 0]))

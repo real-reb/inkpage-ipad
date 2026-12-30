@@ -23,21 +23,32 @@ struct LiquidGlassModifier: ViewModifier {
     var opacityOverride: Double? = nil
 
     private var surfaceOpacity: Double {
-        min(max(opacityOverride ?? envOpacity, 0.12), 0.95)
+        min(max(opacityOverride ?? envOpacity, 0.08), 0.96)
     }
 
     func body(content: Content) -> some View {
         let isCapsule = cornerRadius >= 900
         #if compiler(>=6.2)
         if #available(iOS 26.0, *) {
-            let glass = Glass.regular.tint((tint ?? Color(uiColor: .systemBackground)).opacity(surfaceOpacity * 0.18))
+            // Map `surfaceOpacity` (0.10...0.90) smoothly across the FULL visual translucency spectrum:
+            //   10%-30%: `Glass.clear` with zero opaque backing (ultra-clear pure glass)
+            //   30%-90%: `Glass.regular` + progressive frosted systemBackground fill up to 78% solid
+            // so adjusting the Settings slider from min to max produces an unmistakable visual difference!
+            let t = min(max((surfaceOpacity - 0.10) / 0.80, 0.0), 1.0)
+            let baseColor = tint ?? Color(uiColor: .systemBackground)
+            let backFillOpacity = t <= 0.22 ? 0.0 : pow((t - 0.22) / 0.78, 1.15) * 0.78
+            let glass: Glass = t < 0.30
+                ? Glass.clear.tint(baseColor.opacity(t * 0.45))
+                : Glass.regular.tint(baseColor.opacity(0.16 + (t - 0.30) * 0.95))
             if isCapsule {
                 content
+                    .background(baseColor.opacity(backFillOpacity))
                     .clipShape(Capsule())
                     .glassEffect(interactive ? glass.interactive() : glass, in: Capsule())
             } else {
                 let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                 content
+                    .background(baseColor.opacity(backFillOpacity))
                     .clipShape(shape)
                     .glassEffect(interactive ? glass.interactive() : glass, in: shape)
             }
@@ -52,12 +63,14 @@ struct LiquidGlassModifier: ViewModifier {
     }
 
     private func fallbackBackground(in shape: RoundedRectangle) -> some View {
-        ZStack {
+        let t = min(max((surfaceOpacity - 0.10) / 0.80, 0.0), 1.0)
+        let baseColor = tint ?? Color(uiColor: .systemBackground)
+        return ZStack {
             shape
                 .fill(.ultraThinMaterial)
-                .opacity(surfaceOpacity)
+                .opacity(0.22 + 0.78 * t)
             shape
-                .fill(Color.white.opacity(0.12 * surfaceOpacity))
+                .fill(baseColor.opacity(pow(t, 1.2) * 0.76))
             shape.fill(
                 LinearGradient(
                     colors: [
@@ -70,9 +83,6 @@ struct LiquidGlassModifier: ViewModifier {
                     endPoint: .bottomTrailing
                 )
             )
-            if let tint {
-                shape.fill(tint.opacity(0.14 * surfaceOpacity))
-            }
             shape.strokeBorder(
                 LinearGradient(
                     colors: [

@@ -2244,8 +2244,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private func showLiveInk(_ tool:ToolKind, settings:ToolSettings) -> Bool {
         // Zero-stall Metal live ink across ALL drawing brushes (including graphite `.pencil` on BOTH
         // Metal Whiteboard AND PDF/paged notes, and ALL line styles `.uniform`/`.variable`/`.dashed`/`.dotted`).
+        // Never re-enable raw live ink once a shape has been recognized (`snapPreview != nil`).
         let gpuTools: [ToolKind] = [.aeroPen, .calligraphyBrush, .fountainPen, .ballpoint, .highlighter, .inkFeather, .pencil]
-        guard !cpuOnly, window != nil, !livePoints.isEmpty, gpuTools.contains(tool) else { return false }
+        guard snapPreview == nil, !cpuOnly, window != nil, !livePoints.isEmpty, gpuTools.contains(tool) else { return false }
         if gpuInk == nil {
             let view = MetalLiveInkView()
             view.isHidden = true
@@ -2259,7 +2260,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         let area = usesMetalWhiteboard ? bounds : (surface.bounds.isEmpty ? bounds : surface.bounds)
         let density = usesMetalWhiteboard ? (window?.screen.scale ?? UIScreen.main.scale) : surface.contentScaleFactor
         let activeOpacity = CGFloat(layers.first(where: { $0.id == activeLayerID })?.opacity ?? 1.0)
-        usingGPU = gpuInk?.update(NightPaper.stroke(stroke,night),predictions:predictions,area:area,
+        usingGPU = gpuInk?.update(NightPaper.stroke(stroke,night),predictions:predictions,
+                                   extrapolatedStartIndex:predictionBridgeCount,
+                                   area:area,
                                    density:density,origin:CGPoint(x:offsetX,y:offsetY),
                                    sx:scaleX,sy:scaleY,layerOpacity:activeOpacity) == true
         if !usingGPU { useSoftwareInk() }
@@ -2276,6 +2279,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private var inkStream = InkStream()
     private var lastRawPoint: InkPoint?
     private var predictions: [InkPoint] = []
+    private var predictionBridgeCount: Int = 0
     private var previewDamage = CGRect.null
     private var livePoints: [InkPoint] = []
     private var graphiteSeed:UInt32 = 0
@@ -8945,42 +8949,19 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             }
             if let prev = beam.samples.last, sample.timestamp-strokeStartTime <= prev.time { continue }
             guard let p = inkPoint(from:sample,settings:settings,filtered:true) else { continue }
-            let rawLoc = pagePoint(from: sample.preciseLocation(in: self))
-            let rawForce = sample.type == .pencil && sample.maximumPossibleForce > 0
-                ? BrushMath.clamp(Double(sample.force / sample.maximumPossibleForce), 0.03, 1.0)
-                : 0.5
-            tipPredictor.ingestRaw(x: Double(rawLoc.x), y: Double(rawLoc.y), timestamp: sample.timestamp, rawForce: rawForce)
-            lastRawPoint = InkPoint(x: Double(rawLoc.x), y: Double(rawLoc.y), pressure: p.pressure, altitude: p.altitude, azimuth: p.azimuth, time: p.time)
             if let prev = beam.samples.last, hypot(p.x-prev.x,p.y-prev.y)*scaleX*zoomRenderScale < minStepScreen { continue }
             if isDot { beam.samples.removeAll(keepingCapacity:true) }
             beam.samples.append(p)
             appended = true
         }
         guard appended || (!beam.metalPrepared && beam.rim.superlayer == nil && !beam.samples.isEmpty) else { return }
-        renderCurrentBeam(isPencil: pencil, settings: settings, lastSample: touches.last)
+        renderCurrentBeam(isPencil: pencil, settings: settings)
     }
 
-    private func renderCurrentBeam(isPencil pencil: Bool, settings: ToolSettings, lastSample: UITouch? = nil) {
+    private func renderCurrentBeam(isPencil pencil: Bool, settings: ToolSettings) {
         guard let beam, let head = beam.samples.last else { return }
         let isDot = settings.laserMode == .dot
         let diameter = laserDiameter(settings) / scaleX
-        var laserPreds: [InkPoint] = []
-        if let rawTip = lastRawPoint, let touch = lastSample, touch.phase == .moved || touch.phase == .began {
-            let pixelScale = Double(max(0.01, scaleX * zoomRenderScale))
-            let screenHz = Double(max(60, window?.screen.maximumFramesPerSecond ?? 60))
-            let syntheticHistory = beam.samples.count >= 2 ? beam.samples : [head, head]
-            laserPreds = tipPredictor.predict(
-                tool: .laserPointer,
-                filteredPoints: syntheticHistory,
-                rawTip: rawTip,
-                instantaneousForce: 0.5,
-                osPredicted: [],
-                pixelScale: pixelScale,
-                screenHz: screenHz,
-                lastTouchTimestamp: touch.timestamp,
-                targetPresentationTimestamp: nil
-            )
-        }
 
         // Scheme A: Single-pass Metal SDF analytic bloom (zero offscreen shadow blur, 120fps locked)
         if let laserView = ensureMetalLaserView() {
@@ -8996,15 +8977,12 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             }
             let ok: Bool
             if isDot {
-                let displayHead = laserPreds.last ?? lastRawPoint ?? head
-                let dotW = pencil ? FlowBezier.baseWidth(w0: Double(diameter), pressure: displayHead.pressure, velocity: 0, flex: settings.aeroFlex) : Double(diameter)
-                ok = laserView.updateDot(at: displayHead, diameter: CGFloat(dotW), color: color,
+                let dotW = pencil ? FlowBezier.baseWidth(w0: Double(diameter), pressure: head.pressure, velocity: 0, flex: settings.aeroFlex) : Double(diameter)
+                ok = laserView.updateDot(at: head, diameter: CGFloat(dotW), color: color,
                                          area: area, density: density, origin: origin, sx: scaleX, sy: scaleY)
             } else if beam.samples.count == 1 {
                 let w = pencil ? FlowBezier.baseWidth(w0: Double(diameter), pressure: head.pressure, velocity: 0, flex: settings.aeroFlex) : Double(diameter)
-                let initPts = [head] + laserPreds
-                let initWidths = Array(repeating: w, count: initPts.count)
-                ok = laserView.updateTrail(points: initPts, widths: initWidths, color: color,
+                ok = laserView.updateTrail(points: [head], widths: [w], color: color,
                                            area: area, density: density, origin: origin, sx: scaleX, sy: scaleY)
             } else {
                 let end = beam.samples.count - 1
@@ -9013,8 +8991,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 var rawPts = [InkPoint]()
                 var rawWidths = [Double]()
                 let count = end - start + 1
-                rawPts.reserveCapacity(count + laserPreds.count)
-                rawWidths.reserveCapacity(count + laserPreds.count)
+                rawPts.reserveCapacity(count)
+                rawWidths.reserveCapacity(count)
                 for i in start...end {
                     let pt = slice.points[i - slice.offset]
                     rawPts.append(pt)
@@ -9028,8 +9006,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 let newStable = max(start, end - 6)
                 let rawLockSegs = max(0, newStable - start)
                 var subdividedLockSegs = 0
-                tailPts.reserveCapacity((rawPts.count + laserPreds.count) * 2)
-                tailWidths.reserveCapacity((rawWidths.count + laserPreds.count) * 2)
+                tailPts.reserveCapacity(rawPts.count * 2)
+                tailWidths.reserveCapacity(rawWidths.count * 2)
                 if rawPts.count >= 3 {
                     tailPts.append(rawPts[0])
                     tailWidths.append(rawWidths[0])
@@ -9057,12 +9035,6 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     tailPts = rawPts
                     tailWidths = rawWidths
                     subdividedLockSegs = rawLockSegs
-                }
-                if !laserPreds.isEmpty, let lastW = tailWidths.last {
-                    for pred in laserPreds {
-                        tailPts.append(pred)
-                        tailWidths.append(lastW)
-                    }
                 }
                 if let nextPrefixVerts = laserView.updateTrailTail(
                     prefixVertexCount: beam.metalStableVerts,
@@ -10327,10 +10299,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         if let c2 = recognized.c2 {
             stroke.curveControl2 = InkPoint(x: c2.x, y: c2.y, pressure: pressure, altitude: avgAltitude, azimuth: 0, time: 0)
         }
-        if usingGPU {
-            gpuInk?.cancelActiveStroke()
-            usingGPU = false
-        }
+        // Immediately clear raw Metal live ink AND pending estimated updates so the pre-snap stroke
+        // vanishes on the EXACT same frame the recognized shape appears (never lingering until lift!).
+        estimatedPointIndices.removeAll(keepingCapacity: true)
+        gpuInk?.cancelActiveStroke()
+        usingGPU = false
         if kind == .line, !isInfiniteWhiteboard, let start = vertices.first, let end = vertices.last {
             let inches = hypot(end.x-start.x,end.y-start.y)/72
             textModel?.showGestureToast(UserDefaults.standard.bool(forKey:"inchRuler") ?
@@ -10339,6 +10312,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         pencilPulse(completed:true)
         snapPreview = stroke
         predictions = []
+        predictionBridgeCount = 0
         if usesMetalWhiteboard {
             if tool == .pencil {
                 renderShapePreviewLayer(stroke: nil)
@@ -10708,6 +10682,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         livePoints = []
         inkStream = InkStream()
         predictions = []
+        predictionBridgeCount = 0
         previewDamage = .null
         previousEraserPoint = nil
         let point = pagePoint(from: touch.location(in: self))
@@ -10857,7 +10832,6 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     other.holdExternalLaserFade()
                 }
             }
-            tipPredictor.reset()
             beam = Beam()
             drawBeam([touch],settings:settings)
             return
@@ -11984,6 +11958,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         livePoints = []
         inkStream = InkStream()
         predictions = []
+        predictionBridgeCount = 0
         previewDamage = .null
         eraserCenter = nil
         previousEraserPoint = nil
@@ -12337,7 +12312,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     /// delivers estimated-property updates, strictly restricted to unsealed live tail vertices so
     /// already-frozen committed geometry NEVER shifts.
     override func touchesEstimatedPropertiesUpdated(_ touches: Set<UITouch>) {
-        guard !estimatedPointIndices.isEmpty, !livePoints.isEmpty else { return }
+        guard snapPreview == nil, !didTriggerSmartFill, !estimatedPointIndices.isEmpty, !livePoints.isEmpty else { return }
         let lockedFloor = usingGPU ? (gpuInk?.unsealedPointFloor ?? 0) : 0
         var updated = false
         for sample in touches {
@@ -12396,6 +12371,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
 
     private func append(touch: UITouch, event: UIEvent?, settings: ToolSettings) {
         predictions.removeAll(keepingCapacity: true)
+        predictionBridgeCount = 0
         let coalesced = event?.coalescedTouches(for: touch) ?? [touch]
         let viewScale = Double(max(0.01, scaleX * zoomRenderScale))
         let isCal = (lockedTool == .calligraphyBrush)
@@ -12578,7 +12554,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 }
             }
         }
-        predictions = tipPredictor.predict(
+        let predRes = tipPredictor.predict(
             tool: lockedTool ?? settings.selectedTool,
             filteredPoints: livePoints,
             rawTip: tip,
@@ -12589,6 +12565,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             lastTouchTimestamp: touch.timestamp,
             targetPresentationTimestamp: gpuInk?.nextTargetPresentationTimestamp
         )
+        predictions = predRes.points
+        predictionBridgeCount = predRes.bridgeCount
     }
 
     private func inkPoint(from touch: UITouch, settings: ToolSettings, filtered: Bool) -> InkPoint? {

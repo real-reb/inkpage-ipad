@@ -961,14 +961,23 @@ struct FlowBezierFilter {
 
 /// Zero-Lag Ink v3 Dual-Track Kinematic Predictor (inspired by Google `ink-stroke-modeler` & Holt Curvature Trend).
 /// Strictly transient: never mutates committed `livePoints`, preserving 100% identical brush style, texture, and pressure curves,
-/// while bridging causal filter phase lag via C1 Hermite interpolation and extrapolating along constant-curvature circular arcs
-/// up to the exact upcoming VSync presentation timestamp across ALL brushes.
+/// while bridging causal filter phase lag via C1 Hermite interpolation and extrapolating along tightly curvature-gated arcs
+/// up to the upcoming VSync presentation timestamp across ALL brushes.
 struct KinematicTipPredictor {
+    struct PredictionResult {
+        let points: [InkPoint]
+        /// Prefix count (`0..<bridgeCount`) representing the real filter-lag bridge up to `rawTip` (100% opacity).
+        /// Remaining points (`bridgeCount...`) are forward extrapolated predictions rendered at reduced opacity.
+        let bridgeCount: Int
+    }
+
     private var lastRawX: Double?
     private var lastRawY: Double?
     private var lastTime: Double?
     private var smoothVX: Double = 0
     private var smoothVY: Double = 0
+    private var lastInstVX: Double = 0
+    private var lastInstVY: Double = 0
     private var lastHeading: Double?
     private var smoothOmega: Double = 0 // rad/s angular velocity
     private var peakForce: Double = 0.08
@@ -980,6 +989,8 @@ struct KinematicTipPredictor {
         lastTime = nil
         smoothVX = 0
         smoothVY = 0
+        lastInstVX = 0
+        lastInstVY = 0
         lastHeading = nil
         smoothOmega = 0
         peakForce = 0.08
@@ -999,24 +1010,26 @@ struct KinematicTipPredictor {
         guard dt > 0.0004 else { return }
         let instVX = (x - px) / dt
         let instVY = (y - py) / dt
+        lastInstVX = instVX
+        lastInstVY = instVY
         let instSpeed = hypot(instVX, instVY)
         if sampleCount == 1 {
             smoothVX = instVX
             smoothVY = instVY
         } else {
-            let alphaV = BrushMath.clamp(dt / (0.0055 + dt), 0.25, 0.78)
+            let alphaV = BrushMath.clamp(dt / (0.0045 + dt), 0.30, 0.82)
             smoothVX = alphaV * instVX + (1.0 - alphaV) * smoothVX
             smoothVY = alphaV * instVY + (1.0 - alphaV) * smoothVY
         }
         let curSpeed = hypot(smoothVX, smoothVY)
         if curSpeed > 1e-3 && instSpeed > 1e-3 {
-            let heading = atan2(smoothVY, smoothVX)
+            let heading = atan2(instVY, instVX)
             if let prevH = lastHeading {
                 var dTheta = heading - prevH
                 while dTheta > .pi { dTheta -= 2.0 * .pi }
                 while dTheta < -.pi { dTheta += 2.0 * .pi }
-                let instOmega = BrushMath.clamp(dTheta / dt, -48.0, 48.0)
-                let alphaW = BrushMath.clamp(dt / (0.009 + dt), 0.18, 0.62)
+                let instOmega = BrushMath.clamp(dTheta / dt, -56.0, 56.0)
+                let alphaW = BrushMath.clamp(dt / (0.007 + dt), 0.24, 0.68)
                 smoothOmega = alphaW * instOmega + (1.0 - alphaW) * smoothOmega
             }
             lastHeading = heading
@@ -1027,8 +1040,9 @@ struct KinematicTipPredictor {
         sampleCount += 1
     }
 
-    /// Builds transient prediction nodes `[InkPoint]` bridging `filteredTip -> rawTip` (C1 Hermite)
-    /// and projecting forward to `targetPresentationTime` by blending UIKit `osPredicted` with Curvature-Holt kinematics.
+    /// Builds transient prediction nodes bridging `filteredTip -> rawTip` (Stage A, 100% solid)
+    /// and tightly curvature/deceleration-gated forward extrapolation (Stage B, reduced opacity)
+    /// so fast hairpin loops NEVER poke outward and snap back.
     func predict(
         tool: ToolKind,
         filteredPoints: [InkPoint],
@@ -1039,28 +1053,27 @@ struct KinematicTipPredictor {
         screenHz: Double,
         lastTouchTimestamp: Double,
         targetPresentationTimestamp: Double?
-    ) -> [InkPoint] {
-        guard filteredPoints.count >= 2, let filteredTip = filteredPoints.last else { return [] }
+    ) -> PredictionResult {
+        guard filteredPoints.count >= 2, let filteredTip = filteredPoints.last else {
+            return PredictionResult(points: [], bridgeCount: 0)
+        }
         let scale = max(0.01, pixelScale)
         let prevFiltered = filteredPoints[filteredPoints.count - 2]
 
-        // 1) Instantaneous raw-force release detector: shuts down transient extension BEFORE pressure filter lags,
-        // completely preventing lift snap-back or rightward hooks on pen-up.
+        // 1) Instantaneous raw-force release detector: shuts down transient extension BEFORE pressure filter lags.
         let effForce = min(rawTip.pressure, instantaneousForce)
-        guard effForce >= 0.042 else { return [] }
+        guard effForce >= 0.042 else { return PredictionResult(points: [], bridgeCount: 0) }
         let refForce = max(0.06, prevFiltered.pressure, min(peakForce * 0.65, 0.28))
         let dropRelease = BrushMath.clamp((prevFiltered.pressure - effForce) / max(0.045, prevFiltered.pressure), 0, 1)
         let floorRelease = effForce < 0.085 ? BrushMath.clamp((0.085 - effForce) / 0.045, 0, 1) * (refForce > 0.11 ? 1.0 : 0.45) : 0.0
         let release = max(dropRelease, floorRelease)
         let gate = (1.0 - release) * (1.0 - release)
-        guard gate > 0.06 else { return [] }
+        guard gate > 0.06 else { return PredictionResult(points: [], bridgeCount: 0) }
 
         var out: [InkPoint] = []
         out.reserveCapacity(5)
 
-        // 2) Stage A — Universal C1 Hermite Filter-Lag Bridge (`filteredTip -> rawTip`) across ALL brushes!
-        // Eliminates the 2-12pt rubber-band gap created by stabilization / FlowBezier / OneEuro filters
-        // while leaving committed `filteredPoints` 100% untouched.
+        // 2) Stage A — Universal C1 Hermite Filter-Lag Bridge (`filteredTip -> rawTip`, 100% solid)
         let lagDX = rawTip.x - filteredTip.x
         let lagDY = rawTip.y - filteredTip.y
         let lagWorld = hypot(lagDX, lagDY)
@@ -1072,8 +1085,7 @@ struct KinematicTipPredictor {
 
         var anchor = filteredTip
         if lagPt >= 0.22 {
-            // Cap maximum bridged filter lag smoothly so extreme 100% stabilization still feels taut without jumping.
-            let maxBridgePt: Double = (tool == .calligraphyBrush) ? 6.5 : 10.5
+            let maxBridgePt: Double = (tool == .calligraphyBrush) ? 5.5 : 8.5
             let bridgedPt = min(lagPt, maxBridgePt) * gate
             if bridgedPt >= 0.20 {
                 let ratio = bridgedPt / lagPt
@@ -1083,13 +1095,11 @@ struct KinematicTipPredictor {
                 let targetT = max(filteredTip.time + 0.0005, BrushMath.lerp(filteredTip.time, rawTip.time, ratio))
 
                 if bridgedPt >= 2.2, fLen > 1e-4 {
-                    // Emit C1 Hermite midpoint tangent-aligned with `filteredTip` and `smoothV`
                     let u0x = fDX / fLen, u0y = fDY / fLen
                     let u1x = rSpeedWorld > 1e-3 ? (smoothVX / rSpeedWorld) : (lagDX / lagWorld)
                     let u1y = rSpeedWorld > 1e-3 ? (smoothVY / rSpeedWorld) : (lagDY / lagWorld)
                     let chord = hypot(targetX - filteredTip.x, targetY - filteredTip.y)
-                    let m = chord * 0.34
-                    // Cubic Hermite at s = 0.5: 0.5*(P0 + P1) + 0.125*(T0 - T1)
+                    let m = chord * 0.32
                     let midX = 0.5 * (filteredTip.x + targetX) + 0.125 * m * (u0x - u1x)
                     let midY = 0.5 * (filteredTip.y + targetY) + 0.125 * m * (u0y - u1y)
                     out.append(InkPoint(
@@ -1111,48 +1121,62 @@ struct KinematicTipPredictor {
                 anchor = bridgeTip
             }
         }
+        let bridgeCount = out.count
 
-        // 3) Stage B — VSync-Targeted Curvature-Holt + OS `predictedTouches` Hybrid Forward Extrapolation
-        let speedPt = rSpeedWorld * scale
-        guard sampleCount >= 2, speedPt >= 22.0 else { return out }
+        // 3) Stage B — Tightly Curvature- & Deceleration-Gated Forward Extrapolation (rendered at lower opacity)
+        let instSpeedWorld = hypot(lastInstVX, lastInstVY)
+        let speedPt = min(rSpeedWorld, instSpeedWorld * 1.15) * scale
+        guard sampleCount >= 3, speedPt >= 30.0, rSpeedWorld > 1e-3, instSpeedWorld > 1e-3 else {
+            return PredictionResult(points: out, bridgeCount: bridgeCount)
+        }
+
+        // Hairpin / sharp-curve guard: detect deceleration AND instantaneous heading turn IMMEDIATELY
+        // (zero velocity-filter lag) so fast sinusoidal loops never shoot an outward spear and snap back!
+        let decelGate = BrushMath.smoothstep(0.62, 0.94, instSpeedWorld / rSpeedWorld)
+        let instAlign = (lastInstVX * smoothVX + lastInstVY * smoothVY) / (instSpeedWorld * rSpeedWorld)
+        let alignGate = BrushMath.smoothstep(0.84, 0.99, instAlign)
 
         let frameDt = 1.0 / max(60.0, screenHz)
         let dynamicHorizon: Double
         if let targetTs = targetPresentationTimestamp, targetTs > lastTouchTimestamp {
-            dynamicHorizon = BrushMath.clamp(targetTs - lastTouchTimestamp + 0.002, 0.003, frameDt * 1.45)
+            dynamicHorizon = BrushMath.clamp(targetTs - lastTouchTimestamp + 0.001, 0.0025, frameDt * 1.05)
         } else {
-            dynamicHorizon = BrushMath.clamp(frameDt * 1.05, 0.004, 0.018)
+            dynamicHorizon = BrushMath.clamp(frameDt * 0.85, 0.003, 0.013)
         }
 
-        // Curvature dampening & linearity preference (gamma_mu from Google ink-stroke-modeler):
-        // High angular turn rate smoothly shortens horizon instead of abruptly dropping prediction to zero on curves!
+        // Tight curvature attenuation: drops smoothly to near-zero on fast tight loops (`turnAngle >= 0.22 rad`).
         let turnAngle = abs(smoothOmega) * dynamicHorizon
-        let curvatureConfidence = 1.0 / (1.0 + pow(turnAngle / 0.62, 2.0))
-        let effHorizon = dynamicHorizon * (0.35 + 0.65 * curvatureConfidence)
+        let curvatureConfidence = 1.0 / (1.0 + pow(turnAngle / 0.22, 2.5))
+        let curveGate = curvatureConfidence * decelGate * alignGate
+        guard curveGate > 0.08 else {
+            return PredictionResult(points: out, bridgeCount: bridgeCount)
+        }
+        let effHorizon = dynamicHorizon * (0.25 + 0.75 * curveGate)
 
-        let speedFactor = BrushMath.smoothstep(35.0, 920.0, speedPt)
+        let speedFactor = BrushMath.smoothstep(45.0, 950.0, speedPt)
         let toolMaxPt: Double
         switch tool {
-        case .highlighter, .laserPointer, .tape:
-            toolMaxPt = 14.5
+        case .highlighter:
+            toolMaxPt = 7.2
         case .aeroPen, .fountainPen, .ballpoint, .inkFeather:
-            toolMaxPt = 11.5
+            toolMaxPt = 5.6
         case .calligraphyBrush:
-            toolMaxPt = 9.5
+            toolMaxPt = 5.0
         case .pencil:
-            toolMaxPt = 9.0
+            toolMaxPt = 4.6
         default:
-            toolMaxPt = 8.0
+            toolMaxPt = 4.5
         }
-        let maxForwardPt = BrushMath.lerp(0.85, toolMaxPt, speedFactor) * gate * curvatureConfidence
-        let desiredForwardPt = min(maxForwardPt, speedPt * effHorizon * gate)
-        guard desiredForwardPt >= 0.30 else { return out }
+        let maxForwardPt = BrushMath.lerp(0.6, toolMaxPt, speedFactor) * gate * curveGate
+        let desiredForwardPt = min(maxForwardPt, speedPt * effHorizon * gate * curveGate)
+        guard desiredForwardPt >= 0.30 else {
+            return PredictionResult(points: out, bridgeCount: bridgeCount)
+        }
 
-        let baseHeading = atan2(smoothVY, smoothVX)
-        // Linearity preference gamma_mu = 0.42: dampens angular curvature gently so arcs stay organic without wobble.
-        let effOmega = smoothOmega * (1.0 - 0.42) * curvatureConfidence
+        let baseHeading = atan2(lastInstVY, lastInstVX)
+        let effOmega = smoothOmega * 0.55 * curvatureConfidence
 
-        // Check if OS `predictedTouches` offers valid forward trajectory aligned within ~55 deg of current velocity.
+        // Check if OS `predictedTouches` offers valid forward trajectory closely aligned with instantaneous motion.
         var osTarget: (x: Double, y: Double, dt: Double)? = nil
         for sample in osPredicted.prefix(3) {
             let dt = sample.time - rawTip.time
@@ -1161,13 +1185,13 @@ struct KinematicTipPredictor {
             let oy = sample.y - rawTip.y
             let od = hypot(ox, oy)
             guard od * scale >= 0.25 else { continue }
-            let cosAlign = (ox * smoothVX + oy * smoothVY) / max(1e-9, od * rSpeedWorld)
-            guard cosAlign >= 0.52 else { break }
+            let cosAlign = (ox * lastInstVX + oy * lastInstVY) / max(1e-9, od * instSpeedWorld)
+            guard cosAlign >= 0.80 else { break }
             osTarget = (ox, oy, dt)
             if dt >= effHorizon { break }
         }
 
-        let steps = desiredForwardPt >= 3.2 ? 2 : 1
+        let steps = desiredForwardPt >= 2.6 ? 2 : 1
         var curX = anchor.x
         var curY = anchor.y
         let totalWorldStep = desiredForwardPt / scale
@@ -1182,7 +1206,7 @@ struct KinematicTipPredictor {
             var nextY = curY + sin(arcTheta) * subStepWorld
 
             if let os = osTarget {
-                let scaleT = min(1.35, tau / max(0.001, os.dt))
+                let scaleT = min(1.0, tau / max(0.001, os.dt))
                 let osX = anchor.x + os.x * scaleT
                 let osY = anchor.y + os.y * scaleT
                 let osDelta = hypot(osX - anchor.x, osY - anchor.y)
@@ -1190,15 +1214,13 @@ struct KinematicTipPredictor {
                     let clampedScale = min(1.0, (totalWorldStep * frac) / osDelta)
                     let cx = anchor.x + (osX - anchor.x) * clampedScale
                     let cy = anchor.y + (osY - anchor.y) * clampedScale
-                    // Hybrid 60% Apple Pencil firmware Kalman + 40% Curvature-Holt arc model
-                    nextX = 0.60 * cx + 0.40 * nextX
-                    nextY = 0.60 * cy + 0.40 * nextY
+                    nextX = 0.65 * cx + 0.35 * nextX
+                    nextY = 0.65 * cy + 0.35 * nextY
                 }
             }
             curX = nextX
             curY = nextY
-            // Gentle transient tip pressure taper prevents front blobbing while matching live stroke width seamlessly
-            let predP = max(0.035, anchor.pressure * (1.0 - 0.08 * frac))
+            let predP = max(0.035, anchor.pressure * (1.0 - 0.12 * frac))
             out.append(InkPoint(
                 x: curX, y: curY,
                 pressure: predP,
@@ -1207,7 +1229,7 @@ struct KinematicTipPredictor {
                 time: anchor.time + tau
             ))
         }
-        return out
+        return PredictionResult(points: out, bridgeCount: bridgeCount)
     }
 }
 

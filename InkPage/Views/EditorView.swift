@@ -1465,7 +1465,7 @@ private struct EditorWorkspaceView: View {
         .padding(.horizontal, 5)
         .padding(.vertical, 3)
         .frame(height: 44)
-        .liquidGlass(cornerRadius: 999, interactive: true, opacity: min(1, settings.glassOpacity + 0.20))
+        .liquidGlass(cornerRadius: 999, interactive: true, opacity: min(0.95, settings.glassOpacity + 0.08))
     }
 
     private func pdfMarkupEditBar(_ markup: PDFTextMarkup) -> some View {
@@ -1588,7 +1588,7 @@ private struct EditorWorkspaceView: View {
         .padding(.horizontal, 5)
         .padding(.vertical, 3)
         .frame(height: 44)
-        .liquidGlass(cornerRadius: 999, interactive: true, opacity: min(1, settings.glassOpacity + 0.20))
+        .liquidGlass(cornerRadius: 999, interactive: true, opacity: min(0.95, settings.glassOpacity + 0.08))
     }
 
     private func notePane(
@@ -8168,7 +8168,7 @@ struct EditorSettingsSheet: View {
         }
         Section("液态玻璃") {
             LabeledContent("导航栏与工具栏不透明度", value: "\(Int(settings.glassOpacity * 100))%")
-            Slider(value: $settings.glassOpacity, in: 0.14...0.85).accessibilityLabel("不透明度")
+            Slider(value: $settings.glassOpacity, in: 0.10...0.90).accessibilityLabel("不透明度")
         }
     }
 
