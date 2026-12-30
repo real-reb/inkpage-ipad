@@ -1392,12 +1392,12 @@ enum NTBArchiveService {
         }
 
         func transformPoint(_ pt: CGPoint, pageIdx: Int) -> CGPoint {
-            let xf = pageIdx < pageTransforms.count ? pageTransforms[pageIdx] : (1, 1, 0)
+            let xf: (scaleX: CGFloat, scaleY: CGFloat, insetX: CGFloat) = pageIdx < pageTransforms.count ? pageTransforms[pageIdx] : (1, 1, 0)
             return CGPoint(x: (pt.x - xf.insetX) * xf.scaleX, y: pt.y * xf.scaleY)
         }
 
         func transformWidth(_ w: Double, pageIdx: Int) -> Double {
-            let xf = pageIdx < pageTransforms.count ? pageTransforms[pageIdx] : (1, 1, 0)
+            let xf: (scaleX: CGFloat, scaleY: CGFloat, insetX: CGFloat) = pageIdx < pageTransforms.count ? pageTransforms[pageIdx] : (1, 1, 0)
             return w * Double((xf.scaleX + xf.scaleY) * 0.5)
         }
 
@@ -1759,7 +1759,7 @@ enum NTBArchiveService {
             let pIdx = resolvePageIndex(block.pageID)
             let unrot = unrotateTopLeft(rotatedTopLeft: block.origin, size: block.size, rotationRadians: block.rotation)
             let mappedTL = transformPoint(unrot, pageIdx: pIdx)
-            let xf = pIdx < pageTransforms.count ? pageTransforms[pIdx] : (1, 1, 0)
+            let xf: (scaleX: CGFloat, scaleY: CGFloat, insetX: CGFloat) = pIdx < pageTransforms.count ? pageTransforms[pIdx] : (1, 1, 0)
             let mappedW = block.size.width * xf.scaleX
             let mappedH = block.size.height * xf.scaleY
             expandWB(mappedTL)

@@ -93,7 +93,7 @@ final class MetalLiveInkView: UIView {
     private var pendingPresentCallbacks: [() -> Void] = []
     private var isPencilStroke = false
     private var lastPresentTime: CFTimeInterval = 0
-    private let frameSemaphore = DispatchSemaphore(value: 3)
+    private let frameSemaphore = DispatchSemaphore(value: 2)
     var fallback: (() -> Void)?
 
     var activeStream: InkStream { stream }
@@ -561,7 +561,10 @@ final class MetalLiveInkView: UIView {
             metal.isOpaque = false
             metal.contentsGravity = .resize
             metal.maximumDrawableCount = 3
-            metal.presentsWithTransaction = false
+            // Keep presentsWithTransaction permanently enabled (matching MetalWhiteboardView) so we never
+            // dynamically flip swapchain mode mid-flight (which triggers iPadOS's 1.0s nextDrawable() stall)
+            // while guaranteeing atomic VSync handoff and unified compositing in Split View.
+            metal.presentsWithTransaction = true
             metal.framebufferOnly = true
             metal.pixelFormat = .bgra8Unorm
             metal.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
@@ -881,7 +884,6 @@ final class MetalLiveInkView: UIView {
     private func presentFrame(allowEmptyClear: Bool = false, syncWithTransaction: Bool = false) {
         link?.invalidate()
         link = nil
-        let effectiveSync = syncWithTransaction || requiresTransactionSync
         let hasActive = (count > 0 || !tail.isEmpty)
         let hasContent = !queuedStrokes.isEmpty || hasActive
         let doEmptyClear = !hasContent && (allowEmptyClear || needsEmptyClearPass)
@@ -910,9 +912,6 @@ final class MetalLiveInkView: UIView {
             if doEmptyClear { needsEmptyClearPass = true }
             scheduleDisplayLink()
             return
-        }
-        if metal.presentsWithTransaction != effectiveSync {
-            metal.presentsWithTransaction = effectiveSync
         }
         guard let drawable = metal.nextDrawable() else {
             frameSemaphore.signal()
@@ -1159,14 +1158,9 @@ final class MetalLiveInkView: UIView {
                 }
             }
         }
-        if effectiveSync {
-            command.commit()
-            command.waitUntilScheduled()
-            drawable.present()
-        } else {
-            command.present(drawable)
-            command.commit()
-        }
+        command.commit()
+        command.waitUntilScheduled()
+        drawable.present()
         lastPresentTime = CACurrentMediaTime()
         hasPresented = true
         if hasContent && isHidden {
@@ -1412,7 +1406,7 @@ final class MetalLaserView: UIView {
     private var uniforms = Uniforms()
     private var link: CADisplayLink?
     private var hasPresented = false
-    private let frameSemaphore = DispatchSemaphore(value: 3)
+    private let frameSemaphore = DispatchSemaphore(value: 2)
     private var fadeGeneration = 0
     private var expires: CFTimeInterval = .greatestFiniteMagnitude
     private var isFading = false
@@ -1466,7 +1460,7 @@ final class MetalLaserView: UIView {
             metal.device = device
             metal.isOpaque = false
             metal.maximumDrawableCount = 3
-            metal.presentsWithTransaction = !hasPresented
+            metal.presentsWithTransaction = true
             metal.framebufferOnly = true
             metal.pixelFormat = .bgra8Unorm
             metal.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
@@ -1690,9 +1684,6 @@ final class MetalLaserView: UIView {
             scheduleDisplayLink()
             return
         }
-        if metal.presentsWithTransaction == hasPresented {
-            metal.presentsWithTransaction = !hasPresented
-        }
         guard let drawable = metal.nextDrawable() else {
             frameSemaphore.signal()
             scheduleDisplayLink()
@@ -1754,14 +1745,9 @@ final class MetalLaserView: UIView {
         encoder.endEncoding()
         let sem = frameSemaphore
         command.addCompletedHandler { _ in sem.signal() }
-        if !hasPresented {
-            command.commit()
-            command.waitUntilScheduled()
-            drawable.present()
-        } else {
-            command.present(drawable)
-            command.commit()
-        }
+        command.commit()
+        command.waitUntilScheduled()
+        drawable.present()
         hasPresented = true
         if isHidden { isHidden = false }
     }

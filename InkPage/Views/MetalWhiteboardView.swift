@@ -29,6 +29,8 @@ final class MetalWhiteboardView: UIView {
         var replay: InkReplay? = nil
         var highlighterStacking: Bool = true
         var highlighterBlendMode: HighlighterBlendMode = .auto
+        var contentRevision: UInt64 = 0
+        var singleAppendedStrokeID: UUID? = nil
     }
 
     private struct TemplateUniforms {
@@ -259,8 +261,92 @@ final class MetalWhiteboardView: UIView {
     private var scratchTextures: [MTLTexture] = []
     private var lastDrawableSize: CGSize = .zero
 
+    private struct LayerKey: Equatable {
+        let id: UUID
+        let visible: Bool
+        let opacity: Double
+    }
+
+    private struct RenderConfigKey: Equatable {
+        let night: Bool
+        let nightGray: Int
+        let darkSurface: Bool
+        let highlighterStacking: Bool
+        let highlighterBlendMode: HighlighterBlendMode
+        let editingTextID: UUID?
+        let excludedStrokeIDs: Set<UUID>
+        let excludedImageIDs: Set<UUID>
+        let excludedTextIDs: Set<UUID>
+        let excludedTapeIDs: Set<UUID>
+        let dimmedStrokeIDs: Set<UUID>
+        let dimmedFillStrokeIDs: Set<UUID>
+        let dimmedTapeIDs: Set<UUID>
+    }
+
+    private enum PlanStep {
+        case directChunk(buffer: MTLBuffer, count: Int, worldBounds: CGRect, r: Float, g: Float, b: Float, alpha: Float)
+        case directStroke(mesh: CachedStrokeMesh, r: Float, g: Float, b: Float, alpha: Float, isPencil: Bool,
+                          wantsUnion: Bool, allowUnionMerge: Bool, blendCode: Float, colorHex: String)
+        case rasterStroke(rawStroke: InkStroke, strokeForRaster: InkStroke, contours: [InkStroke],
+                          worldRect: CGRect, effOpacity: CGFloat, objBlend: Float,
+                          splitGPUContour: Bool, gpuMesh: CachedStrokeMesh?, gpuR: Float, gpuG: Float, gpuB: Float, gpuAlpha: Float)
+        case image(ImageAnnotation, worldRect: CGRect, layerOpacity: CGFloat)
+        case text(TextAnnotation, worldRect: CGRect, layerOpacity: CGFloat)
+        case tape(TapeAnnotation, worldRect: CGRect, effOpacity: CGFloat)
+    }
+
+    private final class LayerPlan {
+        let layerID: UUID
+        let opacity: CGFloat
+        var rankedSteps: [PlanStep] = []
+        var canAppendUnrankedStrokeAtEnd: Bool = true
+        var underImages: [PlanStep] = []
+        var highlighters: [PlanStep] = []
+        var inkSteps: [PlanStep] = []
+        var texts: [PlanStep] = []
+        var tapes: [PlanStep] = []
+        var overImages: [PlanStep] = []
+
+        init(layerID: UUID, opacity: CGFloat) {
+            self.layerID = layerID
+            self.opacity = opacity
+        }
+    }
+
+    private final class CompiledPlan {
+        var contentRevision: UInt64
+        var strokeCount: Int
+        var imageCount: Int
+        var textCount: Int
+        var tapeCount: Int
+        var firstStrokeID: UUID?
+        var lastStrokeID: UUID?
+        let ranked: Bool
+        let layerKeys: [LayerKey]
+        let configKey: RenderConfigKey
+        var layerPlans: [LayerPlan]
+        var unbatchedAppends: Int = 0
+
+        init(contentRevision: UInt64, strokeCount: Int, imageCount: Int, textCount: Int, tapeCount: Int,
+             firstStrokeID: UUID?, lastStrokeID: UUID?, ranked: Bool,
+             layerKeys: [LayerKey], configKey: RenderConfigKey, layerPlans: [LayerPlan]) {
+            self.contentRevision = contentRevision
+            self.strokeCount = strokeCount
+            self.imageCount = imageCount
+            self.textCount = textCount
+            self.tapeCount = tapeCount
+            self.firstStrokeID = firstStrokeID
+            self.lastStrokeID = lastStrokeID
+            self.ranked = ranked
+            self.layerKeys = layerKeys
+            self.configKey = configKey
+            self.layerPlans = layerPlans
+        }
+    }
+
     private var strokeCache: [UUID: CachedStrokeMesh] = [:]
     private var batchChunkCache: [UUID: CachedBatchChunk] = [:]
+    private var compiledPlan: CompiledPlan?
     private var colorRGBCache: [String: (r: Float, g: Float, b: Float, a: CGFloat)] = [:]
     private var colorRGBCacheNightKey: Int = -999
     private var objectCache: [UUID: CachedObjectTexture] = [:]
@@ -337,6 +423,8 @@ final class MetalWhiteboardView: UIView {
 
     func clearCaches() {
         strokeCache.removeAll()
+        batchChunkCache.removeAll()
+        compiledPlan = nil
         colorRGBCache.removeAll()
         objectCache.removeAll()
         objectCacheBytes = 0
@@ -1010,9 +1098,6 @@ final class MetalWhiteboardView: UIView {
 
         // Build draw list in exact painter order BEFORE acquiring nextDrawable() to minimize drawable hold time!
         let activeStrokes = scene.erasingStrokes ?? scene.content.strokes
-        let activeStrokesByID: [UUID: InkStroke] = activeStrokes.contains(where: { $0.fillContourStrokeIDs?.isEmpty == false })
-            ? Dictionary(activeStrokes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-            : [:]
         let effectiveLayers = scene.layers.isEmpty ? [InkLayer(name: "图层 1")] : scene.layers
         let layerIDs = Set(effectiveLayers.map(\.id))
         let firstLayerID = effectiveLayers[0].id
@@ -1020,7 +1105,6 @@ final class MetalWhiteboardView: UIView {
             guard let id, layerIDs.contains(id) else { return firstLayerID }
             return id
         }
-        let groupedStrokes = Dictionary(grouping: activeStrokes) { owner($0.layerID) }
 
         var commands: [DrawCommand] = []
         var unionJobs: [UnionPassJob] = []
@@ -1028,15 +1112,457 @@ final class MetalWhiteboardView: UIView {
         let excluded = scene.excludedSelection
         let darkSurface = scene.night || scene.paperStyle.isDarkBackground
         let hlBlendCode = scene.highlighterBlendMode.metalCode(darkSurface: darkSurface)
+        var syncFillRastersThisFrame = 0
 
-        // Prune stroke & chunk caches occasionally so deleted strokes don't linger in RAM.
-        if (strokeCache.count > activeStrokes.count + 256 || batchChunkCache.count > 256) && scene.erasingStrokes == nil {
-            let liveSet = Set(activeStrokes.map(\.id))
-            strokeCache = strokeCache.filter { liveSet.contains($0.key) }
-            batchChunkCache = batchChunkCache.filter { liveSet.contains($0.key) }
+        func emitPlanStep(_ step: PlanStep) {
+            switch step {
+            case .directChunk(let buffer, let count, let bounds, let r, let g, let b, let alpha):
+                if bounds.intersects(visibleWorld) {
+                    commands.append(.directChunk(buffer: buffer, count: count, r: r, g: g, b: b, alpha: alpha))
+                }
+            case .directStroke(let mesh, let r, let g, let b, let alpha, let isPencil,
+                               let wantsUnion, let allowMerge, let blendCode, let colorHex):
+                guard mesh.worldBounds.intersects(visibleWorld) else { return }
+                if wantsUnion {
+                    if allowMerge,
+                       let lastCmd = commands.last,
+                       case .unionScratch(let slot, let existingAlpha, let existingBlend) = lastCmd,
+                       abs(existingAlpha - alpha) < 0.005,
+                       abs(existingBlend - blendCode) < 0.1,
+                       slot == unionJobs.count - 1,
+                       !unionJobs[slot].isPencil,
+                       unionJobs[slot].colorHex == colorHex {
+                        unionJobs[slot].items.append((mesh, r, g, b))
+                    } else {
+                        let slot = unionJobs.count
+                        unionJobs.append(UnionPassJob(slot: slot, colorHex: colorHex, isPencil: isPencil,
+                                                      blendCode: blendCode, items: [(mesh, r, g, b)]))
+                        commands.append(.unionScratch(slot: slot, alpha: alpha, blendCode: blendCode))
+                    }
+                } else {
+                    commands.append(.directStroke(mesh: mesh, count: mesh.vertexCount, r: r, g: g, b: b, alpha: alpha, isPencil: isPencil))
+                }
+            case .rasterStroke(let rawStroke, let strokeForRaster, let contours, let rect,
+                               let effOpacity, let objBlend, let splitGPUContour,
+                               let gpuMesh, let gpuR, let gpuG, let gpuB, let gpuAlpha):
+                guard rect.intersects(visibleWorld) else { return }
+                let item = RasterItem.stroke(strokeForRaster, contours: contours)
+                let isNewlyFilledCommit = !scene.isNavigating
+                    && (rawStroke.shapeFilled == true || rawStroke.isFillOnlyRegion == true)
+                    && objectCache[rawStroke.id] == nil
+                    && syncFillRastersThisFrame < 2
+                let allowSync = handoff || isNewlyFilledCommit
+                if isNewlyFilledCommit { syncFillRastersThisFrame += 1 }
+                let fillTex = cachedObjectTexture(for: item, screenScale: screenScale, zoom: zoom,
+                                                  visibleWorld: visibleWorld, night: scene.night, isNavigating: scene.isNavigating && !handoff,
+                                                  allowSync: allowSync, device: res.device)
+                if let tex = fillTex {
+                    commands.append(.objectQuad(texture: tex.texture, rect: tex.isCropped ? tex.worldRect : rect, alpha: Float(effOpacity), blendCode: objBlend))
+                }
+                if splitGPUContour {
+                    if let mesh = gpuMesh ?? cachedStrokeMesh(for: rawStroke, fastNavigate: scene.isNavigating && !handoff, device: res.device),
+                       mesh.worldBounds.intersects(visibleWorld) {
+                        if gpuAlpha < 0.995 {
+                            let slot = unionJobs.count
+                            unionJobs.append(UnionPassJob(slot: slot, colorHex: rawStroke.colorHex, isPencil: true,
+                                                          blendCode: 0.0, items: [(mesh, gpuR, gpuG, gpuB)]))
+                            commands.append(.unionScratch(slot: slot, alpha: gpuAlpha, blendCode: 0.0))
+                        } else {
+                            commands.append(.directStroke(mesh: mesh, count: mesh.vertexCount, r: gpuR, g: gpuG, b: gpuB, alpha: gpuAlpha, isPencil: true))
+                        }
+                    }
+                } else if fillTex == nil && rawStroke.isFillOnlyRegion != true {
+                    if let mesh = gpuMesh ?? cachedStrokeMesh(for: rawStroke, fastNavigate: scene.isNavigating && !handoff, device: res.device),
+                       mesh.worldBounds.intersects(visibleWorld) {
+                        let isPencil = (rawStroke.tool == .pencil)
+                        commands.append(.directStroke(mesh: mesh, count: mesh.vertexCount, r: gpuR, g: gpuG, b: gpuB, alpha: gpuAlpha, isPencil: isPencil))
+                    }
+                }
+            case .image(let img, let rect, let layerOpacity):
+                guard rect.intersects(visibleWorld),
+                      let tex = cachedObjectTexture(for: .image(img), screenScale: screenScale, zoom: zoom,
+                                                    visibleWorld: visibleWorld, night: scene.night, isNavigating: scene.isNavigating,
+                                                    allowSync: handoff, device: res.device) else { return }
+                commands.append(.objectQuad(texture: tex.texture, rect: rect, alpha: Float(layerOpacity), blendCode: 0.0))
+            case .text(let txt, let rect, let layerOpacity):
+                guard rect.intersects(visibleWorld),
+                      let tex = cachedObjectTexture(for: .text(txt), screenScale: screenScale, zoom: zoom,
+                                                    visibleWorld: visibleWorld, night: scene.night, isNavigating: scene.isNavigating,
+                                                    allowSync: handoff, device: res.device) else { return }
+                commands.append(.objectQuad(texture: tex.texture, rect: rect, alpha: Float(layerOpacity), blendCode: 0.0))
+            case .tape(let tape, let rect, let effOpacity):
+                guard rect.intersects(visibleWorld),
+                      let tex = cachedObjectTexture(for: .tape(tape), screenScale: screenScale, zoom: zoom,
+                                                    visibleWorld: visibleWorld, night: scene.night, isNavigating: scene.isNavigating && !handoff,
+                                                    allowSync: handoff, device: res.device) else { return }
+                commands.append(.objectQuad(texture: tex.texture, rect: tex.isCropped ? tex.worldRect : rect, alpha: Float(effOpacity), blendCode: 0.0))
+            }
         }
 
-        var syncFillRastersThisFrame = 0
+        func compileSingleStrokeStep(_ rawStroke: InkStroke, layerOpacity: CGFloat,
+                                     strokesByID: [UUID: InkStroke]) -> PlanStep? {
+            if let excluded, excluded.strokeIDs.contains(rawStroke.id) { return nil }
+            let effOpacity = scene.dimmedStrokeIDs.contains(rawStroke.id) ? layerOpacity * 0.20 : layerOpacity
+            if Self.isDirectVectorStroke(rawStroke) {
+                guard let mesh = cachedStrokeMesh(for: rawStroke, fastNavigate: false, device: res.device) else { return nil }
+                let rgba = fastRGBA(for: rawStroke, night: scene.night, layerOpacity: effOpacity)
+                let isPencil = (rawStroke.tool == .pencil)
+                let pencilLayerAlpha = Float(effOpacity)
+                let drawAlpha = isPencil ? pencilLayerAlpha : Float(rgba.a)
+                let wantsUnion = isPencil
+                    ? (pencilLayerAlpha < 0.995)
+                    : (mesh.isTranslucent || effOpacity < 0.995 || (rawStroke.tool != .ballpoint && rgba.a < 0.995))
+                let strokeBlendCode: Float = (rawStroke.tool == .highlighter) ? hlBlendCode : 0.0
+                let allowMerge = !isPencil && !(rawStroke.tool == .highlighter && scene.highlighterStacking)
+                return .directStroke(mesh: mesh, r: rgba.r, g: rgba.g, b: rgba.b, alpha: drawAlpha,
+                                     isPencil: isPencil, wantsUnion: wantsUnion, allowUnionMerge: allowMerge,
+                                     blendCode: strokeBlendCode, colorHex: rawStroke.colorHex)
+            } else {
+                var strokeForRaster = rawStroke
+                if !scene.dimmedStrokeIDs.contains(rawStroke.id),
+                   scene.dimmedFillStrokeIDs.contains(rawStroke.id),
+                   rawStroke.shapeFilled == true {
+                    strokeForRaster.shapeFillOpacity = rawStroke.effectiveFillOpacity * 0.20
+                }
+                let splitGPUContour = rawStroke.shapeFilled == true
+                    && rawStroke.isFillOnlyRegion != true
+                    && rawStroke.tool == .pencil
+                    && rawStroke.shapeKind == nil
+                    && rawStroke.lineStyle != .dashed
+                    && rawStroke.lineStyle != .dotted
+                var contours = (strokeForRaster.fillContourStrokeIDs ?? []).compactMap { strokesByID[$0] }
+                if splitGPUContour {
+                    strokeForRaster.isFillOnlyRegion = true
+                    strokeForRaster.fillContourStrokeIDs = [rawStroke.id]
+                    contours = [rawStroke]
+                }
+                let rect = RasterItem.stroke(strokeForRaster, contours: contours).worldRect
+                let objBlend: Float = (rawStroke.tool == .highlighter || rawStroke.effectiveFillTool == .highlighter) ? hlBlendCode : 0.0
+                let rgba = fastRGBA(for: rawStroke, night: scene.night, layerOpacity: effOpacity)
+                let isPencil = (rawStroke.tool == .pencil)
+                let gpuAlpha = isPencil ? Float(effOpacity) : Float(rgba.a)
+                let gpuMesh = splitGPUContour ? cachedStrokeMesh(for: rawStroke, fastNavigate: false, device: res.device) : nil
+                return .rasterStroke(rawStroke: rawStroke, strokeForRaster: strokeForRaster, contours: contours,
+                                     worldRect: rect, effOpacity: effOpacity, objBlend: objBlend,
+                                     splitGPUContour: splitGPUContour, gpuMesh: gpuMesh,
+                                     gpuR: rgba.r, gpuG: rgba.g, gpuB: rgba.b, gpuAlpha: gpuAlpha)
+            }
+        }
+
+        if scene.erasingStrokes == nil && scene.replay == nil {
+            let layerKeys = effectiveLayers.map { LayerKey(id: $0.id, visible: $0.visible, opacity: $0.opacity) }
+            let configKey = RenderConfigKey(
+                night: scene.night,
+                nightGray: scene.night ? NightPaper.floorByte : -1,
+                darkSurface: darkSurface,
+                highlighterStacking: scene.highlighterStacking,
+                highlighterBlendMode: scene.highlighterBlendMode,
+                editingTextID: scene.editingTextID,
+                excludedStrokeIDs: excluded?.strokeIDs ?? [],
+                excludedImageIDs: excluded?.imageIDs ?? [],
+                excludedTextIDs: excluded?.textIDs ?? [],
+                excludedTapeIDs: excluded?.tapeIDs ?? [],
+                dimmedStrokeIDs: scene.dimmedStrokeIDs,
+                dimmedFillStrokeIDs: scene.dimmedFillStrokeIDs,
+                dimmedTapeIDs: scene.dimmedTapeIDs
+            )
+
+            var activePlan: CompiledPlan?
+            if let existing = compiledPlan,
+               existing.layerKeys == layerKeys,
+               existing.configKey == configKey {
+                if existing.contentRevision == scene.contentRevision,
+                   existing.strokeCount == activeStrokes.count,
+                   existing.imageCount == scene.content.images.count,
+                   existing.textCount == scene.content.texts.count,
+                   existing.tapeCount == scene.content.tapes.count,
+                   existing.firstStrokeID == activeStrokes.first?.id,
+                   existing.lastStrokeID == activeStrokes.last?.id,
+                   !(existing.unbatchedAppends >= 96 && !handoff && !scene.isNavigating) {
+                    activePlan = existing
+                } else if existing.contentRevision &+ 1 == scene.contentRevision,
+                          let appendedID = scene.singleAppendedStrokeID,
+                          let newStroke = activeStrokes.last,
+                          newStroke.id == appendedID,
+                          newStroke.fillContourStrokeIDs == nil,
+                          activeStrokes.count == existing.strokeCount + 1,
+                          scene.content.images.count == existing.imageCount,
+                          scene.content.texts.count == existing.textCount,
+                          scene.content.tapes.count == existing.tapeCount,
+                          (existing.strokeCount == 0 || activeStrokes.first?.id == existing.firstStrokeID),
+                          (existing.strokeCount == 0 || activeStrokes[existing.strokeCount - 1].id == existing.lastStrokeID) {
+                    let targetLayerID = owner(newStroke.layerID)
+                    if let targetPlan = existing.layerPlans.first(where: { $0.layerID == targetLayerID }) {
+                        let canAppend = !existing.ranked || (newStroke.stackRank == nil && targetPlan.canAppendUnrankedStrokeAtEnd)
+                        if canAppend {
+                            if let step = compileSingleStrokeStep(newStroke, layerOpacity: targetPlan.opacity, strokesByID: [:]) {
+                                if existing.ranked {
+                                    targetPlan.rankedSteps.append(step)
+                                } else if newStroke.tool == .highlighter {
+                                    targetPlan.highlighters.append(step)
+                                } else {
+                                    targetPlan.inkSteps.append(step)
+                                }
+                            }
+                            existing.contentRevision = scene.contentRevision
+                            existing.strokeCount = activeStrokes.count
+                            if existing.firstStrokeID == nil { existing.firstStrokeID = newStroke.id }
+                            existing.lastStrokeID = newStroke.id
+                            existing.unbatchedAppends += 1
+                            activePlan = existing
+                        }
+                    } else {
+                        // Appended stroke belongs to a hidden layer; plan visuals are unchanged.
+                        existing.contentRevision = scene.contentRevision
+                        existing.strokeCount = activeStrokes.count
+                        if existing.firstStrokeID == nil { existing.firstStrokeID = newStroke.id }
+                        existing.lastStrokeID = newStroke.id
+                        activePlan = existing
+                    }
+                }
+            }
+
+            if activePlan == nil {
+                // Prune stroke & chunk caches only on full plan rebuilds so deleted strokes don't linger in RAM.
+                if strokeCache.count > activeStrokes.count + 256 || batchChunkCache.count > 256 {
+                    let liveSet = Set(activeStrokes.map(\.id))
+                    strokeCache = strokeCache.filter { liveSet.contains($0.key) }
+                    batchChunkCache = batchChunkCache.filter { liveSet.contains($0.key) }
+                }
+                let activeStrokesByID: [UUID: InkStroke] = activeStrokes.contains(where: { $0.fillContourStrokeIDs?.isEmpty == false })
+                    ? Dictionary(activeStrokes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+                    : [:]
+                let groupedStrokes = Dictionary(grouping: activeStrokes) { owner($0.layerID) }
+                let isRanked = scene.content.ranked
+
+                func canBatchVectorStroke(_ s: InkStroke, layerOpacity: CGFloat) -> Bool {
+                    guard layerOpacity >= 0.995 else { return false }
+                    if let excluded, excluded.strokeIDs.contains(s.id) { return false }
+                    if scene.dimmedStrokeIDs.contains(s.id) { return false }
+                    guard Self.isDirectVectorStroke(s), s.tool != .pencil, s.tool != .highlighter, s.tool != .inkFeather else { return false }
+                    return BrushMath.calligraphyAspect(for: s) >= 0.99
+                }
+
+                func compileBatchableSlice(_ slice: ArraySlice<InkStroke>, layerOpacity: CGFloat, into out: inout [PlanStep]) {
+                    var i = slice.startIndex
+                    let chunkLimit = 64
+                    while i < slice.endIndex {
+                        let first = slice[i]
+                        guard canBatchVectorStroke(first, layerOpacity: layerOpacity) else {
+                            if let step = compileSingleStrokeStep(first, layerOpacity: layerOpacity, strokesByID: activeStrokesByID) {
+                                out.append(step)
+                            }
+                            i = slice.index(after: i)
+                            continue
+                        }
+                        var runEnd = slice.index(after: i)
+                        var count = 1
+                        while runEnd < slice.endIndex && count < chunkLimit {
+                            let next = slice[runEnd]
+                            guard next.tool == first.tool,
+                                  next.colorHex == first.colorHex,
+                                  canBatchVectorStroke(next, layerOpacity: layerOpacity) else { break }
+                            runEnd = slice.index(after: runEnd)
+                            count += 1
+                        }
+                        if count >= 4 {
+                            let chunk = slice[i..<runEnd]
+                            var h = Hasher()
+                            h.combine(count)
+                            for s in chunk {
+                                h.combine(s.id)
+                                h.combine(Self.strokeFingerprint(s))
+                            }
+                            let fp = h.finalize()
+                            let rgba = fastRGBA(for: first, night: scene.night, layerOpacity: layerOpacity)
+                            if let cached = batchChunkCache[first.id], cached.fingerprint == fp {
+                                out.append(.directChunk(buffer: cached.buffer, count: cached.vertexCount,
+                                                        worldBounds: cached.worldBounds,
+                                                        r: rgba.r, g: rgba.g, b: rgba.b, alpha: Float(rgba.a)))
+                            } else {
+                                var meshes: [CachedStrokeMesh] = []
+                                meshes.reserveCapacity(count)
+                                var totalVerts = 0
+                                var unionRect = CGRect.null
+                                var validChunk = true
+                                for s in chunk {
+                                    guard let m = cachedStrokeMesh(for: s, fastNavigate: false, device: res.device),
+                                          !m.isTranslucent, m.grain == 0,
+                                          m.vertexCount >= 6, m.vertexCount % 6 == 0 else {
+                                        validChunk = false
+                                        break
+                                    }
+                                    meshes.append(m)
+                                    totalVerts += m.vertexCount
+                                    unionRect = unionRect.union(m.worldBounds)
+                                }
+                                let stride = MemoryLayout<InkGPUVertex>.stride
+                                if validChunk, totalVerts > 0,
+                                   let merged = res.device.makeBuffer(length: totalVerts * stride, options: .storageModeShared) {
+                                    var dst = merged.contents()
+                                    for m in meshes {
+                                        let bytes = m.vertexCount * stride
+                                        memcpy(dst, m.buffer.contents(), bytes)
+                                        dst = dst.advanced(by: bytes)
+                                    }
+                                    let chunkEntry = CachedBatchChunk(fingerprint: fp, buffer: merged,
+                                                                      vertexCount: totalVerts, worldBounds: unionRect)
+                                    batchChunkCache[first.id] = chunkEntry
+                                    out.append(.directChunk(buffer: merged, count: totalVerts, worldBounds: unionRect,
+                                                            r: rgba.r, g: rgba.g, b: rgba.b, alpha: Float(rgba.a)))
+                                } else {
+                                    for s in chunk {
+                                        if let step = compileSingleStrokeStep(s, layerOpacity: layerOpacity, strokesByID: activeStrokesByID) {
+                                            out.append(step)
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            for s in slice[i..<runEnd] {
+                                if let step = compileSingleStrokeStep(s, layerOpacity: layerOpacity, strokesByID: activeStrokesByID) {
+                                    out.append(step)
+                                }
+                            }
+                        }
+                        i = runEnd
+                    }
+                }
+
+                var builtLayerPlans: [LayerPlan] = []
+                builtLayerPlans.reserveCapacity(effectiveLayers.count)
+                for layer in effectiveLayers where layer.visible {
+                    let opacity = CGFloat(layer.opacity)
+                    let lp = LayerPlan(layerID: layer.id, opacity: opacity)
+                    let layerStrokes = groupedStrokes[layer.id] ?? []
+                    let inLayer: (UUID?) -> Bool = { owner($0) == layer.id }
+
+                    if isRanked {
+                        var order: [UUID: Int] = [:]
+                        for (idx, id) in scene.content.stackOrder(inLayer).enumerated() { order[id] = idx }
+                        enum Entry { case ink(InkStroke), photo(ImageAnnotation), box(TextAnnotation), tape(TapeAnnotation) }
+                        var entries: [(Int, Entry)] = []
+                        var hasTrailingUnrankedNonInk = false
+                        for v in layerStrokes { entries.append((order[v.id] ?? 0, .ink(v))) }
+                        for v in scene.content.images where inLayer(v.layerID) {
+                            entries.append((order[v.id] ?? 0, .photo(v)))
+                            if v.aboveContent == true && v.stackRank == nil { hasTrailingUnrankedNonInk = true }
+                        }
+                        for v in scene.content.texts where inLayer(v.layerID) {
+                            entries.append((order[v.id] ?? 0, .box(v)))
+                            if v.stackRank == nil { hasTrailingUnrankedNonInk = true }
+                        }
+                        for v in scene.content.tapes where inLayer(v.layerID) {
+                            entries.append((order[v.id] ?? 0, .tape(v)))
+                            if v.stackRank == nil { hasTrailingUnrankedNonInk = true }
+                        }
+                        lp.canAppendUnrankedStrokeAtEnd = !hasTrailingUnrankedNonInk
+                        let sorted = entries.sorted(by: { $0.0 < $1.0 })
+                        var inkRun: [InkStroke] = []
+                        func flushInkRun() {
+                            guard !inkRun.isEmpty else { return }
+                            compileBatchableSlice(inkRun[...], layerOpacity: opacity, into: &lp.rankedSteps)
+                            inkRun.removeAll(keepingCapacity: true)
+                        }
+                        for (_, entry) in sorted {
+                            switch entry {
+                            case .ink(let v):
+                                inkRun.append(v)
+                            case .photo(let v):
+                                flushInkRun()
+                                if excluded?.imageIDs.contains(v.id) != true {
+                                    lp.rankedSteps.append(.image(v, worldRect: RasterItem.image(v).worldRect, layerOpacity: opacity))
+                                }
+                            case .box(let v):
+                                flushInkRun()
+                                if scene.editingTextID != v.id && excluded?.textIDs.contains(v.id) != true {
+                                    lp.rankedSteps.append(.text(v, worldRect: RasterItem.text(v).worldRect, layerOpacity: opacity))
+                                }
+                            case .tape(let v):
+                                flushInkRun()
+                                if excluded?.tapeIDs.contains(v.id) != true {
+                                    let effOp = scene.dimmedTapeIDs.contains(v.id) ? opacity * 0.20 : opacity
+                                    lp.rankedSteps.append(.tape(v, worldRect: RasterItem.tape(v).worldRect, effOpacity: effOp))
+                                }
+                            }
+                        }
+                        flushInkRun()
+                    } else {
+                        for img in scene.content.images where img.aboveContent != true && inLayer(img.layerID) {
+                            if excluded?.imageIDs.contains(img.id) != true {
+                                lp.underImages.append(.image(img, worldRect: RasterItem.image(img).worldRect, layerOpacity: opacity))
+                            }
+                        }
+                        var nonHighlighter: [InkStroke] = []
+                        nonHighlighter.reserveCapacity(layerStrokes.count)
+                        for s in layerStrokes {
+                            if s.tool == .highlighter {
+                                if let step = compileSingleStrokeStep(s, layerOpacity: opacity, strokesByID: activeStrokesByID) {
+                                    lp.highlighters.append(step)
+                                }
+                            } else {
+                                nonHighlighter.append(s)
+                            }
+                        }
+                        compileBatchableSlice(nonHighlighter[...], layerOpacity: opacity, into: &lp.inkSteps)
+                        for txt in scene.content.texts where inLayer(txt.layerID) {
+                            if scene.editingTextID != txt.id && excluded?.textIDs.contains(txt.id) != true {
+                                lp.texts.append(.text(txt, worldRect: RasterItem.text(txt).worldRect, layerOpacity: opacity))
+                            }
+                        }
+                        for tape in scene.content.tapes where inLayer(tape.layerID) {
+                            if excluded?.tapeIDs.contains(tape.id) != true {
+                                let effOp = scene.dimmedTapeIDs.contains(tape.id) ? opacity * 0.20 : opacity
+                                lp.tapes.append(.tape(tape, worldRect: RasterItem.tape(tape).worldRect, effOpacity: effOp))
+                            }
+                        }
+                        for img in scene.content.images where img.aboveContent == true && inLayer(img.layerID) {
+                            if excluded?.imageIDs.contains(img.id) != true {
+                                lp.overImages.append(.image(img, worldRect: RasterItem.image(img).worldRect, layerOpacity: opacity))
+                            }
+                        }
+                    }
+                    builtLayerPlans.append(lp)
+                }
+
+                let freshPlan = CompiledPlan(
+                    contentRevision: scene.contentRevision,
+                    strokeCount: activeStrokes.count,
+                    imageCount: scene.content.images.count,
+                    textCount: scene.content.texts.count,
+                    tapeCount: scene.content.tapes.count,
+                    firstStrokeID: activeStrokes.first?.id,
+                    lastStrokeID: activeStrokes.last?.id,
+                    ranked: isRanked,
+                    layerKeys: layerKeys,
+                    configKey: configKey,
+                    layerPlans: builtLayerPlans
+                )
+                compiledPlan = freshPlan
+                activePlan = freshPlan
+            }
+
+            if let plan = activePlan {
+                for lp in plan.layerPlans {
+                    if plan.ranked {
+                        for step in lp.rankedSteps { emitPlanStep(step) }
+                    } else {
+                        for step in lp.underImages { emitPlanStep(step) }
+                        for step in lp.highlighters { emitPlanStep(step) }
+                        for step in lp.inkSteps { emitPlanStep(step) }
+                        for step in lp.texts { emitPlanStep(step) }
+                        for step in lp.tapes { emitPlanStep(step) }
+                        for step in lp.overImages { emitPlanStep(step) }
+                    }
+                }
+            }
+        } else {
+        // Dynamic path for live spatial-grid erasing or stroke replay animation.
+        let activeStrokesByID: [UUID: InkStroke] = activeStrokes.contains(where: { $0.fillContourStrokeIDs?.isEmpty == false })
+            ? Dictionary(activeStrokes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            : [:]
+        let groupedStrokes = Dictionary(grouping: activeStrokes) { owner($0.layerID) }
+
         func appendStroke(_ rawStroke: InkStroke, layerOpacity: CGFloat) {
             if let excluded, excluded.strokeIDs.contains(rawStroke.id) { return }
             var effOpacity = scene.dimmedStrokeIDs.contains(rawStroke.id) ? layerOpacity * 0.20 : layerOpacity
@@ -1055,13 +1581,8 @@ final class MetalWhiteboardView: UIView {
                 if progressive { effOpacity = normalOpacity * 0.2 }
                 let rgba = fastRGBA(for: rawStroke, night: scene.night, layerOpacity: effOpacity)
                 let isPencil = (rawStroke.tool == .pencil)
-                // Pencil stamp vertices already bake `pencilOpacity` per stamp (matching `StrokeRenderer.drawDust` 1:1):
-                // normal pencil strokes draw directly into mainPass with premultiplied alpha (0 scratch passes!),
-                // and only dimmed/reduced-layer pencil strokes composite through a transparency scratch slot.
                 let pencilLayerAlpha = Float(effOpacity)
                 let drawAlpha = isPencil ? pencilLayerAlpha : Float(rgba.a)
-                // Ballpoint has 0.96 opacity; drawing it directly in the single 4x MSAA mainPass avoids
-                // hundreds of offscreen union render passes when converted images contain many strokes.
                 let wantsUnion = isPencil
                     ? (pencilLayerAlpha < 0.995)
                     : (mesh.isTranslucent || effOpacity < 0.995 || (rawStroke.tool != .ballpoint && rgba.a < 0.995))
@@ -1100,9 +1621,6 @@ final class MetalWhiteboardView: UIView {
                    rawStroke.shapeFilled == true {
                     strokeForRaster.shapeFillOpacity = rawStroke.effectiveFillOpacity * 0.20
                 }
-                // Keep filled single-stroke pencil contours on the EXACT native GPU `wbPencilFragment` pipeline
-                // (never degrading/losing outer contour graphite texture into CPU raster), while rasterizing ONLY
-                // the contour-punched fill interior underneath!
                 let splitGPUContour = rawStroke.shapeFilled == true
                     && rawStroke.isFillOnlyRegion != true
                     && rawStroke.tool == .pencil
@@ -1147,8 +1665,6 @@ final class MetalWhiteboardView: UIView {
                         }
                     }
                 } else if fillTex == nil && rawStroke.isFillOnlyRegion != true {
-                    // Never allow a filled stroke's outer contour to disappear while its fill texture
-                    // rasterizes asynchronously: immediately draw its GPU outer contour until the texture lands.
                     if let mesh = cachedStrokeMesh(for: rawStroke, fastNavigate: scene.isNavigating && !handoff, device: res.device),
                        mesh.worldBounds.intersects(visibleWorld) {
                         let rgba = fastRGBA(for: rawStroke, night: scene.night, layerOpacity: effOpacity)
@@ -1164,11 +1680,10 @@ final class MetalWhiteboardView: UIView {
             if let excluded, excluded.imageIDs.contains(img.id) { return }
             let item = RasterItem.image(img)
             let rect = item.worldRect
-            let allowSync = handoff
             guard rect.intersects(visibleWorld),
                   let tex = cachedObjectTexture(for: item, screenScale: screenScale, zoom: zoom,
                                                 visibleWorld: visibleWorld, night: scene.night, isNavigating: scene.isNavigating,
-                                                allowSync: allowSync, device: res.device) else { return }
+                                                allowSync: handoff, device: res.device) else { return }
             commands.append(.objectQuad(texture: tex.texture, rect: rect, alpha: Float(layerOpacity), blendCode: 0.0))
         }
 
@@ -1177,11 +1692,10 @@ final class MetalWhiteboardView: UIView {
             if let excluded, excluded.textIDs.contains(txt.id) { return }
             let item = RasterItem.text(txt)
             let rect = item.worldRect
-            let allowSync = handoff
             guard rect.intersects(visibleWorld),
                   let tex = cachedObjectTexture(for: item, screenScale: screenScale, zoom: zoom,
                                                 visibleWorld: visibleWorld, night: scene.night, isNavigating: scene.isNavigating,
-                                                allowSync: allowSync, device: res.device) else { return }
+                                                allowSync: handoff, device: res.device) else { return }
             commands.append(.objectQuad(texture: tex.texture, rect: rect, alpha: Float(layerOpacity), blendCode: 0.0))
         }
 
@@ -1190,99 +1704,11 @@ final class MetalWhiteboardView: UIView {
             let effOpacity = scene.dimmedTapeIDs.contains(tape.id) ? layerOpacity * 0.20 : layerOpacity
             let item = RasterItem.tape(tape)
             let rect = item.worldRect
-            let allowSync = handoff
             guard rect.intersects(visibleWorld),
                   let tex = cachedObjectTexture(for: item, screenScale: screenScale, zoom: zoom,
                                                 visibleWorld: visibleWorld, night: scene.night, isNavigating: scene.isNavigating && !handoff,
-                                                allowSync: allowSync, device: res.device) else { return }
+                                                allowSync: handoff, device: res.device) else { return }
             commands.append(.objectQuad(texture: tex.texture, rect: tex.isCropped ? tex.worldRect : rect, alpha: Float(effOpacity), blendCode: 0.0))
-        }
-
-        func canBatchVectorStroke(_ s: InkStroke, layerOpacity: CGFloat) -> Bool {
-            guard layerOpacity >= 0.995, scene.replay == nil else { return false }
-            if let excluded, excluded.strokeIDs.contains(s.id) { return false }
-            if scene.dimmedStrokeIDs.contains(s.id) { return false }
-            guard Self.isDirectVectorStroke(s), s.tool != .pencil, s.tool != .highlighter, s.tool != .inkFeather else { return false }
-            return BrushMath.calligraphyAspect(for: s) >= 0.99
-        }
-
-        func appendBatchableSlice(_ slice: ArraySlice<InkStroke>, layerOpacity: CGFloat) {
-            var i = slice.startIndex
-            let chunkLimit = 64
-            while i < slice.endIndex {
-                let first = slice[i]
-                guard canBatchVectorStroke(first, layerOpacity: layerOpacity) else {
-                    appendStroke(first, layerOpacity: layerOpacity)
-                    i = slice.index(after: i)
-                    continue
-                }
-                var runEnd = slice.index(after: i)
-                var count = 1
-                while runEnd < slice.endIndex && count < chunkLimit {
-                    let next = slice[runEnd]
-                    guard next.tool == first.tool,
-                          next.colorHex == first.colorHex,
-                          canBatchVectorStroke(next, layerOpacity: layerOpacity) else { break }
-                    runEnd = slice.index(after: runEnd)
-                    count += 1
-                }
-                if count >= 4 {
-                    let chunk = slice[i..<runEnd]
-                    var h = Hasher()
-                    h.combine(count)
-                    for s in chunk {
-                        h.combine(s.id)
-                        h.combine(Self.strokeFingerprint(s))
-                    }
-                    let fp = h.finalize()
-                    let rgba = fastRGBA(for: first, night: scene.night, layerOpacity: layerOpacity)
-                    if let cached = batchChunkCache[first.id], cached.fingerprint == fp {
-                        if cached.worldBounds.intersects(visibleWorld) {
-                            commands.append(.directChunk(buffer: cached.buffer, count: cached.vertexCount,
-                                                         r: rgba.r, g: rgba.g, b: rgba.b, alpha: Float(rgba.a)))
-                        }
-                    } else {
-                        var meshes: [CachedStrokeMesh] = []
-                        meshes.reserveCapacity(count)
-                        var totalVerts = 0
-                        var unionRect = CGRect.null
-                        var validChunk = true
-                        for s in chunk {
-                            guard let m = cachedStrokeMesh(for: s, fastNavigate: false, device: res.device),
-                                  !m.isTranslucent, m.grain == 0,
-                                  m.vertexCount >= 6, m.vertexCount % 6 == 0 else {
-                                validChunk = false
-                                break
-                            }
-                            meshes.append(m)
-                            totalVerts += m.vertexCount
-                            unionRect = unionRect.union(m.worldBounds)
-                        }
-                        let stride = MemoryLayout<InkGPUVertex>.stride
-                        if validChunk, totalVerts > 0,
-                           let merged = res.device.makeBuffer(length: totalVerts * stride, options: .storageModeShared) {
-                            var dst = merged.contents()
-                            for m in meshes {
-                                let bytes = m.vertexCount * stride
-                                memcpy(dst, m.buffer.contents(), bytes)
-                                dst = dst.advanced(by: bytes)
-                            }
-                            let chunkEntry = CachedBatchChunk(fingerprint: fp, buffer: merged,
-                                                              vertexCount: totalVerts, worldBounds: unionRect)
-                            batchChunkCache[first.id] = chunkEntry
-                            if unionRect.intersects(visibleWorld) {
-                                commands.append(.directChunk(buffer: merged, count: totalVerts,
-                                                             r: rgba.r, g: rgba.g, b: rgba.b, alpha: Float(rgba.a)))
-                            }
-                        } else {
-                            for s in chunk { appendStroke(s, layerOpacity: layerOpacity) }
-                        }
-                    }
-                } else {
-                    for s in slice[i..<runEnd] { appendStroke(s, layerOpacity: layerOpacity) }
-                }
-                i = runEnd
-            }
         }
 
         for layer in effectiveLayers where layer.visible {
@@ -1299,26 +1725,14 @@ final class MetalWhiteboardView: UIView {
                 for v in scene.content.images where inLayer(v.layerID) { entries.append((order[v.id] ?? 0, .photo(v))) }
                 for v in scene.content.texts where inLayer(v.layerID) { entries.append((order[v.id] ?? 0, .box(v))) }
                 for v in scene.content.tapes where inLayer(v.layerID) { entries.append((order[v.id] ?? 0, .tape(v))) }
-                let sorted = entries.sorted(by: { $0.0 < $1.0 })
-                var inkRun: [InkStroke] = []
-                func flushInkRun() {
-                    guard !inkRun.isEmpty else { return }
-                    appendBatchableSlice(inkRun[...], layerOpacity: opacity)
-                    inkRun.removeAll(keepingCapacity: true)
-                }
-                for (_, entry) in sorted {
+                for (_, entry) in entries.sorted(by: { $0.0 < $1.0 }) {
                     switch entry {
-                    case .ink(let v):
-                        inkRun.append(v)
-                    case .photo(let v):
-                        flushInkRun(); appendImage(v, layerOpacity: opacity)
-                    case .box(let v):
-                        flushInkRun(); appendText(v, layerOpacity: opacity)
-                    case .tape(let v):
-                        flushInkRun(); appendTape(v, layerOpacity: opacity)
+                    case .ink(let v): appendStroke(v, layerOpacity: opacity)
+                    case .photo(let v): appendImage(v, layerOpacity: opacity)
+                    case .box(let v): appendText(v, layerOpacity: opacity)
+                    case .tape(let v): appendTape(v, layerOpacity: opacity)
                     }
                 }
-                flushInkRun()
             } else {
                 for img in scene.content.images where img.aboveContent != true && inLayer(img.layerID) {
                     appendImage(img, layerOpacity: opacity)
@@ -1326,8 +1740,9 @@ final class MetalWhiteboardView: UIView {
                 for s in layerStrokes where s.tool == .highlighter {
                     appendStroke(s, layerOpacity: opacity)
                 }
-                let nonHighlighter = layerStrokes.filter { $0.tool != .highlighter }
-                appendBatchableSlice(nonHighlighter[...], layerOpacity: opacity)
+                for s in layerStrokes where s.tool != .highlighter {
+                    appendStroke(s, layerOpacity: opacity)
+                }
                 for txt in scene.content.texts where inLayer(txt.layerID) {
                     appendText(txt, layerOpacity: opacity)
                 }
@@ -1338,6 +1753,7 @@ final class MetalWhiteboardView: UIView {
                     appendImage(img, layerOpacity: opacity)
                 }
             }
+        }
         }
 
         // Acquire CAMetalDrawable as late as possible (after all CPU scene prep) to minimize hold time.

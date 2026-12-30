@@ -301,12 +301,24 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
     var activeLayerID: UUID?
     private var contentRevision: UInt64 = 0
+    private var lastAppendedRevision: UInt64 = 0
+    private var lastAppendedStrokeID: UUID?
     var content: PageContent = PageContent() {
         didSet {
             replayIntervals = nil
             if !appendingInk { viewportIndex = nil }
-            if content != oldValue {
+            if appendingInk || content != oldValue {
                 contentRevision &+= 1
+                if appendingInk,
+                   content.strokes.count == oldValue.strokes.count + 1,
+                   content.images.count == oldValue.images.count,
+                   content.texts.count == oldValue.texts.count,
+                   content.tapes.count == oldValue.tapes.count {
+                    lastAppendedRevision = contentRevision
+                    lastAppendedStrokeID = content.strokes.last?.id
+                } else {
+                    lastAppendedStrokeID = nil
+                }
                 if !appendingInk, let gpu = gpuInk, !gpu.queuedStrokeIDs.isEmpty {
                     let valid = Set(content.strokes.map(\.id)).union(crossPageOverflow.flatMap { $0.strokes.map(\.id) })
                     gpu.pruneQueuedStrokes(keeping: valid)
@@ -1820,7 +1832,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             dimmedTapeIDs: hoveredWholeEraseTapeIDs,
             replay: replayFrame,
             highlighterStacking: settingsProvider().highlighterStacking,
-            highlighterBlendMode: settingsProvider().highlighterBlendMode
+            highlighterBlendMode: settingsProvider().highlighterBlendMode,
+            contentRevision: contentRevision,
+            singleAppendedStrokeID: (lastAppendedRevision == contentRevision) ? lastAppendedStrokeID : nil
         ), fromDisplayLink: fromDisplayLink, onPresented: onPresented)
     }
 
@@ -2922,10 +2936,31 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         return b.isNull ? .greatestFiniteMagnitude : (b.width * b.height)
     }
 
+    /// Fast zero-allocation bounding-box reject before computing closed-loop geometry or CGPath.
+    private func quickBoundsContains(_ pagePt: CGPoint, in stroke: InkStroke) -> Bool {
+        if stroke.shapeKind != nil {
+            let b = InkGeometry.strokeBounds(stroke)
+            return !b.isNull && b.insetBy(dx: -8, dy: -8).contains(pagePt)
+        }
+        guard let first = stroke.points.first else { return false }
+        var minX = first.x, maxX = first.x, minY = first.y, maxY = first.y
+        for p in stroke.points {
+            if p.x < minX { minX = p.x }
+            if p.x > maxX { maxX = p.x }
+            if p.y < minY { minY = p.y }
+            if p.y > maxY { maxY = p.y }
+        }
+        let pad = max(4.0, stroke.baseWidth)
+        let px = Double(pagePt.x), py = Double(pagePt.y)
+        return px >= minX - pad && px <= maxX + pad && py >= minY - pad && py <= maxY + pad
+    }
+
     private func fillableStroke(containing pagePt: CGPoint) -> InkStroke? {
         var best: (stroke: InkStroke, area: CGFloat)?
         for stroke in content.strokes.reversed() {
-            guard isEditable(stroke.layerID), stroke.isFillOnlyRegion != true, stroke.isClosedFillable else { continue }
+            guard isEditable(stroke.layerID), stroke.isFillOnlyRegion != true,
+                  quickBoundsContains(pagePt, in: stroke),
+                  stroke.isClosedFillable else { continue }
             let path = StrokeRenderer.closedFillPath(for: stroke)
             let bounds = path.boundingBoxOfPath
             guard !bounds.isNull, bounds.contains(pagePt), path.contains(pagePt, using: .evenOdd) else { continue }
@@ -2941,7 +2976,8 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private func existingFillOnlyRegion(containing pagePt: CGPoint) -> InkStroke? {
         var best: (stroke: InkStroke, area: CGFloat)?
         for stroke in content.strokes.reversed() {
-            guard isEditable(stroke.layerID), stroke.isFillOnlyRegion == true, stroke.shapeFilled == true else { continue }
+            guard isEditable(stroke.layerID), stroke.isFillOnlyRegion == true, stroke.shapeFilled == true,
+                  quickBoundsContains(pagePt, in: stroke) else { continue }
             let path = StrokeRenderer.closedFillPath(for: stroke)
             let bounds = path.boundingBoxOfPath
             guard !bounds.isNull, bounds.contains(pagePt), path.contains(pagePt, using: .evenOdd) else { continue }
@@ -3082,6 +3118,19 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             unionRect = unionRect.union(sb)
         }
         guard !candidates.isEmpty else { return nil }
+        // Bound candidate count on massive dense whiteboards (e.g. 4,000+ strokes) so gap-bridging stays O(1).
+        if candidates.count > 120 {
+            candidates.sort { a, b in
+                let ax = min(max(pagePt.x, a.bounds.minX), a.bounds.maxX) - pagePt.x
+                let ay = min(max(pagePt.y, a.bounds.minY), a.bounds.maxY) - pagePt.y
+                let bx = min(max(pagePt.x, b.bounds.minX), b.bounds.maxX) - pagePt.x
+                let by = min(max(pagePt.y, b.bounds.minY), b.bounds.maxY) - pagePt.y
+                return (ax * ax + ay * ay) < (bx * bx + by * by)
+            }
+            candidates.removeSubrange(120..<candidates.count)
+            unionRect = CGRect(x: pagePt.x - 10, y: pagePt.y - 10, width: 20, height: 20)
+            for c in candidates { unionRect = unionRect.union(c.bounds) }
+        }
 
         // Clamp grid domain to a local window around candidate strokes (padded so leaks reach border).
         let clampedUnion = unionRect.intersection(searchBox).insetBy(dx: -16, dy: -16)
@@ -3675,11 +3724,10 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
 
     private func hasPotentialFillTarget(at point: CGPoint) -> Bool {
-        if existingFillOnlyRegion(containing: point) != nil { return true }
-        if fillableStroke(containing: point) != nil { return true }
-        // Fast O(N) check: even a single near-closed open stroke (e.g. an open triangle) can form an enclosed region.
-        return content.strokes.contains {
-            isEditable($0.layerID) && $0.isFillOnlyRegion != true && $0.tool != .eraser && $0.points.count >= 2
+        // Strict O(1) check on touchesBegan: never scan all strokes or allocate CGPaths synchronously on pen-down!
+        // Actual closed-loop / fill-region hit-testing runs only after the 420-540ms stationary hold timer fires.
+        content.strokes.contains {
+            isEditable($0.layerID) && $0.tool != .eraser && ($0.points.count >= 2 || $0.isFillOnlyRegion == true)
         }
     }
 
@@ -3775,8 +3823,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         smartFillTimer?.invalidate()
         smartFillTimer = nil
         didTriggerSmartFill = false
-        guard !UserDefaults.standard.bool(forKey: "noFill"),
-              hasPotentialFillTarget(at: point) else { return }
+        guard !UserDefaults.standard.bool(forKey: "noFill") else { return }
 
         let now = CACurrentMediaTime()
         recentHandwritingEndTimes.removeAll { now - $0 > 1.8 }
@@ -3791,6 +3838,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 return
             }
         }
+        guard hasPotentialFillTarget(at: point) else { return }
 
         let startScreen = screenPoint(for: touch)
         smartFillStartPage = point

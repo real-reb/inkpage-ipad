@@ -512,9 +512,17 @@ final class EditorViewModel: ObservableObject {
 
     // MARK: Ink mutation + undo
 
+    private var maxUndoDepth: Int {
+        let totalStrokes = ink.pages.values.reduce(0) { $0 + $1.count }
+        if totalStrokes >= 3000 { return 18 }
+        if totalStrokes >= 1200 { return 30 }
+        return 60
+    }
+
     private func snapshotForUndo() {
         undoStack.append(UndoEntry(ink: ink, pdfData: nil, pageIDs: nil, targetPage: nil))
-        if undoStack.count > 60 { undoStack.removeFirst() }
+        let limit = maxUndoDepth
+        while undoStack.count > limit { undoStack.removeFirst() }
         redoStack.removeAll()
         updateUndoFlags()
     }
@@ -532,7 +540,8 @@ final class EditorViewModel: ObservableObject {
                 break
             }
         }
-        if undoStack.count > 60 { undoStack.removeFirst() }
+        let limit = maxUndoDepth
+        while undoStack.count > limit { undoStack.removeFirst() }
         redoStack.removeAll()
         updateUndoFlags()
     }
