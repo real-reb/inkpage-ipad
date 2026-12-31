@@ -2164,16 +2164,6 @@ final class MetalLaserView: UIView {
                     memcpy(buf.contents(), activeVertices, bytes)
                     encoder.setVertexBuffer(buf, offset: 0, index: 0)
                     encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: activeVertices.count)
-                    if !predTail.isEmpty {
-                        let pBytes = predTail.count * MemoryLayout<InkGPUVertex>.stride
-                        if pBytes < 4096 {
-                            var pu = u
-                            pu.style.y = (wantTag == 4 ? 0.45 : activeAlpha * 0.45)
-                            encoder.setFragmentBytes(&pu, length: MemoryLayout<Uniforms>.stride, index: 1)
-                            encoder.setVertexBytes(predTail, length: pBytes, index: 0)
-                            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: predTail.count)
-                        }
-                    }
                 }
             }
         }

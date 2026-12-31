@@ -1115,6 +1115,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     @discardableResult
     private func bumpPDFRenderGeneration() -> Int {
         pdfRenderGeneration &+= 1
+        pendingStaticInkCommit = nil
         let gen = pdfRenderGeneration
         pdfRenderGenLock.lock()
         latestPDFRenderGeneration = gen
@@ -1139,6 +1140,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private var pdfRenderGeneration = 0
     private var pdfAsyncRenderInFlight = false
     private var awaitingAsyncPDFCommit = false
+    private var pendingStaticInkCommit: (gen: Int, apply: () -> Void)?
     private var selectionCommitState: SelectionCommitState = .none
 
     private var hasDeferredSelectionCommit: Bool {
@@ -2083,125 +2085,136 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             guard self.isPDFRenderGenerationCurrent(gen) else { return }
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.pdfRenderGeneration == gen, !self.isInfiniteWhiteboard else { return }
-                self.pdfAsyncRenderInFlight = false
-                self.awaitingAsyncPDFCommit = false
-                CATransaction.begin()
-                CATransaction.setDisableActions(true)
-                guard let cgImage else {
-                    CATransaction.commit()
-                    if case .awaitingRender(let targetGen) = self.selectionCommitState, gen >= targetGen {
-                        self.clearDeferredDragPreview()
-                    }
-                    self.requestInkDisplay()
-                    return
-                }
-                if let excl = excludingSelectionSnapshot, !excl.isEmpty,
-                   dimStrokes.isEmpty, dimTapes.isEmpty, dimMarkups.isEmpty {
-                    self.cachedExcludedBackdrop = CachedExcludedBackdrop(
-                        strokeIDs: excl.strokeIDs,
-                        textIDs: excl.textIDs,
-                        imageIDs: excl.imageIDs,
-                        tapeIDs: excl.tapeIDs,
-                        night: isNight,
-                        layers: lyr,
-                        paperStyle: pStyle,
-                        area: area,
-                        scale: targetScale,
-                        image: cgImage
-                    )
-                }
-                self.staticInkLayer.contents = cgImage
-                self.staticInkLayer.frame = area
-                self.staticInkLayer.contentsScale = effectiveScaleX
-                self.staticInkLayer.isHidden = self.isErasing || self.replayFrame != nil
-                self.staticInkReady = true
-                if let bridgeImage, bridgeH > 0.1 {
-                    self.clipsToBounds = false
-                    // Unclip BOTH `_PDFPageOverlayContainerView` (parent) AND `PDFPageView` (grand) so the 2.0pt seam bridge renders above the page gap!
-                    if let parent = self.superview, !(parent is UIScrollView) {
-                        parent.clipsToBounds = false
-                        if let grand = parent.superview, !(grand is UIScrollView) {
-                            grand.clipsToBounds = false
+                let commitStaticInk = { [weak self] in
+                    guard let self, self.pdfRenderGeneration == gen, !self.isInfiniteWhiteboard else { return }
+                    self.pdfAsyncRenderInFlight = false
+                    self.awaitingAsyncPDFCommit = false
+                    CATransaction.begin()
+                    CATransaction.setDisableActions(true)
+                    guard let cgImage else {
+                        CATransaction.commit()
+                        if case .awaitingRender(let targetGen) = self.selectionCommitState, gen >= targetGen {
+                            self.clearDeferredDragPreview()
                         }
+                        self.requestInkDisplay()
+                        return
                     }
-                    self.seamBridgeLayer.zPosition = 5
-                    self.seamBridgeLayer.contents = bridgeImage
-                    self.seamBridgeLayer.frame = CGRect(x: 0, y: viewBoundsH, width: viewBoundsW, height: bridgeH * sy)
-                    self.seamBridgeLayer.contentsScale = effectiveScaleX
-                    self.seamBridgeLayer.isHidden = self.isErasing || self.replayFrame != nil
-                } else {
-                    self.seamBridgeLayer.contents = nil
-                    self.seamBridgeLayer.isHidden = true
-                }
-                self.cachedImage = nil
-                self.pendingInk.removeAll { includedPending.contains($0.0.id) }
-                if !includedPendingTapeIDs.isEmpty {
-                    self.pendingTapes.removeAll { includedPendingTapeIDs.contains($0.id) }
-                }
-                if self.pendingDragReveal && self.cacheExcludingSelection && (self.isMovingSelection || self.activeShapeVertexIndex != nil) {
-                    self.pendingDragReveal = false
-                    self.dragLayer.isHidden = false
-                }
-                if self.pendingShapePreviewReveal && self.cacheExcludingSelection && self.activeShapeVertexIndex != nil {
-                    self.pendingShapePreviewReveal = false
-                    self.shapePreviewLayer.isHidden = false
-                }
-                if case .awaitingRender(let targetGen) = self.selectionCommitState, gen >= targetGen {
-                    self.selectionCommitState = .none
-                    self.setCrossPageElevation(self.needsPersistentCrossPageElevation)
-                    if self.deferShapePreviewClear {
-                        self.deferShapePreviewClear = false
-                        self.shapePreviewLayer.path = nil
+                    if let excl = excludingSelectionSnapshot, !excl.isEmpty,
+                       dimStrokes.isEmpty, dimTapes.isEmpty, dimMarkups.isEmpty {
+                        self.cachedExcludedBackdrop = CachedExcludedBackdrop(
+                            strokeIDs: excl.strokeIDs,
+                            textIDs: excl.textIDs,
+                            imageIDs: excl.imageIDs,
+                            tapeIDs: excl.tapeIDs,
+                            night: isNight,
+                            layers: lyr,
+                            paperStyle: pStyle,
+                            area: area,
+                            scale: targetScale,
+                            image: cgImage
+                        )
+                    }
+                    self.staticInkLayer.contents = cgImage
+                    self.staticInkLayer.frame = area
+                    self.staticInkLayer.contentsScale = effectiveScaleX
+                    self.staticInkLayer.isHidden = self.isErasing || self.replayFrame != nil
+                    self.staticInkReady = true
+                    if let bridgeImage, bridgeH > 0.1 {
+                        self.clipsToBounds = false
+                        // Unclip BOTH `_PDFPageOverlayContainerView` (parent) AND `PDFPageView` (grand) so the 2.0pt seam bridge renders above the page gap!
+                        if let parent = self.superview, !(parent is UIScrollView) {
+                            parent.clipsToBounds = false
+                            if let grand = parent.superview, !(grand is UIScrollView) {
+                                grand.clipsToBounds = false
+                            }
+                        }
+                        self.seamBridgeLayer.zPosition = 5
+                        self.seamBridgeLayer.contents = bridgeImage
+                        self.seamBridgeLayer.frame = CGRect(x: 0, y: viewBoundsH, width: viewBoundsW, height: bridgeH * sy)
+                        self.seamBridgeLayer.contentsScale = effectiveScaleX
+                        self.seamBridgeLayer.isHidden = self.isErasing || self.replayFrame != nil
+                    } else {
+                        self.seamBridgeLayer.contents = nil
+                        self.seamBridgeLayer.isHidden = true
+                    }
+                    self.cachedImage = nil
+                    self.pendingInk.removeAll { includedPending.contains($0.0.id) }
+                    if !includedPendingTapeIDs.isEmpty {
+                        self.pendingTapes.removeAll { includedPendingTapeIDs.contains($0.id) }
+                    }
+                    if self.pendingDragReveal && self.cacheExcludingSelection && (self.isMovingSelection || self.activeShapeVertexIndex != nil) {
+                        self.pendingDragReveal = false
+                        self.dragLayer.isHidden = false
+                    }
+                    if self.pendingShapePreviewReveal && self.cacheExcludingSelection && self.activeShapeVertexIndex != nil {
+                        self.pendingShapePreviewReveal = false
                         self.shapePreviewLayer.isHidden = false
                     }
-                    self.dragLayer.removeAllAnimations()
-                    self.dragLayer.isHidden = true
-                    self.dragLayer.contents = nil
-                    self.dragLayer.setAffineTransform(.identity)
-                }
-                if self.usingGPU && self.livePoints.isEmpty {
-                    self.gpuInk?.cancelActiveStroke()
-                    self.usingGPU = false
-                }
-                let retireIDs = self.clearSpilloverOnNextStaticRender
-                    ? bakedStrokeIDs.union(self.sealedSpilloverStrokeIDs)
-                    : bakedStrokeIDs
-                self.gpuInk?.retireStrokes(retireIDs)
-                if self.clearSpilloverOnNextStaticRender {
-                    self.clearSpilloverOnNextStaticRender = false
-                    self.sealedSpilloverStrokeIDs.removeAll()
-                    self.spilloverActiveFirstPoint = nil
-                    self.spilloverActiveStroke = nil
-                    self.spilloverCompletedCount = 0
-                    if self.spilloverUsesGPU {
-                        self.gpuInk?.cancelActiveStroke()
-                        self.spilloverUsesGPU = false
+                    if case .awaitingRender(let targetGen) = self.selectionCommitState, gen >= targetGen {
+                        self.selectionCommitState = .none
+                        self.setCrossPageElevation(self.needsPersistentCrossPageElevation)
+                        if self.deferShapePreviewClear {
+                            self.deferShapePreviewClear = false
+                            self.shapePreviewLayer.path = nil
+                            self.shapePreviewLayer.isHidden = false
+                        }
+                        self.dragLayer.removeAllAnimations()
+                        self.dragLayer.isHidden = true
+                        self.dragLayer.contents = nil
+                        self.dragLayer.setAffineTransform(.identity)
                     }
-                    self.spilloverStrokes.removeAll()
-                    self.spilloverTape = nil
+                    if self.usingGPU && self.livePoints.isEmpty {
+                        self.gpuInk?.cancelActiveStroke()
+                        self.usingGPU = false
+                    }
+                    let retireIDs = self.clearSpilloverOnNextStaticRender
+                        ? bakedStrokeIDs.union(self.sealedSpilloverStrokeIDs)
+                        : bakedStrokeIDs
+                    self.gpuInk?.retireStrokes(retireIDs)
+                    if self.clearSpilloverOnNextStaticRender {
+                        self.clearSpilloverOnNextStaticRender = false
+                        self.sealedSpilloverStrokeIDs.removeAll()
+                        self.spilloverActiveFirstPoint = nil
+                        self.spilloverActiveStroke = nil
+                        self.spilloverCompletedCount = 0
+                        if self.spilloverUsesGPU {
+                            self.gpuInk?.cancelActiveStroke()
+                            self.spilloverUsesGPU = false
+                        }
+                        self.spilloverStrokes.removeAll()
+                        self.spilloverTape = nil
+                    }
+                    if self.clearSmartHighlightPreviewOnNextStaticRender && gen >= self.smartHighlightClearMinGen {
+                        self.clearSmartHighlightPreviewOnNextStaticRender = false
+                        self.smartHighlightClearFallback?.cancel()
+                        self.smartHighlightClearFallback = nil
+                        self.pdfSmartHighlightPreviewLayer.path = nil
+                    }
+                    let hasSurfaceOverlay = !self.pendingInk.isEmpty || !self.livePoints.isEmpty
+                        || self.snapPreview != nil || self.handoffCPUStroke != nil
+                        || !self.tapePoints.isEmpty || self.tapeSnapPreview != nil
+                        || !self.pendingTapes.isEmpty || !self.spilloverStrokes.isEmpty
+                        || self.spilloverTape != nil || !self.searchHighlightRects.isEmpty
+                        || self.isErasing || self.replayFrame != nil || self.directViewportDraw
+                    if hasSurfaceOverlay {
+                        self.requestInkDisplay()
+                        self.surface.layer.displayIfNeeded()
+                    } else if self.surface.layer.contents != nil {
+                        self.surface.layer.contents = nil
+                    }
+                    CATransaction.commit()
+                    if self.pendingHoverPDFRedraw {
+                        self.pendingHoverPDFRedraw = false
+                        self.scheduleAsyncPDFInkRender()
+                    }
                 }
-                if self.clearSmartHighlightPreviewOnNextStaticRender && gen >= self.smartHighlightClearMinGen {
-                    self.clearSmartHighlightPreviewOnNextStaticRender = false
-                    self.smartHighlightClearFallback?.cancel()
-                    self.smartHighlightClearFallback = nil
-                    self.pdfSmartHighlightPreviewLayer.path = nil
-                }
-                let hasSurfaceOverlay = !self.pendingInk.isEmpty || !self.livePoints.isEmpty
-                    || self.snapPreview != nil || self.handoffCPUStroke != nil
-                    || !self.tapePoints.isEmpty || self.tapeSnapPreview != nil
-                    || !self.pendingTapes.isEmpty || !self.spilloverStrokes.isEmpty
-                    || self.spilloverTape != nil || !self.searchHighlightRects.isEmpty
-                    || self.isErasing || self.replayFrame != nil || self.directViewportDraw
-                if hasSurfaceOverlay {
-                    self.requestInkDisplay()
-                    self.surface.layer.displayIfNeeded()
-                } else if self.surface.layer.contents != nil {
-                    self.surface.layer.contents = nil
-                }
-                CATransaction.commit()
-                if self.pendingHoverPDFRedraw {
-                    self.pendingHoverPDFRedraw = false
-                    self.scheduleAsyncPDFInkRender()
+                // Never stall an active GPU stroke mid-touch with a 30-46MB staticInkLayer texture upload
+                // + gpuInk.retireStrokes() pass; defer swap cleanly until the active stroke finishes.
+                if self.activeTouch != nil && !self.isErasing && self.usingGPU
+                    && !self.hasDeferredSelectionCommit && !self.pendingDragReveal && !self.pendingShapePreviewReveal {
+                    self.pendingStaticInkCommit = (gen: gen, apply: commitStaticInk)
+                } else {
+                    commitStaticInk()
                 }
             }
         }
@@ -11952,6 +11965,12 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         activeTouch = nil
         lockedTool = nil
         if usingGPU { gpuInk?.stopScheduling() }
+        if let pending = pendingStaticInkCommit {
+            pendingStaticInkCommit = nil
+            if pending.gen == pdfRenderGeneration {
+                pending.apply()
+            }
+        }
         let wasInk = !livePoints.isEmpty
         activePathTrace = nil
         lastRawPoint = nil

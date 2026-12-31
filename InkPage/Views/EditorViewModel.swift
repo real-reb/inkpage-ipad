@@ -553,8 +553,27 @@ final class EditorViewModel: ObservableObject {
 
     private var pendingSave: DispatchWorkItem?
     private var saveRevision = 0
+    private let saveRevisionLock = NSLock()
+    private var latestSaveRevision = 0
     private var waitingForIdle = false
     private let encodingQueue = DispatchQueue(label: "com.lou.inkpage.sidecar", qos: .utility)
+
+    @discardableResult
+    private func bumpSaveRevision() -> Int {
+        saveRevision += 1
+        let rev = saveRevision
+        saveRevisionLock.lock()
+        latestSaveRevision = rev
+        saveRevisionLock.unlock()
+        return rev
+    }
+
+    private func isSaveRevisionCurrent(_ rev: Int) -> Bool {
+        saveRevisionLock.lock()
+        let cur = (latestSaveRevision == rev)
+        saveRevisionLock.unlock()
+        return cur
+    }
     /// Accumulates world-space bounds modified during the current whiteboard editing session.
     /// Remains `.null` when the user only views/pans without editing, preserving the prior edit rect.
     private var sessionEditedWorldRect: CGRect = .null
@@ -651,8 +670,11 @@ final class EditorViewModel: ObservableObject {
         guard !isLoadingInk else { return }
         waitingForIdle = false
         pendingSave?.cancel()
-        saveRevision += 1
-        let revision = saveRevision
+        let revision = bumpSaveRevision()
+        // Adaptive save debounce: avoid hammering JSONEncoder + 25MB+ flash writes between consecutive
+        // strokes on dense notes (lifecycle `flushPendingSave()` still flushes synchronously on exit/background).
+        let totalStrokes = ink.pages.values.reduce(0) { $0 + $1.count }
+        let debounceDelay: TimeInterval = totalStrokes >= 2000 ? 2.5 : (totalStrokes >= 600 ? 1.2 : 0.35)
         let work = DispatchWorkItem { [self] in
             guard revision == saveRevision else { return }
             if isCanvasTouchActive {
@@ -663,29 +685,38 @@ final class EditorViewModel: ObservableObject {
             let destination = store.inkURL(for: item)
             let staged = destination.deletingLastPathComponent().appendingPathComponent(".save-" + UUID().uuidString)
             encodingQueue.async { [self] in
-                let encoded = Result { try JSONEncoder().encode(snapshot).write(to: staged) }
-                DispatchQueue.main.async { [self] in
-                    defer { encodingQueue.async { try? FileManager.default.removeItem(at: staged) } }
-                    // A later edit or synchronous lifecycle flush supersedes this snapshot.
-                    guard revision == saveRevision else { return }
-                    // An input gesture can start while the worker encodes a large page.
-                    // Defer index publishing and file replacement until the next idle window.
-                    if isCanvasTouchActive {
-                        waitingForIdle = true
-                        return
-                    }
-                    pendingSave = nil
+                let writeResult: Result<Bool, Error> = autoreleasepool {
                     do {
-                        try encoded.get()
+                        let data = try JSONEncoder().encode(snapshot)
+                        guard self.isSaveRevisionCurrent(revision) else { return .success(false) }
+                        try data.write(to: staged)
+                        guard self.isSaveRevisionCurrent(revision) else {
+                            try? FileManager.default.removeItem(at: staged)
+                            return .success(false)
+                        }
                         if FileManager.default.fileExists(atPath: destination.path) {
                             _ = try FileManager.default.replaceItemAt(destination, withItemAt: staged)
                         } else {
                             try FileManager.default.moveItem(at: staged, to: destination)
                         }
-                        store.cacheInkInMemory(snapshot, for: item)
-                        store.touch(item, pageCount: pageCount)
-                        trace.add("persist", "ok", currentPage)
+                        return .success(true)
                     } catch {
+                        try? FileManager.default.removeItem(at: staged)
+                        return .failure(error)
+                    }
+                }
+                DispatchQueue.main.async { [self] in
+                    guard revision == saveRevision else { return }
+                    pendingSave = nil
+                    switch writeResult {
+                    case .success(let committed):
+                        guard committed else { return }
+                        store.cacheInkInMemory(snapshot, for: item)
+                        if !isCanvasTouchActive {
+                            store.touch(item, pageCount: pageCount)
+                        }
+                        trace.add("persist", "ok", currentPage)
+                    case .failure(let error):
                         trace.add("persist", error.localizedDescription, currentPage)
                         errorMessage = L10nFormat("保存批注失败：%@", error.localizedDescription)
                     }
@@ -693,13 +724,13 @@ final class EditorViewModel: ObservableObject {
             }
         }
         pendingSave = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.32, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + debounceDelay, execute: work)
     }
 
     private func persistInk() {
         guard !isLoadingInk else { return }
         waitingForIdle = false
-        saveRevision += 1
+        _ = bumpSaveRevision()
         pendingSave?.cancel()
         pendingSave = nil
         do {

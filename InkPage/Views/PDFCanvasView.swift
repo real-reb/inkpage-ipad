@@ -786,6 +786,7 @@ struct PDFCanvasView: UIViewRepresentable {
                 guard let viewModel else { return }
                 let rev = viewModel.addStroke(page:page,stroke:stroke)
                 canvas?.appliedContentRevision = rev
+                self?.updateOverflowCacheForAddedStroke(page: page, stroke: stroke, newRevision: rev)
                 self?.syncCrossPageOverflow()
                 if page == viewModel.pageCount-1 {
                     let session = viewModel.pageSession
@@ -1047,6 +1048,39 @@ struct PDFCanvasView: UIViewRepresentable {
         func clearPageCache() {
             pageCache.removeAllObjects()
             canvases.removeAll()
+            cachedPageOverflow.removeAll()
+            lastOverflowSyncHash = nil
+        }
+
+        private struct CachedPageOverflowEntry {
+            let revision: UInt64
+            let size: CGSize
+            let top: Bool
+            let bottom: Bool
+        }
+
+        private var cachedPageOverflow: [Int: CachedPageOverflowEntry] = [:]
+        private var lastOverflowSyncHash: Int?
+
+        private func updateOverflowCacheForAddedStroke(page: Int, stroke: InkStroke, newRevision: UInt64) {
+            guard let existing = cachedPageOverflow[page],
+                  let pageSize = pdfView?.document?.page(at: page)?.bounds(for: .cropBox).size,
+                  existing.size == pageSize else { return }
+            let pad = max(2.0, stroke.baseWidth * 0.85)
+            let r = InkGeometry.strokeBounds(stroke).insetBy(dx: -pad, dy: -pad)
+            let newTop = existing.top || (r.minY < -0.1)
+            let newBot = existing.bottom || (r.maxY > pageSize.height + 0.1)
+            cachedPageOverflow[page] = CachedPageOverflowEntry(
+                revision: newRevision,
+                size: pageSize,
+                top: newTop,
+                bottom: newBot
+            )
+            // If this page still has no cross-page overflow at all, no neighbor slice could possibly change.
+            if !existing.top && !existing.bottom && !newTop && !newBot {
+                return
+            }
+            lastOverflowSyncHash = nil
         }
 
         private var lastSelectionClearToken = 0
@@ -1115,6 +1149,34 @@ struct PDFCanvasView: UIViewRepresentable {
             }
             let pageCount = doc.pageCount
             let pageGap = pdfView.pageBreakMargins.top + pdfView.pageBreakMargins.bottom
+            var sigHasher = Hasher()
+            sigHasher.combine(pageCount)
+            sigHasher.combine(Int((pageGap * 100).rounded()))
+            sigHasher.combine(isDraggingLassoSelection)
+            sigHasher.combine(viewModel.selection?.pageIndex ?? -1)
+            sigHasher.combine(viewModel.selection?.strokeIDs.count ?? 0)
+            sigHasher.combine(viewModel.selection?.imageIDs.count ?? 0)
+            sigHasher.combine(viewModel.selection?.textIDs.count ?? 0)
+            sigHasher.combine(viewModel.selection?.tapeIDs.count ?? 0)
+            sigHasher.combine(viewModel.showTextEditor)
+            sigHasher.combine(viewModel.editingTextPage)
+            sigHasher.combine(viewModel.editingText?.id)
+            for idx in canvases.keys.sorted() {
+                sigHasher.combine(idx)
+            }
+            for p in 0..<pageCount {
+                let rev = viewModel.pageRevision(for: p)
+                if let cached = cachedPageOverflow[p], cached.revision == rev, !cached.top && !cached.bottom {
+                    // Page has no cross-page overflow; keep signature stable across ordinary interior strokes!
+                    sigHasher.combine(0 as UInt64)
+                } else {
+                    sigHasher.combine(rev)
+                }
+            }
+            let syncSignature = sigHasher.finalize()
+            if !useLiveEraseContent && !immediateEraseRefresh && lastOverflowSyncHash == syncSignature {
+                return
+            }
             // Precompute cumulative vertical positions in document space so N-page offsets work even for unmounted middle pages.
             var pageSizes: [CGSize] = []
             var pageTops: [CGFloat] = []
@@ -1127,7 +1189,8 @@ struct PDFCanvasView: UIViewRepresentable {
                 pageSizes.append(sz)
                 runningY += sz.height + pageGap
             }
-            // Only inspect source pages that actually contain at least one overflowing element (O(overflowing pages)).
+            // Only inspect source pages that actually contain at least one overflowing element (O(overflowing pages)),
+            // using per-page revision-keyed cache so heavy multi-thousand-stroke notes never rescan unchanged pages!
             struct OverflowSource {
                 let pageIndex: Int
                 let content: PageContent
@@ -1138,14 +1201,37 @@ struct PDFCanvasView: UIViewRepresentable {
             }
             var sources: [OverflowSource] = []
             for s in 0..<pageCount {
+                let sSize = pageSizes[s]
+                let pageRev = viewModel.pageRevision(for: s)
+                if !useLiveEraseContent,
+                   let cached = cachedPageOverflow[s],
+                   cached.revision == pageRev,
+                   cached.size == sSize {
+                    if cached.top || cached.bottom {
+                        let sContent = viewModel.ink.content(for: s)
+                        sources.append(OverflowSource(
+                            pageIndex: s,
+                            content: sContent,
+                            size: sSize,
+                            docTop: pageTops[s],
+                            hasTopOverflow: cached.top,
+                            hasBottomOverflow: cached.bottom
+                        ))
+                    }
+                    continue
+                }
                 let sContent: PageContent = {
                     if useLiveEraseContent, let sc = canvases[s] {
                         return sc.liveErasedContentSnapshot()
                     }
                     return viewModel.ink.content(for: s)
                 }()
-                guard !sContent.images.isEmpty || !sContent.strokes.isEmpty || !sContent.texts.isEmpty || !sContent.tapes.isEmpty else { continue }
-                let sSize = pageSizes[s]
+                if sContent.images.isEmpty && sContent.strokes.isEmpty && sContent.texts.isEmpty && sContent.tapes.isEmpty {
+                    if !useLiveEraseContent {
+                        cachedPageOverflow[s] = CachedPageOverflowEntry(revision: pageRev, size: sSize, top: false, bottom: false)
+                    }
+                    continue
+                }
                 var topOvf = false
                 var botOvf = false
                 for img in sContent.images where !(topOvf && botOvf) {
@@ -1170,6 +1256,9 @@ struct PDFCanvasView: UIViewRepresentable {
                     if r.minY < -0.1 { topOvf = true }
                     if r.maxY > sSize.height + 0.1 { botOvf = true }
                 }
+                if !useLiveEraseContent {
+                    cachedPageOverflow[s] = CachedPageOverflowEntry(revision: pageRev, size: sSize, top: topOvf, bottom: botOvf)
+                }
                 if topOvf || botOvf {
                     sources.append(OverflowSource(
                         pageIndex: s,
@@ -1180,6 +1269,34 @@ struct PDFCanvasView: UIViewRepresentable {
                         hasBottomOverflow: botOvf
                     ))
                 }
+            }
+            if !useLiveEraseContent {
+                var finalHasher = Hasher()
+                finalHasher.combine(pageCount)
+                finalHasher.combine(Int((pageGap * 100).rounded()))
+                finalHasher.combine(isDraggingLassoSelection)
+                finalHasher.combine(viewModel.selection?.pageIndex ?? -1)
+                finalHasher.combine(viewModel.selection?.strokeIDs.count ?? 0)
+                finalHasher.combine(viewModel.selection?.imageIDs.count ?? 0)
+                finalHasher.combine(viewModel.selection?.textIDs.count ?? 0)
+                finalHasher.combine(viewModel.selection?.tapeIDs.count ?? 0)
+                finalHasher.combine(viewModel.showTextEditor)
+                finalHasher.combine(viewModel.editingTextPage)
+                finalHasher.combine(viewModel.editingText?.id)
+                for idx in canvases.keys.sorted() {
+                    finalHasher.combine(idx)
+                }
+                for p in 0..<pageCount {
+                    let rev = viewModel.pageRevision(for: p)
+                    if let cached = cachedPageOverflow[p], cached.revision == rev, !cached.top && !cached.bottom {
+                        finalHasher.combine(0 as UInt64)
+                    } else {
+                        finalHasher.combine(rev)
+                    }
+                }
+                lastOverflowSyncHash = finalHasher.finalize()
+            } else {
+                lastOverflowSyncHash = nil
             }
             for (index, canvas) in canvases {
                 canvas.bottomSeamBridgeHeight = (index < pageCount - 1) ? pageGap : 0
