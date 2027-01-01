@@ -1111,9 +1111,24 @@ struct PDFCanvasView: UIViewRepresentable {
                     // NEVER overwrite canvas.content while an active touch (e.g. squeeze-to-eraser or drawing) is in progress!
                     if !canvas.hasActiveTouch {
                         let rev = viewModel.pageRevision(for: index)
-                        if canvas.appliedContentRevision != rev {
+                        let willUpdateContent = (canvas.appliedContentRevision != rev)
+                        let freshSel: LassoSelection? = {
+                            guard let sel = viewModel.selection,
+                                  sel.pageIndex == index,
+                                  canvas.selection != sel,
+                                  viewModel.shouldSuppressOverlaidCompanions(for: sel) else { return nil }
+                            return sel
+                        }()
+                        var capturedFreshBackdrop = false
+                        var didMutateContent = false
+                        if willUpdateContent {
+                            let nextContent = viewModel.ink.content(for: index)
+                            didMutateContent = (canvas.content != nextContent)
+                            if let freshSel, didMutateContent {
+                                capturedFreshBackdrop = canvas.captureStaticBackdropIfReady(forFreshSelection: freshSel)
+                            }
                             canvas.appliedContentRevision = rev
-                            canvas.content = viewModel.ink.content(for: index)
+                            canvas.content = nextContent
                         }
                         if shouldScaleLasso, let scaleEvent, viewModel.selection?.pageIndex == index {
                             canvas.applyScaleToLasso(factor: scaleEvent.factor, center: scaleEvent.center)
@@ -1122,7 +1137,12 @@ struct PDFCanvasView: UIViewRepresentable {
                             canvas.clearSelection(notify: false)
                         } else if let sel = viewModel.selection, sel.pageIndex == index, canvas.selection != sel {
                             viewModel.selectionCanvas = canvas
-                            canvas.adoptSelection(sel)
+                            canvas.adoptSelection(
+                                sel,
+                                preserveExcludedBackdrop: capturedFreshBackdrop,
+                                presentFreshPreview: freshSel != nil && !sel.imageIDs.isEmpty,
+                                skipInvalidate: didMutateContent
+                            )
                         }
                     }
 

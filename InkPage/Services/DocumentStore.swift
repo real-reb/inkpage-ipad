@@ -310,15 +310,28 @@ final class DocumentStore: ObservableObject {
             targetImage = image
         }
 
-        let maxPNGBytes = 12 * 1024 * 1024
-        if let pngData = targetImage.pngData(), pngData.count <= maxPNGBytes {
-            let name = "\(id.uuidString).png"
-            let dst = dir.appendingPathComponent(name)
-            if (try? pngData.write(to: dst, options: .atomic)) != nil {
-                return name
+        let pixelCount = targetImage.size.width * targetImage.scale * targetImage.size.height * targetImage.scale
+        let hasAlpha: Bool = {
+            guard let info = targetImage.cgImage?.alphaInfo else { return false }
+            switch info {
+            case .first, .last, .premultipliedFirst, .premultipliedLast, .alphaOnly:
+                return true
+            default:
+                return false
+            }
+        }()
+        // Skip multi-second lossless PNG compression on large opaque camera photos; preserve PNG for small or transparent assets.
+        if pixelCount <= 2_000_000 || hasAlpha {
+            let maxPNGBytes = 12 * 1024 * 1024
+            if let pngData = targetImage.pngData(), pngData.count <= maxPNGBytes {
+                let name = "\(id.uuidString).png"
+                let dst = dir.appendingPathComponent(name)
+                if (try? pngData.write(to: dst, options: .atomic)) != nil {
+                    return name
+                }
             }
         }
-        if let jpgData = targetImage.jpegData(compressionQuality: 0.96) {
+        if let jpgData = targetImage.jpegData(compressionQuality: 0.94) {
             let name = "\(id.uuidString).jpg"
             let dst = dir.appendingPathComponent(name)
             if (try? jpgData.write(to: dst, options: .atomic)) != nil {

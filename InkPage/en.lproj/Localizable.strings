@@ -1337,3 +1337,4 @@
 "拓展页面失败，请稍后重试。" = "Failed to expand page margins. Please try again.";
 "保存拓展后的页面失败。" = "Failed to save expanded pages.";
 "第 %d / %d 页" = "Page %d / %d";
+"填充不透明度" = "Fill Opacity";

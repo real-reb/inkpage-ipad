@@ -98,6 +98,9 @@ struct WhiteboardCanvasView: UIViewRepresentable {
             }
             if clearSelection || viewModel.selection == nil {
                 canvas.clearSelection(notify: false)
+            } else if let sel = viewModel.selection, sel.pageIndex == 0, canvas.selection != sel {
+                viewModel.selectionCanvas = canvas
+                canvas.adoptSelection(sel)
             }
         }
 

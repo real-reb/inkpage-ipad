@@ -7825,10 +7825,61 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         if notify { onSelectionChanged?(nil) }
     }
 
-    func adoptSelection(_ newSelection: LassoSelection?, enterShapeVertexEdit: Bool = true) {
+    /// Captures the currently rendered `staticInkLayer` as the excluded drag backdrop right before
+    /// a freshly inserted object is appended to `content`, avoiding a redundant full-page prewarm render
+    /// and allowing drag #1 to start on frame 1 with zero wait.
+    @discardableResult
+    func captureStaticBackdropIfReady(forFreshSelection sel: LassoSelection) -> Bool {
+        guard !isInfiniteWhiteboard, !sel.isEmpty, window != nil,
+              staticInkReady, !isErasing, replayFrame == nil, !directViewportDraw,
+              pendingInk.isEmpty, gpuInk?.hasQueuedOrActiveStrokes != true,
+              let rawContents = staticInkLayer.contents,
+              CFGetTypeID(rawContents as CFTypeRef) == CGImage.typeID else {
+            return false
+        }
+        let cgImg = rawContents as! CGImage
+        let area = surface.bounds
+        let scale = surface.contentScaleFactor
+        guard !area.isEmpty, scale > 0.1,
+              abs(staticInkLayer.frame.origin.x - area.origin.x) < 0.5,
+              abs(staticInkLayer.frame.origin.y - area.origin.y) < 0.5,
+              abs(staticInkLayer.frame.width - area.width) < 0.5,
+              abs(staticInkLayer.frame.height - area.height) < 0.5,
+              abs(staticInkLayer.contentsScale - scale) < 0.02 else {
+            return false
+        }
+        if sel.imageIDs.contains(where: { id in content.images.contains(where: { $0.id == id }) })
+            || sel.strokeIDs.contains(where: { id in content.strokes.contains(where: { $0.id == id }) })
+            || sel.textIDs.contains(where: { id in content.texts.contains(where: { $0.id == id }) })
+            || sel.tapeIDs.contains(where: { id in content.tapes.contains(where: { $0.id == id }) }) {
+            return false
+        }
+        cachedExcludedBackdrop = CachedExcludedBackdrop(
+            strokeIDs: sel.strokeIDs,
+            textIDs: sel.textIDs,
+            imageIDs: sel.imageIDs,
+            tapeIDs: sel.tapeIDs,
+            night: night,
+            layers: layers,
+            paperStyle: paperStyle,
+            area: area,
+            scale: scale,
+            image: cgImg
+        )
+        keepExcludedBackdropOnNextContentSet = true
+        return true
+    }
+
+    func adoptSelection(
+        _ newSelection: LassoSelection?,
+        enterShapeVertexEdit: Bool = true,
+        preserveExcludedBackdrop: Bool = false,
+        presentFreshPreview: Bool = false,
+        skipInvalidate: Bool = false
+    ) {
         selectionCommitState = .none
         forceClearShapePreviewLayer()
-        invalidateSelectionDragCaches()
+        invalidateSelectionDragCaches(keepExcludedBackdrop: preserveExcludedBackdrop)
         UIView.performWithoutAnimation {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
@@ -7861,13 +7912,49 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 } else {
                     selectionCumulativeAngle = 0
                 }
+                if presentFreshPreview, !isInfiniteWhiteboard, pdfAsyncRenderInFlight {
+                    let area = newSelection.bounds.insetBy(dx: -18, dy: -18)
+                    if area.width > 1, area.height > 1 {
+                        let snapScale = selectionDragScale(for: area)
+                        let scaleKey = Int((snapScale * 100).rounded())
+                        let format = UIGraphicsImageRendererFormat()
+                        format.scale = snapScale
+                        format.preferredRange = .standard
+                        let preview = UIGraphicsImageRenderer(size: area.size, format: format).image { renderer in
+                            renderer.cgContext.translateBy(x: -area.minX, y: -area.minY)
+                            drawSelectionContent(newSelection, context: renderer.cgContext, cullRect: area)
+                        }
+                        if let cg = preview.cgImage {
+                            cachedDragSnapshot = CachedDragSnapshot(
+                                strokeIDs: newSelection.strokeIDs,
+                                textIDs: newSelection.textIDs,
+                                imageIDs: newSelection.imageIDs,
+                                tapeIDs: newSelection.tapeIDs,
+                                night: night,
+                                layers: layers,
+                                scaleKey: scaleKey,
+                                areaSize: area.size,
+                                image: cg
+                            )
+                            dragLayerBasePageArea = area
+                            dragLayer.frame = viewRect(fromPage: area)
+                            dragLayer.contents = cg
+                            dragLayer.magnificationFilter = .trilinear
+                            dragLayer.minificationFilter = .trilinear
+                            dragLayer.isHidden = false
+                            selectionCommitState = .awaitingRender(pdfRenderGeneration)
+                        }
+                    }
+                }
             } else {
                 lassoPolygon = []
                 orientedSelectionCorners = nil
                 selectionCumulativeAngle = 0
             }
             updateOutline()
-            invalidateCache()
+            if !skipInvalidate {
+                invalidateCache()
+            }
             CATransaction.commit()
         }
         if let newSelection, !newSelection.isEmpty {
@@ -8009,6 +8096,17 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             model.selectObjects(in: content, page: pageIndex, id: shape.id, group: shape.groupID)
             return
         }
+        // Tap inside any color-filled region (single closed shape/loop or multi-stroke fill):
+        // selects both the fill region AND its outer contour stroke(s).
+        if let fillHit = filledRegionHit(at: point, in: content) {
+            model.selectionCanvas = self
+            if fillHit.strokeIDs.count > 1 {
+                model.selectStrokes(ids: fillHit.strokeIDs, in: content, page: pageIndex)
+            } else {
+                model.selectObjects(in: content, page: pageIndex, id: fillHit.stroke.id, group: fillHit.stroke.groupID)
+            }
+            return
+        }
         // Also allow tapping the protruding portion of a cross-page image, text box, or shape rendered on this page!
         for slice in crossPageOverflow {
             let np = CGPoint(x: point.x - slice.offset.x, y: point.y - slice.offset.y)
@@ -8055,6 +8153,14 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 return BrushMath.strokeHit($0, center: np, radius: shapeHitRadius)
             }) {
                 model.selectObjects(in: neighborContent, page: slice.sourcePage, id: shape.id, group: shape.groupID)
+                return
+            }
+            if let fillHit = filledRegionHit(at: np, in: neighborContent) {
+                if fillHit.strokeIDs.count > 1 {
+                    model.selectStrokes(ids: fillHit.strokeIDs, in: neighborContent, page: slice.sourcePage)
+                } else {
+                    model.selectObjects(in: neighborContent, page: slice.sourcePage, id: fillHit.stroke.id, group: fillHit.stroke.groupID)
+                }
                 return
             }
         }
@@ -8207,6 +8313,75 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         return hitShapeVertexIndex(at: pt) != nil || hitTestsActiveSelection(pt)
     }
 
+    /// Hit-tests editable filled strokes (single closed shapes/loops AND multi-stroke fill regions)
+    /// by interior containment (`.evenOdd`, respecting holes), preferring the innermost filled region
+    /// at `point`. For multi-stroke fill regions, returns both the fill AND its editable outer contour strokes.
+    private func filledRegionHit(at point: CGPoint, in pageContent: PageContent) -> (stroke: InkStroke, strokeIDs: Set<UUID>)? {
+        var bestMatch: (stroke: InkStroke, area: CGFloat, index: Int)? = nil
+        for (idx, stroke) in pageContent.strokes.enumerated() {
+            guard stroke.shapeFilled == true, isEditable(stroke.layerID) else { continue }
+            let rough = InkGeometry.strokeBounds(stroke).insetBy(dx: -4, dy: -4)
+            guard rough.contains(point) else { continue }
+            let path = StrokeRenderer.closedFillPath(for: stroke)
+            guard path.contains(point, using: .evenOdd) else { continue }
+            let box = path.boundingBoxOfPath
+            let area = max(1, box.width * box.height)
+            if let current = bestMatch {
+                if area < current.area * 0.98 || (abs(area - current.area) <= current.area * 0.02 && idx > current.index) {
+                    bestMatch = (stroke, area, idx)
+                }
+            } else {
+                bestMatch = (stroke, area, idx)
+            }
+        }
+        guard let match = bestMatch else { return nil }
+        let hit = match.stroke
+        var ids: Set<UUID> = [hit.id]
+        if hit.isFillOnlyRegion == true {
+            let editableStrokeIDs = Set(pageContent.strokes.filter { isEditable($0.layerID) }.map(\.id))
+            if let recorded = hit.fillContourStrokeIDs {
+                for cid in recorded where editableStrokeIDs.contains(cid) {
+                    ids.insert(cid)
+                }
+            }
+            if ids.count == 1, hit.points.count >= 3 {
+                let fillPts = hit.points.map(\.cgPoint)
+                let fillBox = InkGeometry.bounds(of: fillPts).insetBy(dx: -18, dy: -18)
+                for candidate in pageContent.strokes {
+                    guard candidate.id != hit.id,
+                          candidate.isFillOnlyRegion != true,
+                          isEditable(candidate.layerID),
+                          !candidate.points.isEmpty else { continue }
+                    guard InkGeometry.strokeBounds(candidate).intersects(fillBox) else { continue }
+                    let tol = CGFloat(max(12.0, candidate.baseWidth * 3.0))
+                    let step = max(1, candidate.points.count / 24)
+                    var nearCount = 0
+                    var sampledCount = 0
+                    var i = 0
+                    while i < candidate.points.count {
+                        let p = candidate.points[i].cgPoint
+                        sampledCount += 1
+                        var hitEdge = false
+                        for j in 0..<fillPts.count {
+                            let a = fillPts[j]
+                            let b = fillPts[(j + 1) % fillPts.count]
+                            if CGFloat(BrushMath.distance(from: p, toSegment: a, b)) <= tol {
+                                hitEdge = true
+                                break
+                            }
+                        }
+                        if hitEdge { nearCount += 1 }
+                        i += step
+                    }
+                    if nearCount >= 2 || (sampledCount > 0 && Double(nearCount) / Double(sampledCount) >= 0.25) {
+                        ids.insert(candidate.id)
+                    }
+                }
+            }
+        }
+        return (hit, ids)
+    }
+
     /// True if `pagePt` lies inside the active lasso loop, its padded selection bounds, or along a selected shape/line.
     func hitTestsActiveSelection(_ pagePt: CGPoint) -> Bool {
         guard let sel = selection, !sel.isEmpty else { return false }
@@ -8214,6 +8389,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             if controlHit(pagePt) != nil { return true }
             let lineHitRadius = max(18.0 / Double(max(scaleX * zoomRenderScale, 0.25)), 12.0)
             if BrushMath.strokeHit(shape, center: pagePt, radius: lineHitRadius) { return true }
+            if shape.shapeFilled == true && StrokeRenderer.closedFillPath(for: shape).contains(pagePt, using: .evenOdd) {
+                return true
+            }
             return InkGeometry.pointInPolygon(pagePt, polygon: lassoPolygon)
         }
         if rotatableSingleSelected { return controlHit(pagePt) != nil || InkGeometry.pointInPolygon(pagePt, polygon: lassoPolygon) }
@@ -11651,11 +11829,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 }
             } else if isDrawingLasso {
                 if settings.rectangularLasso { updateRectangle(to: point) }
-                if lassoMaxViewTravel * zoomRenderScale >= 4 { finishLasso() }
+                if lassoMaxViewTravel * zoomRenderScale >= 6 { finishLasso() }
                 else {
                     lassoPolygon = []
-                    if active.type == .pencil, let model = textModel {
-                        resolveTap(at: lassoTouchStartView, pencil: true, model: model)
+                    if let model = textModel {
+                        resolveTap(at: lassoTouchStartView, pencil: active.type == .pencil, model: model)
                     }
                 }
             }

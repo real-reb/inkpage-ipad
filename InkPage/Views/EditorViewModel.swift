@@ -1702,9 +1702,16 @@ final class EditorViewModel: ObservableObject {
 
     func setSelectionFillColor(hex: String?) {
         guard let sel = selection, !sel.strokeIDs.isEmpty else { return }
+        var removedFillIDs: Set<UUID> = []
         mutateContent(page: sel.pageIndex) { content in
+            let hasAlreadyFilled = content.strokes.contains {
+                sel.strokeIDs.contains($0.id) && $0.shapeFilled == true
+            }
             for i in content.strokes.indices where sel.strokeIDs.contains(content.strokes[i].id) {
-                guard content.strokes[i].shapeFilled == true || content.strokes[i].isClosedFillable else { continue }
+                let isTarget = hasAlreadyFilled
+                    ? (content.strokes[i].shapeFilled == true)
+                    : (content.strokes[i].shapeFilled == true || content.strokes[i].isClosedFillable)
+                guard isTarget else { continue }
                 if let hex, !hex.isEmpty {
                     let wasFilled = content.strokes[i].shapeFilled == true
                     content.strokes[i].shapeFilled = true
@@ -1719,15 +1726,37 @@ final class EditorViewModel: ObservableObject {
                     content.strokes[i].shapeFillOpacity = nil
                 }
             }
-            content.strokes.removeAll { sel.strokeIDs.contains($0.id) && $0.isFillOnlyRegion == true && $0.shapeFilled != true }
+            if hex == nil || hex?.isEmpty == true {
+                for s in content.strokes where sel.strokeIDs.contains(s.id) && s.isFillOnlyRegion == true && s.shapeFilled != true {
+                    removedFillIDs.insert(s.id)
+                }
+                content.strokes.removeAll { removedFillIDs.contains($0.id) }
+            }
+        }
+        if !removedFillIDs.isEmpty, var updatedSel = selection {
+            updatedSel.strokeIDs.subtract(removedFillIDs)
+            if updatedSel.isEmpty {
+                clearSelection()
+            } else {
+                selection = updatedSel
+                if selectionCanvas?.pageIndex == updatedSel.pageIndex {
+                    selectionCanvas?.adoptSelection(updatedSel)
+                }
+            }
         }
     }
 
     func setSelectionFillStyle(tool: ToolKind, opacity: Double? = nil) {
         guard let sel = selection, !sel.strokeIDs.isEmpty else { return }
         mutateContent(page: sel.pageIndex) { content in
+            let hasAlreadyFilled = content.strokes.contains {
+                sel.strokeIDs.contains($0.id) && $0.shapeFilled == true
+            }
             for i in content.strokes.indices where sel.strokeIDs.contains(content.strokes[i].id) {
-                guard content.strokes[i].shapeFilled == true || content.strokes[i].isClosedFillable else { continue }
+                let isTarget = hasAlreadyFilled
+                    ? (content.strokes[i].shapeFilled == true)
+                    : (content.strokes[i].shapeFilled == true || content.strokes[i].isClosedFillable)
+                guard isTarget else { continue }
                 content.strokes[i].shapeFilled = true
                 content.strokes[i].shapeFillTool = tool
                 if let opacity {
@@ -1746,14 +1775,40 @@ final class EditorViewModel: ObservableObject {
         }
     }
 
-    func setSelectionFillOpacity(_ opacity: Double) {
+    func beginSelectionFillOpacityEdit() {
+        guard let sel = selection, !sel.strokeIDs.isEmpty else { return }
+        snapshotForUndo()
+    }
+
+    func setSelectionFillOpacity(_ opacity: Double, recordUndo: Bool = true) {
         guard let sel = selection, !sel.strokeIDs.isEmpty else { return }
         let clamped = BrushMath.clamp(opacity, 0.05, 1.0)
-        mutateContent(page: sel.pageIndex) { content in
+        let apply: (inout PageContent) -> Void = { content in
             for i in content.strokes.indices where sel.strokeIDs.contains(content.strokes[i].id) {
                 guard content.strokes[i].shapeFilled == true else { continue }
                 content.strokes[i].shapeFillOpacity = clamped
+                if content.strokes[i].isFillOnlyRegion == true {
+                    if content.strokes[i].effectiveFillTool == .highlighter {
+                        content.strokes[i].highlighterOpacity = clamped
+                    } else if content.strokes[i].effectiveFillTool == .pencil {
+                        content.strokes[i].pencilOpacity = clamped
+                    }
+                }
             }
+        }
+        if recordUndo {
+            mutateContent(page: sel.pageIndex, apply)
+        } else {
+            let before = ink.content(for: sel.pageIndex)
+            var content = before
+            apply(&content)
+            ink.setContent(content, for: sel.pageIndex)
+            if item.isWhiteboard && sel.pageIndex == 0 {
+                recordWhiteboardDiff(before: before, after: content)
+            }
+            _ = bumpPageRevision(sel.pageIndex)
+            inkVersion += 1
+            scheduleSave()
         }
     }
 
@@ -2328,6 +2383,65 @@ final class EditorViewModel: ObservableObject {
         guard !target.isEmpty, !target.bounds.isNull else { return }
         if settings.selectedTool != .lasso { settings.selectedTool = .lasso }
         selection = target
+        if let canvas = selectionCanvas, canvas.pageIndex == page {
+            if isFreshlyInserted {
+                let captured = canvas.captureStaticBackdropIfReady(forFreshSelection: target)
+                canvas.appliedContentRevision = pageRevision(for: page)
+                canvas.content = ink.content(for: page)
+                canvas.adoptSelection(
+                    target,
+                    preserveExcludedBackdrop: captured,
+                    presentFreshPreview: !target.imageIDs.isEmpty,
+                    skipInvalidate: true
+                )
+            } else {
+                canvas.adoptSelection(target)
+            }
+        }
+        isSelectionToolbarVisible = showTools
+    }
+
+    /// Selects a specific set of strokes on `page` (e.g., a multi-stroke fill region together with its outer contour strokes).
+    func selectStrokes(ids: Set<UUID>, in items: PageContent, page: Int, showTools: Bool = true) {
+        newlyInsertedSelectionIDs.removeAll()
+        var target = LassoSelection(pageIndex: page, bounds: .null)
+        var groupIDs: Set<UUID> = []
+        for stroke in items.strokes where ids.contains(stroke.id) && ink.isEditable(layerID: stroke.layerID) {
+            target.strokeIDs.insert(stroke.id)
+            target.bounds = target.bounds.union(InkGeometry.strokeBounds(stroke))
+            if let g = stroke.groupID { groupIDs.insert(g) }
+        }
+        if !groupIDs.isEmpty {
+            for stroke in items.strokes where !target.strokeIDs.contains(stroke.id) && ink.isEditable(layerID: stroke.layerID) {
+                if let g = stroke.groupID, groupIDs.contains(g) {
+                    target.strokeIDs.insert(stroke.id)
+                    target.bounds = target.bounds.union(InkGeometry.strokeBounds(stroke))
+                }
+            }
+            for image in items.images where ink.isEditable(layerID: image.layerID) {
+                if let g = image.groupID, groupIDs.contains(g) {
+                    target.imageIDs.insert(image.id)
+                    let rect = CGRect(x: image.x, y: image.y, width: image.width, height: image.height)
+                    target.bounds = target.bounds.union(StrokeRenderer.rotatedBounds(rect, image.rotation))
+                }
+            }
+            for text in items.texts where ink.isEditable(layerID: text.layerID) {
+                if let g = text.groupID, groupIDs.contains(g) {
+                    target.textIDs.insert(text.id)
+                    target.bounds = target.bounds.union(StrokeRenderer.actualTextRect(text))
+                }
+            }
+            for tape in items.tapes where ink.isEditable(layerID: tape.layerID) {
+                if let g = tape.groupID, groupIDs.contains(g) {
+                    target.tapeIDs.insert(tape.id)
+                    target.bounds = target.bounds.union(InkGeometry.bounds(of: tape.points.map(\.cgPoint))
+                        .insetBy(dx: -tape.width / 2, dy: -tape.width / 2))
+                }
+            }
+        }
+        guard !target.isEmpty, !target.bounds.isNull else { return }
+        if settings.selectedTool != .lasso { settings.selectedTool = .lasso }
+        selection = target
         if selectionCanvas?.pageIndex == page { selectionCanvas?.adoptSelection(target) }
         isSelectionToolbarVisible = showTools
     }
@@ -2371,33 +2485,10 @@ final class EditorViewModel: ObservableObject {
         guard let clip = decodedClip else {
             // Fall back to pasting a clipboard image as an image annotation.
             if let image = UIPasteboard.general.image {
-                let thumbMax: CGFloat = 1600
-                let thumbScale = min(1, thumbMax / max(image.size.width, image.size.height, 1))
-                let thumbImg: UIImage
-                if thumbScale < 1 {
-                    let sz = CGSize(width: image.size.width * thumbScale, height: image.size.height * thumbScale)
-                    let fmt = UIGraphicsImageRendererFormat()
-                    fmt.scale = 1
-                    thumbImg = UIGraphicsImageRenderer(size: sz, format: fmt).image { _ in
-                        image.draw(in: CGRect(origin: .zero, size: sz))
-                    }
-                } else {
-                    thumbImg = image
-                }
-                guard let jpeg = thumbImg.jpegData(compressionQuality: 0.84) else { return }
                 let origin = target
                 let width = min(360.0, image.size.width / 2)
                 let height = width * image.size.height / max(image.size.width, 1)
-                let annotationID = UUID()
-                let hdFilename = store.saveHighResImage(image, for: item, id: annotationID)
-                let annotation = ImageAnnotation(roundedMedia: !UserDefaults.standard.bool(forKey:"sharpMedia"),
-                        id: annotationID,
-                        imageBase64: jpeg.base64EncodedString(),
-                        sourceImageFilename: hdFilename,
-                        x: origin.x, y: origin.y, width: width, height: height,
-                        layerID: ink.activeLayer.id)
-                mutateContent(page: destination) { $0.images.append(annotation) }
-                selectObjects(in: PageContent(images: [annotation]), page: destination, showTools: false, isFreshlyInserted: true)
+                prepareAndInsertImage(image, targetPage: destination, origin: origin, width: width, height: height, showTools: false)
             } else if let text = UIPasteboard.general.string, !text.isEmpty {
                 insertTextAnnotation(text, at: target, page: destination)
             }
@@ -2586,9 +2677,13 @@ final class EditorViewModel: ObservableObject {
         defer { finishTrace() }
         guard let selection else { return }
         mutateContent(page: selection.pageIndex) { content in
+            let hasOutlineStrokes = content.strokes.contains {
+                selection.strokeIDs.contains($0.id) && $0.isFillOnlyRegion != true
+            }
             content.strokes = content.strokes.map { stroke in
                 guard selection.strokeIDs.contains(stroke.id),
                       stroke.tool != .highlighter else { return stroke }
+                if hasOutlineStrokes && stroke.isFillOnlyRegion == true { return stroke }
                 var copy = stroke; copy.colorHex = hex; return copy
             }
             content.texts = content.texts.map { text in
@@ -3201,27 +3296,6 @@ final class EditorViewModel: ObservableObject {
 
     func insertImage(_ image: UIImage) {
         guard ink.isEditable(layerID: ink.activeLayer.id) else { errorMessage = L10n("请先选择可编辑图层"); return }
-        let finishTrace = traceMutation()
-        defer { finishTrace() }
-        let maxDimension: CGFloat = 1600
-        let scale = min(1, maxDimension / max(image.size.width, image.size.height, 1))
-        let resized: UIImage
-        if scale < 1 {
-            let size = CGSize(width: image.size.width * scale,
-                              height: image.size.height * scale)
-            let format = UIGraphicsImageRendererFormat()
-            format.scale = 1
-            resized = UIGraphicsImageRenderer(size: size, format: format).image { _ in
-                image.draw(in: CGRect(origin: .zero, size: size))
-            }
-        } else {
-            resized = image
-        }
-        guard let data = resized.jpegData(compressionQuality: 0.84) else {
-            errorMessage = L10n("图片处理失败。")
-            return
-        }
-
         let aspect = image.size.height / max(image.size.width, 1)
         let targetX: CGFloat
         let targetY: CGFloat
@@ -3263,21 +3337,109 @@ final class EditorViewModel: ObservableObject {
             targetY = (pSize.height - height) / 2
         }
 
-        let annotationID = UUID()
-        let hdFilename = store.saveHighResImage(image, for: item, id: annotationID)
-        let annotation = ImageAnnotation(roundedMedia: !UserDefaults.standard.bool(forKey:"sharpMedia"),
-            id: annotationID,
-            imageBase64: data.base64EncodedString(),
-            sourceImageFilename: hdFilename,
-            x: targetX,
-            y: targetY,
+        prepareAndInsertImage(
+            image,
+            targetPage: insertPage,
+            origin: CGPoint(x: targetX, y: targetY),
             width: width,
             height: width * aspect,
-            layerID: ink.activeLayer.id)
-        mutateContent(page: insertPage) { content in
-            content.images.append(annotation)
+            showTools: true
+        )
+    }
+
+    /// Resizes, pre-decodes, and Base64-encodes an image off the main thread so picker dismissal and canvas drag never stall;
+    /// persists the full high-resolution source copy asynchronously in the background without triggering a canvas redraw.
+    private func prepareAndInsertImage(
+        _ image: UIImage,
+        targetPage: Int,
+        origin: CGPoint,
+        width: CGFloat,
+        height: CGFloat,
+        showTools: Bool
+    ) {
+        let activeLayerID = ink.activeLayer.id
+        let roundedMedia = !UserDefaults.standard.bool(forKey: "sharpMedia")
+        let annotationID = UUID()
+        let itemSnapshot = item
+        let storeRef = store
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let maxDimension: CGFloat = 1600
+            let scale = min(1, maxDimension / max(image.size.width, image.size.height, 1))
+            let resized: UIImage
+            if scale < 1 || image.imageOrientation != .up || image.scale != 1 {
+                let size = CGSize(width: max(1, floor(image.size.width * scale)),
+                                  height: max(1, floor(image.size.height * scale)))
+                let format = UIGraphicsImageRendererFormat()
+                format.scale = 1
+                resized = UIGraphicsImageRenderer(size: size, format: format).image { _ in
+                    image.draw(in: CGRect(origin: .zero, size: size))
+                }
+            } else {
+                resized = image
+            }
+            guard let data = resized.jpegData(compressionQuality: 0.84) else {
+                DispatchQueue.main.async {
+                    self?.errorMessage = L10n("图片处理失败。")
+                }
+                return
+            }
+            let base64 = data.base64EncodedString()
+            let decoded = resized.preparingForDisplay() ?? resized
+            StrokeRenderer.cacheImage(decoded, for: annotationID)
+
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                let finishTrace = self.traceMutation()
+                defer { finishTrace() }
+                let annotation = ImageAnnotation(
+                    roundedMedia: roundedMedia,
+                    id: annotationID,
+                    imageBase64: base64,
+                    sourceImageFilename: nil,
+                    x: origin.x,
+                    y: origin.y,
+                    width: width,
+                    height: height,
+                    layerID: activeLayerID
+                )
+                self.mutateContent(page: targetPage) { content in
+                    content.images.append(annotation)
+                }
+                self.selectObjects(
+                    in: PageContent(images: [annotation]),
+                    page: targetPage,
+                    showTools: showTools,
+                    isFreshlyInserted: true
+                )
+
+                // Persist the high-resolution copy asynchronously without blocking UI or invalidating the canvas.
+                DispatchQueue.global(qos: .utility).async { [weak self] in
+                    guard let hdFilename = storeRef.saveHighResImage(image, for: itemSnapshot, id: annotationID) else { return }
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self else { return }
+                        // Locate the annotation (it may have been dragged to another page in the meantime).
+                        var pageContent = self.ink.content(for: targetPage)
+                        if let idx = pageContent.images.firstIndex(where: { $0.id == annotationID }) {
+                            pageContent.images[idx].sourceImageFilename = hdFilename
+                            self.ink.setContent(pageContent, for: targetPage)
+                            self.scheduleSave()
+                            return
+                        }
+                        for key in self.ink.imagePages.keys {
+                            guard let pIdx = Int(key), pIdx != targetPage else { continue }
+                            var other = self.ink.content(for: pIdx)
+                            if let idx = other.images.firstIndex(where: { $0.id == annotationID }) {
+                                other.images[idx].sourceImageFilename = hdFilename
+                                self.ink.setContent(other, for: pIdx)
+                                self.scheduleSave()
+                                return
+                            }
+                        }
+                    }
+                }
+            }
         }
-        selectObjects(in: PageContent(images: [annotation]), page: insertPage, isFreshlyInserted: true)
     }
 
     // MARK: Layers

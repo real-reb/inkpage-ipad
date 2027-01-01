@@ -1045,6 +1045,7 @@ private struct EditorWorkspaceView: View {
         .sheet(isPresented: $showingPhotoPicker) {
             PhotoLibraryPicker(
                 selectionLimit: 1,
+                normalizeOrientation: false,
                 onPick: { images in
                     if let first = images.first {
                         activeViewModel.insertImage(first)
@@ -4106,6 +4107,35 @@ private struct EditorWorkspaceView: View {
                         .hoverEffect(.highlight)
                         .accessibilityLabel("变粗")
                     }
+
+                    if activeViewModel.selectedHasFilledStroke {
+                        Divider()
+
+                        HStack(spacing: 10) {
+                            Text("填充不透明度")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(.secondary)
+                                .fixedSize()
+                            Slider(
+                                value: Binding(
+                                    get: { activeViewModel.selectedFillOpacity },
+                                    set: { activeViewModel.setSelectionFillOpacity($0, recordUndo: false) }
+                                ),
+                                in: 0.05...1.0,
+                                step: 0.02,
+                                onEditingChanged: { editing in
+                                    if editing {
+                                        activeViewModel.beginSelectionFillOpacityEdit()
+                                    }
+                                }
+                            )
+                            .tint(Color.markAccent)
+                            Text("\(Int((activeViewModel.selectedFillOpacity * 100).rounded()))%")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .frame(width: 40, alignment: .trailing)
+                        }
+                    }
                 }
             }
         }
@@ -4205,16 +4235,22 @@ private struct EditorWorkspaceView: View {
 
                 if isFilled {
                     HStack(spacing: 10) {
-                        Text("不透明度")
+                        Text("填充不透明度")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
+                            .fixedSize()
                         Slider(
                             value: Binding(
                                 get: { activeViewModel.selectedFillOpacity },
-                                set: { activeViewModel.setSelectionFillOpacity($0) }
+                                set: { activeViewModel.setSelectionFillOpacity($0, recordUndo: false) }
                             ),
-                            in: 0.08...1.0,
-                            step: 0.02
+                            in: 0.05...1.0,
+                            step: 0.02,
+                            onEditingChanged: { editing in
+                                if editing {
+                                    activeViewModel.beginSelectionFillOpacityEdit()
+                                }
+                            }
                         )
                         .tint(Color.markAccent)
                         Text("\(Int((activeViewModel.selectedFillOpacity * 100).rounded()))%")

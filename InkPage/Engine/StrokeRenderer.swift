@@ -810,6 +810,13 @@ enum StrokeRenderer {
         return decoded
     }
 
+    static func cacheImage(_ image: UIImage, for id: UUID) {
+        let key = id.uuidString as NSString
+        let bytes = image.cgImage.map { $0.bytesPerRow * $0.height }
+            ?? Int(max(1, image.size.width * image.scale) * max(1, image.size.height * image.scale) * 4)
+        imageCache.setObject(image, forKey: key, cost: max(1, bytes))
+    }
+
     /// Builds a C1-continuous closed quadratic midpoint Bézier CGPath for smooth anti-aliased freehand image cropping.
     static func smoothClosedCropPath(_ pts: [CGPoint]) -> CGPath {
         let path = CGMutablePath()

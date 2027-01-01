@@ -7,6 +7,7 @@ import UniformTypeIdentifiers
 /// Live Photos, and iCloud-backed assets without failing silently on iPadOS.
 struct PhotoLibraryPicker: UIViewControllerRepresentable {
     var selectionLimit: Int = 1
+    var normalizeOrientation: Bool = true
     var onPick: ([UIImage]) -> Void
     var onError: ((String) -> Void)? = nil
 
@@ -18,7 +19,7 @@ struct PhotoLibraryPicker: UIViewControllerRepresentable {
         var config = PHPickerConfiguration()
         config.filter = .images
         config.selectionLimit = selectionLimit
-        config.preferredAssetRepresentationMode = .compatible
+        config.preferredAssetRepresentationMode = .current
         let picker = PHPickerViewController(configuration: config)
         picker.delegate = context.coordinator
         return picker
@@ -111,7 +112,7 @@ struct PhotoLibraryPicker: UIViewControllerRepresentable {
 
         private func normalizedImage(_ image: UIImage?) -> UIImage? {
             guard let image else { return nil }
-            if image.imageOrientation == .up { return image }
+            if !parent.normalizeOrientation || image.imageOrientation == .up { return image }
             let format = UIGraphicsImageRendererFormat()
             format.scale = max(1, image.scale)
             return UIGraphicsImageRenderer(size: image.size, format: format).image { _ in
