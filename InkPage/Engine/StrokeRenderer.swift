@@ -2054,29 +2054,38 @@ enum StrokeRenderer {
                 seed = seed &* 6364136223846793005 &+ 1442695040888963407
                 return Double(seed >> 32) / 4294967296.0
             }
-            // GoodNotes-inspired 2B graphite tooth: balanced fine-grain core with breathable paper pores even at heavy pressure.
-            let count = level == 3 ? 18 + (key / 8) * 8 : (4 + (key / 8) * 5) * (level + 1)
+            // Organic 2B graphite tooth: breathable density even at high concentration, with larger average
+            // granules, wider size variance, and intact random bitten circles/ellipses (never tilt-squashed).
+            let count = level == 3 ? 16 + (key / 8) * 6 : (4 + (key / 8) * 5) * (level + 1)
             let phase = level == 0 ? 0 : random() * 2 * Double.pi
             for i in 0..<count {
                 // Jittered golden angle keeps the core populated without a grid.
                 let angle = level == 0 ? 2 * Double.pi * random()
                     : phase + Double(i) * 2.39996323 + (random() - 0.5) * 0.48
                 let u = level == 0 ? random() : (Double(i) + random()) / Double(count)
-                let grainSize = level == 3 ? 0.023 + 0.048 * pow(random(), 1.45) : 0.0
-                let radius = level == 3 ? (0.49 - grainSize) * pow(u, 0.72) : 0.47 * pow(u, level == 0 ? 0.61 : 0.69)
+                let grainSize = level == 3 ? 0.024 + 0.072 * pow(random(), 1.18) : 0.0
+                let radius = level == 3 ? max(0.0, (0.50 - grainSize) * pow(u, 0.70)) : 0.47 * pow(u, level == 0 ? 0.61 : 0.69)
                 let x = radius * cos(angle), y = radius * sin(angle)
                 let r = level == 3 ? grainSize : (0.032 + random() * 0.051) * (level == 2 ? 0.71 : (level == 1 ? 0.83 : 1))
                 let start = random() * 2 * Double.pi
-                let gap = random() < 0.62 ? 0.28 + 1.4 * random() : 0
-                let center = CGPoint(x:x,y:y)
-                path.move(to:CGPoint(x:x+r*cos(start),y:y+r*sin(start)))
-                path.addArc(center:center,radius:r,startAngle:start,
-                            endAngle:start+2*Double.pi-gap,clockwise:false)
+                let gap = random() < 0.66 ? 0.30 + 1.45 * random() : 0
+                // Random per-granule ellipticity (some round, some softly oval) at independent orientation.
+                let aspect = level == 3 ? (0.74 + 0.52 * random()) : 1.0
+                let grainRot = level == 3 ? (random() * 2 * Double.pi) : 0.0
+                let grainPath = CGMutablePath()
+                grainPath.move(to: CGPoint(x: r * cos(start), y: r * sin(start)))
+                grainPath.addArc(center: .zero, radius: r, startAngle: start,
+                                 endAngle: start + 2 * Double.pi - gap, clockwise: false)
                 if gap > 0 {
                     let bite = r * (0.08 + 0.62 * random())
-                    path.addLine(to:CGPoint(x:x+bite*cos(start-gap/2),y:y+bite*sin(start-gap/2)))
+                    grainPath.addLine(to: CGPoint(x: bite * cos(start - gap / 2), y: bite * sin(start - gap / 2)))
                 }
-                path.closeSubpath()
+                grainPath.closeSubpath()
+                var tf = CGAffineTransform(translationX: x, y: y)
+                if level == 3 {
+                    tf = tf.rotated(by: grainRot).scaledBy(x: aspect, y: 1.0 / aspect)
+                }
+                path.addPath(grainPath, transform: tf)
             }
             return path
         }
@@ -2173,6 +2182,8 @@ enum StrokeRenderer {
             guard let c = CGContext(data:nil, width:side, height:side, bitsPerComponent:8,
                                     bytesPerRow:0, space:CGColorSpaceCreateDeviceRGB(),
                                     bitmapInfo:CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+            c.setAllowsAntialiasing(true)
+            c.setShouldAntialias(true)
             let d = CGFloat(side)
             c.translateBy(x:d/2,y:d/2)
             c.scaleBy(x:d/1.28,y:d/1.28)
@@ -2186,7 +2197,7 @@ enum StrokeRenderer {
     }
     private static let atlases:NSCache<NSString,DustAtlas> = {
         let cache = NSCache<NSString,DustAtlas>()
-        cache.totalCostLimit = 48 * 1024 * 1024
+        cache.totalCostLimit = 96 * 1024 * 1024
         cache.countLimit = 16
         return cache
     }()
@@ -2275,12 +2286,12 @@ enum StrokeRenderer {
         let level = stroke.inkVersion == 11 ? 3 : (stroke.inkVersion == 8 ? tier(stroke.baseWidth) : 0)
         let dust = particles(level)
         let footprint = stroke.baseWidth * pixelScale * 2.88
-        // Minimum 64x64 sprite resolution preserves crisp individual graphite granules & paper pores even during zoomed-out lasso drags!
-        let side = footprint <= 64 ? 64 : (footprint <= 128 ? 128 : (footprint <= 256 ? 256 : 512))
+        // Match MetalLiveInkView's crisp 256x256 GPU atlas (512x512 at extreme zoom) with high-quality
+        // interpolation so lifted pencil strokes on PDF pages NEVER soften or blur compared to live GPU ink!
+        let side = footprint <= 256 ? 256 : 512
         let sprites = (!forceVector && (context.width > 0 || stream != nil || preferSprites))
             ? atlas(stroke.colorHex,ink:ink.cgColor,level:level,side:side) : nil
-        if sprites != nil { context.interpolationQuality = .medium }
-        let soft = stroke.inkVersion == 9 || stroke.inkVersion == 11
+        if sprites != nil { context.interpolationQuality = .high }
         func stamp(_ p:InkPoint, _ index:Int, _ direction: Double? = nil) {
             guard clip.contains(p.cgPoint) else { return }
             let hasP = BrushMath.pencilHasPressure(stroke)
@@ -2298,30 +2309,34 @@ enum StrokeRenderer {
             var hash = UInt32(truncatingIfNeeded:index) &+ (stroke.graphiteSeed ?? 0)
             hash = (hash ^ (hash >> 16)) &* 0x7feb352d
             hash = (hash ^ (hash >> 15)) &* 0x846ca68b
-            let key = band * 8 + Int(hash >> 29)
-            let finalAlpha = BrushMath.clamp(app.baseAlpha * profile.alphaScale, 0.04, 0.98)
-            context.setAlpha(CGFloat(finalAlpha) * opacity * (p.time > cursor ? 0.22 : 1))
-            let rx = profile.rx, ry = profile.ry
-            let isAngled = abs(rx - ry) > 1e-4 || abs(profile.angle) > 1e-4
-            if let image = sprites?.image(key) {
-                if isAngled {
+            let baseFinalAlpha = BrushMath.clamp(app.baseAlpha * profile.alphaScale, 0.04, 0.98)
+            let timeAlpha: CGFloat = (p.time > cursor ? 0.22 : 1)
+            let subs = BrushMath.pencilEnvelopeSubStamps(profile: profile, baseHash: hash)
+            for sub in subs {
+                let subHash = (hash ^ sub.seedMix) &* 0x846ca68b
+                let key = min(63, max(0, band * 8 + Int(subHash >> 29)))
+                let subAlpha = CGFloat(BrushMath.clamp(baseFinalAlpha * sub.alphaScale, 0.03, 0.98)) * opacity * timeAlpha
+                context.setAlpha(subAlpha)
+                let r = sub.radius
+                let cx = p.x + sub.offsetX
+                let cy = p.y + sub.offsetY
+                if let image = sprites?.image(key) {
                     context.saveGState()
-                    context.translateBy(x: p.x, y: p.y)
-                    context.rotate(by: profile.angle)
-                    context.draw(image, in: CGRect(x: -rx, y: -ry, width: rx * 2, height: ry * 2))
+                    context.translateBy(x: cx, y: cy)
+                    context.rotate(by: sub.rotation)
+                    context.draw(image, in: CGRect(x: -r, y: -r, width: r * 2, height: r * 2))
                     context.restoreGState()
                 } else {
-                    context.draw(image, in: CGRect(x: p.x - rx, y: p.y - ry, width: rx * 2, height: ry * 2))
+                    context.saveGState()
+                    context.translateBy(x: cx, y: cy)
+                    context.rotate(by: sub.rotation)
+                    let sc = r / 0.64
+                    context.scaleBy(x: sc, y: sc)
+                    context.addPath(dust[key])
+                    context.fillPath()
+                    context.restoreGState()
                 }
-                return
             }
-            context.saveGState()
-            context.translateBy(x: p.x, y: p.y)
-            if isAngled { context.rotate(by: profile.angle) }
-            context.scaleBy(x: rx / 0.64, y: ry / 0.64)
-            context.addPath(dust[key])
-            context.fillPath()
-            context.restoreGState()
         }
         let step = max(0.04,stroke.baseWidth * (level == 3 ? 0.25 : (level == 0 ? 0.25 : 0.22)))
         if BrushMath.pencilDashAllowsStamp(style: stroke.lineStyle, arcDist: 0.0, baseWidth: stroke.baseWidth, step: step) {

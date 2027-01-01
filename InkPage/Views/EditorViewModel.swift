@@ -1287,6 +1287,146 @@ final class EditorViewModel: ObservableObject {
         duplicatePage(at: currentPage)
     }
 
+    /// Expands page margins ("页面留白 / 拓展页面") for a single page or all pages while shifting all
+    /// existing annotations (strokes, shapes, texts, images, tapes, PDF markups) by `(+left, +top)` so
+    /// annotations stay pixel-locked to their original PDF content. Fully undoable in a single step.
+    func expandPageMargins(
+        pageIndex: Int,
+        leftRatio: CGFloat,
+        rightRatio: CGFloat,
+        topRatio: CGFloat,
+        bottomRatio: CGFloat,
+        applyToAllPages: Bool,
+        usePageTemplate: Bool
+    ) {
+        let finishTrace = traceMutation("expandPageMargins(page:\(pageIndex),all:\(applyToAllPages))")
+        defer { finishTrace() }
+        guard !item.isWhiteboard, let currentDoc = document, currentDoc.pageCount > 0 else { return }
+        let lR = max(0, min(2.0, leftRatio))
+        let rR = max(0, min(2.0, rightRatio))
+        let tR = max(0, min(2.0, topRatio))
+        let bR = max(0, min(2.0, bottomRatio))
+        guard lR > 0.001 || rR > 0.001 || tR > 0.001 || bR > 0.001 else { return }
+
+        let targetIndices: [Int]
+        if applyToAllPages {
+            targetIndices = Array(0..<currentDoc.pageCount)
+        } else {
+            guard pageIndex >= 0, pageIndex < currentDoc.pageCount else { return }
+            targetIndices = [pageIndex]
+        }
+
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        flushPendingPDFWrites()
+        snapshotPageOperationForUndo(targetPage: pageIndex)
+
+        var insetsByPage: [Int: UIEdgeInsets] = [:]
+        var stylesByPage: [Int: PaperStyle] = [:]
+        for p in targetIndices {
+            guard let pg = currentDoc.page(at: p) else { continue }
+            let sz = pg.bounds(for: .cropBox).size
+            let ins = UIEdgeInsets(
+                top: (sz.height * tR).rounded(),
+                left: (sz.width * lR).rounded(),
+                bottom: (sz.height * bR).rounded(),
+                right: (sz.width * rR).rounded()
+            )
+            insetsByPage[p] = ins
+            stylesByPage[p] = ink.effectivePaperStyle(for: p)
+        }
+        guard let expandedDoc = DocumentStore.expandPDFPages(
+            in: currentDoc,
+            insetsByPage: insetsByPage,
+            paperStyleByPage: stylesByPage,
+            fillMarginsWithPaperStyle: usePageTemplate
+        ) else {
+            _ = undoStack.popLast()
+            updateUndoFlags()
+            errorMessage = L10n("拓展页面失败，请稍后重试。")
+            return
+        }
+
+        guard store.replacePDFDocument(expandedDoc, for: item) else {
+            _ = undoStack.popLast()
+            updateUndoFlags()
+            errorMessage = store.errorMessage ?? L10n("保存拓展后的页面失败。")
+            return
+        }
+        PDFThumbnailDocumentCache.shared.invalidate(url: store.pdfURL(for: item))
+
+        // Shift all existing annotations on expanded pages by (+left, +top) in top-left page coordinates.
+        for p in targetIndices {
+            guard let ins = insetsByPage[p] else { continue }
+            let dx = Double(ins.left)
+            let dy = Double(ins.top)
+            guard abs(dx) > 0.01 || abs(dy) > 0.01 else { continue }
+            var pageContent = ink.content(for: p)
+            if pageContent.isEmpty { continue }
+
+            for i in pageContent.strokes.indices {
+                for j in pageContent.strokes[i].points.indices {
+                    pageContent.strokes[i].points[j].x += dx
+                    pageContent.strokes[i].points[j].y += dy
+                }
+                if var c1 = pageContent.strokes[i].curveControl1 {
+                    c1.x += dx; c1.y += dy
+                    pageContent.strokes[i].curveControl1 = c1
+                }
+                if var c2 = pageContent.strokes[i].curveControl2 {
+                    c2.x += dx; c2.y += dy
+                    pageContent.strokes[i].curveControl2 = c2
+                }
+                if var holes = pageContent.strokes[i].fillHolePolygons {
+                    for h in holes.indices {
+                        for k in holes[h].indices {
+                            holes[h][k].x += dx
+                            holes[h][k].y += dy
+                        }
+                    }
+                    pageContent.strokes[i].fillHolePolygons = holes
+                }
+                if var spine = pageContent.strokes[i].bakedSpine {
+                    for s in spine.indices {
+                        spine[s].x += dx
+                        spine[s].y += dy
+                    }
+                    pageContent.strokes[i].bakedSpine = spine
+                }
+            }
+            for i in pageContent.texts.indices {
+                pageContent.texts[i].x += dx
+                pageContent.texts[i].y += dy
+            }
+            for i in pageContent.images.indices {
+                pageContent.images[i].x += dx
+                pageContent.images[i].y += dy
+            }
+            for i in pageContent.tapes.indices {
+                for j in pageContent.tapes[i].points.indices {
+                    pageContent.tapes[i].points[j].x += dx
+                    pageContent.tapes[i].points[j].y += dy
+                }
+            }
+            for i in pageContent.pdfMarkups.indices {
+                pageContent.pdfMarkups[i].rects = pageContent.pdfMarkups[i].rects.map {
+                    $0.offsetBy(dx: CGFloat(dx), dy: CGFloat(dy))
+                }
+            }
+            ink.setContent(pageContent, for: p)
+        }
+
+        clearSelection()
+        clearSearchHighlights()
+        document = expandedDoc
+        pageSession = UUID()
+        pageCount = expandedDoc.pageCount
+        item.pageCount = expandedDoc.pageCount
+        bumpAllPageRevisions()
+        inkVersion += 1
+        persistInk()
+        goToPage(min(pageIndex, max(0, pageCount - 1)))
+    }
+
     func duplicatePage(at index: Int) {
         let finishTrace = traceMutation()
         defer { finishTrace() }

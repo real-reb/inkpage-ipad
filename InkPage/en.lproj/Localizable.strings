@@ -1317,3 +1317,23 @@
 "（恢复 " = "(Restore ";
 "（恢复 %@）" = " (Restored %@)";
 "，录音 %d/%d 份" = ", %d/%d audio recordings";
+
+/* Page Margin Expansion */
+"页面留白（拓展页面）" = "Page Margins (Expand Page)";
+"左侧拓展" = "Expand Left";
+"右侧拓展" = "Expand Right";
+"两侧拓展" = "Expand Both Sides";
+"上下拓展" = "Expand Top & Bottom";
+"四周留白" = "Expand All Sides";
+"拓展设置 / 应用至所有页面…" = "Margin Settings / Apply to All Pages…";
+"左侧留白" = "Left Margin";
+"顶部留白" = "Top Margin";
+"底部留白" = "Bottom Margin";
+"留白区域套用纸张样式" = "Match Paper Style in Margins";
+"在拓展的空白区域延续当前页面的背景色与底纹模板" = "Extend the current page background color and paper template into expanded margins";
+"应用至所有页面" = "Apply to All Pages";
+"将按比例拓展全部 %d 页，并自动保持所有已有笔迹与批注位置不变" = "Proportionally expand all %d pages while keeping all existing ink and annotations anchored";
+"仅拓展当前第 %d 页，并自动保持本页笔迹与批注位置不变" = "Expand only page %d while keeping all existing ink and annotations anchored";
+"拓展页面失败，请稍后重试。" = "Failed to expand page margins. Please try again.";
+"保存拓展后的页面失败。" = "Failed to save expanded pages.";
+"第 %d / %d 页" = "Page %d / %d";

@@ -603,7 +603,7 @@ struct LibraryView: View {
                 searchIndex.refreshIndex(for: store.items, store: store, runBackgroundOCR: true)
             }
             .fileImporter(isPresented: $showingImporter,
-                          allowedContentTypes: [.pdf, .markableDocument, .notabilityNTB]
+                          allowedContentTypes: [.pdf, .image, .markableDocument, .notabilityNTB]
                               + ["md", "markdown", "ppt", "pptx", "doc", "docx"]
                                   .compactMap { UTType(filenameExtension: $0) },
                           allowsMultipleSelection: true) { result in
@@ -615,9 +615,12 @@ struct LibraryView: View {
                     let officeURLs = urls.filter {
                         ["ppt", "pptx", "doc", "docx"].contains($0.pathExtension.lowercased())
                     }
+                    let imageExts: Set<String> = ["png", "jpg", "jpeg", "heic", "heif", "webp", "gif", "bmp", "tif", "tiff"]
+                    let imageURLs = urls.filter { imageExts.contains($0.pathExtension.lowercased()) }
                     let pdfURLs = urls.filter {
-                        !["mark", "ntb", "md", "markdown", "ppt", "pptx", "doc", "docx"]
-                            .contains($0.pathExtension.lowercased())
+                        let ext = $0.pathExtension.lowercased()
+                        return !["mark", "ntb", "md", "markdown", "ppt", "pptx", "doc", "docx"].contains(ext)
+                            && !imageExts.contains(ext)
                     }
                     if !officeURLs.isEmpty {
                         convertOfficeFiles(officeURLs)
@@ -629,6 +632,28 @@ struct LibraryView: View {
                         pendingMarkdownURLs = DocumentStore.stageIncomingURLs(mdURLs)
                     }
                     var lastImported: LibraryItem?
+                    if !imageURLs.isEmpty {
+                        var loadedImages: [UIImage] = []
+                        for url in imageURLs {
+                            let scoped = url.startAccessingSecurityScopedResource()
+                            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                            if let data = try? Data(contentsOf: url), let img = UIImage(data: data) {
+                                loadedImages.append(img)
+                            }
+                        }
+                        if !loadedImages.isEmpty {
+                            let titlePrefix = imageURLs.count == 1
+                                ? imageURLs[0].deletingPathExtension().lastPathComponent
+                                : "图片笔记"
+                            if let imported = store.importScannedImages(
+                                loadedImages,
+                                titlePrefix: titlePrefix,
+                                folder: selectedFolder ?? "未分类"
+                            ) {
+                                lastImported = imported
+                            }
+                        }
+                    }
                     for url in markURLs {
                         if let imported = store.importMarkArchive(from: url, targetFolder: selectedFolder) {
                             lastImported = imported

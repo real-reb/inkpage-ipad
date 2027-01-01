@@ -196,13 +196,16 @@ final class MetalLiveInkView: UIView {
         scratchTextureSize = .zero
     }
 
-    /// 64-tile (8x8 x 128x128 = 1024x1024 r8Unorm, 1 MB) GPU sprite atlas baked directly from
-    /// `StrokeRenderer.dustPaths(level: 3)` (the exact Build-86 / GoodNotes organic bitten graphite granules
-    /// whose particle size scales 1:1 with brush width `r = width * 0.64`).
+    /// 64-tile (8x8 x 256x256 = 2048x2048 r8Unorm, 4 MB) GPU sprite atlas baked directly from
+    /// `StrokeRenderer.dustPaths(level: 3)` — matches `StrokeRenderer.drawDust` 256px sprite clarity 1:1
+    /// so live GPU ink and lifted static ink have identical razor-sharp graphite grain at every zoom.
+    private static let pencilAtlasTileSide = 256
+    private static let pencilAtlasGrid = 8
+
     static let sharedPencilDustAtlas: (texture: MTLTexture, sampler: MTLSamplerState)? = {
         guard let (device, _, _) = sharedResources else { return nil }
-        let tileSide = 128
-        let grid = 8
+        let tileSide = pencilAtlasTileSide
+        let grid = pencilAtlasGrid
         let atlasSide = tileSide * grid
         let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r8Unorm, width: atlasSide, height: atlasSide, mipmapped: false)
         desc.usage = [.shaderRead]
@@ -265,35 +268,42 @@ final class MetalLiveInkView: UIView {
         var hash = UInt32(truncatingIfNeeded: index) &+ (stroke.graphiteSeed ?? 0)
         hash = (hash ^ (hash >> 16)) &* 0x7feb352d
         hash = (hash ^ (hash >> 15)) &* 0x846ca68b
-        let key = min(63, max(0, band * 8 + Int(hash >> 29)))
-        let finalAlpha = BrushMath.clamp(app.baseAlpha * profile.alphaScale * alphaScale, 0.02, 0.98)
+        let baseFinalAlpha = BrushMath.clamp(app.baseAlpha * profile.alphaScale * alphaScale, 0.02, 0.98)
+        let tileF = Float(pencilAtlasTileSide)
+        let atlasF = Float(pencilAtlasTileSide * pencilAtlasGrid)
+        let subs = BrushMath.pencilEnvelopeSubStamps(profile: profile, baseHash: hash)
 
-        let rx = Float(profile.rx), ry = Float(profile.ry)
-        let ca = Float(cos(profile.angle)), sa = Float(sin(profile.angle))
-        let cx = Float(p.x), cy = Float(p.y)
-        let col = Float(key % 8)
-        let row = Float(key / 8)
-        let u0 = (col * 128.0 + 0.5) / 1024.0
-        let u1 = ((col + 1.0) * 128.0 - 0.5) / 1024.0
-        let v0 = (row * 128.0 + 0.5) / 1024.0
-        let v1 = ((row + 1.0) * 128.0 - 0.5) / 1024.0
-        let sh = SIMD4<Float>(0, rx, ry, Float(finalAlpha))
+        for sub in subs {
+            let subHash = (hash ^ sub.seedMix) &* 0x846ca68b
+            let key = min(63, max(0, band * 8 + Int(subHash >> 29)))
+            let finalAlpha = BrushMath.clamp(baseFinalAlpha * sub.alphaScale, 0.02, 0.98)
+            let r = Float(sub.radius)
+            let ca = Float(cos(sub.rotation)), sa = Float(sin(sub.rotation))
+            let cx = Float(p.x + sub.offsetX), cy = Float(p.y + sub.offsetY)
+            let col = Float(key % pencilAtlasGrid)
+            let row = Float(key / pencilAtlasGrid)
+            let u0 = (col * tileF + 0.5) / atlasF
+            let u1 = ((col + 1.0) * tileF - 0.5) / atlasF
+            let v0 = (row * tileF + 0.5) / atlasF
+            let v1 = ((row + 1.0) * tileF - 0.5) / atlasF
+            let sh = SIMD4<Float>(0, r, r, Float(finalAlpha))
 
-        @inline(__always)
-        func corner(_ lx: Float, _ ly: Float, _ u: Float, _ v: Float) -> InkGPUVertex {
-            InkGPUVertex(xyuv: SIMD4<Float>(cx + lx * ca - ly * sa, cy + lx * sa + ly * ca, u, v), shape: sh)
+            @inline(__always)
+            func corner(_ lx: Float, _ ly: Float, _ u: Float, _ v: Float) -> InkGPUVertex {
+                InkGPUVertex(xyuv: SIMD4<Float>(cx + lx * ca - ly * sa, cy + lx * sa + ly * ca, u, v), shape: sh)
+            }
+            let tl = corner(-r, -r, u0, v0)
+            let bl = corner(-r,  r, u0, v1)
+            let tr = corner( r, -r, u1, v0)
+            let br = corner( r,  r, u1, v1)
+            out.append(tl)
+            out.append(tl)
+            out.append(bl)
+            out.append(tr)
+            out.append(br)
+            out.append(br)
+            endTimes?.append(Float(p.time))
         }
-        let tl = corner(-rx, -ry, u0, v0)
-        let bl = corner(-rx,  ry, u0, v1)
-        let tr = corner( rx, -ry, u1, v0)
-        let br = corner( rx,  ry, u1, v1)
-        out.append(tl)
-        out.append(tl)
-        out.append(bl)
-        out.append(tr)
-        out.append(br)
-        out.append(br)
-        endTimes?.append(Float(p.time))
     }
 
     /// Walks a complete finished `InkStroke` and builds brush-scaled `drawDust` GPU stamp quads (for `MetalWhiteboardView`).

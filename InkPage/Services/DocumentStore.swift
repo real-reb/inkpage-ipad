@@ -633,6 +633,103 @@ final class DocumentStore: ObservableObject {
         return staged
     }
 
+    /// Expands one or more pages inside an existing PDFDocument by custom per-page `UIEdgeInsets` (in PDF points),
+    /// preserving vector PDF content, link annotations, and outline entries while optionally rendering the page's
+    /// paper template/background across the expanded margin region.
+    static func expandPDFPages(
+        in source: PDFDocument,
+        insetsByPage: [Int: UIEdgeInsets],
+        paperStyleByPage: [Int: PaperStyle],
+        fillMarginsWithPaperStyle: Bool
+    ) -> PDFDocument? {
+        let count = source.pageCount
+        guard count > 0, !insetsByPage.isEmpty else { return nil }
+        let data = NSMutableData()
+        guard let consumer = CGDataConsumer(data: data as CFMutableData) else { return nil }
+        var fallbackBox = CGRect(x: 0, y: 0, width: 595, height: 842)
+        guard let pdfCtx = CGContext(consumer: consumer, mediaBox: &fallbackBox, nil) else { return nil }
+
+        for pageIdx in 0..<count {
+            guard let page = source.page(at: pageIdx), let cgPage = page.pageRef else { continue }
+            let crop = page.bounds(for: .cropBox)
+            let ins = insetsByPage[pageIdx] ?? .zero
+            let hasExpand = ins.left > 0.5 || ins.right > 0.5 || ins.top > 0.5 || ins.bottom > 0.5
+            let newW = max(64, crop.width + ins.left + ins.right)
+            let newH = max(64, crop.height + ins.top + ins.bottom)
+            var box = CGRect(x: 0, y: 0, width: newW, height: newH)
+            pdfCtx.beginPage(mediaBox: &box)
+            let style = paperStyleByPage[pageIdx] ?? PaperStyle()
+            if hasExpand && fillMarginsWithPaperStyle && !style.isDefaultWhiteBackground {
+                pdfCtx.setFillColor(UIColor(hex: style.backgroundHex).cgColor)
+            } else {
+                pdfCtx.setFillColor(UIColor.white.cgColor)
+            }
+            pdfCtx.fill(box)
+
+            if hasExpand && fillMarginsWithPaperStyle && style.template != .none {
+                pdfCtx.saveGState()
+                pdfCtx.translateBy(x: 0, y: newH)
+                pdfCtx.scaleBy(x: 1, y: -1)
+                StrokeRenderer.drawTemplate(
+                    style,
+                    in: CGRect(x: 0, y: 0, width: newW, height: newH),
+                    context: pdfCtx
+                )
+                pdfCtx.restoreGState()
+            }
+
+            let contentRect = CGRect(x: ins.left, y: ins.bottom, width: crop.width, height: crop.height)
+            pdfCtx.saveGState()
+            pdfCtx.clip(to: contentRect)
+            pdfCtx.concatenate(cgPage.getDrawingTransform(.cropBox, rect: contentRect, rotate: 0, preserveAspectRatio: true))
+            pdfCtx.drawPDFPage(cgPage)
+            pdfCtx.restoreGState()
+            pdfCtx.endPage()
+        }
+        pdfCtx.closePDF()
+        guard let outDoc = PDFDocument(data: data as Data), outDoc.pageCount == count else { return nil }
+
+        // Preserve hyperlinks & PDF outline with per-page coordinate offsets
+        for pageIdx in 0..<count {
+            guard let srcPage = source.page(at: pageIdx),
+                  let dstPage = outDoc.page(at: pageIdx) else { continue }
+            let srcCrop = srcPage.bounds(for: .cropBox)
+            let srcIns = insetsByPage[pageIdx] ?? .zero
+            for ann in srcPage.annotations {
+                guard let sub = ann.type, sub == "Link" || sub == "/Link" else { continue }
+                let shiftedBounds = CGRect(
+                    x: ann.bounds.minX - srcCrop.minX + srcIns.left,
+                    y: ann.bounds.minY - srcCrop.minY + srcIns.bottom,
+                    width: ann.bounds.width,
+                    height: ann.bounds.height
+                )
+                let copy = PDFAnnotation(bounds: shiftedBounds, forType: .link, withProperties: nil)
+                if let urlAction = ann.action as? PDFActionURL, let u = urlAction.url {
+                    copy.action = PDFActionURL(url: u)
+                } else if let url = ann.url {
+                    copy.url = url
+                } else if let dest = (ann.action as? PDFActionGoTo)?.destination ?? ann.destination,
+                          let origDestPage = dest.page {
+                    let targetIdx = source.index(for: origDestPage)
+                    if targetIdx != NSNotFound, let targetDstPage = outDoc.page(at: targetIdx) {
+                        let dstCrop = origDestPage.bounds(for: .cropBox)
+                        let dstIns = insetsByPage[targetIdx] ?? .zero
+                        let pt = CGPoint(
+                            x: dest.point.x - dstCrop.minX + dstIns.left,
+                            y: dest.point.y - dstCrop.minY + dstIns.bottom
+                        )
+                        let newDest = PDFDestination(page: targetDstPage, at: pt)
+                        newDest.zoom = dest.zoom
+                        copy.destination = newDest
+                        copy.action = PDFActionGoTo(destination: newDest)
+                    }
+                }
+                dstPage.addAnnotation(copy)
+            }
+        }
+        return outDoc
+    }
+
     static func buildPreparedPDFDocument(
         from url: URL,
         selectedPages: [Int]?,
@@ -1001,30 +1098,59 @@ final class DocumentStore: ObservableObject {
         return insertCount
     }
 
+    /// Computes a normalized PDF page size in points that strictly matches the image's exact aspect ratio
+    /// (so imported images never get letterboxed onto fixed A4 portrait pages).
+    static func pdfPageSize(matching image: UIImage) -> CGSize {
+        let iw = max(1.0, image.size.width)
+        let ih = max(1.0, image.size.height)
+        let aspect = iw / ih
+        let referenceShortSide: CGFloat = 595.0
+        let maxEdge: CGFloat = 3600.0
+        if iw <= ih {
+            var w = referenceShortSide
+            var h = w / aspect
+            if h > maxEdge {
+                h = maxEdge
+                w = max(120.0, h * aspect)
+            }
+            return CGSize(width: max(120.0, w.rounded()), height: max(120.0, h.rounded()))
+        } else {
+            var h = referenceShortSide
+            var w = h * aspect
+            if w > maxEdge {
+                w = maxEdge
+                h = max(120.0, w / aspect)
+            }
+            return CGSize(width: max(120.0, w.rounded()), height: max(120.0, h.rounded()))
+        }
+    }
+
+    /// Renders one or more UIImages into a PDF where each page's dimensions match its image's exact aspect ratio.
+    static func makeImageAspectPDFData(from images: [UIImage], title: String = "Markable 图片") -> Data {
+        guard let first = images.first else { return Data() }
+        let firstSize = pdfPageSize(matching: first)
+        let renderer = UIGraphicsPDFRenderer(
+            bounds: CGRect(origin: .zero, size: firstSize),
+            format: AuthorInfo.pdfFormat(title: title)
+        )
+        return renderer.pdfData { context in
+            for image in images {
+                let pageSize = pdfPageSize(matching: image)
+                let pageRect = CGRect(origin: .zero, size: pageSize)
+                context.beginPage(withBounds: pageRect, pageInfo: [:])
+                UIColor.white.setFill()
+                context.fill(pageRect)
+                image.draw(in: pageRect)
+            }
+        }
+    }
+
     @discardableResult
     func importScannedImages(_ images: [UIImage],
                              titlePrefix: String = L10n("扫描"),
                              folder: String = "未分类") -> LibraryItem? {
         guard !images.isEmpty else { return nil }
-        let pageSize = CGSize(width: 595, height: 842)
-        let renderer = UIGraphicsPDFRenderer(
-            bounds: CGRect(origin: .zero, size: pageSize),
-            format: AuthorInfo.pdfFormat(title: "Markable 扫描"))
-        let data = renderer.pdfData { context in
-            for image in images {
-                context.beginPage()
-                UIColor.white.setFill()
-                context.fill(CGRect(origin: .zero, size: pageSize))
-                let scale = min(pageSize.width / max(image.size.width, 1),
-                                pageSize.height / max(image.size.height, 1))
-                let size = CGSize(width: image.size.width * scale,
-                                  height: image.size.height * scale)
-                image.draw(in: CGRect(
-                    x: (pageSize.width - size.width) / 2,
-                    y: (pageSize.height - size.height) / 2,
-                    width: size.width, height: size.height))
-            }
-        }
+        let data = Self.makeImageAspectPDFData(from: images, title: "Markable \(titlePrefix)")
         let formatter = DateFormatter()
         formatter.locale = AppLanguageManager.shared.resolvedLocale
         formatter.setLocalizedDateFormatFromTemplate("MMMd HH:mm")
@@ -1606,6 +1732,10 @@ final class DocumentStore: ObservableObject {
         document.removePage(at: index)
         guard write(document, for: item) else { return nil }
         return document
+    }
+
+    func replacePDFDocument(_ document: PDFDocument, for item: LibraryItem) -> Bool {
+        write(document, for: item)
     }
 
     private func write(_ document: PDFDocument, for item: LibraryItem) -> Bool {

@@ -526,6 +526,7 @@ private struct EditorWorkspaceView: View {
     @State private var showingAddOutline = false
     @State private var newOutlineTitle = ""
     @State private var templatePickerPage: Int? = nil
+    @State private var marginEditorPage: Int? = nil
     @State private var templatePickerSingleDefault = false
     @State private var tagEditorPage: Int? = nil
     @State private var croppingImage: ImageAnnotation? = nil
@@ -906,27 +907,7 @@ private struct EditorWorkspaceView: View {
             DocumentScannerView { images in
                 showingInNoteScanner = false
                 guard !images.isEmpty else { return }
-                let pageSize = CGSize(width: 595, height: 842)
-                let renderer = UIGraphicsPDFRenderer(
-                    bounds: CGRect(origin: .zero, size: pageSize),
-                    format: AuthorInfo.pdfFormat(title: "Markable 扫描")
-                )
-                let data = renderer.pdfData { ctx in
-                    for image in images {
-                        ctx.beginPage()
-                        UIColor.white.setFill()
-                        ctx.fill(CGRect(origin: .zero, size: pageSize))
-                        let scale = min(pageSize.width / max(image.size.width, 1),
-                                        pageSize.height / max(image.size.height, 1))
-                        let sz = CGSize(width: image.size.width * scale, height: image.size.height * scale)
-                        image.draw(in: CGRect(
-                            x: (pageSize.width - sz.width) / 2,
-                            y: (pageSize.height - sz.height) / 2,
-                            width: sz.width,
-                            height: sz.height
-                        ))
-                    }
-                }
+                let data = DocumentStore.makeImageAspectPDFData(from: images, title: "Markable 扫描")
                 let tempDir = FileManager.default.temporaryDirectory
                     .appendingPathComponent("scan-\(UUID().uuidString)", isDirectory: true)
                 try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
@@ -1077,6 +1058,12 @@ private struct EditorWorkspaceView: View {
         }
         .sheet(item: $conversion) { request in
             WritingConversion(request: request)
+        }
+        .sheet(isPresented: Binding(get: { marginEditorPage != nil }, set: { if !$0 { marginEditorPage = nil } })) {
+            let targetPage = marginEditorPage ?? activeViewModel.currentPage
+            PageMarginExpansionSheet(viewModel: activeViewModel, targetPage: targetPage)
+                .presentationDetents([.large])
+                .presentationDragIndicator(.visible)
         }
         .sheet(isPresented: Binding(get: { templatePickerPage != nil }, set: { if !$0 { templatePickerPage = nil } })) {
             let targetPage = templatePickerPage ?? activeViewModel.currentPage
@@ -1856,6 +1843,45 @@ private struct EditorWorkspaceView: View {
                     } label: {
                         Label(LocalizedStringKey(activeViewModel.item.isWhiteboard ? "白板背景与网格…" : "纸张与模板…"),
                               systemImage: "square.grid.3x3")
+                    }
+                    if !activeViewModel.item.isWhiteboard {
+                        Menu {
+                            Button {
+                                activeViewModel.expandPageMargins(
+                                    pageIndex: activeViewModel.currentPage,
+                                    leftRatio: 0.40, rightRatio: 0, topRatio: 0, bottomRatio: 0,
+                                    applyToAllPages: false, usePageTemplate: true
+                                )
+                            } label: {
+                                Label("左侧拓展", systemImage: "arrow.left.to.line")
+                            }
+                            Button {
+                                activeViewModel.expandPageMargins(
+                                    pageIndex: activeViewModel.currentPage,
+                                    leftRatio: 0, rightRatio: 0.40, topRatio: 0, bottomRatio: 0,
+                                    applyToAllPages: false, usePageTemplate: true
+                                )
+                            } label: {
+                                Label("右侧拓展", systemImage: "arrow.right.to.line")
+                            }
+                            Button {
+                                activeViewModel.expandPageMargins(
+                                    pageIndex: activeViewModel.currentPage,
+                                    leftRatio: 0.35, rightRatio: 0.35, topRatio: 0, bottomRatio: 0,
+                                    applyToAllPages: false, usePageTemplate: true
+                                )
+                            } label: {
+                                Label("两侧拓展", systemImage: "arrow.left.and.right")
+                            }
+                            Divider()
+                            Button {
+                                marginEditorPage = activeViewModel.currentPage
+                            } label: {
+                                Label("拓展设置 / 应用至所有页面…", systemImage: "slider.horizontal.3")
+                            }
+                        } label: {
+                            Label("页面留白（拓展页面）", systemImage: "arrow.up.left.and.arrow.down.right")
+                        }
                     }
                     Button {
                         tagEditorPage = activeViewModel.currentPage
@@ -4350,7 +4376,7 @@ private struct EditorWorkspaceView: View {
                     }
                 } label: {
                     Image(systemName: "crop")
-                        .foregroundStyle(isCropped ? Color.markAccent : .primary)
+                        .foregroundStyle(.primary)
                         .frame(width: 40, height: 38)
                 }.accessibilityLabel("裁剪")
                 Button { activeViewModel.duplicateSelection() } label: { MarkActionIcon(kind: .duplicate, size: 27).frame(width: 40, height: 38) }.accessibilityLabel("复制")

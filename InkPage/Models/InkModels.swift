@@ -114,7 +114,7 @@ enum ToolKind: String, Codable, CaseIterable, Identifiable {
         case .calligraphyBrush: return 0.5...14.0
         case .inkFeather: return 0.85...17.0  // 0.30...6.0 mm
         case .ballpoint: return 0.5...6
-        case .pencil: return 0.1...12
+        case .pencil: return 0.1...24
         case .highlighter: return 0.1...40
         case .eraser: return 0.1...60
         case .shape: return 0.5...10

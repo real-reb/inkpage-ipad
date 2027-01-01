@@ -66,31 +66,31 @@ enum BrushMath {
         // Nonlinear high-concentration boost: 0 at <=56% (2H), gentle at 65% (HB), rich at 82% (2B), full 4B/6B at 100%.
         let highBoost = hasExplicitDensity ? smoothstep(0.56, 1.00, density) : 0.0
 
-        let bandF = hasPressure ? clamp(f + 0.34 * highBoost, 0, 1) : clamp(0.72 + 0.22 * highBoost, 0, 1)
+        let bandF = hasPressure ? clamp(f + 0.24 * highBoost, 0, 1) : clamp(0.68 + 0.18 * highBoost, 0, 1)
         let band = soft ? min(4, Int(bandF * 5.0)) : min(7, Int(bandF * 8.0))
 
         let baseAlpha: Double
         if hasExplicitDensity || !hasPressure {
             if !hasPressure {
                 let uniformBase = isGoodNotesPencil
-                    ? lerp(0.48, 0.82, highBoost)
-                    : (soft ? lerp(0.56, 0.84, highBoost) : 0.68)
+                    ? lerp(0.46, 0.72, highBoost)
+                    : (soft ? lerp(0.54, 0.76, highBoost) : 0.66)
                 baseAlpha = uniformBase * density * tiltAir
             } else if isGoodNotesPencil {
-                let floorAlpha = lerp(0.11, 0.42, highBoost)
-                let spanAlpha = lerp(0.44, 0.52, highBoost)
-                let gamma = lerp(1.30, 0.70, highBoost)
-                let densityGain = lerp(density, 1.0, highBoost * 0.68)
+                let floorAlpha = lerp(0.11, 0.34, highBoost)
+                let spanAlpha = lerp(0.42, 0.46, highBoost)
+                let gamma = lerp(1.30, 0.74, highBoost)
+                let densityGain = lerp(density, 1.0, highBoost * 0.60)
                 baseAlpha = (floorAlpha + spanAlpha * pow(clamp(f, 0, 1), gamma)) * densityGain * tiltAir
             } else {
-                let floorAlpha = soft ? lerp(0.10, 0.38, highBoost) : lerp(0.13, 0.38, highBoost)
-                let spanAlpha = soft ? lerp(0.52, 0.54, highBoost) : 0.77
+                let floorAlpha = soft ? lerp(0.10, 0.34, highBoost) : lerp(0.13, 0.34, highBoost)
+                let spanAlpha = soft ? lerp(0.48, 0.48, highBoost) : 0.74
                 baseAlpha = (floorAlpha + spanAlpha * clamp(f, 0, 1)) * density
             }
         } else if isGoodNotesPencil {
-            baseAlpha = (0.11 + 0.44 * pow(clamp(f, 0, 1), 1.30)) * tiltAir
+            baseAlpha = (0.11 + 0.42 * pow(clamp(f, 0, 1), 1.30)) * tiltAir
         } else {
-            baseAlpha = soft ? (0.12 + 0.48 * clamp(f, 0, 1)) : (0.13 + 0.77 * clamp(f, 0, 1))
+            baseAlpha = soft ? (0.12 + 0.46 * clamp(f, 0, 1)) : (0.13 + 0.74 * clamp(f, 0, 1))
         }
         return (band, baseAlpha)
     }
@@ -318,12 +318,15 @@ enum BrushMath {
 
     static func pencilAngleProfile(for stroke: InkStroke, point: InkPoint, direction: Double?) -> PencilAngleProfile {
         let baseR = width(for: stroke, point: point, direction: 0, velocity: 0) * 0.64
+        // Reversed barrel-angle orientation matching Tape's `(sin(az), cos(az))` vector so rotating Apple Pencil
+        // turns the pencil's broad envelope in the exact same sense as Tape (`cos(pi/2 - az) = sin(az)`).
+        let envelopeAngle = Double.pi / 2.0 - point.azimuth
         // Upright Apple Pencil (~pi/2) or finger -> circular core; tilting exposes the elongated side of the lead
         // and rotates along Apple Pencil azimuth even if broad side-shading is disabled.
         let tilt = clamp(1.0 - point.altitude / (Double.pi / 2.0), 0, 1)
         let angleEffect = smoothstep(0.03, 0.68, tilt)
         if angleEffect <= 0.001 {
-            return PencilAngleProfile(rx: baseR, ry: baseR, angle: point.azimuth, alphaScale: 1.0)
+            return PencilAngleProfile(rx: baseR, ry: baseR, angle: envelopeAngle, alphaScale: 1.0)
         }
         let shadingEnabled = stroke.tiltShading ?? true
         let rxScale = shadingEnabled ? 0.85 : 0.48
@@ -334,7 +337,7 @@ enum BrushMath {
         let alphaScale: Double
         if shadingEnabled {
             if let dir = direction {
-                let c = cos(dir - point.azimuth)
+                let c = cos(dir - envelopeAngle)
                 let c2 = c * c
                 let s2 = 1.0 - c2
                 alphaScale = clamp(1.0 + angleEffect * (0.42 * c2 - 0.28 * s2), 0.56, 1.46)
@@ -344,7 +347,54 @@ enum BrushMath {
         } else {
             alphaScale = 1.0
         }
-        return PencilAngleProfile(rx: rx, ry: ry, angle: point.azimuth, alphaScale: alphaScale)
+        return PencilAngleProfile(rx: rx, ry: ry, angle: envelopeAngle, alphaScale: alphaScale)
+    }
+
+    struct PencilEnvelopeSubStamp {
+        let offsetX: Double
+        let offsetY: Double
+        let radius: Double
+        let rotation: Double
+        let alphaScale: Double
+        let seedMix: UInt32
+    }
+
+    /// Decomposes a tilted elliptical pencil contact envelope `(rx, ry, angle)` into overlapping
+    /// isotropic circular sub-stamps (`radius == ry`) distributed along the major axis.
+    /// Individual graphite grains NEVER squash or flatten with Apple Pencil tilt, nor get sliced/clipped
+    /// by the outer envelope; the envelope strictly bounds where intact organic granules are spawned.
+    static func pencilEnvelopeSubStamps(profile: PencilAngleProfile, baseHash: UInt32) -> [PencilEnvelopeSubStamp] {
+        let subR = max(0.05, profile.ry)
+        let halfSpan = max(0.0, profile.rx - subR)
+        let rot0 = Double(baseHash & 0xFFFF) / 65536.0 * (2.0 * Double.pi)
+        if halfSpan <= subR * 0.14 {
+            return [PencilEnvelopeSubStamp(
+                offsetX: 0, offsetY: 0, radius: subR, rotation: rot0, alphaScale: 1.0, seedMix: 0
+            )]
+        }
+        let spacing = max(0.18, subR * 0.62)
+        let count = min(7, max(2, Int(ceil((halfSpan * 2.0) / spacing)) + 1))
+        let ux = cos(profile.angle)
+        let uy = sin(profile.angle)
+        let perAlpha = 1.0 / pow(Double(count), 0.44)
+        var result: [PencilEnvelopeSubStamp] = []
+        result.reserveCapacity(count)
+        for s in 0..<count {
+            let frac = count > 1 ? (Double(s) / Double(count - 1) * 2.0 - 1.0) : 0.0
+            let h = (baseHash ^ (UInt32(s &+ 1) &* 0x9E3779B1)) &* 0x7FEB352D
+            let jAlong = (Double((h >> 16) & 0xFF) / 255.0 - 0.5) * spacing * 0.28
+            let d = clamp(frac * halfSpan + jAlong, -halfSpan, halfSpan)
+            let rot = Double(h & 0xFFFF) / 65536.0 * (2.0 * Double.pi)
+            result.append(PencilEnvelopeSubStamp(
+                offsetX: ux * d,
+                offsetY: uy * d,
+                radius: subR,
+                rotation: rot,
+                alphaScale: perAlpha,
+                seedMix: UInt32(s) &* 0x517CC1B7
+            ))
+        }
+        return result
     }
 
     /// Deterministic arc-length dash/dot gate shared 1:1 by `StrokeRenderer.drawDust`,
