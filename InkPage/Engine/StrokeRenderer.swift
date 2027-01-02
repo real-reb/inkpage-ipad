@@ -435,10 +435,14 @@ enum StrokeRenderer {
             func paint(_ stroke: InkStroke) {
                 let dimmed = dimmedStrokeIDs.contains(stroke.id)
                 let dimmedFill = !dimmed && stroke.shapeFilled == true && dimmedFillStrokeIDs.contains(stroke.id)
-                let needsBoundedLayer = dimmed && (stroke.tool == .pencil || stroke.shapeFilled == true)
-                if dimmed {
+                let strokeOp = CGFloat(BrushMath.clamp(stroke.opacity ?? 1.0, 0.01, 1.0))
+                let hasCustomAlpha = dimmed || strokeOp < 0.999
+                let effOpacity = CGFloat(layer.opacity) * strokeOp * (dimmed ? 0.20 : 1.0)
+                let needsBoundedLayer = (dimmed && (stroke.tool == .pencil || stroke.shapeFilled == true))
+                    || (!dimmed && strokeOp < 0.999 && stroke.shapeFilled == true)
+                if hasCustomAlpha {
                     context.saveGState()
-                    context.setAlpha(CGFloat(layer.opacity) * 0.20)
+                    context.setAlpha(effOpacity)
                     if needsBoundedLayer {
                         let pad: CGFloat = max(12.0, stroke.baseWidth * 2.0)
                         let layerRect = InkGeometry.strokeBounds(stroke).insetBy(dx: -pad, dy: -pad)
@@ -446,14 +450,13 @@ enum StrokeRenderer {
                     }
                 }
                 defer {
-                    if dimmed {
+                    if hasCustomAlpha {
                         if needsBoundedLayer {
                             context.endTransparencyLayer()
                         }
                         context.restoreGState()
                     }
                 }
-                let effOpacity = CGFloat(layer.opacity) * (dimmed ? 0.20 : 1.0)
                 let cStrokes = contours(for: stroke)
                 guard let replay, let onset = replay.offset(stroke),
                       replay.elapsed - onset < (stroke.points.last?.time ?? 0) else {
@@ -461,12 +464,13 @@ enum StrokeRenderer {
                         if stroke.shapeFilled == true {
                             drawStrokeFill(stroke, context: context, alphaScale: dimmedFill ? 0.20 : 1.0, contourStrokes: cStrokes, highlighterBlendMode: hlBlend, pdfOptimized: pdfOptimized)
                         }
+                        let pencilOp: CGFloat = needsBoundedLayer ? 1.0 : effOpacity
                         if pdfOptimized && context.width == 0 {
-                            drawPencilForPDFExport(stroke, context: context, opacity: dimmed ? 1.0 : effOpacity)
+                            drawPencilForPDFExport(stroke, context: context, opacity: pencilOp)
                         } else if infiniteBoard {
-                            drawDust(stroke,context:context,opacity: dimmed ? 1.0 : effOpacity, preferSprites: preferSprites, forceVector: !preferSprites)
+                            drawDust(stroke,context:context,opacity: pencilOp, preferSprites: preferSprites, forceVector: !preferSprites)
                         } else {
-                            paintGraphite(stroke,context, dimmed ? 1.0 : effOpacity, preferSprites: preferSprites)
+                            paintGraphite(stroke,context, pencilOp, preferSprites: preferSprites)
                         }
                         return
                     }
@@ -592,6 +596,26 @@ enum StrokeRenderer {
                     context.restoreGState()
                 }
             }
+            func drawImageWithLayerOpacity(_ img: ImageAnnotation) {
+                if let op = img.opacity, op < 0.999 {
+                    context.saveGState()
+                    context.setAlpha(CGFloat(layer.opacity) * CGFloat(BrushMath.clamp(op, 0.01, 1.0)))
+                    drawImage(img, context: context, pdfOptimized: pdfOptimized)
+                    context.restoreGState()
+                } else {
+                    drawImage(img, context: context, pdfOptimized: pdfOptimized)
+                }
+            }
+            func drawTextWithLayerOpacity(_ txt: TextAnnotation) {
+                if let op = txt.opacity, op < 0.999 {
+                    context.saveGState()
+                    context.setAlpha(CGFloat(layer.opacity) * CGFloat(BrushMath.clamp(op, 0.01, 1.0)))
+                    drawText(txt, context: context)
+                    context.restoreGState()
+                } else {
+                    drawText(txt, context: context)
+                }
+            }
             if content.ranked {
                 var order: [UUID:Int] = [:]
                 for (i,id) in content.stackOrder(inLayer).enumerated() { order[id] = i }
@@ -623,19 +647,21 @@ enum StrokeRenderer {
                     case .photo(let v):
                         flushTapeRun()
                         if let visibleRect, !rotatedBounds(CGRect(x:v.x,y:v.y,width:v.width,height:v.height),v.rotation).intersects(visibleRect) { continue }
-                        drawImage(v, context: context, pdfOptimized: pdfOptimized)
+                        drawImageWithLayerOpacity(v)
                     case .box(let v):
                         flushTapeRun()
-                        drawText(v,context:context)
+                        drawTextWithLayerOpacity(v)
                     case .tape(let v):
                         let dimmed = dimmedTapeIDs.contains(v.id)
-                        if !dimmed && !v.revealed {
+                        let tapeOp = BrushMath.clamp(v.opacity ?? 1.0, 0.01, 1.0)
+                        if !dimmed && !v.revealed && tapeOp >= 0.999 {
                             pendingTapeRun.append(v)
                         } else {
                             flushTapeRun()
-                            if dimmed { context.saveGState(); context.setAlpha(CGFloat(layer.opacity) * 0.20) }
+                            let needsAlpha = dimmed || tapeOp < 0.999
+                            if needsAlpha { context.saveGState(); context.setAlpha(CGFloat(layer.opacity) * CGFloat(tapeOp) * (dimmed ? 0.20 : 1.0)) }
                             drawTape(v,context:context)
-                            if dimmed { context.restoreGState() }
+                            if needsAlpha { context.restoreGState() }
                         }
                     }
                 }
@@ -646,7 +672,7 @@ enum StrokeRenderer {
             for image in content.images where image.aboveContent != true && inLayer(image.layerID) {
                 let imgRect = rotatedBounds(CGRect(x: image.x, y: image.y, width: image.width, height: image.height), image.rotation)
                 if let visibleRect, !imgRect.intersects(visibleRect) { continue }
-                drawImage(image, context: context, pdfOptimized: pdfOptimized)
+                drawImageWithLayerOpacity(image)
             }
             if !highlighterStacking && replay == nil {
                 var hlRun: [InkStroke] = []
@@ -677,7 +703,8 @@ enum StrokeRenderer {
                 }
                 for stroke in strokes where stroke.tool == .highlighter {
                     if let visibleRect, !InkGeometry.strokeBounds(stroke).intersects(visibleRect) { continue }
-                    let op = BrushMath.clamp(stroke.highlighterOpacity ?? 0.38, 0.05, 1.0)
+                    let strokeOp = BrushMath.clamp(stroke.opacity ?? 1.0, 0.01, 1.0)
+                    let op = BrushMath.clamp((stroke.highlighterOpacity ?? 0.38) * strokeOp, 0.01, 1.0)
                     let canBatch = !dimmedStrokeIDs.contains(stroke.id) && stroke.shapeFilled != true
                     if canBatch {
                         let keyHex = stroke.colorHex.uppercased()
@@ -726,6 +753,7 @@ enum StrokeRenderer {
                    stroke.tool == .ballpoint,
                    stroke.lineStyle == .uniform,
                    stroke.shapeKind == nil,
+                   (stroke.opacity ?? 1.0) >= 0.999,
                    replay == nil,
                    !dimmedStrokeIDs.contains(stroke.id),
                    !stroke.points.isEmpty {
@@ -759,7 +787,7 @@ enum StrokeRenderer {
             flushVectorBatch()
             for text in content.texts where inLayer(text.layerID) {
                 if let visibleRect, !actualTextRect(text).intersects(visibleRect) { continue }
-                drawText(text, context: context)
+                drawTextWithLayerOpacity(text)
             }
             var unrevealedTapes: [TapeAnnotation] = []
             for tape in content.tapes where inLayer(tape.layerID) {
@@ -769,16 +797,18 @@ enum StrokeRenderer {
                     if !tapeBounds.intersects(visibleRect) { continue }
                 }
                 let dimmed = dimmedTapeIDs.contains(tape.id)
-                if !dimmed && !tape.revealed {
+                let tapeOp = BrushMath.clamp(tape.opacity ?? 1.0, 0.01, 1.0)
+                if !dimmed && !tape.revealed && tapeOp >= 0.999 {
                     unrevealedTapes.append(tape)
                 } else {
                     if !unrevealedTapes.isEmpty {
                         drawTapeGroup(unrevealedTapes, context: context)
                         unrevealedTapes.removeAll(keepingCapacity: true)
                     }
-                    if dimmed { context.saveGState(); context.setAlpha(CGFloat(layer.opacity) * 0.20) }
+                    let needsAlpha = dimmed || tapeOp < 0.999
+                    if needsAlpha { context.saveGState(); context.setAlpha(CGFloat(layer.opacity) * CGFloat(tapeOp) * (dimmed ? 0.20 : 1.0)) }
                     drawTape(tape, context: context)
-                    if dimmed { context.restoreGState() }
+                    if needsAlpha { context.restoreGState() }
                 }
             }
             if !unrevealedTapes.isEmpty {
@@ -787,7 +817,7 @@ enum StrokeRenderer {
             for image in content.images where image.aboveContent == true && inLayer(image.layerID) {
                 let imgRect = rotatedBounds(CGRect(x: image.x, y: image.y, width: image.width, height: image.height), image.rotation)
                 if let visibleRect, !imgRect.intersects(visibleRect) { continue }
-                drawImage(image, context: context, pdfOptimized: pdfOptimized)
+                drawImageWithLayerOpacity(image)
             }
             context.restoreGState()
         }
@@ -1247,7 +1277,7 @@ enum StrokeRenderer {
             if let existing = lastNib { return existing }
             if usesPencilAngle {
                 let az = CGFloat(points[firstSeg].azimuth)
-                return CGPoint(x: sin(az), y: cos(az))
+                return CGPoint(x: -cos(az), y: sin(az))
             }
             let nxt = points[min(count - 1, firstSeg + 1)].cgPoint
             let dx = nxt.x - prevPt.x, dy = nxt.y - prevPt.y
@@ -1273,7 +1303,7 @@ enum StrokeRenderer {
             var v: CGPoint
             if usesPencilAngle {
                 let az = CGFloat(points[i].azimuth)
-                v = CGPoint(x: sin(az), y: cos(az))
+                v = CGPoint(x: -cos(az), y: sin(az))
             } else if segLen > 1e-4 {
                 v = CGPoint(x: -dy / segLen, y: dx / segLen)
             } else {
@@ -1533,7 +1563,7 @@ enum StrokeRenderer {
             var v: CGPoint
             if usesPencilAngle {
                 let az = nodes[i].az
-                v = CGPoint(x: sin(az), y: cos(az))
+                v = CGPoint(x: -cos(az), y: sin(az))
             } else {
                 v = pn
             }
@@ -2063,14 +2093,14 @@ enum StrokeRenderer {
             }
             // Organic 2B graphite tooth: breathable density even at high concentration, with larger average
             // granules, wider size variance, and intact random bitten circles/ellipses (never tilt-squashed).
-            let count = level == 3 ? 16 + (key / 8) * 6 : (4 + (key / 8) * 5) * (level + 1)
+            let count = level == 3 ? 14 + (key / 8) * 5 : (4 + (key / 8) * 5) * (level + 1)
             let phase = level == 0 ? 0 : random() * 2 * Double.pi
             for i in 0..<count {
                 // Jittered golden angle keeps the core populated without a grid.
                 let angle = level == 0 ? 2 * Double.pi * random()
                     : phase + Double(i) * 2.39996323 + (random() - 0.5) * 0.48
                 let u = level == 0 ? random() : (Double(i) + random()) / Double(count)
-                let grainSize = level == 3 ? 0.024 + 0.072 * pow(random(), 1.18) : 0.0
+                let grainSize = level == 3 ? 0.028 + 0.084 * pow(random(), 1.12) : 0.0
                 let radius = level == 3 ? max(0.0, (0.50 - grainSize) * pow(u, 0.70)) : 0.47 * pow(u, level == 0 ? 0.61 : 0.69)
                 let x = radius * cos(angle), y = radius * sin(angle)
                 let r = level == 3 ? grainSize : (0.032 + random() * 0.051) * (level == 2 ? 0.71 : (level == 1 ? 0.83 : 1))
@@ -2204,8 +2234,8 @@ enum StrokeRenderer {
     }
     private static let atlases:NSCache<NSString,DustAtlas> = {
         let cache = NSCache<NSString,DustAtlas>()
-        cache.totalCostLimit = 96 * 1024 * 1024
-        cache.countLimit = 16
+        cache.totalCostLimit = 128 * 1024 * 1024
+        cache.countLimit = 24
         return cache
     }()
 
@@ -2293,12 +2323,12 @@ enum StrokeRenderer {
         let level = stroke.inkVersion == 11 ? 3 : (stroke.inkVersion == 8 ? tier(stroke.baseWidth) : 0)
         let dust = particles(level)
         let footprint = stroke.baseWidth * pixelScale * 2.88
-        // Match MetalLiveInkView's crisp 256x256 GPU atlas (512x512 at extreme zoom) with high-quality
-        // interpolation so lifted pencil strokes on PDF pages NEVER soften or blur compared to live GPU ink!
-        let side = footprint <= 256 ? 256 : 512
+        // Stay on two fast permanent atlas tiers (64px zoomed-out, 256px crisp parity with live GPU)
+        // with bilinear `.medium` filtering — avoids 64 MB 512px cache eviction & 4-5x Lanczos zoom lag.
+        let side = footprint <= 56 ? 64 : 256
         let sprites = (!forceVector && (context.width > 0 || stream != nil || preferSprites))
             ? atlas(stroke.colorHex,ink:ink.cgColor,level:level,side:side) : nil
-        if sprites != nil { context.interpolationQuality = .high }
+        if sprites != nil { context.interpolationQuality = .medium }
         func stamp(_ p:InkPoint, _ index:Int, _ direction: Double? = nil) {
             guard clip.contains(p.cgPoint) else { return }
             let hasP = BrushMath.pencilHasPressure(stroke)
@@ -2318,7 +2348,7 @@ enum StrokeRenderer {
             hash = (hash ^ (hash >> 15)) &* 0x846ca68b
             let baseFinalAlpha = BrushMath.clamp(app.baseAlpha * profile.alphaScale, 0.04, 0.98)
             let timeAlpha: CGFloat = (p.time > cursor ? 0.22 : 1)
-            let subs = BrushMath.pencilEnvelopeSubStamps(profile: profile, baseHash: hash)
+            let subs = BrushMath.pencilEnvelopeSubStamps(profile: profile, baseHash: hash, baseWidth: stroke.baseWidth)
             for sub in subs {
                 let subHash = (hash ^ sub.seedMix) &* 0x846ca68b
                 let key = min(63, max(0, band * 8 + Int(subHash >> 29)))
@@ -3053,22 +3083,40 @@ enum StrokeRenderer {
 
         let tileBaseOp = (alphaModImage != nil) ? 1.0 : fillOpacity
         if let tile = pencilShadingTile(hex: fillHex, baseColor: baseColor, seed: seed, contourWidth: contourWidth, opacity: tileBaseOp) {
-            let tileRect = CGRect(x: 0, y: 0, width: 64, height: 64)
+            let tileSize: CGFloat = 64.0
+            let clipBounds = context.boundingBoxOfClipPath
+            let drawArea = (clipBounds.isNull || clipBounds.isEmpty) ? box : box.intersection(clipBounds)
+            @inline(__always)
+            func drawWorldAnchoredTiles() {
+                guard !drawArea.isNull, !drawArea.isEmpty,
+                      drawArea.minX.isFinite, drawArea.maxX.isFinite,
+                      drawArea.minY.isFinite, drawArea.maxY.isFinite else { return }
+                let startCol = Int(floor(drawArea.minX / tileSize))
+                let endCol = Int(ceil(drawArea.maxX / tileSize))
+                let startRow = Int(floor(drawArea.minY / tileSize))
+                let endRow = Int(ceil(drawArea.maxY / tileSize))
+                guard startCol < endCol, startRow < endRow else { return }
+                context.interpolationQuality = .medium
+                for row in startRow..<endRow {
+                    let y = CGFloat(row) * tileSize
+                    for col in startCol..<endCol {
+                        context.draw(tile, in: CGRect(x: CGFloat(col) * tileSize, y: y, width: tileSize, height: tileSize))
+                    }
+                }
+            }
             context.saveGState()
             context.addPath(path)
             context.clip(using: .evenOdd)
             if let modImg = alphaModImage {
                 context.beginTransparencyLayer(in: box, auxiliaryInfo: nil)
-                context.interpolationQuality = .high
-                context.draw(tile, in: tileRect, byTiling: true)
+                drawWorldAnchoredTiles()
                 context.setBlendMode(.destinationIn)
                 context.translateBy(x: 0, y: box.minY + box.maxY)
                 context.scaleBy(x: 1, y: -1)
                 context.draw(modImg, in: box)
                 context.endTransparencyLayer()
             } else {
-                context.interpolationQuality = .high
-                context.draw(tile, in: tileRect, byTiling: true)
+                drawWorldAnchoredTiles()
             }
             context.restoreGState()
         } else {

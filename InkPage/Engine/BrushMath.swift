@@ -363,8 +363,11 @@ enum BrushMath {
     /// isotropic circular sub-stamps (`radius == ry`) distributed along the major axis.
     /// Individual graphite grains NEVER squash or flatten with Apple Pencil tilt, nor get sliced/clipped
     /// by the outer envelope; the envelope strictly bounds where intact organic granules are spawned.
-    static func pencilEnvelopeSubStamps(profile: PencilAngleProfile, baseHash: UInt32) -> [PencilEnvelopeSubStamp] {
-        let subR = max(0.05, profile.ry)
+    static func pencilEnvelopeSubStamps(profile: PencilAngleProfile, baseHash: UInt32, baseWidth: Double = 0) -> [PencilEnvelopeSubStamp] {
+        // Gently enlarge individual graphite granule footprint on thicker pencil brushes (4pt...24pt)
+        // while keeping fine sketching tips crisp and intact.
+        let thickBoost = baseWidth > 4.0 ? smoothstep(4.0, 18.0, baseWidth) : 0.0
+        let subR = max(0.05, profile.ry * (1.0 + 0.22 * thickBoost))
         let halfSpan = max(0.0, profile.rx - subR)
         let rot0 = Double(baseHash & 0xFFFF) / 65536.0 * (2.0 * Double.pi)
         if halfSpan <= subR * 0.14 {

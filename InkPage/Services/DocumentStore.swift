@@ -341,10 +341,15 @@ final class DocumentStore: ObservableObject {
         return nil
     }
 
-    struct Revision: Identifiable {
-        let id:URL
-        let date:Date
+    struct Revision: Identifiable, Equatable {
+        let id: URL
+        let date: Date
+        var customName: String? = nil
     }
+    private struct RevisionMeta: Codable {
+        var name: String?
+    }
+    private static let revisionMetaFilename = "revision_meta.json"
     private var historyRoot:URL { libraryURL.appendingPathComponent("History",isDirectory:true) }
     private func historyFolder(_ item:LibraryItem) -> URL {
         historyRoot.appendingPathComponent(item.id.uuidString,isDirectory:true)
@@ -362,8 +367,29 @@ final class DocumentStore: ObservableObject {
         let cutoff = Date().addingTimeInterval(-30*86400)
         return ((try? fileManager.contentsOfDirectory(at:historyFolder(item),includingPropertiesForKeys:nil)) ?? []).compactMap { url -> Revision? in
             guard let time = Double(url.lastPathComponent), Date(timeIntervalSince1970:time) >= cutoff else { return nil }
-            return Revision(id:url,date:Date(timeIntervalSince1970:time))
+            let metaURL = url.appendingPathComponent(Self.revisionMetaFilename)
+            let customName: String? = {
+                guard let data = try? Data(contentsOf: metaURL),
+                      let meta = try? JSONDecoder().decode(RevisionMeta.self, from: data),
+                      let trimmed = meta.name?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !trimmed.isEmpty else { return nil }
+                return trimmed
+            }()
+            return Revision(id: url, date: Date(timeIntervalSince1970: time), customName: customName)
         }.sorted { $0.date > $1.date }
+    }
+
+    func renameRevision(_ revision: Revision, to newName: String) throws {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let metaURL = revision.id.appendingPathComponent(Self.revisionMetaFilename)
+        if trimmed.isEmpty {
+            if fileManager.fileExists(atPath: metaURL.path) {
+                try fileManager.removeItem(at: metaURL)
+            }
+        } else {
+            let data = try JSONEncoder().encode(RevisionMeta(name: trimmed))
+            try data.write(to: metaURL, options: .atomic)
+        }
     }
     private static let historyIOQueue = DispatchQueue(label: "com.lou.inkpage.historyIO", qos: .utility)
     private var lastHistorySnapshotAt: [UUID: Date] = [:]
@@ -408,7 +434,11 @@ final class DocumentStore: ObservableObject {
         guard revision.date >= Date().addingTimeInterval(-30*86400) else { throw CocoaError(.fileNoSuchFile) }
         var copy = try JSONDecoder().decode(LibraryItem.self,from:Data(contentsOf:revision.id.appendingPathComponent("revision.json")))
         copy.id = UUID()
-        copy.title += L10nFormat("（恢复 %@）", revision.date.formatted(date:.numeric,time:.standard))
+        if let custom = revision.customName, !custom.isEmpty {
+            copy.title += "（\(custom)）"
+        } else {
+            copy.title += L10nFormat("（恢复 %@）", revision.date.formatted(date:.numeric,time:.standard))
+        }
         copy.createdAt = Date()
         copy.modifiedAt = Date()
         if !folders.contains(copy.folder) { copy.folder = "未分类" }
@@ -416,6 +446,7 @@ final class DocumentStore: ObservableObject {
         do {
             try fileManager.copyItem(at:revision.id,to:target)
             try? fileManager.removeItem(at:target.appendingPathComponent("revision.json"))
+            try? fileManager.removeItem(at:target.appendingPathComponent(Self.revisionMetaFilename))
             try JSONEncoder().encode([copy]+items+recentlyDeleted).write(to:indexURL,options:.atomic)
             items.insert(copy,at:0)
             return copy.title
@@ -435,6 +466,7 @@ final class DocumentStore: ObservableObject {
         do {
             try fileManager.copyItem(at: revision.id, to: staging)
             try? fileManager.removeItem(at: staging.appendingPathComponent("revision.json"))
+            try? fileManager.removeItem(at: staging.appendingPathComponent(Self.revisionMetaFilename))
             var restoredMeta = (try? JSONDecoder().decode(
                 LibraryItem.self,
                 from: Data(contentsOf: revision.id.appendingPathComponent("revision.json"))
@@ -1801,9 +1833,9 @@ final class DocumentStore: ObservableObject {
     func pageThumbnail(for item: LibraryItem, page index: Int,
                        ink: DocumentInkData) -> UIImage? {
         if item.isWhiteboard {
-            return renderWhiteboardImage(ink: ink, maxDimension: 420)
+            return renderWhiteboardImage(ink: ink, maxDimension: 680)
         }
-        return renderPageImage(item: item, ink: ink, page: index, scale: 0.35)
+        return renderPageImage(item: item, ink: ink, page: index, scale: 0.85)
     }
 
     /// Renders one page (PDF + template + ink/content) to an image.

@@ -140,8 +140,8 @@ final class EditorViewModel: ObservableObject {
     }()
     private let pagePreviews: NSCache<NSString, PreviewEntry> = {
         let cache = NSCache<NSString, PreviewEntry>()
-        cache.totalCostLimit = 36 * 1024 * 1024
-        cache.countLimit = 120
+        cache.totalCostLimit = 64 * 1024 * 1024
+        cache.countLimit = 140
         return cache
     }()
     private let layerThumbnails: NSCache<NSString, PreviewEntry> = {
@@ -3668,55 +3668,216 @@ final class EditorViewModel: ObservableObject {
         let orderedSelected = ink.layers.filter { layerIDs.contains($0.id) }
         guard orderedSelected.count >= 2, let target = orderedSelected.first else { return }
         let mergedSet = Set(orderedSelected.map(\.id))
+        let layerOrder: [UUID: Int] = Dictionary(uniqueKeysWithValues: orderedSelected.enumerated().map { ($0.element.id, $0.offset) })
+        let opacityByLayerID: [UUID: Double] = Dictionary(
+            uniqueKeysWithValues: orderedSelected.map { ($0.id, BrushMath.clamp($0.opacity, 0.01, 1.0)) }
+        )
+
         clearActiveLayerInteraction()
         snapshotForUndo()
         preserveBottomLayer()
-        for page in allExistingPageIndices() {
-            var content = ink.content(for: page)
-            var nextRank = 0
-            var rankByID: [UUID: Int] = [:]
-            for layer in orderedSelected {
-                let ids = content.stackOrder { $0 == layer.id }
-                for id in ids {
-                    rankByID[id] = nextRank
-                    nextRank += 1
+
+        // Single fast pass: identify which pages & selected layers actually hold elements.
+        let existingPages = allExistingPageIndices()
+        var nonEmptySelectedIDs: Set<UUID> = []
+        var affectedPages: [Int] = []
+        affectedPages.reserveCapacity(existingPages.count)
+        for page in existingPages {
+            let key = String(page)
+            var pageHit = false
+            if let arr = ink.pages[key] {
+                for s in arr {
+                    if let lid = s.layerID, mergedSet.contains(lid) {
+                        nonEmptySelectedIDs.insert(lid)
+                        pageHit = true
+                    }
                 }
             }
-            var changed = false
-            for i in content.strokes.indices where mergedSet.contains(content.strokes[i].layerID ?? UUID()) {
-                content.strokes[i].layerID = target.id
-                if let r = rankByID[content.strokes[i].id] { content.strokes[i].stackRank = r }
-                changed = true
+            if let arr = ink.textPages[key] {
+                for t in arr {
+                    if let lid = t.layerID, mergedSet.contains(lid) {
+                        nonEmptySelectedIDs.insert(lid)
+                        pageHit = true
+                    }
+                }
             }
-            for i in content.texts.indices where mergedSet.contains(content.texts[i].layerID ?? UUID()) {
-                content.texts[i].layerID = target.id
-                if let r = rankByID[content.texts[i].id] { content.texts[i].stackRank = r }
-                changed = true
+            if let arr = ink.imagePages[key] {
+                for img in arr {
+                    if let lid = img.layerID, mergedSet.contains(lid) {
+                        nonEmptySelectedIDs.insert(lid)
+                        pageHit = true
+                    }
+                }
             }
-            for i in content.images.indices where mergedSet.contains(content.images[i].layerID ?? UUID()) {
-                content.images[i].layerID = target.id
-                if let r = rankByID[content.images[i].id] { content.images[i].stackRank = r }
-                changed = true
+            if let arr = ink.tapePages[key] {
+                for tp in arr {
+                    if let lid = tp.layerID, mergedSet.contains(lid) {
+                        nonEmptySelectedIDs.insert(lid)
+                        pageHit = true
+                    }
+                }
             }
-            for i in content.tapes.indices where mergedSet.contains(content.tapes[i].layerID ?? UUID()) {
-                content.tapes[i].layerID = target.id
-                if let r = rankByID[content.tapes[i].id] { content.tapes[i].stackRank = r }
-                changed = true
+            if let arr = ink.markupPages[key] {
+                for m in arr {
+                    if let lid = m.layerID, mergedSet.contains(lid) {
+                        nonEmptySelectedIDs.insert(lid)
+                        pageHit = true
+                    }
+                }
             }
-            for i in content.pdfMarkups.indices where mergedSet.contains(content.pdfMarkups[i].layerID ?? UUID()) {
+            if pageHit {
+                affectedPages.append(page)
+            }
+        }
+
+        // Preserve layer opacity faithfully:
+        // - If all non-empty merged layers share one opacity, keep that exact opacity on `target` (slider stays accurate).
+        // - If non-empty merged layers have different opacities, set `target.opacity = 1.0` and bake each source layer's
+        //   opacity into its elements' per-object `opacity` so every element keeps its exact rendered translucency.
+        let opacityCandidates = nonEmptySelectedIDs.isEmpty
+            ? orderedSelected.map { opacityByLayerID[$0.id] ?? 1.0 }
+            : nonEmptySelectedIDs.compactMap { opacityByLayerID[$0] }
+        let minOp = opacityCandidates.min() ?? 1.0
+        let maxOp = opacityCandidates.max() ?? 1.0
+        let shouldBakePerElementOpacity = (maxOp - minOp) >= 0.005
+        let finalTargetOpacity = shouldBakePerElementOpacity ? 1.0 : maxOp
+
+        func mergedOpacity(_ existing: Double?, from layerID: UUID) -> Double? {
+            guard shouldBakePerElementOpacity else { return existing }
+            let layerOp = opacityByLayerID[layerID] ?? 1.0
+            let combined = BrushMath.clamp((existing ?? 1.0) * layerOp, 0.01, 1.0)
+            return combined >= 0.999 ? nil : combined
+        }
+
+        // O(N) layer-order stable partition for an array when `content.ranked == false`.
+        func reorderByLayerOrder<T>(_ array: inout [T], layerIDOf: (T) -> UUID?) {
+            guard orderedSelected.count >= 2 else { return }
+            var mergedIndices: [Int] = []
+            var buckets = Array(repeating: [T](), count: orderedSelected.count)
+            for (idx, item) in array.enumerated() {
+                if let lid = layerIDOf(item), let order = layerOrder[lid] {
+                    mergedIndices.append(idx)
+                    buckets[order].append(item)
+                }
+            }
+            guard mergedIndices.count >= 2 else { return }
+            var writeCursor = 0
+            for bucket in buckets {
+                for item in bucket {
+                    array[mergedIndices[writeCursor]] = item
+                    writeCursor += 1
+                }
+            }
+        }
+
+        for page in affectedPages {
+            var content = ink.content(for: page)
+            // Only fall back to `stackRank` if this page is ALREADY ranked OR has genuine cross-category overlap
+            // (a lower merged layer holds text/tape/above-image while a higher merged layer holds strokes/under-image).
+            var lowestHighCategoryOrder = Int.max
+            var highestLowCategoryOrder = -1
+            if !content.ranked {
+                for t in content.texts {
+                    if let lid = t.layerID, let o = layerOrder[lid] { lowestHighCategoryOrder = min(lowestHighCategoryOrder, o) }
+                }
+                for tp in content.tapes {
+                    if let lid = tp.layerID, let o = layerOrder[lid] { lowestHighCategoryOrder = min(lowestHighCategoryOrder, o) }
+                }
+                for img in content.images where img.aboveContent == true {
+                    if let lid = img.layerID, let o = layerOrder[lid] { lowestHighCategoryOrder = min(lowestHighCategoryOrder, o) }
+                }
+                for s in content.strokes {
+                    if let lid = s.layerID, let o = layerOrder[lid] { highestLowCategoryOrder = max(highestLowCategoryOrder, o) }
+                }
+                for img in content.images where img.aboveContent != true {
+                    if let lid = img.layerID, let o = layerOrder[lid] { highestLowCategoryOrder = max(highestLowCategoryOrder, o) }
+                }
+            }
+            let needsStackRank = content.ranked || (lowestHighCategoryOrder < highestLowCategoryOrder)
+
+            if needsStackRank {
+                var nextRank = 0
+                var rankByID: [UUID: Int] = [:]
+                for layer in orderedSelected {
+                    let ids = content.stackOrder { $0 == layer.id }
+                    for id in ids {
+                        rankByID[id] = nextRank
+                        nextRank += 1
+                    }
+                }
+                for i in content.strokes.indices {
+                    guard let lid = content.strokes[i].layerID, mergedSet.contains(lid) else { continue }
+                    content.strokes[i].opacity = mergedOpacity(content.strokes[i].opacity, from: lid)
+                    content.strokes[i].layerID = target.id
+                    if let r = rankByID[content.strokes[i].id] { content.strokes[i].stackRank = r }
+                }
+                for i in content.texts.indices {
+                    guard let lid = content.texts[i].layerID, mergedSet.contains(lid) else { continue }
+                    content.texts[i].opacity = mergedOpacity(content.texts[i].opacity, from: lid)
+                    content.texts[i].layerID = target.id
+                    if let r = rankByID[content.texts[i].id] { content.texts[i].stackRank = r }
+                }
+                for i in content.images.indices {
+                    guard let lid = content.images[i].layerID, mergedSet.contains(lid) else { continue }
+                    content.images[i].opacity = mergedOpacity(content.images[i].opacity, from: lid)
+                    content.images[i].layerID = target.id
+                    if let r = rankByID[content.images[i].id] { content.images[i].stackRank = r }
+                }
+                for i in content.tapes.indices {
+                    guard let lid = content.tapes[i].layerID, mergedSet.contains(lid) else { continue }
+                    content.tapes[i].opacity = mergedOpacity(content.tapes[i].opacity, from: lid)
+                    content.tapes[i].layerID = target.id
+                    if let r = rankByID[content.tapes[i].id] { content.tapes[i].stackRank = r }
+                }
+            } else {
+                // Fast O(N) path: keeps `content.ranked == false` so GPU/CG batching stays 100% enabled!
+                reorderByLayerOrder(&content.strokes) { $0.layerID }
+                reorderByLayerOrder(&content.texts) { $0.layerID }
+                reorderByLayerOrder(&content.images) { $0.layerID }
+                reorderByLayerOrder(&content.tapes) { $0.layerID }
+                for i in content.strokes.indices {
+                    guard let lid = content.strokes[i].layerID, mergedSet.contains(lid) else { continue }
+                    content.strokes[i].opacity = mergedOpacity(content.strokes[i].opacity, from: lid)
+                    content.strokes[i].layerID = target.id
+                }
+                for i in content.texts.indices {
+                    guard let lid = content.texts[i].layerID, mergedSet.contains(lid) else { continue }
+                    content.texts[i].opacity = mergedOpacity(content.texts[i].opacity, from: lid)
+                    content.texts[i].layerID = target.id
+                }
+                for i in content.images.indices {
+                    guard let lid = content.images[i].layerID, mergedSet.contains(lid) else { continue }
+                    content.images[i].opacity = mergedOpacity(content.images[i].opacity, from: lid)
+                    content.images[i].layerID = target.id
+                }
+                for i in content.tapes.indices {
+                    guard let lid = content.tapes[i].layerID, mergedSet.contains(lid) else { continue }
+                    content.tapes[i].opacity = mergedOpacity(content.tapes[i].opacity, from: lid)
+                    content.tapes[i].layerID = target.id
+                }
+            }
+            for i in content.pdfMarkups.indices {
+                guard let lid = content.pdfMarkups[i].layerID, mergedSet.contains(lid) else { continue }
+                if shouldBakePerElementOpacity {
+                    let layerOp = opacityByLayerID[lid] ?? 1.0
+                    content.pdfMarkups[i].opacity = BrushMath.clamp(content.pdfMarkups[i].opacity * layerOp, 0.05, 1.0)
+                }
                 content.pdfMarkups[i].layerID = target.id
-                changed = true
             }
-            if changed {
-                ink.setContent(content, for: page)
-            }
+            ink.setContent(content, for: page)
+        }
+
+        if let targetIdx = ink.layers.firstIndex(where: { $0.id == target.id }) {
+            ink.layers[targetIdx].opacity = finalTargetOpacity
         }
         ink.layers.removeAll { mergedSet.contains($0.id) && $0.id != target.id }
         ink.activeLayerID = target.id
         syncLayerLocksForActiveLayer(target.id)
-        bumpAllPageRevisions()
+        for page in affectedPages {
+            _ = bumpPageRevision(page)
+        }
         inkVersion += 1
-        persistInk()
+        scheduleSave()
     }
 
     func deleteLayers(_ layerIDs: Set<UUID>) {
@@ -4151,7 +4312,7 @@ final class EditorViewModel: ObservableObject {
         }
     }
 
-    func cachedPreview(_ page: Int, maxDimension: CGFloat = 280) -> UIImage? {
+    func cachedPreview(_ page: Int, maxDimension: CGFloat = 520) -> UIImage? {
         let id = pageID(for: page)
         let rev = previewRevision(for: page)
         let key = previewCacheKey(pageID: id, maxDimension: maxDimension)
@@ -4159,7 +4320,7 @@ final class EditorViewModel: ObservableObject {
             return entry.image
         }
         // Fallback to any alternate resolution bucket cached for this pageID to avoid blank flashes.
-        let altBucket: CGFloat = maxDimension <= 300 ? 360 : 260
+        let altBucket: CGFloat = maxDimension <= 540 ? 640 : 520
         if let alt = pagePreviews.object(forKey: previewCacheKey(pageID: id, maxDimension: altBucket)),
            alt.revision == rev {
             return alt.image
@@ -4184,12 +4345,12 @@ final class EditorViewModel: ObservableObject {
 
     /// Returns the most recently cached preview for this page (even if a stroke was just added)
     /// so Page Manager never flashes a blank gray placeholder while the updated preview renders in the background.
-    func latestAvailablePreview(_ page: Int, maxDimension: CGFloat = 280) -> UIImage? {
+    func latestAvailablePreview(_ page: Int, maxDimension: CGFloat = 520) -> UIImage? {
         let id = pageID(for: page)
         if let entry = pagePreviews.object(forKey: previewCacheKey(pageID: id, maxDimension: maxDimension)) {
             return entry.image
         }
-        let altBucket: CGFloat = maxDimension <= 300 ? 360 : 260
+        let altBucket: CGFloat = maxDimension <= 540 ? 640 : 520
         if let alt = pagePreviews.object(forKey: previewCacheKey(pageID: id, maxDimension: altBucket)) {
             return alt.image
         }
@@ -4204,7 +4365,7 @@ final class EditorViewModel: ObservableObject {
         return nil
     }
 
-    @MainActor func searchPreview(page: Int, maxDimension: CGFloat = 280) async -> UIImage? {
+    @MainActor func searchPreview(page: Int, maxDimension: CGFloat = 520) async -> UIImage? {
         if let image = cachedPreview(page, maxDimension: maxDimension) { return image }
         let targetID = pageID(for: page)
         let rev = previewRevision(for: page)

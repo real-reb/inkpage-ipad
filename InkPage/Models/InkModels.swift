@@ -621,6 +621,8 @@ struct InkStroke: Codable, Identifiable, Equatable {
     /// Persisted final ribbon spine (x, y, width) frozen at lift so cache eviction,
     /// app relaunch, zoom, and PDF export reproduce the exact lifted stroke geometry.
     var bakedSpine: [BakedInkNode]? = nil
+    /// Optional per-stroke opacity multiplier (0.01...1.0), preserved when merging layers with distinct opacities.
+    var opacity: Double? = nil
 
     var effectiveFillColorHex: String {
         shapeFillColorHex ?? colorHex
@@ -708,6 +710,8 @@ struct TextAnnotation: Codable, Identifiable, Equatable {
     var minimumHeight: Double? = nil
     var locked: Bool? = nil
     var layerID: UUID?
+    /// Optional per-text opacity multiplier (0.01...1.0), preserved when merging layers with distinct opacities.
+    var opacity: Double? = nil
 }
 
 struct NormalizedCropRect: Codable, Equatable, Hashable {
@@ -759,6 +763,8 @@ struct ImageAnnotation: Codable, Identifiable, Equatable {
     var width: Double
     var height: Double
     var layerID: UUID?
+    /// Optional per-image opacity multiplier (0.01...1.0), preserved when merging layers with distinct opacities.
+    var opacity: Double? = nil
 
     var hasActiveCrop: Bool {
         if let mask = cropMaskPoints, mask.count >= 3 { return true }
@@ -778,6 +784,8 @@ struct TapeAnnotation: Codable, Identifiable, Equatable {
     var layerID: UUID?
     var shapeKind: ShapeKind? = nil
     var isFilledShape: Bool? = nil
+    /// Optional per-tape opacity multiplier (0.01...1.0), preserved when merging layers with distinct opacities.
+    var opacity: Double? = nil
 }
 
 /// One drawing layer (Freenotes-style). Content references a layer by ID;

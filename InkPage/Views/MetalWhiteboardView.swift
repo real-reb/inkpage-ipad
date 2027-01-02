@@ -508,6 +508,7 @@ final class MetalWhiteboardView: UIView {
         h.combine(s.tool)
         h.combine(s.baseWidth)
         h.combine(s.lineStyle)
+        h.combine(s.opacity)
         h.combine(s.inkVersion)
         h.combine(s.restedAtLift)
         h.combine(s.flowFlex)
@@ -755,7 +756,7 @@ final class MetalWhiteboardView: UIView {
                 h.combine(1); h.combine(s.colorHex); h.combine(s.baseWidth); h.combine(s.points.count)
                 h.combine(s.shapeKind); h.combine(s.shapeFilled); h.combine(s.isFillOnlyRegion); h.combine(s.shapeFillColorHex)
                 h.combine(s.shapeFillTool); h.combine(s.shapeFillOpacity); h.combine(s.shapeRoundedCorners)
-                h.combine(s.shapeRotation); h.combine(s.lineStyle); h.combine(s.highlighterOpacity); h.combine(s.graphiteSeed)
+                h.combine(s.shapeRotation); h.combine(s.lineStyle); h.combine(s.highlighterOpacity); h.combine(s.graphiteSeed); h.combine(s.opacity)
                 h.combine(contours.count)
                 for cs in contours {
                     h.combine(cs.id); h.combine(cs.baseWidth); h.combine(cs.points.count)
@@ -778,7 +779,7 @@ final class MetalWhiteboardView: UIView {
             case .text(let t):
                 h.combine(2); h.combine(t.text); h.combine(t.width)
                 h.combine(t.fontSize); h.combine(t.colorHex); h.combine(t.bold); h.combine(t.italic)
-                h.combine(t.underline); h.combine(t.runs); h.combine(t.minimumHeight); h.combine(t.rotation)
+                h.combine(t.underline); h.combine(t.runs); h.combine(t.minimumHeight); h.combine(t.rotation); h.combine(t.opacity)
                 if let p = t.paper {
                     h.combine(p.color); h.combine(p.pattern); h.combine(p.spacing)
                     h.combine(p.borderStyle); h.combine(p.borderColor); h.combine(p.cornerRadius)
@@ -787,10 +788,10 @@ final class MetalWhiteboardView: UIView {
                 h.combine(3); h.combine(i.width); h.combine(i.height)
                 h.combine(i.rotation); h.combine(i.mirroredX); h.combine(i.mirroredY); h.combine(i.roundedMedia)
                 h.combine(i.cropRect); h.combine(i.cropMaskPoints)
-                h.combine(i.imageBase64.count)
+                h.combine(i.imageBase64.count); h.combine(i.opacity)
             case .tape(let t):
                 h.combine(4); h.combine(t.colorHex); h.combine(t.width); h.combine(t.revealed)
-                h.combine(t.shapeKind); h.combine(t.isFilledShape); h.combine(t.points.count)
+                h.combine(t.shapeKind); h.combine(t.isFilledShape); h.combine(t.points.count); h.combine(t.opacity)
                 if let f = t.points.first, let l = t.points.last {
                     h.combine(Int(((l.x - f.x) * 100).rounded())); h.combine(Int(((l.y - f.y) * 100).rounded()))
                     h.combine(Int((f.azimuth * 100).rounded())); h.combine(Int((l.azimuth * 100).rounded()))
@@ -1203,7 +1204,8 @@ final class MetalWhiteboardView: UIView {
         func compileSingleStrokeStep(_ rawStroke: InkStroke, layerOpacity: CGFloat,
                                      strokesByID: [UUID: InkStroke]) -> PlanStep? {
             if let excluded, excluded.strokeIDs.contains(rawStroke.id) { return nil }
-            let effOpacity = scene.dimmedStrokeIDs.contains(rawStroke.id) ? layerOpacity * 0.20 : layerOpacity
+            let elemOp = CGFloat(BrushMath.clamp(rawStroke.opacity ?? 1.0, 0.01, 1.0))
+            let effOpacity = layerOpacity * elemOp * (scene.dimmedStrokeIDs.contains(rawStroke.id) ? 0.20 : 1.0)
             if Self.isDirectVectorStroke(rawStroke) {
                 guard let mesh = cachedStrokeMesh(for: rawStroke, fastNavigate: false, device: res.device) else { return nil }
                 let rgba = fastRGBA(for: rawStroke, night: scene.night, layerOpacity: effOpacity)
@@ -1337,7 +1339,7 @@ final class MetalWhiteboardView: UIView {
                 let isRanked = scene.content.ranked
 
                 func canBatchVectorStroke(_ s: InkStroke, layerOpacity: CGFloat) -> Bool {
-                    guard layerOpacity >= 0.995 else { return false }
+                    guard layerOpacity >= 0.995, (s.opacity ?? 1.0) >= 0.995 else { return false }
                     if let excluded, excluded.strokeIDs.contains(s.id) { return false }
                     if scene.dimmedStrokeIDs.contains(s.id) { return false }
                     guard Self.isDirectVectorStroke(s), s.tool != .pencil, s.tool != .highlighter, s.tool != .inkFeather else { return false }
@@ -1472,17 +1474,20 @@ final class MetalWhiteboardView: UIView {
                             case .photo(let v):
                                 flushInkRun()
                                 if excluded?.imageIDs.contains(v.id) != true {
-                                    lp.rankedSteps.append(.image(v, worldRect: RasterItem.image(v).worldRect, layerOpacity: opacity))
+                                    let imgOp = opacity * CGFloat(BrushMath.clamp(v.opacity ?? 1.0, 0.01, 1.0))
+                                    lp.rankedSteps.append(.image(v, worldRect: RasterItem.image(v).worldRect, layerOpacity: imgOp))
                                 }
                             case .box(let v):
                                 flushInkRun()
                                 if scene.editingTextID != v.id && excluded?.textIDs.contains(v.id) != true {
-                                    lp.rankedSteps.append(.text(v, worldRect: RasterItem.text(v).worldRect, layerOpacity: opacity))
+                                    let txtOp = opacity * CGFloat(BrushMath.clamp(v.opacity ?? 1.0, 0.01, 1.0))
+                                    lp.rankedSteps.append(.text(v, worldRect: RasterItem.text(v).worldRect, layerOpacity: txtOp))
                                 }
                             case .tape(let v):
                                 flushInkRun()
                                 if excluded?.tapeIDs.contains(v.id) != true {
-                                    let effOp = scene.dimmedTapeIDs.contains(v.id) ? opacity * 0.20 : opacity
+                                    let tapeOp = opacity * CGFloat(BrushMath.clamp(v.opacity ?? 1.0, 0.01, 1.0))
+                                    let effOp = scene.dimmedTapeIDs.contains(v.id) ? tapeOp * 0.20 : tapeOp
                                     lp.rankedSteps.append(.tape(v, worldRect: RasterItem.tape(v).worldRect, effOpacity: effOp))
                                 }
                             }
@@ -1491,7 +1496,8 @@ final class MetalWhiteboardView: UIView {
                     } else {
                         for img in scene.content.images where img.aboveContent != true && inLayer(img.layerID) {
                             if excluded?.imageIDs.contains(img.id) != true {
-                                lp.underImages.append(.image(img, worldRect: RasterItem.image(img).worldRect, layerOpacity: opacity))
+                                let imgOp = opacity * CGFloat(BrushMath.clamp(img.opacity ?? 1.0, 0.01, 1.0))
+                                lp.underImages.append(.image(img, worldRect: RasterItem.image(img).worldRect, layerOpacity: imgOp))
                             }
                         }
                         var nonHighlighter: [InkStroke] = []
@@ -1508,18 +1514,21 @@ final class MetalWhiteboardView: UIView {
                         compileBatchableSlice(nonHighlighter[...], layerOpacity: opacity, into: &lp.inkSteps)
                         for txt in scene.content.texts where inLayer(txt.layerID) {
                             if scene.editingTextID != txt.id && excluded?.textIDs.contains(txt.id) != true {
-                                lp.texts.append(.text(txt, worldRect: RasterItem.text(txt).worldRect, layerOpacity: opacity))
+                                let txtOp = opacity * CGFloat(BrushMath.clamp(txt.opacity ?? 1.0, 0.01, 1.0))
+                                lp.texts.append(.text(txt, worldRect: RasterItem.text(txt).worldRect, layerOpacity: txtOp))
                             }
                         }
                         for tape in scene.content.tapes where inLayer(tape.layerID) {
                             if excluded?.tapeIDs.contains(tape.id) != true {
-                                let effOp = scene.dimmedTapeIDs.contains(tape.id) ? opacity * 0.20 : opacity
+                                let tapeOp = opacity * CGFloat(BrushMath.clamp(tape.opacity ?? 1.0, 0.01, 1.0))
+                                let effOp = scene.dimmedTapeIDs.contains(tape.id) ? tapeOp * 0.20 : tapeOp
                                 lp.tapes.append(.tape(tape, worldRect: RasterItem.tape(tape).worldRect, effOpacity: effOp))
                             }
                         }
                         for img in scene.content.images where img.aboveContent == true && inLayer(img.layerID) {
                             if excluded?.imageIDs.contains(img.id) != true {
-                                lp.overImages.append(.image(img, worldRect: RasterItem.image(img).worldRect, layerOpacity: opacity))
+                                let imgOp = opacity * CGFloat(BrushMath.clamp(img.opacity ?? 1.0, 0.01, 1.0))
+                                lp.overImages.append(.image(img, worldRect: RasterItem.image(img).worldRect, layerOpacity: imgOp))
                             }
                         }
                     }
@@ -1566,7 +1575,8 @@ final class MetalWhiteboardView: UIView {
 
         func appendStroke(_ rawStroke: InkStroke, layerOpacity: CGFloat) {
             if let excluded, excluded.strokeIDs.contains(rawStroke.id) { return }
-            var effOpacity = scene.dimmedStrokeIDs.contains(rawStroke.id) ? layerOpacity * 0.20 : layerOpacity
+            let elemOp = CGFloat(BrushMath.clamp(rawStroke.opacity ?? 1.0, 0.01, 1.0))
+            var effOpacity = layerOpacity * elemOp * (scene.dimmedStrokeIDs.contains(rawStroke.id) ? 0.20 : 1.0)
             let normalOpacity = effOpacity
             var cursor: Double?
             if let replay = scene.replay, let onset = replay.offset(rawStroke) {
@@ -1679,30 +1689,33 @@ final class MetalWhiteboardView: UIView {
 
         func appendImage(_ img: ImageAnnotation, layerOpacity: CGFloat) {
             if let excluded, excluded.imageIDs.contains(img.id) { return }
+            let effOpacity = layerOpacity * CGFloat(BrushMath.clamp(img.opacity ?? 1.0, 0.01, 1.0))
             let item = RasterItem.image(img)
             let rect = item.worldRect
             guard rect.intersects(visibleWorld),
                   let tex = cachedObjectTexture(for: item, screenScale: screenScale, zoom: zoom,
                                                 visibleWorld: visibleWorld, night: scene.night, isNavigating: scene.isNavigating,
                                                 allowSync: handoff, device: res.device) else { return }
-            commands.append(.objectQuad(texture: tex.texture, rect: rect, alpha: Float(layerOpacity), blendCode: 0.0))
+            commands.append(.objectQuad(texture: tex.texture, rect: rect, alpha: Float(effOpacity), blendCode: 0.0))
         }
 
         func appendText(_ txt: TextAnnotation, layerOpacity: CGFloat) {
             if scene.editingTextID == txt.id { return }
             if let excluded, excluded.textIDs.contains(txt.id) { return }
+            let effOpacity = layerOpacity * CGFloat(BrushMath.clamp(txt.opacity ?? 1.0, 0.01, 1.0))
             let item = RasterItem.text(txt)
             let rect = item.worldRect
             guard rect.intersects(visibleWorld),
                   let tex = cachedObjectTexture(for: item, screenScale: screenScale, zoom: zoom,
                                                 visibleWorld: visibleWorld, night: scene.night, isNavigating: scene.isNavigating,
                                                 allowSync: handoff, device: res.device) else { return }
-            commands.append(.objectQuad(texture: tex.texture, rect: rect, alpha: Float(layerOpacity), blendCode: 0.0))
+            commands.append(.objectQuad(texture: tex.texture, rect: rect, alpha: Float(effOpacity), blendCode: 0.0))
         }
 
         func appendTape(_ tape: TapeAnnotation, layerOpacity: CGFloat) {
             if let excluded, excluded.tapeIDs.contains(tape.id) { return }
-            let effOpacity = scene.dimmedTapeIDs.contains(tape.id) ? layerOpacity * 0.20 : layerOpacity
+            let tapeOp = layerOpacity * CGFloat(BrushMath.clamp(tape.opacity ?? 1.0, 0.01, 1.0))
+            let effOpacity = scene.dimmedTapeIDs.contains(tape.id) ? tapeOp * 0.20 : tapeOp
             let item = RasterItem.tape(tape)
             let rect = item.worldRect
             guard rect.intersects(visibleWorld),

@@ -184,6 +184,14 @@ final class MetalLiveInkView: UIView {
         }
     }
 
+    /// Forces the active live pencil stroke to re-emit vertices on the next update
+    /// (e.g. when `touchesEstimatedPropertiesUpdated` refines pressure/altitude/azimuth mid-stroke),
+    /// ensuring live GPU ink matches the lifted committed stroke 1:1 with zero texture shift.
+    func invalidatePencilLiveCache() {
+        pencilCursor.processedPoints = 0
+        count = 0
+    }
+
     func clear() {
         stopScheduling()
         queuedStrokes.removeAll()
@@ -196,9 +204,10 @@ final class MetalLiveInkView: UIView {
         scratchTextureSize = .zero
     }
 
-    /// 64-tile (8x8 x 256x256 = 2048x2048 r8Unorm, 4 MB) GPU sprite atlas baked directly from
-    /// `StrokeRenderer.dustPaths(level: 3)` — matches `StrokeRenderer.drawDust` 256px sprite clarity 1:1
-    /// so live GPU ink and lifted static ink have identical razor-sharp graphite grain at every zoom.
+    /// 64-tile (8x8 x 256x256 = 2048x2048 r8Unorm, 5-level per-tile mipmap pyramid) GPU sprite atlas
+    /// baked directly from `StrokeRenderer.dustPaths(level: 3)`. Per-tile box-filtered mipmaps (256..16)
+    /// eliminate GPU minification aliasing at small brush widths & low zoom while keeping 18px of zero
+    /// margin around each tile so adjacent tiles NEVER bleed — matching CoreGraphics `drawDust` 1:1 on lift!
     private static let pencilAtlasTileSide = 256
     private static let pencilAtlasGrid = 8
 
@@ -207,7 +216,9 @@ final class MetalLiveInkView: UIView {
         let tileSide = pencilAtlasTileSide
         let grid = pencilAtlasGrid
         let atlasSide = tileSide * grid
-        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r8Unorm, width: atlasSide, height: atlasSide, mipmapped: false)
+        let mipLevels = 5 // tile sizes: 256, 128, 64, 32, 16 (zero bleed within 18px empty tile margin)
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r8Unorm, width: atlasSide, height: atlasSide, mipmapped: true)
+        desc.mipmapLevelCount = mipLevels
         desc.usage = [.shaderRead]
         desc.storageMode = .shared
         guard let tex = device.makeTexture(descriptor: desc) else { return nil }
@@ -238,12 +249,36 @@ final class MetalLiveInkView: UIView {
             let row = key / grid
             tex.replace(region: MTLRegionMake2D(col * tileSide, row * tileSide, tileSide, tileSide),
                         mipmapLevel: 0, withBytes: tileBuf, bytesPerRow: tileSide)
+
+            // Independently downsample this tile for mip levels 1..<mipLevels so neighboring tiles never bleed.
+            var prevSide = tileSide
+            var prevBuf = tileBuf
+            for level in 1..<mipLevels {
+                let nextSide = prevSide >> 1
+                var nextBuf = [UInt8](repeating: 0, count: nextSide * nextSide)
+                for y in 0..<nextSide {
+                    let sy = y << 1
+                    let r0 = sy * prevSide
+                    let r1 = (sy + 1) * prevSide
+                    let dstRow = y * nextSide
+                    for x in 0..<nextSide {
+                        let sx = x << 1
+                        let sum = Int(prevBuf[r0 + sx]) + Int(prevBuf[r0 + sx + 1])
+                            + Int(prevBuf[r1 + sx]) + Int(prevBuf[r1 + sx + 1])
+                        nextBuf[dstRow + x] = UInt8((sum + 2) >> 2)
+                    }
+                }
+                tex.replace(region: MTLRegionMake2D(col * nextSide, row * nextSide, nextSide, nextSide),
+                            mipmapLevel: level, withBytes: nextBuf, bytesPerRow: nextSide)
+                prevSide = nextSide
+                prevBuf = nextBuf
+            }
         }
 
         let sDesc = MTLSamplerDescriptor()
         sDesc.minFilter = .linear
         sDesc.magFilter = .linear
-        sDesc.mipFilter = .notMipmapped
+        sDesc.mipFilter = .linear
         sDesc.sAddressMode = .clampToEdge
         sDesc.tAddressMode = .clampToEdge
         guard let sampler = device.makeSamplerState(descriptor: sDesc) else { return nil }
@@ -271,7 +306,7 @@ final class MetalLiveInkView: UIView {
         let baseFinalAlpha = BrushMath.clamp(app.baseAlpha * profile.alphaScale * alphaScale, 0.02, 0.98)
         let tileF = Float(pencilAtlasTileSide)
         let atlasF = Float(pencilAtlasTileSide * pencilAtlasGrid)
-        let subs = BrushMath.pencilEnvelopeSubStamps(profile: profile, baseHash: hash)
+        let subs = BrushMath.pencilEnvelopeSubStamps(profile: profile, baseHash: hash, baseWidth: stroke.baseWidth)
 
         for sub in subs {
             let subHash = (hash ^ sub.seedMix) &* 0x846ca68b
@@ -1864,6 +1899,14 @@ final class MetalLaserView: UIView {
     func stopScheduling() {
         link?.invalidate()
         link = nil
+    }
+
+    /// Forces the active live pencil stroke to re-emit vertices on the next update
+    /// (e.g. when `touchesEstimatedPropertiesUpdated` refines pressure/altitude/azimuth mid-stroke),
+    /// ensuring live GPU ink matches the lifted committed stroke 1:1 with zero texture shift.
+    func invalidatePencilLiveCache() {
+        pencilCursor.processedPoints = 0
+        count = 0
     }
 
     func clear() {

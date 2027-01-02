@@ -1,8 +1,33 @@
 import SwiftUI
 import UIKit
 
+/// Requests iPadOS 26 `.unified` Liquid Glass windowing controls ("traffic lights")
+/// so the system traffic-light pill renders at full unified height inline with our top toolbar row
+/// instead of collapsing to the tiny `.minimal` top-corner dots when the default navigation bar is hidden.
+final class InkPageSceneDelegate: NSObject, UIWindowSceneDelegate {
+    #if compiler(>=6.2)
+    @available(iOS 26.0, *)
+    func preferredWindowingControlStyle(for windowScene: UIWindowScene) -> UIWindowScene.WindowingControlStyle {
+        .unified
+    }
+    #endif
+}
+
+final class InkPageAppDelegate: NSObject, UIApplicationDelegate {
+    func application(
+        _ application: UIApplication,
+        configurationForConnecting connectingSceneSession: UISceneSession,
+        options: UIScene.ConnectionOptions
+    ) -> UISceneConfiguration {
+        let config = UISceneConfiguration(name: nil, sessionRole: connectingSceneSession.role)
+        config.delegateClass = InkPageSceneDelegate.self
+        return config
+    }
+}
+
 @main
 struct InkPageApp: App {
+    @UIApplicationDelegateAdaptor(InkPageAppDelegate.self) private var appDelegate
     @AppStorage("keepAwake") private var keepAwake = false
     @Environment(\.scenePhase) private var phase
     @AppStorage("appearanceMode") private var appearanceMode = 0

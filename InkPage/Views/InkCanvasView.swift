@@ -7443,7 +7443,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             if #available(iOS 17.5, *) {
                 hoverAngle += gesture.rollAngle
             }
-            cursor.setAffineTransform(CGAffineTransform(rotationAngle: -hoverAngle))
+            cursor.setAffineTransform(CGAffineTransform(rotationAngle: -hoverAngle + .pi / 2))
         } else if tool == .calligraphyBrush {
             cursor.setAffineTransform(CGAffineTransform(rotationAngle: CGFloat(calHoverNib)))
         } else if tool == .pencil {
@@ -7461,7 +7461,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 let ryFloor = settings.tiltShading ? 0.45 : 0.62
                 let sx = CGFloat(1.0 + rxScale * angleEffect)
                 let sy = CGFloat(max(ryFloor, 1.0 - ryScale * angleEffect))
-                cursor.setAffineTransform(CGAffineTransform(rotationAngle: az).scaledBy(x: sx, y: sy))
+                cursor.setAffineTransform(CGAffineTransform(rotationAngle: .pi / 2 - az).scaledBy(x: sx, y: sy))
             } else {
                 cursor.setAffineTransform(.identity)
             }
@@ -11497,7 +11497,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             let stabLevel = BrushMath.clamp(settings.stabilization(for: currentTool), 0, 1)
             let activeLineStyle = settings.lineStyle(for: currentTool)
             let isDashedStyle = (activeLineStyle == .dashed || activeLineStyle == .dotted)
-            if stabLevel >= 0.02 && !isDashedStyle && livePoints.count >= 4 {
+            if stabLevel >= 0.02 && !isDashedStyle && currentTool != .pencil && livePoints.count >= 4 {
                 let lockedFloor = usingGPU ? (gpuInk?.unsealedPointFloor ?? 0) : 0
                 let startIdx = max(1, max(behindTipSmoothedCount, lockedFloor))
                 let endIdx = livePoints.count - 2
@@ -12537,6 +12537,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             }
         }
         if updated, let tool = lockedTool, tool.isDrawingTool {
+            if tool == .pencil {
+                gpuInk?.invalidatePencilLiveCache()
+            }
             let settings = settingsProvider()
             _ = showLiveInk(tool, settings: settings)
         }

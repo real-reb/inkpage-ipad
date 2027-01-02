@@ -491,6 +491,8 @@ private struct EditorWorkspaceView: View {
     @State private var overview = false
     @State private var showingThumbnails = false
     @State private var sidebarTileFrames: [Int: CGRect] = [:]
+    @State private var sidebarDeletedToast: (id: UUID, count: Int)? = nil
+    @State private var editorDeletedToast: (id: UUID, count: Int)? = nil
     @State private var showingAudio = false
     @State private var showingPlaybackSettingsPopover = false
     @State private var showingTranscriptSidebar = false
@@ -634,7 +636,7 @@ private struct EditorWorkspaceView: View {
                         }
                     }
                     .padding(.horizontal, 12)
-                    .padding(.top, 6 + (hideStatusBar ? max(0, CGFloat(toolbarTopInset) - chrome.safeAreaInsets.top) : max(0, windowStatusBarTopInset - chrome.safeAreaInsets.top)))
+                    .padding(.top, topBarTopPadding(in: chrome))
                     .padding(.bottom, 14)
                     .onAppear {
                         switcherSafeTop = chrome.safeAreaInsets.top
@@ -651,6 +653,17 @@ private struct EditorWorkspaceView: View {
                     .onChange(of: chrome.safeAreaInsets.bottom) { switcherSafeBottom = $0 }
                     .onChange(of: chrome.windowControlsLeadingInset) { switcherWindowControlsLeading = $0 }
                     if !focused { movablePalette(in: chrome) }
+                    if let toast = editorDeletedToast {
+                        VStack {
+                            Spacer()
+                            PageDeletedToastView(count: toast.count)
+                                .padding(.bottom, effectiveToolbarDockEdge == .bottom ? 92 : 24)
+                                .transition(.move(edge: .bottom).combined(with: .opacity))
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .allowsHitTesting(false)
+                        .zIndex(90)
+                    }
                 }
                 .ignoresSafeArea(.keyboard)
                 .coordinateSpace(name: "editorChrome")
@@ -1131,7 +1144,12 @@ private struct EditorWorkspaceView: View {
         }
         .confirmationDialog("删除第 \(activeViewModel.currentPage + 1) 页？", isPresented: $confirmingDeletePage,
                             titleVisibility: .visible) {
-            Button("删除第 \(activeViewModel.currentPage + 1) 页", role: .destructive) { activeViewModel.deleteCurrentPage() }
+            Button("删除第 \(activeViewModel.currentPage + 1) 页", role: .destructive) {
+                let before = activeViewModel.pageCount
+                activeViewModel.deleteCurrentPage()
+                let deleted = max(0, before - activeViewModel.pageCount)
+                if deleted > 0 { showEditorDeletedToast(count: deleted) }
+            }
             Button("取消", role: .cancel) {}
         } message: {
             Text("删除后可通过撤销恢复。")
@@ -1632,25 +1650,40 @@ private struct EditorWorkspaceView: View {
 
     // MARK: - Top Navigation Bar & Floating Notability Toolbox
 
+    private func topBarTopPadding(in chrome: GeometryProxy) -> CGFloat {
+        let statusOffset: CGFloat = hideStatusBar
+            ? max(0, CGFloat(toolbarTopInset) - chrome.safeAreaInsets.top)
+            : max(0, windowStatusBarTopInset - chrome.safeAreaInsets.top)
+        return 6 + statusOffset
+    }
+
+    private func topBarMetrics(forWidth width: CGFloat, trafficLightReserve: CGFloat) -> (leftOccupied: CGFloat, rightOccupied: CGFloat, gapWidth: CGFloat, usableWidth: CGFloat) {
+        let usableWidth = max(200, width - trafficLightReserve)
+        let showTitle = usableWidth >= 560 && width >= 1180
+        let leftW: CGFloat = showTitle ? 276 : 132
+        let hideStandaloneSettings = usableWidth < 1080
+        let compactExport = usableWidth < 1100
+        let rightW: CGFloat = (hideStandaloneSettings ? 214 : 254) + (compactExport ? 0 : 44)
+        let leftOccupied = 12 + trafficLightReserve + leftW
+        let rightOccupied = 12 + rightW
+        let gapWidth = width - leftOccupied - rightOccupied - 24
+        return (leftOccupied, rightOccupied, gapWidth, usableWidth)
+    }
+
     private func resolvedToolbarDockEdge(forWidth width: CGFloat, trafficLightReserve: CGFloat = 0) -> ToolbarDockEdge {
         let saved = paletteDockEdge
         guard saved == .top else { return saved }
-        let usableWidth = max(200, width - trafficLightReserve)
-        let showTitle = usableWidth >= 560 && width >= 1180
-        let leftW: CGFloat = showTitle ? 270 : 126
-        let hideStandaloneSettings = usableWidth < 1080
-        let compactExport = usableWidth < 1100
-        let rightW: CGFloat = (hideStandaloneSettings ? 186 : 226) + (compactExport ? 0 : 42)
-        let availableCenter = usableWidth - leftW - rightW - 28
-        let neededPrimaryW = CGFloat(primaryBarEntries.count) * 40 + 36
-        if usableWidth < 860 || availableCenter < min(neededPrimaryW, 390) {
+        let m = topBarMetrics(forWidth: width, trafficLightReserve: trafficLightReserve)
+        let neededPrimaryW = min(540, CGFloat(primaryBarEntries.count) * 40 + 28)
+        if m.usableWidth < 920 || m.gapWidth < min(neededPrimaryW, 470) {
             return .bottom
         }
         return .top
     }
 
     private var effectiveToolbarDockEdge: ToolbarDockEdge {
-        resolvedToolbarDockEdge(forWidth: containerWidth, trafficLightReserve: 0)
+        let reserve: CGFloat = switcherWindowControlsLeading > 0 ? max(0, switcherWindowControlsLeading - 4) : 0
+        return resolvedToolbarDockEdge(forWidth: containerWidth, trafficLightReserve: reserve)
     }
 
     private var toolbarPopoverArrowEdge: Edge {
@@ -2253,7 +2286,7 @@ private struct EditorWorkspaceView: View {
     }
 
     private func movablePalette(in chrome: GeometryProxy) -> some View {
-        let top = 6 + (hideStatusBar ? max(0, CGFloat(toolbarTopInset) - chrome.safeAreaInsets.top) : max(0, windowStatusBarTopInset - chrome.safeAreaInsets.top))
+        let top = topBarTopPadding(in: chrome)
         let width = chrome.size.width
         let trafficLightReserve: CGFloat = chrome.windowControlsLeadingInset > 0 ? max(0, chrome.windowControlsLeadingInset - 4) : 0
         let edge: ToolbarDockEdge = resolvedToolbarDockEdge(forWidth: width, trafficLightReserve: trafficLightReserve)
@@ -2261,14 +2294,9 @@ private struct EditorWorkspaceView: View {
         let verticalSafeTop = top + 54
         let bottomMargin: CGFloat = 16
         let sideMargin: CGFloat = 12
-        let usableWidth = max(200, width - trafficLightReserve)
-        let showTitle = usableWidth >= 560 && width >= 1180
-        let hideStandaloneSettings = usableWidth < 1080
-        let compactExport = usableWidth < 1100
-        let leftReserve: CGFloat = showTitle ? 276 : 132
-        let rightReserve: CGFloat = (hideStandaloneSettings ? 192 : 232) + (compactExport ? 0 : 42)
-        let sideReserve: CGFloat = leftReserve + rightReserve + 28 + trafficLightReserve
-        let maxTopBarWidth = max(200, width - sideReserve)
+        let topMetrics = topBarMetrics(forWidth: width, trafficLightReserve: trafficLightReserve)
+        let maxTopBarWidth = max(200, topMetrics.gapWidth)
+        let topCenterOffsetX: CGFloat = edge == .top ? (topMetrics.leftOccupied - topMetrics.rightOccupied) * 0.5 : 0
         let bottomReserve: CGFloat = width < 500 ? 20 : (width < 700 ? 32 : 120)
         let maxHorizontalBarWidth = edge == .top ? maxTopBarWidth
             : max(180, width - bottomReserve)
@@ -2355,7 +2383,10 @@ private struct EditorWorkspaceView: View {
             }
             .scaleEffect(isDraggingPalette ? 0.94 : 1.0)
             .shadow(color: isDraggingPalette ? Color.black.opacity(0.22) : .clear, radius: 18, y: 6)
-            .offset(paletteDragTranslation)
+            .offset(
+                x: paletteDragTranslation.width + topCenterOffsetX,
+                y: paletteDragTranslation.height
+            )
             .padding(.top, edge == .top ? top : (edge.isVertical ? verticalSafeTop : 0))
             .padding(.bottom, edge == .bottom ? bottomMargin : (edge.isVertical ? bottomMargin : 0))
             .padding(.leading, edge == .left ? sideMargin : 0)
@@ -5048,8 +5079,8 @@ private struct EditorWorkspaceView: View {
                         PageOverview(model:activeViewModel, jump:{ result in
                             activeViewModel.pendingOverview = result
                             overview = false
-                        }, actions:{ page, pageID, marked in
-                            AnyView(Group { pageManagerMenuItems(for: page, pageID: pageID, isBookmarked: marked) })
+                        }, actions:{ page, pageID, marked, onDeleted in
+                            AnyView(Group { pageManagerMenuItems(for: page, pageID: pageID, isBookmarked: marked, onDeletedPages: onDeleted) })
                         })
                     }
                 }
@@ -5147,6 +5178,40 @@ private struct EditorWorkspaceView: View {
         }
         .frame(width: width)
         .background(Color(uiColor: .secondarySystemGroupedBackground))
+        .overlay(alignment: .bottom) {
+            if let toast = sidebarDeletedToast {
+                PageDeletedToastView(count: toast.count)
+                    .padding(.bottom, 18)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .animation(.spring(response: 0.28, dampingFraction: 0.86), value: sidebarDeletedToast?.id)
+    }
+
+    private func showSidebarDeletedToast(count: Int) {
+        let token = UUID()
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+            sidebarDeletedToast = (token, count)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) {
+            guard sidebarDeletedToast?.id == token else { return }
+            withAnimation(.easeOut(duration: 0.22)) {
+                sidebarDeletedToast = nil
+            }
+        }
+    }
+
+    private func showEditorDeletedToast(count: Int) {
+        let token = UUID()
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+            editorDeletedToast = (token, count)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) {
+            guard editorDeletedToast?.id == token else { return }
+            withAnimation(.easeOut(duration: 0.22)) {
+                editorDeletedToast = nil
+            }
+        }
     }
 
     private var inlineSidebarSearchResults: some View {
@@ -5262,7 +5327,7 @@ private struct EditorWorkspaceView: View {
                 LazyVStack(spacing: 14) {
                     if activeViewModel.item.isWhiteboard {
                         VStack(spacing: 8) {
-                            PagePreview(model: activeViewModel, page: 0, maxDimension: 520).frame(width: 180)
+                            PagePreview(model: activeViewModel, page: 0, maxDimension: 720).frame(width: 180)
                             Text("无限白板（可向任意方向自由拖动扩展）")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
@@ -5284,7 +5349,7 @@ private struct EditorWorkspaceView: View {
                             VStack(spacing: 4) {
                                 ZStack(alignment: .topTrailing) {
                                     Button { activeViewModel.goToPage(page) } label: {
-                                        PagePreview(model: activeViewModel, page: page, maxDimension: 260)
+                                        PagePreview(model: activeViewModel, page: page, maxDimension: 520)
                                             .frame(width: 168)
                                             .clipShape(RoundedRectangle(cornerRadius: 6))
                                             .overlay(
@@ -5297,7 +5362,9 @@ private struct EditorWorkspaceView: View {
 
                                     // Notability-style per-page Page Manager menu (UUID-bound to prevent stale UIMenu index!)
                                     Menu {
-                                        pageManagerMenuItems(for: page, pageID: entry.id, isBookmarked: isBookmarked)
+                                        pageManagerMenuItems(for: page, pageID: entry.id, isBookmarked: isBookmarked) { deleted in
+                                            showSidebarDeletedToast(count: deleted)
+                                        }
                                     } label: {
                                         Image(systemName: "ellipsis")
                                             .font(.system(size: 11, weight: .bold))
@@ -5373,7 +5440,12 @@ private struct EditorWorkspaceView: View {
     }
 
     @ViewBuilder
-    private func pageManagerMenuItems(for page: Int, pageID: UUID, isBookmarked: Bool) -> some View {
+    private func pageManagerMenuItems(
+        for page: Int,
+        pageID: UUID,
+        isBookmarked: Bool,
+        onDeletedPages: ((Int) -> Void)? = nil
+    ) -> some View {
         Button {
             templatePickerSingleDefault = true
             templatePickerPage = page
@@ -5416,7 +5488,12 @@ private struct EditorWorkspaceView: View {
             Label("清空此页批注", systemImage: "xmark.circle")
         }
         if activeViewModel.pageCount > 1 {
-            Button(role: .destructive) { activeViewModel.deletePage(withID: pageID) } label: {
+            Button(role: .destructive) {
+                let before = activeViewModel.pageCount
+                activeViewModel.deletePage(withID: pageID)
+                let deleted = max(0, before - activeViewModel.pageCount)
+                if deleted > 0 { onDeletedPages?(deleted) }
+            } label: {
                 Label("删除第 \(page + 1) 页", systemImage: "trash")
             }
         }
@@ -9924,10 +10001,28 @@ struct PalettePanel: View {
     }
 }
 
+private struct PageDeletedToastView: View {
+    let count: Int
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "trash.fill")
+                .font(.caption.weight(.semibold))
+            Text(L10nFormat("已删除 %d 页", count))
+                .font(.subheadline.weight(.semibold))
+        }
+        .foregroundStyle(.white)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(Color.red, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .shadow(color: Color.red.opacity(0.28), radius: 10, y: 4)
+        .allowsHitTesting(false)
+    }
+}
+
 private struct PageOverview: View {
     @ObservedObject var model: EditorViewModel
     let jump: (EditorViewModel.OverviewJump)->Void
-    let actions: (Int,UUID,Bool)->AnyView
+    let actions: (Int, UUID, Bool, @escaping (Int) -> Void) -> AnyView
     @Environment(\.dismiss) private var dismiss
     @State private var markedOnly = false
     @State private var selecting = false
@@ -9938,6 +10033,21 @@ private struct PageOverview: View {
     @State private var matches = Set<Int>()
     @State private var busy = false
     @State private var gridTileFrames: [Int: CGRect] = [:]
+    @State private var deletedToast: (id: UUID, count: Int)? = nil
+
+    private func showDeletedToast(count: Int) {
+        guard count > 0 else { return }
+        let token = UUID()
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+            deletedToast = (token, count)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) {
+            guard deletedToast?.id == token else { return }
+            withAnimation(.easeOut(duration: 0.22)) {
+                deletedToast = nil
+            }
+        }
+    }
 
     private var pages: [Int] {
         let bookmarks = Set(model.ink.bookmarks.map(\.page))
@@ -10016,10 +10126,37 @@ private struct PageOverview: View {
                             model.toggleBookmark(page:p)
                         }
                     }.disabled(chosen.isEmpty)
+                    Button(role: .destructive) {
+                        let validSorted = chosen.filter { $0 >= 0 && $0 < model.pageCount }.sorted(by: >)
+                        guard !validSorted.isEmpty, model.pageCount > 1 else { return }
+                        let maxDeletable = model.pageCount - 1
+                        let targets = Array(validSorted.prefix(maxDeletable))
+                        let before = model.pageCount
+                        for idx in targets {
+                            model.deletePage(at: idx)
+                        }
+                        let deleted = max(0, before - model.pageCount)
+                        chosen.removeAll()
+                        if deleted > 0 {
+                            showDeletedToast(count: deleted)
+                        }
+                    } label: {
+                        Text("删除")
+                            .foregroundStyle(.red)
+                    }
+                    .disabled(chosen.isEmpty || model.pageCount <= 1)
                 }.padding(12)
             }
         }.padding(.horizontal,16).padding(.top,8)
         .background(Color(uiColor:.systemGroupedBackground)).tint(.primary)
+        .overlay(alignment: .bottom) {
+            if let toast = deletedToast {
+                PageDeletedToastView(count: toast.count)
+                    .padding(.bottom, selecting ? 62 : 24)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .animation(.spring(response: 0.28, dampingFraction: 0.86), value: deletedToast?.id)
         .task(id:model.pageSession.uuidString + query) {
             let term = query.trimmingCharacters(in:.whitespacesAndNewlines)
             contentHits = []
@@ -10054,7 +10191,7 @@ private struct PageOverview: View {
                     jump(.init(page:page,keyword:searchedTerm,hits:contentHits,complete:!busy,session:model.pageSession))
                 }
             } label: {
-                PagePreview(model: model, page: page, maxDimension: 360)
+                PagePreview(model: model, page: page, maxDimension: 640)
                     .frame(maxWidth:.infinity).background(Color(uiColor:.secondarySystemBackground))
                     .clipShape(RoundedRectangle(cornerRadius:6))
                     .overlay(RoundedRectangle(cornerRadius:6).strokeBorder(selected ? Color.teal : Color.secondary.opacity(0.45),lineWidth:selected ? 3 : 1))
@@ -10066,7 +10203,7 @@ private struct PageOverview: View {
             }
             .overlay(alignment:.bottomLeading) {
                 if !selecting {
-                    Menu { actions(page, pageID, marked) } label: {
+                    Menu { actions(page, pageID, marked) { deleted in showDeletedToast(count: deleted) } } label: {
                         Image(systemName:"ellipsis.circle").font(.title2).foregroundStyle(.black).background(.white,in:Circle()).frame(width:40,height:40)
                     }
                     .id("\(pageID.uuidString)-\(page)-\(model.pageSession.uuidString)")
@@ -10331,7 +10468,7 @@ private struct PageInsertionIndicator: View {
 private struct PagePreview: View {
     let model: EditorViewModel
     let page: Int
-    var maxDimension: CGFloat = 280
+    var maxDimension: CGFloat = 520
     @State private var rendered: (key: String, image: UIImage)?
     var body: some View {
         let size = model.previewArea(page).size
@@ -10704,7 +10841,7 @@ struct ExportOptionsView: View {
                     ZStack {
                         RoundedRectangle(cornerRadius: 16, style: .continuous)
                             .fill(Color(uiColor:.secondarySystemBackground))
-                        PagePreview(model: viewModel,page: page).padding(4)
+                        PagePreview(model: viewModel, page: page, maxDimension: 480).padding(4)
                     }
                     .frame(maxWidth: .infinity).frame(height: 152)
                     .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
@@ -10804,11 +10941,13 @@ struct ExportOptionsView: View {
     }
 }
 
-/// 大文件导出时的 Notability 风格进度弹窗与线性进度条
-private struct NotabilityExportProgressOverlay: View {
+/// 大文件或批量导出时的 Notability 风格进度弹窗与线性进度条
+struct NotabilityExportProgressOverlay: View {
     let progress: Double
     let stageText: String
     let accentColor: Color
+    var title: String = "该文件体积较大，正在全力导出..."
+    var subtitle: String = "正在高质量渲染笔迹、底图与媒体资源"
     @Environment(\.colorScheme) private var colorScheme
 
     private var clampedProgress: Double {
@@ -10836,10 +10975,10 @@ private struct NotabilityExportProgressOverlay: View {
                     }
 
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("该文件体积较大，正在全力导出...")
+                        Text(LocalizedStringKey(title))
                             .font(.system(size: 16, weight: .semibold, design: .rounded))
                             .foregroundStyle(.primary)
-                        Text("正在高质量渲染笔迹、底图与媒体资源")
+                        Text(LocalizedStringKey(subtitle))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }

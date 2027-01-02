@@ -184,6 +184,65 @@ extension View {
             .tint(tint)
         #endif
     }
+
+    /// Native iOS 26 interactive Liquid Glass capsule button tinted with a theme color at custom opacity
+    /// (e.g. 60% theme accent for floating batch export pills), with frosted glass fallback on iOS 16–25.
+    @ViewBuilder
+    func themedLiquidGlassCapsule(tint: Color = .markAccent, opacity: Double = 0.60) -> some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            self
+                .clipShape(Capsule())
+                .glassEffect(Glass.regular.tint(tint.opacity(opacity)).interactive(), in: Capsule())
+        } else {
+            self
+                .background(
+                    ZStack {
+                        Capsule().fill(.ultraThinMaterial)
+                        Capsule().fill(tint.opacity(opacity))
+                        Capsule().strokeBorder(Color.white.opacity(0.32), lineWidth: 0.75)
+                    }
+                )
+                .shadow(color: tint.opacity(0.24), radius: 12, y: 5)
+        }
+        #else
+        self
+            .background(
+                ZStack {
+                    Capsule().fill(.ultraThinMaterial)
+                    Capsule().fill(tint.opacity(opacity))
+                    Capsule().strokeBorder(Color.white.opacity(0.32), lineWidth: 0.75)
+                }
+            )
+            .shadow(color: tint.opacity(0.24), radius: 12, y: 5)
+        #endif
+    }
+
+    /// Native system Liquid Glass modal card (pure refractive `Glass.regular` on iOS 26+ with zero opaque fill,
+    /// matching system alert/dialog styling; clean ultra-thin material fallback on iOS 16–25).
+    @ViewBuilder
+    func systemLiquidGlassCard(cornerRadius: CGFloat = 28) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            self
+                .clipShape(shape)
+                .glassEffect(.regular, in: shape)
+        } else {
+            self
+                .background(.ultraThinMaterial, in: shape)
+                .overlay(
+                    shape.strokeBorder(Color.white.opacity(0.28), lineWidth: 0.75)
+                )
+        }
+        #else
+        self
+            .background(.ultraThinMaterial, in: shape)
+            .overlay(
+                shape.strokeBorder(Color.white.opacity(0.28), lineWidth: 0.75)
+            )
+        #endif
+    }
 }
 
 /// Ambient color backdrop so glass surfaces have something to refract.

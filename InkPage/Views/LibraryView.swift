@@ -151,6 +151,14 @@ struct LibraryView: View {
     @State private var libraryInfoTarget: LibraryItem?
     @State private var libraryHistoryTarget: LibraryItem?
     @State private var exportItem: LibraryItem?
+    @State private var batchExportItems: [LibraryItem] = []
+    @State private var showingBatchExportSheet = false
+    @State private var isQuickExporting = false
+    @State private var showQuickExportOverlay = false
+    @State private var quickExportProgress: Double = 0.0
+    @State private var quickExportStageText: String = L10n("正在准备导出...")
+    @State private var quickExportTitle: String = "正在全力导出..."
+    @State private var quickExportSessionID = UUID()
     @State private var creatingNotebook = false
     @State private var libraryExportPayload: ExportActivityPayload?
     @State private var renameTarget: LibraryItem?
@@ -689,6 +697,18 @@ struct LibraryView: View {
                 }
                 .appLocaleScope()
             }
+            .sheet(isPresented: $showingBatchExportSheet) {
+                BatchExportOptionsView(items: batchExportItems, store: store) { urls in
+                    showingBatchExportSheet = false
+                    batchExportItems = []
+                    if !urls.isEmpty {
+                        selectedItemIDs.removeAll()
+                        isSelecting = false
+                        libraryExportPayload = ExportActivityPayload(urls: urls, temporary: true)
+                    }
+                }
+                .appLocaleScope()
+            }
             .sheet(isPresented: $creatingNotebook) {
                 NoteTemplatePickerSheet(isWhiteboard: false, targetPageIndex: 0, totalPages: 1,
                     initialStyle: CustomTemplateStore.defaultPaperStyle(board: false), hasPageOverride: false,
@@ -912,7 +932,7 @@ struct LibraryView: View {
                                         .foregroundStyle(.primary)
                                         .frame(maxWidth: .infinity)
                                         .frame(height: 44)
-                                        .background(Color.primary.opacity(0.08), in: Capsule())
+                                        .background(Color.primary.opacity(0.09), in: Capsule())
                                 }
                                 .buttonStyle(.plain)
 
@@ -950,15 +970,20 @@ struct LibraryView: View {
                         .padding(.horizontal, 22)
                         .padding(.vertical, 22)
                         .frame(width: 332)
-                        .background(.ultraThickMaterial, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
-                        )
-                        .shadow(color: .black.opacity(0.22), radius: 28, y: 12)
+                        .systemLiquidGlassCard(cornerRadius: 28)
+                        .shadow(color: .black.opacity(0.20), radius: 28, y: 12)
                         .transition(.scale(scale: 0.94).combined(with: .opacity))
                     }
                     .zIndex(100)
+                } else if showQuickExportOverlay {
+                    NotabilityExportProgressOverlay(
+                        progress: quickExportProgress,
+                        stageText: quickExportStageText,
+                        accentColor: Color.markAccent,
+                        title: quickExportTitle
+                    )
+                    .transition(.opacity.combined(with: .scale(scale: 0.96)))
+                    .zIndex(95)
                 } else if let convertingMessage {
                     ZStack {
                         Color.black.opacity(0.25).ignoresSafeArea()
@@ -1778,7 +1803,8 @@ struct LibraryView: View {
                         if store.items.isEmpty { Text("新建或导入第一篇笔记").foregroundStyle(.secondary) }
                     }
                     .padding(.horizontal, contentHorizontalPadding)
-                    .padding(.vertical, isCompactHeader ? 14 : 22)
+                    .padding(.top, isCompactHeader ? 14 : 22)
+                    .padding(.bottom, isSelecting ? 92 : (isCompactHeader ? 14 : 22))
                 }
             } else if visibleItems.isEmpty && children.isEmpty {
                 emptyState
@@ -1788,6 +1814,77 @@ struct LibraryView: View {
                 gridContent
             }
         }
+        .overlay(alignment: .bottom) {
+            if isSelecting {
+                bottomBatchExportBar
+                    .padding(.horizontal, contentHorizontalPadding)
+                    .padding(.bottom, 22)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .animation(.spring(response: 0.30, dampingFraction: 0.84), value: isSelecting)
+    }
+
+    /// Floating centered bottom Liquid Glass batch export pills (60% themed tint; collapses cleanly to icon-only on narrow screens).
+    private var bottomBatchExportBar: some View {
+        let availableMainW = max(200, layoutWidth - activeInlineSidebarWidth)
+        let iconOnly = availableMainW < 390
+        let disabled = selectedItemIDs.isEmpty || isQuickExporting
+        return HStack(spacing: iconOnly ? 18 : 16) {
+            Button {
+                runLibraryQuickExport(items: selectedLibraryItems, clearSelectionOnFinish: true)
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "square.and.arrow.up")
+                        .font(.system(size: 16, weight: .semibold))
+                    if !iconOnly {
+                        Text("批量快速导出")
+                            .font(.system(size: 15, weight: .semibold))
+                            .lineLimit(1)
+                    }
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, iconOnly ? 0 : 20)
+                .frame(width: iconOnly ? 52 : nil, height: 48)
+                .themedLiquidGlassCapsule(tint: Color.markAccent, opacity: 0.60)
+                .contentShape(Capsule())
+                .hoverEffect(.lift)
+            }
+            .buttonStyle(LiquidGlassCircleButtonStyle())
+            .accessibilityLabel("批量快速导出")
+            .help(L10n("批量快速导出"))
+            .opacity(disabled ? 0.45 : 1.0)
+            .disabled(disabled)
+
+            Button {
+                batchExportItems = selectedLibraryItems
+                if !batchExportItems.isEmpty {
+                    showingBatchExportSheet = true
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "square.and.arrow.up.on.square")
+                        .font(.system(size: 16, weight: .semibold))
+                    if !iconOnly {
+                        Text("批量导出")
+                            .font(.system(size: 15, weight: .semibold))
+                            .lineLimit(1)
+                    }
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, iconOnly ? 0 : 20)
+                .frame(width: iconOnly ? 52 : nil, height: 48)
+                .themedLiquidGlassCapsule(tint: Color.markAccent, opacity: 0.60)
+                .contentShape(Capsule())
+                .hoverEffect(.lift)
+            }
+            .buttonStyle(LiquidGlassCircleButtonStyle())
+            .accessibilityLabel("批量导出")
+            .help(L10n("批量导出"))
+            .opacity(disabled ? 0.45 : 1.0)
+            .disabled(disabled)
+        }
+        .frame(maxWidth: .infinity, alignment: .center)
     }
 
     // MARK: - Cross-Notebook Global Search Results (Deduplicated Per-File Grid / List)
@@ -2122,6 +2219,145 @@ struct LibraryView: View {
         }
     }
 
+    private var selectedLibraryItems: [LibraryItem] {
+        let candidates = home ? Array(store.items.sorted { $0.modifiedAt > $1.modifiedAt }.prefix(20)) : visibleItems
+        let ordered = candidates.filter { selectedItemIDs.contains($0.id) }
+        if ordered.count == selectedItemIDs.count { return ordered }
+        let orderedIDs = Set(ordered.map(\.id))
+        return ordered + store.items.filter { selectedItemIDs.contains($0.id) && !orderedIDs.contains($0.id) }
+    }
+
+    private func runLibraryQuickExport(items: [LibraryItem], clearSelectionOnFinish: Bool = false) {
+        guard !items.isEmpty, !isQuickExporting else { return }
+        let session = UUID()
+        quickExportSessionID = session
+        isQuickExporting = true
+        quickExportProgress = 0.04
+        quickExportTitle = items.count > 1
+            ? L10nFormat("正在批量导出 %d 份笔记...", items.count)
+            : L10n("正在全力导出...")
+        quickExportStageText = L10n("正在准备导出内容...")
+
+        let showImmediately = items.count > 1 || items.contains { $0.isWhiteboard || $0.pageCount >= 6 }
+        if showImmediately {
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                showQuickExportOverlay = true
+            }
+        } else {
+            showQuickExportOverlay = false
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                if isQuickExporting && quickExportSessionID == session {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                        showQuickExportOverlay = true
+                    }
+                }
+            }
+        }
+
+        let storeRef = store
+        DispatchQueue.global(qos: .userInitiated).async {
+            let urls = Self.exportNotesBatch(items: items, store: storeRef, makeOptions: { item, pageCount in
+                DocumentStore.ExportOptions(pages: Array(0..<max(1, pageCount)))
+            }, progress: { frac, stage in
+                DispatchQueue.main.async {
+                    guard quickExportSessionID == session else { return }
+                    withAnimation(.easeOut(duration: 0.18)) {
+                        quickExportProgress = max(quickExportProgress, min(max(frac, 0), 1))
+                    }
+                    quickExportStageText = stage
+                }
+            })
+
+            DispatchQueue.main.async {
+                guard quickExportSessionID == session else { return }
+                let finalize = {
+                    isQuickExporting = false
+                    showQuickExportOverlay = false
+                    if !urls.isEmpty {
+                        if clearSelectionOnFinish {
+                            selectedItemIDs.removeAll()
+                            isSelecting = false
+                        }
+                        libraryExportPayload = ExportActivityPayload(urls: urls, temporary: true)
+                    } else {
+                        store.errorMessage = L10n("导出失败，请稍后重试。")
+                    }
+                }
+                if !urls.isEmpty && showQuickExportOverlay {
+                    withAnimation(.easeOut(duration: 0.14)) {
+                        quickExportProgress = 1.0
+                    }
+                    quickExportStageText = L10n("导出完成，即将调起分享...")
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.16, execute: finalize)
+                } else {
+                    finalize()
+                }
+            }
+        }
+    }
+
+    static func exportNotesBatch(
+        items: [LibraryItem],
+        store: DocumentStore,
+        makeOptions: (LibraryItem, Int) -> DocumentStore.ExportOptions,
+        progress: @escaping (Double, String) -> Void
+    ) -> [URL] {
+        guard !items.isEmpty else { return [] }
+        let total = items.count
+        let fm = FileManager.default
+        let batchDir = total > 1
+            ? fm.temporaryDirectory.appendingPathComponent("InkPageBatch-\(UUID().uuidString)", isDirectory: true)
+            : nil
+        if let batchDir {
+            try? fm.createDirectory(at: batchDir, withIntermediateDirectories: true)
+        }
+        var usedNames: Set<String> = []
+        var collected: [URL] = []
+
+        for (index, item) in items.enumerated() {
+            let baseFrac = Double(index) / Double(total)
+            let span = 1.0 / Double(total)
+            if total > 1 {
+                progress(baseFrac + span * 0.04, L10nFormat("(%d/%d) 正在准备「%@」...", index + 1, total, item.title))
+            } else {
+                progress(0.05, L10n("正在准备导出内容..."))
+            }
+            let ink = store.loadInk(for: item)
+            let count = item.isWhiteboard ? 1 : (store.loadDocument(for: item)?.pageCount ?? item.pageCount)
+            let opts = makeOptions(item, max(1, count))
+            let urls = store.exportCustomURLs(item: item, ink: ink, options: opts) { subFrac, subStage in
+                let overall = baseFrac + min(max(subFrac, 0), 1) * span
+                if total > 1 {
+                    progress(overall, L10nFormat("(%d/%d) %@ · %@", index + 1, total, item.title, subStage))
+                } else {
+                    progress(overall, subStage)
+                }
+            }
+            if let batchDir {
+                for url in urls {
+                    let ext = url.pathExtension
+                    let stem = url.deletingPathExtension().lastPathComponent
+                    var candidate = url.lastPathComponent
+                    var suffix = 2
+                    while usedNames.contains(candidate.lowercased()) {
+                        candidate = ext.isEmpty ? "\(stem) (\(suffix))" : "\(stem) (\(suffix)).\(ext)"
+                        suffix += 1
+                    }
+                    usedNames.insert(candidate.lowercased())
+                    let dst = batchDir.appendingPathComponent(candidate)
+                    if (try? fm.copyItem(at: url, to: dst)) != nil {
+                        collected.append(dst)
+                    } else {
+                        collected.append(url)
+                    }
+                }
+            } else {
+                collected.append(contentsOf: urls)
+            }
+        }
+        return collected
+    }
+
     private var batchSelectionBar: some View {
         let candidates = home ? Array(store.items.sorted { $0.modifiedAt > $1.modifiedAt }.prefix(20)) : visibleItems
         return HStack(spacing: 10) {
@@ -2180,7 +2416,7 @@ struct LibraryView: View {
             .animation(.spring(response: 0.36, dampingFraction: 0.86), value: showingSidebar)
             .animation(.spring(response: 0.36, dampingFraction: 0.86), value: Int((layoutWidth / 16).rounded()))
             .padding(.horizontal, contentHorizontalPadding)
-            .padding(.bottom, 32)
+            .padding(.bottom, isSelecting ? 92 : 32)
             .sweepSelection(visibleItems.map(\.id),selection:$selectedItemIDs,enabled:isSelecting)
         }
     }
@@ -2315,17 +2551,7 @@ struct LibraryView: View {
             Label("移动到主题", systemImage: "folder")
         }
         Button {
-            DispatchQueue.global(qos: .userInitiated).async {
-                let ink = store.loadInk(for: item)
-                let count = item.isWhiteboard ? 1 : (store.loadDocument(for: item)?.pageCount ?? item.pageCount)
-                let opts = DocumentStore.ExportOptions(pages: Array(0..<max(1, count)))
-                let urls = store.exportCustomURLs(item: item, ink: ink, options: opts)
-                DispatchQueue.main.async {
-                    if !urls.isEmpty {
-                        libraryExportPayload = ExportActivityPayload(urls: urls, temporary: true)
-                    }
-                }
-            }
+            runLibraryQuickExport(items: [item])
         } label: {
             Label("快速导出", systemImage: "square.and.arrow.up")
         }
@@ -3593,6 +3819,213 @@ private extension View {
             self.presentationCompactAdaptation(.popover)
         } else {
             self
+        }
+    }
+}
+
+/// 首页多选批量导出设置弹窗（支持 PDF / PNG / .mark / .ntb 及实时进度条）
+private struct BatchExportOptionsView: View {
+    let items: [LibraryItem]
+    let store: DocumentStore
+    let onExport: ([URL]) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    private enum BatchFormat: Int, CaseIterable, Identifiable {
+        case pdf = 0
+        case png = 1
+        case mark = 2
+        case ntb = 3
+        var id: Int { rawValue }
+        var title: String {
+            switch self {
+            case .pdf: return "PDF"
+            case .png: return "PNG"
+            case .mark: return "Markable (.mark)"
+            case .ntb: return "Notability (.ntb)"
+            }
+        }
+    }
+
+    @State private var format: BatchFormat = .pdf
+    @State private var includeBackground = true
+    @State private var includeNotes = true
+    @State private var includeTape = false
+    @State private var includeAudio = false
+    @State private var audioAsMP3 = true
+    @State private var isExporting = false
+    @State private var showProgressOverlay = false
+    @State private var progress: Double = 0.0
+    @State private var stageText: String = L10n("正在准备导出...")
+    @State private var sessionID = UUID()
+
+    private var hasAnyAudio: Bool {
+        items.contains { !store.audioRecordingFiles(for: $0).isEmpty }
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    HStack {
+                        Label("已选笔记", systemImage: "doc.on.doc")
+                        Spacer()
+                        Text(L10nFormat("%d 份", items.count))
+                            .foregroundStyle(.secondary)
+                    }
+                    Picker(selection: $format) {
+                        ForEach(BatchFormat.allCases) { fmt in
+                            Text(LocalizedStringKey(fmt.title)).tag(fmt)
+                        }
+                    } label: {
+                        Label("格式", systemImage: "doc")
+                    }
+                } header: {
+                    Text("文件格式")
+                } footer: {
+                    if format == .mark {
+                        Text("Markable 原生 .mark 格式：无损保存全部矢量笔迹、图层、文本框、图片、白板与原 PDF，重新导入后可继续编辑。")
+                    } else if format == .ntb {
+                        Text("Notability 通用 .ntb 格式：保留矢量笔迹、形状、胶带、文本框、图片、PDF 底图、白板与同步录音，可在 Notability 与 Markable 之间互导编辑。")
+                    }
+                }
+
+                Section("更多选项") {
+                    if format != .mark {
+                        Toggle(isOn: $includeBackground) { Label("包含背景文件", systemImage: "square.grid.3x3") }
+                        Toggle(isOn: $includeNotes) { Label("包含手写与批注", systemImage: "pencil.tip") }
+                        Toggle(isOn: $includeTape) {
+                            Label {
+                                Text("包含胶带")
+                            } icon: {
+                                TapeToolIcon(bodyColor: Color.markAccent, accentColor: Color.markAccent, isDark: false)
+                                    .frame(width: 22, height: 22)
+                            }
+                        }
+                    }
+                    if hasAnyAudio {
+                        Toggle(isOn: $includeAudio) { Label("包含录音", systemImage: "mic") }
+                        if includeAudio && format != .ntb {
+                            Picker("录音格式", selection: $audioAsMP3) {
+                                Text("MP3").tag(true)
+                                Text("M4A").tag(false)
+                            }
+                        }
+                    }
+                }
+            }
+            .environment(\.defaultMinListRowHeight, 52)
+            .disabled(isExporting)
+            .onChange(of: format) { fmt in
+                if fmt == .ntb {
+                    includeTape = true
+                    if hasAnyAudio { includeAudio = true }
+                }
+            }
+            .navigationTitle(L10nFormat("批量导出 (%d)", items.count))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button { dismiss() } label: {
+                        Image(systemName: "xmark")
+                    }
+                    .accessibilityLabel("取消")
+                    .disabled(isExporting)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button {
+                        runBatchExport()
+                    } label: {
+                        if isExporting {
+                            ProgressView()
+                        } else {
+                            Image(systemName: "square.and.arrow.up")
+                        }
+                    }
+                    .prominentGlassToolbarButton(tint: Color.markButton)
+                    .accessibilityLabel("导出")
+                    .disabled(isExporting || items.isEmpty)
+                }
+            }
+        }
+        .tint(Color.markAccent)
+        .overlay {
+            if showProgressOverlay {
+                NotabilityExportProgressOverlay(
+                    progress: progress,
+                    stageText: stageText,
+                    accentColor: Color.markAccent,
+                    title: L10nFormat("正在批量导出 %d 份笔记...", items.count)
+                )
+                .transition(.opacity.combined(with: .scale(scale: 0.96)))
+                .zIndex(50)
+            }
+        }
+    }
+
+    private func runBatchExport() {
+        guard !items.isEmpty, !isExporting else { return }
+        let session = UUID()
+        sessionID = session
+        isExporting = true
+        progress = 0.04
+        stageText = L10n("正在准备导出内容...")
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+            showProgressOverlay = true
+        }
+
+        let fmt = format
+        let incNotes = includeNotes
+        let incTape = includeTape
+        let incBG = includeBackground
+        let incAudio = includeAudio
+        let mp3 = audioAsMP3
+        let itemsSnapshot = items
+        let storeRef = store
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            let urls = LibraryView.exportNotesBatch(items: itemsSnapshot, store: storeRef, makeOptions: { item, pageCount in
+                var opts = DocumentStore.ExportOptions(pages: Array(0..<max(1, pageCount)))
+                opts.includeNotes = incNotes
+                opts.includeTape = incTape
+                opts.includeBackground = incBG
+                opts.asPNG = (fmt == .png)
+                opts.asMark = (fmt == .mark)
+                opts.asNTB = (fmt == .ntb)
+                opts.includeAudio = incAudio && !storeRef.audioRecordingFiles(for: item).isEmpty
+                opts.audioAsMP3 = mp3
+                return opts
+            }, progress: { frac, stage in
+                DispatchQueue.main.async {
+                    guard sessionID == session else { return }
+                    withAnimation(.easeOut(duration: 0.18)) {
+                        progress = max(progress, min(max(frac, 0), 1))
+                    }
+                    stageText = stage
+                }
+            })
+
+            DispatchQueue.main.async {
+                guard sessionID == session else { return }
+                let finalize = {
+                    isExporting = false
+                    showProgressOverlay = false
+                    if !urls.isEmpty {
+                        onExport(urls)
+                    } else {
+                        store.errorMessage = L10n("导出失败，请稍后重试。")
+                        dismiss()
+                    }
+                }
+                if !urls.isEmpty {
+                    withAnimation(.easeOut(duration: 0.14)) {
+                        progress = 1.0
+                    }
+                    stageText = L10n("导出完成，即将调起分享...")
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.16, execute: finalize)
+                } else {
+                    finalize()
+                }
+            }
         }
     }
 }
