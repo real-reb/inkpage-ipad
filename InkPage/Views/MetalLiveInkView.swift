@@ -1901,14 +1901,6 @@ final class MetalLaserView: UIView {
         link = nil
     }
 
-    /// Forces the active live pencil stroke to re-emit vertices on the next update
-    /// (e.g. when `touchesEstimatedPropertiesUpdated` refines pressure/altitude/azimuth mid-stroke),
-    /// ensuring live GPU ink matches the lifted committed stroke 1:1 with zero texture shift.
-    func invalidatePencilLiveCache() {
-        pencilCursor.processedPoints = 0
-        count = 0
-    }
-
     func clear() {
         fadeGeneration &+= 1
         stopScheduling()
