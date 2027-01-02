@@ -1,5 +1,6 @@
 import PDFKit
 import Combine
+import SwiftUI
 import UIKit
 import UIKit.UIGestureRecognizerSubclass
 #if targetEnvironment(simulator)
@@ -1856,7 +1857,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             eraserCursorLayer.path = nil
             return
         }
-        let radius = CGFloat(settings.width(for: .eraser) / 2) * scaleX
+        let radius = CGFloat(settings.width(for: .eraser) / 2) * pressureEraserScale * scaleX
         let viewCenter = viewPoint(fromPage: center)
         let rect = CGRect(x: viewCenter.x - radius, y: viewCenter.y - radius,
                           width: radius * 2, height: radius * 2).insetBy(dx: 0.6, dy: 0.6)
@@ -2315,6 +2316,11 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     private var viewportIndex: EraseGrid?
     private var eraseGrid: EraseGrid?
     private var isErasing = false
+    // Pressure-sensitive eraser & ruler/protractor snap state
+    private var pressureEraserScale: CGFloat = 1.0
+    private var pressureEraserHoldStart: TimeInterval? = nil
+    private var pressureEraserOriginView: CGPoint = .zero
+    private var activeMeasuringSnapLock: MeasuringToolController.ActiveSnapLock? = nil
     // Incremental offscreen dirty-rect bitmap used during live PDF erasing so we never
     // fall back to full-page 13MP CPU surface redraws of thousands of strokes on main thread.
     private var eraseBitmapContext: CGContext?
@@ -5666,30 +5672,36 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
 
     private func presentLinkDialog() {
-        guard let ed = inlineText as? BoxEditor, !textLocked, let vc = nearestViewController() else { return }
+        guard let ed = inlineText as? BoxEditor, !textLocked, let vc = nearestViewController(), let model = textModel else { return }
         let existingURL = (ed.activeAttributes[.link] as? URL)?.absoluteString ?? (ed.activeAttributes[.link] as? String) ?? ""
-        let alert = UIAlertController(title: L10n("插入或编辑链接"), message: L10n("留空并确定可移除当前选中文本的链接"), preferredStyle: .alert)
-        alert.addTextField { tf in
-            tf.placeholder = "https://example.com"
-            tf.text = existingURL
-            tf.keyboardType = .URL
-            tf.autocapitalizationType = .none
-            tf.clearButtonMode = .whileEditing
-        }
-        if ed.selectedRange.length == 0 {
-            alert.addTextField { tf in
-                tf.placeholder = L10n("显示文字（可选）")
+        let initialTarget = MarkableHyperlinkCodec.decode(existingURL)
+        let selectedText = ed.selectedRange.length > 0
+            ? (ed.textStorage.string as NSString).substring(with: ed.selectedRange)
+            : ""
+        let sheet = LinkTargetPickerSheet(
+            currentItemID: model.item.id,
+            currentPageCount: max(1, model.pageCount),
+            currentOutline: model.ink.outline,
+            allItems: model.store.items,
+            initialLabel: selectedText,
+            initialTarget: initialTarget,
+            initialColorHex: "#0A5CFF",
+            allowRemove: !existingURL.isEmpty,
+            onConfirm: { [weak self, weak ed] target, label, _ in
+                guard let ed else { return }
+                let encoded = MarkableHyperlinkCodec.encode(target)
+                ed.applyLink(encoded, title: label)
+                self?.syncTextFormattingBar()
+            },
+            onRemove: { [weak self, weak ed] in
+                guard let ed else { return }
+                ed.applyLink("")
+                self?.syncTextFormattingBar()
             }
-        }
-        alert.addAction(UIAlertAction(title: L10n("取消"), style: .cancel))
-        alert.addAction(UIAlertAction(title: L10n("确定"), style: .default) { [weak self, weak ed] _ in
-            guard let ed else { return }
-            let urlStr = alert.textFields?.first?.text ?? ""
-            let titleStr = (alert.textFields?.count ?? 0) > 1 ? alert.textFields?[1].text : nil
-            ed.applyLink(urlStr, title: titleStr)
-            self?.syncTextFormattingBar()
-        })
-        vc.present(alert, animated: true)
+        )
+        let host = UIHostingController(rootView: sheet)
+        host.modalPresentationStyle = .formSheet
+        vc.present(host, animated: true)
     }
 
     private func makePillAccessoryButton(title: String? = nil, image: UIImage? = nil, minWidth: CGFloat = 36) -> UIButton {
@@ -7092,6 +7104,18 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }
     }
 
+    func textView(_ textView: UITextView, shouldInteractWith URL: URL, in characterRange: NSRange, interaction: UITextItemInteraction) -> Bool {
+        if URL.scheme?.lowercased() == MarkableHyperlinkCodec.scheme,
+           let target = MarkableHyperlinkCodec.decode(URL.absoluteString),
+           let model = textModel {
+            alignHaptic.selectionChanged()
+            endText()
+            model.navigateToLinkTarget(target, fromPage: pageIndex)
+            return false
+        }
+        return true
+    }
+
     func textView(_ textView: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String) -> Bool {
         guard !textLocked else { return false }
         if let box = textView as? BoxEditor {
@@ -7239,7 +7263,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         lastHoverEraseCheckTime = now
 
         let center = pagePoint(from: viewPoint)
-        let radius = settings.width(for: .eraser) / 2
+        let radius = (settings.width(for: .eraser) / 2) * Double(pressureEraserScale)
         let hitBox = CGRect(origin: center, size: .zero).insetBy(dx: -radius - 4, dy: -radius - 4)
 
         var nextStrokes = Set<UUID>()
@@ -7982,22 +8006,68 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             let isLink = (ann.type == "Link")
                 || (ann.action is PDFActionGoTo)
                 || (ann.action is PDFActionURL)
+                || (ann.action is PDFActionNamed)
                 || (ann.destination != nil)
                 || (ann.url != nil)
-            guard isLink, ann.bounds.insetBy(dx: -2, dy: -2).contains(pdfPt) else { continue }
+            guard isLink, ann.bounds.insetBy(dx: -3, dy: -3).contains(pdfPt) else { continue }
             if let dest = (ann.action as? PDFActionGoTo)?.destination ?? ann.destination,
                let targetPage = dest.page,
                let doc = pdfPage.document ?? model.document {
                 let targetIdx = doc.index(for: targetPage)
                 if targetIdx != NSNotFound, targetIdx >= 0, targetIdx < doc.pageCount {
                     alignHaptic.selectionChanged()
-                    model.goToPage(targetIdx)
+                    model.navigateToLinkTarget(.page(targetIdx), fromPage: pageIndex)
+                    return true
+                }
+            }
+            if let named = ann.action as? PDFActionNamed, let doc = pdfPage.document ?? model.document {
+                var targetIdx: Int? = nil
+                switch named.name {
+                case .nextPage: targetIdx = min(doc.pageCount - 1, pageIndex + 1)
+                case .previousPage: targetIdx = max(0, pageIndex - 1)
+                case .firstPage: targetIdx = 0
+                case .lastPage: targetIdx = max(0, doc.pageCount - 1)
+                default: break
+                }
+                if let targetIdx {
+                    alignHaptic.selectionChanged()
+                    model.navigateToLinkTarget(.page(targetIdx), fromPage: pageIndex)
                     return true
                 }
             }
             if let url = (ann.action as? PDFActionURL)?.url ?? ann.url {
                 alignHaptic.selectionChanged()
-                UIApplication.shared.open(url)
+                if let target = MarkableHyperlinkCodec.decode(url.absoluteString) {
+                    model.navigateToLinkTarget(target, fromPage: pageIndex)
+                } else {
+                    UIApplication.shared.open(url)
+                }
+                return true
+            }
+        }
+        return false
+    }
+
+    private func handleCustomLinkTap(at pagePt: CGPoint, model: EditorViewModel) -> Bool {
+        // 1. Standalone / lasso-wrapped custom link annotations
+        for link in content.links.reversed() {
+            guard layers.first(where: { $0.id == link.layerID })?.visible != false else { continue }
+            if link.rect.insetBy(dx: -6, dy: -6).contains(pagePt) {
+                alignHaptic.selectionChanged()
+                model.navigateToLinkTarget(link.target, fromPage: pageIndex)
+                return true
+            }
+        }
+        // 2. Embedded internal/external links inside non-editing TextAnnotations
+        for txt in content.texts.reversed() {
+            guard layers.first(where: { $0.id == txt.layerID })?.visible != false else { continue }
+            guard let runs = txt.runs, runs.contains(where: { $0.link?.isEmpty == false }) else { continue }
+            let rect = StrokeRenderer.actualTextRect(txt)
+            guard rect.insetBy(dx: -4, dy: -4).contains(pagePt) else { continue }
+            if let firstLink = runs.compactMap(\.link).first(where: { !$0.isEmpty }),
+               let target = MarkableHyperlinkCodec.decode(firstLink) {
+                alignHaptic.selectionChanged()
+                model.navigateToLinkTarget(target, fromPage: pageIndex)
                 return true
             }
         }
@@ -8192,9 +8262,14 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             model.activePDFTextSelection = nil
             return
         }
-        // Handle native PDF hyperlinks (especially same-document GoTo links & external URLs) on finger tap or Hand-tool Pencil tap.
-        if (!pencil || settingsProvider().selectedTool == .hand), handlePDFLinkTap(at: point, model: model) {
-            return
+        // Handle custom page/cross-note/web links & native PDF hyperlinks on finger tap or Hand-tool Pencil tap.
+        if (!pencil || settingsProvider().selectedTool == .hand) {
+            if handleCustomLinkTap(at: point, model: model) {
+                return
+            }
+            if handlePDFLinkTap(at: point, model: model) {
+                return
+            }
         }
         guard CACurrentMediaTime() - dismissedTextAt > 0.32 else { return }
         if settingsProvider().selectedTool == .text {
@@ -10920,6 +10995,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             let grid = EraseGrid(strokes)
             viewportIndex = grid
             eraseGrid = grid
+            updatePressureEraserScale(for: touch, settings: settings, reset: true)
             onEraseBegan?(pageIndex)
             applyEraser(at: point, settings: settings)
             return
@@ -11030,6 +11106,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             textModel?.clearPDFTextOverlays()
             clearPDFSelectionOverlay()
             let viewLoc = touch.location(in: self)
+            pressureEraserHoldStart = nil
+            pressureEraserOriginView = viewLoc
+            activeMeasuringSnapLock = MeasuringToolController.shared.matchSnap(windowPoint: touch.location(in: nil))
             let preciseViewLoc = touch.preciseLocation(in: self)
             let rawWorld0 = pagePoint(from: preciseViewLoc)
             if isInfiniteWhiteboard, let win = window {
@@ -11128,6 +11207,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                     }
                     let pt = pagePoint(from: loc)
                     lastLocalCenter = pt
+                    updatePressureEraserScale(for: touch, settings: settings, reset: false)
                     let res = applyEraser(at: pt, settings: settings, deferDisplay: true)
                     if res.modified {
                         batchModified = true
@@ -11460,6 +11540,9 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             break
         default:
             if didTriggerSmartFill { return }
+            if tryActivatePressureEraserFromPen(touch: active, settings: settings) {
+                return
+            }
             updateSmartFillMotion(for: active, event: event)
             if isSmartHighlightingPDF {
                 let viewLoc = active.location(in: self)
@@ -11540,7 +11623,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
                 }
                 syncLiveCrossPageSpillover(settings: settings)
             }
-            if currentTool.isDrawingTool && (settings.shapeSnapEnabled || !UserDefaults.standard.bool(forKey:"noStraight")) { armSnap(at: point) }
+            if currentTool.isDrawingTool && activeMeasuringSnapLock == nil && (settings.shapeSnapEnabled || !UserDefaults.standard.bool(forKey:"noStraight")) { armSnap(at: point) }
             let previous = previewDamage
             let width = settings.width(for: currentTool)
             previewDamage = damage(predictions[...], width: width)
@@ -12029,6 +12112,14 @@ final class InkCanvasView: UIView, UITextViewDelegate {
             }
             let preview = predictions.last?.cgPoint
             append(touch: active, event: event, settings: settings)
+            if settings.scribbleToEraseEnabled,
+               snapPreview == nil,
+               activeMeasuringSnapLock == nil,
+               currentTool.isDrawingTool,
+               tryScribbleErase(with: livePoints, settings: settings) {
+                finishTouchSession()
+                return
+            }
             if !livePoints.isEmpty {
                 var stroke = makeStroke(points: livePoints, tool: currentTool, settings: settings)
                 let heldFor = active.timestamp - lastMoveTime
@@ -12115,6 +12206,12 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         smartHighlightAnchorTokenRange = nil
         lastSmartHighlightRange = nil
         lastPulse = nil
+        pressureEraserScale = 1.0
+        pressureEraserHoldStart = nil
+        if activeMeasuringSnapLock != nil {
+            activeMeasuringSnapLock = nil
+            MeasuringToolController.shared.endMeasureStroke()
+        }
         drawOrigin = nil
         boxGuide.removeFromSuperlayer()
         snapTimer?.invalidate()
@@ -12770,7 +12867,17 @@ final class InkCanvasView: UIView, UITextViewDelegate {
     }
 
     private func inkPoint(from touch: UITouch, settings: ToolSettings, filtered: Bool) -> InkPoint? {
-        let location = pagePoint(from: touch.preciseLocation(in: self))
+        let location: CGPoint
+        var bypassFilterForMeasuringTool = false
+        if var lock = activeMeasuringSnapLock {
+            let winPt = touch.preciseLocation(in: nil)
+            let snappedWin = MeasuringToolController.shared.project(windowPoint: winPt, lock: &lock)
+            activeMeasuringSnapLock = lock
+            location = pagePoint(from: convert(snappedWin, from: nil))
+            bypassFilterForMeasuringTool = true
+        } else {
+            location = pagePoint(from: touch.preciseLocation(in: self))
+        }
         var pressure: Double
         if touch.type == .pencil, touch.maximumPossibleForce > 0 {
             pressure = BrushMath.clamp(Double(touch.force / touch.maximumPossibleForce), 0.03, 1)
@@ -12780,7 +12887,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }
         var x = Double(location.x)
         var y = Double(location.y)
-        if filtered {
+        if filtered && !bypassFilterForMeasuringTool {
             let activeTool = lockedTool ?? settings.selectedTool
             let strongLevel: Double
             if activeTool == .laserPointer || activeTool == .aeroPen || activeTool == .calligraphyBrush || activeTool == .inkFeather || activeTool == .fountainPen {
@@ -12978,6 +13085,286 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         }
     }
 
+    // MARK: - Pressure-Sensitive Eraser & Scribble-to-Erase (GoodNotes / Freenotes)
+
+    private func updatePressureEraserScale(for touch: UITouch, settings: ToolSettings, reset: Bool) {
+        guard settings.pressureEraserEnabled,
+              touch.type == .pencil,
+              touch.maximumPossibleForce > 0 else {
+            pressureEraserScale = 1.0
+            return
+        }
+        let normForce = BrushMath.clamp(Double(touch.force / touch.maximumPossibleForce), 0.0, 1.0)
+        let sens = BrushMath.clamp(settings.pressureEraserSensitivity, 0.0, 1.0)
+        // Light press narrows to ~0.48x for surgical erasing; firm press expands up to ~2.35x scaled by sensitivity
+        let target = CGFloat(BrushMath.clamp(0.55 + (normForce - 0.25) * (0.75 + sens * 1.45), 0.45, 2.35))
+        if reset {
+            pressureEraserScale = target
+        } else {
+            pressureEraserScale = pressureEraserScale * 0.65 + target * 0.35
+        }
+    }
+
+    /// While using a writing tool with Apple Pencil + Pressure Eraser enabled,
+    /// a firm press-and-hold near touchdown seamlessly morphs the active touch into `.eraser`
+    /// and automatically restores the pen on lift.
+    private func tryActivatePressureEraserFromPen(touch: UITouch, settings: ToolSettings) -> Bool {
+        guard settings.pressureEraserEnabled,
+              touch.type == .pencil,
+              touch.maximumPossibleForce > 0,
+              activeMeasuringSnapLock == nil,
+              snapPreview == nil,
+              !isSmartHighlightingPDF else { return false }
+
+        let elapsed = touch.timestamp - strokeStartTime
+        guard elapsed <= 0.65 else {
+            pressureEraserHoldStart = nil
+            return false
+        }
+        let viewLoc = touch.location(in: self)
+        let travel = hypot(viewLoc.x - pressureEraserOriginView.x, viewLoc.y - pressureEraserOriginView.y)
+        guard travel <= 20 else {
+            pressureEraserHoldStart = nil
+            return false
+        }
+
+        let normForce = BrushMath.clamp(Double(touch.force / touch.maximumPossibleForce), 0.0, 1.0)
+        let sens = BrushMath.clamp(settings.pressureEraserSensitivity, 0.0, 1.0)
+        // Higher sensitivity lowers the required trigger force (0% -> 0.90, 55% -> 0.67, 100% -> 0.48)
+        let triggerForce = 0.90 - sens * 0.42
+        guard normForce >= triggerForce else {
+            pressureEraserHoldStart = nil
+            return false
+        }
+
+        if let holdStart = pressureEraserHoldStart {
+            guard touch.timestamp - holdStart >= 0.14 else { return false }
+        } else {
+            pressureEraserHoldStart = touch.timestamp
+            return false
+        }
+
+        // Morph this touch seamlessly into Eraser mode!
+        pressureEraserHoldStart = nil
+        smartFillTimer?.invalidate(); smartFillTimer = nil
+        smartHighlightTimer?.invalidate(); smartHighlightTimer = nil
+        snapTimer?.invalidate(); snapTimer = nil
+        livePoints = []
+        predictions = []
+        gpuInk?.resetUnsealedActiveStroke()
+        usingGPU = false
+        if !crossPageCanvases.isEmpty {
+            for (_, c) in crossPageCanvases { c.clearSpilloverPreview() }
+            crossPageCanvases.removeAll()
+            crossPageSegments.removeAll()
+        }
+        if !isInfiniteWhiteboard {
+            surface.layer.contents = nil
+            surface.setNeedsDisplay()
+        } else if surface.layer.contents != nil {
+            surface.layer.contents = nil
+            surface.isHidden = true
+        }
+
+        lockedTool = .eraser
+        suppressedEmptyLayerErase = false
+        isErasing = true
+        seamBridgeLayer.isHidden = true
+        let grid = EraseGrid(strokes)
+        viewportIndex = grid
+        eraseGrid = grid
+        updatePressureEraserScale(for: touch, settings: settings, reset: true)
+        onEraseBegan?(pageIndex)
+        let pt = pagePoint(from: viewLoc)
+        applyEraser(at: pt, settings: settings)
+        updateEraserCursorLayer(center: pt, settings: settings)
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        textModel?.showGestureToast(L10n("压感橡皮已触发"))
+        return true
+    }
+
+    /// GoodNotes / Freenotes style Scribble-to-Erase: detects rapid back-and-forth zigzag scribbling
+    /// that overlaps existing editable strokes, erases those strokes cleanly in one undo step,
+    /// and discards the scribble itself. Zero false triggers on blank paper or normal cursive writing.
+    private func tryScribbleErase(with points: [InkPoint], settings: ToolSettings) -> Bool {
+        guard isScribbleEraseGesture(points) else { return false }
+
+        // Build scribble bounding box & test against existing editable strokes/markups/tapes
+        let cgPts = points.map(\.cgPoint)
+        let box = InkGeometry.bounds(of: cgPts).insetBy(dx: -10, dy: -10)
+        let hitTol = max(7.0, Double(10.0 / max(0.01, scaleX * zoomRenderScale)))
+
+        let grid = EraseGrid(content.strokes)
+        var hitStrokeIDs = Set<UUID>()
+        for idx in grid.candidates(in: box) {
+            let st = grid.original[idx]
+            guard isEditable(st.layerID) else { continue }
+            var hit = false
+            // Subsample scribble segments to keep check O(K) < 0.5ms
+            let strideStep = max(1, cgPts.count / 40)
+            var i = 0
+            while i < cgPts.count {
+                let p = cgPts[i]
+                if BrushMath.strokeHit(st, center: p, radius: hitTol) {
+                    hit = true
+                    break
+                }
+                i += strideStep
+            }
+            if hit {
+                hitStrokeIDs.insert(st.id)
+            }
+        }
+
+        // Also allow scribble-erasing PDF text markups & tapes if intersected
+        var hitMarkupIDs = Set<UUID>()
+        for m in content.pdfMarkups where isEditable(m.layerID) {
+            if m.unionBounds.intersects(box) {
+                if cgPts.contains(where: { pt in m.rects.contains { $0.insetBy(dx: -4, dy: -4).contains(pt) } }) {
+                    hitMarkupIDs.insert(m.id)
+                }
+            }
+        }
+        var hitTapeIDs = Set<UUID>()
+        for t in content.tapes where isEditable(t.layerID) {
+            let tBox = InkGeometry.bounds(of: t.points.map(\.cgPoint)).insetBy(dx: -t.width, dy: -t.width)
+            if tBox.intersects(box) {
+                if cgPts.contains(where: { tapeIntersectsEraser(t, from: $0, to: $0, radius: hitTol) }) {
+                    hitTapeIDs.insert(t.id)
+                }
+            }
+        }
+
+        // CRITICAL: Never discard user's stroke if it did not actually scribble over existing content!
+        guard !hitStrokeIDs.isEmpty || !hitMarkupIDs.isEmpty || !hitTapeIDs.isEmpty else {
+            return false
+        }
+
+        // Clear live scribble ink immediately
+        livePoints = []
+        predictions = []
+        gpuInk?.resetUnsealedActiveStroke()
+        usingGPU = false
+        if !crossPageCanvases.isEmpty {
+            for (_, c) in crossPageCanvases { c.clearSpilloverPreview() }
+            crossPageCanvases.removeAll()
+            crossPageSegments.removeAll()
+        }
+        if !isInfiniteWhiteboard {
+            surface.layer.contents = nil
+            surface.setNeedsDisplay()
+        } else {
+            surface.layer.contents = nil
+            surface.isHidden = true
+        }
+
+        onEraseBegan?(pageIndex)
+        if !hitStrokeIDs.isEmpty {
+            content.strokes.removeAll { hitStrokeIDs.contains($0.id) }
+        }
+        if !hitMarkupIDs.isEmpty {
+            content.pdfMarkups.removeAll { hitMarkupIDs.contains($0.id) }
+        }
+        if !hitTapeIDs.isEmpty {
+            content.tapes.removeAll { hitTapeIDs.contains($0.id) }
+        }
+        invalidateCache()
+        onEraseEnded?(pageIndex, content)
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        return true
+    }
+
+    private func isScribbleEraseGesture(_ points: [InkPoint]) -> Bool {
+        guard points.count >= 10 else { return false }
+        let duration = (points.last?.time ?? 0) - (points.first?.time ?? 0)
+        guard duration >= 0.08 && duration <= 2.4 else { return false }
+
+        let viewScale = max(0.01, scaleX * zoomRenderScale)
+        let screenPts = points.map { CGPoint(x: CGFloat($0.x) * viewScale, y: CGFloat($0.y) * viewScale) }
+        let bbox = InkGeometry.bounds(of: screenPts)
+        let diag = hypot(bbox.width, bbox.height)
+        guard diag >= 16 else { return false }
+
+        // Simplify into >= 5pt view-space segments
+        var simp: [CGPoint] = [screenPts[0]]
+        var totalLen: CGFloat = 0
+        for p in screenPts.dropFirst() {
+            let d = hypot(p.x - simp.last!.x, p.y - simp.last!.y)
+            if d >= 5.0 {
+                simp.append(p)
+                totalLen += d
+            }
+        }
+        guard simp.count >= 6 else { return false }
+        // Dense back-and-forth scrubbing has high path-length to diagonal ratio
+        guard totalLen / max(1, diag) >= 2.25 else { return false }
+
+        // Detect sharp direction reversals (> 121°) and group into sweep passes
+        struct SweepPass {
+            var minX: CGFloat
+            var maxX: CGFloat
+            var minY: CGFloat
+            var maxY: CGFloat
+            var length: CGFloat
+        }
+        var passes: [SweepPass] = []
+        var passStart = simp[0]
+        var curPass = SweepPass(minX: passStart.x, maxX: passStart.x, minY: passStart.y, maxY: passStart.y, length: 0)
+        var lastDir: CGPoint? = nil
+
+        for i in 1..<simp.count {
+            let prev = simp[i - 1]
+            let cur = simp[i]
+            let dx = cur.x - prev.x
+            let dy = cur.y - prev.y
+            let segLen = hypot(dx, dy)
+            guard segLen >= 1 else { continue }
+            let dir = CGPoint(x: dx / segLen, y: dy / segLen)
+
+            if let prevDir = lastDir {
+                let dot = prevDir.x * dir.x + prevDir.y * dir.y
+                if dot < -0.52 && curPass.length >= 6.0 {
+                    passes.append(curPass)
+                    passStart = prev
+                    curPass = SweepPass(minX: min(prev.x, cur.x), maxX: max(prev.x, cur.x),
+                                        minY: min(prev.y, cur.y), maxY: max(prev.y, cur.y),
+                                        length: segLen)
+                    lastDir = dir
+                    continue
+                }
+            }
+            curPass.minX = min(curPass.minX, cur.x)
+            curPass.maxX = max(curPass.maxX, cur.x)
+            curPass.minY = min(curPass.minY, cur.y)
+            curPass.maxY = max(curPass.maxY, cur.y)
+            curPass.length += segLen
+            if lastDir == nil || hypot(cur.x - passStart.x, cur.y - passStart.y) >= 6.0 {
+                lastDir = dir
+            }
+        }
+        if curPass.length >= 6.0 {
+            passes.append(curPass)
+        }
+
+        // Need at least 4 passes (>= 3 sharp reversals)
+        guard passes.count >= 4 else { return false }
+
+        // Require at least 2 consecutive pass pairs to overlap significantly in X or Y
+        // (distinguishes in-place scrubbing from advancing cursive letters like "mmm" / "www")
+        var overlappingPairs = 0
+        for i in 0..<(passes.count - 1) {
+            let a = passes[i], b = passes[i + 1]
+            let ovX = max(0, min(a.maxX, b.maxX) - max(a.minX, b.minX))
+            let ovY = max(0, min(a.maxY, b.maxY) - max(a.minY, b.minY))
+            let minSpanX = max(1, min(a.maxX - a.minX, b.maxX - b.minX))
+            let minSpanY = max(1, min(a.maxY - a.minY, b.maxY - b.minY))
+            if (ovX / minSpanX >= 0.45) || (ovY / minSpanY >= 0.45) {
+                overlappingPairs += 1
+            }
+        }
+        return overlappingPairs >= 2
+    }
+
     @discardableResult
     private func applyEraser(at center: CGPoint, settings: ToolSettings, deferDisplay: Bool = false, allowCrossPageForward: Bool = true, showCursor: Bool = true) -> (modified: Bool, damage: CGRect, fullRedraw: Bool) {
         let prev = previousEraserPoint
@@ -12985,7 +13372,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
         if showCursor {
             eraserCenter = center
         }
-        let radius = settings.width(for: .eraser) / 2
+        let radius = (settings.width(for: .eraser) / 2) * Double(pressureEraserScale)
 
         // Forward eraser touches onto ANY neighbor-owned cross-page stroke or tape protruding onto this page!
         // Uses the exact same swept segment + `radius + tape.width / 2` geometry as local erasing.

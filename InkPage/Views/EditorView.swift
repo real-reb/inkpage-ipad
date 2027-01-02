@@ -60,6 +60,7 @@ struct EditorView: View {
     @State private var splitRatio: CGFloat = 0.5
     @State private var splitReversed: Bool = false
     @State private var splitVertical: Bool = false
+    @ObservedObject private var linkNav = LinkNavigationCoordinator.shared
 
     private static func splitStateKey(for primaryID: UUID) -> String {
         "splitSession." + primaryID.uuidString
@@ -251,6 +252,39 @@ struct EditorView: View {
         .onChange(of: splitReversed) { _ in saveSplitState() }
         .onChange(of: splitVertical) { _ in saveSplitState() }
         .onChange(of: activeSide) { _ in saveSplitState() }
+        .onChange(of: linkNav.pendingCrossNoteJump) { jump in
+            guard let jump else { return }
+            linkNav.pendingCrossNoteJump = nil
+            guard let targetItem = store.items.first(where: { $0.id == jump.noteID && $0.deletedAt == nil }) else { return }
+            Task { @MainActor in
+                if PrivacyLockService.shared.isNoteCurrentlyLocked(targetItem) {
+                    let ok = await PrivacyLockService.shared.unlockNote(targetItem)
+                    guard ok else { return }
+                }
+                if targetItem.id == primaryViewModel.item.id {
+                    primaryViewModel.goToPage(jump.pageIndex)
+                    return
+                }
+                primaryViewModel.flushPendingSave()
+                clearSplitState(for: primaryViewModel.item.id)
+                primaryAudio.stopPlayback()
+                primaryAudio.stopRecording()
+                primaryViewModel.onSettingsChanged = nil
+                store.recordOpening(targetItem)
+                let nextSession = SecondaryNoteSession(item: targetItem, store: store, initialSettings: primaryViewModel.settings)
+                promoted = nextSession
+                secondarySession = nil
+                splitRatio = 0.5
+                splitReversed = false
+                splitVertical = false
+                activeSide = .primary
+                if jump.pageIndex > 0 && !targetItem.isWhiteboard {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+                        nextSession.viewModel.goToPage(jump.pageIndex)
+                    }
+                }
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
             saveSplitState()
             primaryViewModel.flushPendingSave()
@@ -532,6 +566,12 @@ private struct EditorWorkspaceView: View {
     @State private var templatePickerSingleDefault = false
     @State private var tagEditorPage: Int? = nil
     @State private var croppingImage: ImageAnnotation? = nil
+    @State private var showingEraserSettings = false
+    @State private var showingLinkPicker = false
+    @State private var pendingLinkBounds: CGRect? = nil
+    @ObservedObject private var linkNav = LinkNavigationCoordinator.shared
+    @ObservedObject private var measuringTool = MeasuringToolController.shared
+    @ObservedObject private var tagColors = TagColorStore.shared
     @State private var containerWidth: CGFloat = 1200
     @Binding var splitVertical: Bool
     let initialPage: Int?
@@ -581,6 +621,10 @@ private struct EditorWorkspaceView: View {
                 }
                 .ignoresSafeArea()
 
+                // Precision digital Ruler & Protractor overlay (Pencil passes through for edge-hugging ink)
+                MeasuringToolHostView()
+                    .zIndex(2)
+
                 // Single unified top chrome, floating audio bar, zoom indicator, gesture toast, and page pill.
                 GeometryReader { chrome in
                     VStack(spacing: 8) {
@@ -598,6 +642,10 @@ private struct EditorWorkspaceView: View {
                         if activeAudio.isRecording || activeAudio.playingURL != nil {
                             floatingAudioBar
                                 .padding(.top, (!focused && effectiveToolbarDockEdge == .top) ? max(0, topPaletteHeight - 44) : 0)
+                        }
+                        if let jumpBack = linkNav.activeBanner {
+                            linkJumpBackBanner(jumpBack)
+                                .transition(.opacity.combined(with: .move(edge: .top)))
                         }
                         ViewportHUDOverlay(hud: activeViewModel.hud) {
                             activeViewModel.resetZoom()
@@ -1119,6 +1167,43 @@ private struct EditorWorkspaceView: View {
             ) { updated in
                 activeViewModel.setTags(updated, for: targetPage)
             }
+            .modifier(OpaqueSheetBackgroundModifier())
+            .presentationDetents([.medium, .large])
+        }
+        .sheet(isPresented: $showingLinkPicker) {
+            LinkTargetPickerSheet(
+                currentItemID: activeViewModel.item.id,
+                currentPageCount: max(1, activeViewModel.pageCount),
+                currentOutline: activeViewModel.ink.outline,
+                allItems: store.items,
+                initialLabel: "",
+                initialTarget: nil,
+                initialColorHex: "#0A5CFF",
+                allowRemove: false
+            ) { target, label, colorHex in
+                let page = activeViewModel.selection?.pageIndex ?? activeViewModel.currentPage
+                let rect: CGRect
+                let showBorder: Bool
+                if let selRect = pendingLinkBounds, !selRect.isEmpty {
+                    rect = selRect.insetBy(dx: -4, dy: -4)
+                    showBorder = true
+                } else {
+                    let pageBounds = activeViewModel.document?.page(at: page)?.bounds(for: .mediaBox)
+                        ?? CGRect(x: 0, y: 0, width: 612, height: 792)
+                    let pillW: CGFloat = min(220, max(120, CGFloat(label.count) * 13 + 44))
+                    let pillH: CGFloat = 34
+                    rect = CGRect(
+                        x: pageBounds.midX - pillW * 0.5,
+                        y: pageBounds.midY - pillH * 0.5,
+                        width: pillW,
+                        height: pillH
+                    )
+                    showBorder = true
+                }
+                activeViewModel.addCustomLink(page: page, rect: rect, label: label, target: target, colorHex: colorHex, showBorder: showBorder)
+                pendingLinkBounds = nil
+            }
+            .modifier(OpaqueSheetBackgroundModifier())
             .presentationDetents([.medium, .large])
         }
         .alert("出错了", isPresented: Binding(
@@ -1928,6 +2013,34 @@ private struct EditorWorkspaceView: View {
                         }
                     }
                     Button {
+                        pendingLinkBounds = nil
+                        showingLinkPicker = true
+                    } label: {
+                        Label("插入跳转链接…", systemImage: "link.badge.plus")
+                    }
+                    Menu {
+                        Button {
+                            measuringTool.toggle(.ruler)
+                        } label: {
+                            Label("数字直尺", systemImage: measuringTool.kind == .ruler ? "checkmark" : "ruler")
+                        }
+                        Button {
+                            measuringTool.toggle(.protractor)
+                        } label: {
+                            Label("量角器", systemImage: measuringTool.kind == .protractor ? "checkmark" : "angle")
+                        }
+                        if measuringTool.kind != .none {
+                            Divider()
+                            Button {
+                                measuringTool.kind = .none
+                            } label: {
+                                Label("关闭测量工具", systemImage: "xmark")
+                            }
+                        }
+                    } label: {
+                        Label("数字尺规", systemImage: "ruler")
+                    }
+                    Button {
                         withAnimation(.spring(response: 0.36, dampingFraction: 0.86, blendDuration: 0.12)) {
                             showingTranscriptSidebar = false
                             showingThumbnails = true
@@ -2132,6 +2245,56 @@ private struct EditorWorkspaceView: View {
 
     // MARK: - Floating Notability Audio Bar (Recording & Note Replay Playback)
 
+    @ViewBuilder
+    private func linkJumpBackBanner(_ record: LinkJumpRecord) -> some View {
+        let sameNote = record.sourceNoteID == activeViewModel.item.id
+        let titleText = sameNote
+            ? L10nFormat("返回第 %d 页", record.sourcePage + 1)
+            : L10nFormat("返回「%@」第 %d 页", record.sourceTitle, record.sourcePage + 1)
+        HStack(spacing: 8) {
+            Button {
+                if let back = linkNav.popJumpBack() {
+                    if back.sourceNoteID == activeViewModel.item.id {
+                        activeViewModel.goToPage(back.sourcePage)
+                    } else {
+                        linkNav.requestCrossNoteJump(
+                            noteID: back.sourceNoteID,
+                            pageIndex: back.sourcePage,
+                            title: back.sourceTitle
+                        )
+                    }
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "arrow.uturn.backward.circle.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Color.markAccent)
+                    Text(titleText)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                }
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                withAnimation(.easeOut(duration: 0.18)) {
+                    linkNav.dismissBanner()
+                }
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(.secondary)
+                    .padding(4)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("关闭返回提示")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .liquidGlass(cornerRadius: 999, interactive: true)
+    }
+
     private var floatingAudioBar: some View {
         FloatingAudioBarView(
             audio: activeAudio,
@@ -2206,6 +2369,7 @@ private struct EditorWorkspaceView: View {
 
     private enum PrimaryBarEntry: Identifiable {
         case tool(ToolKind)
+        case ruler
         case photo
         case audio
         case search
@@ -2213,6 +2377,7 @@ private struct EditorWorkspaceView: View {
         var id: String {
             switch self {
             case .tool(let k): return "tool.\(k.rawValue)"
+            case .ruler: return "util.ruler"
             case .photo: return "util.photo"
             case .audio: return "util.audio"
             case .search: return "util.search"
@@ -2221,7 +2386,7 @@ private struct EditorWorkspaceView: View {
     }
 
     private var primaryBarEntries: [PrimaryBarEntry] {
-        settings.visibleOrderedTools.map { .tool($0) } + [.photo, .audio, .search]
+        settings.visibleOrderedTools.map { .tool($0) } + [.ruler, .photo, .audio, .search]
     }
 
     private func detectHoveredDockEdge(for point: CGPoint, in chrome: GeometryProxy, topInset: CGFloat) -> ToolbarDockEdge? {
@@ -2407,6 +2572,33 @@ private struct EditorWorkspaceView: View {
         switch entry {
         case .tool(let kind):
             toolButton(kind)
+        case .ruler:
+            let active = measuringTool.kind != .none
+            Button {
+                if measuringTool.kind == .none {
+                    measuringTool.kind = .ruler
+                } else {
+                    measuringTool.kind = .none
+                }
+            } label: {
+                Image(systemName: measuringTool.kind == .protractor ? "angle" : "ruler")
+                    .font(.system(size: 16, weight: active ? .semibold : .regular))
+                    .foregroundStyle(active ? Color.markAccent : .primary)
+                    .frame(width: w, height: h)
+                    .background(
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .fill(active ? Color.markAccent.opacity(0.16) : Color.clear)
+                    )
+            }
+            .buttonStyle(.plain)
+            .contextMenu {
+                Button { measuringTool.kind = .ruler } label: { Label("数字直尺", systemImage: "ruler") }
+                Button { measuringTool.kind = .protractor } label: { Label("量角器", systemImage: "angle") }
+                if active {
+                    Button { measuringTool.kind = .none } label: { Label("关闭尺规", systemImage: "xmark") }
+                }
+            }
+            .accessibilityLabel("数字直尺与量角器")
         case .photo:
             Button { showingPhotoPicker = true } label: {
                 Image(systemName: "plus.circle")
@@ -3055,6 +3247,23 @@ private struct EditorWorkspaceView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("仅擦荧光笔")
+                Button {
+                    showingEraserSettings = true
+                } label: {
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 14, weight: .semibold))
+                        .frame(width: 30, height: 28)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill((settings.scribbleToEraseEnabled || settings.pressureEraserEnabled) ? Color.markAccent.opacity(0.14) : Color.secondary.opacity(0.10))
+                        )
+                        .foregroundStyle((settings.scribbleToEraseEnabled || settings.pressureEraserEnabled) ? Color.markAccent : .primary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("橡皮擦高级设置")
+                .popover(isPresented: $showingEraserSettings, arrowEdge: toolbarPopoverArrowEdge) {
+                    EraserSettingsPopover(settings: $activeViewModel.settings)
+                }
             }
         }
         .padding(.vertical, 8)
@@ -3230,6 +3439,26 @@ private struct EditorWorkspaceView: View {
                 ))
                 .toggleStyle(.button)
                 .font(.caption)
+
+                Divider().frame(height: 22)
+
+                Button {
+                    showingEraserSettings = true
+                } label: {
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 15, weight: .semibold))
+                        .frame(width: 32, height: 30)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill((settings.scribbleToEraseEnabled || settings.pressureEraserEnabled) ? Color.markAccent.opacity(0.14) : Color.secondary.opacity(0.10))
+                        )
+                        .foregroundStyle((settings.scribbleToEraseEnabled || settings.pressureEraserEnabled) ? Color.markAccent : .primary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("橡皮擦高级设置")
+                .popover(isPresented: $showingEraserSettings, arrowEdge: toolbarPopoverArrowEdge) {
+                    EraserSettingsPopover(settings: $activeViewModel.settings)
+                }
             }
         }
     }
@@ -4572,6 +4801,12 @@ private struct EditorWorkspaceView: View {
                             }
                         }
                     }
+                    Button {
+                        pendingLinkBounds = activeViewModel.selection?.bounds
+                        showingLinkPicker = true
+                    } label: {
+                        Label("添加跳转链接…", systemImage: "link")
+                    }
                     Divider()
                     Button { activeViewModel.duplicateSelection() } label: {
                         Label { Text("复制") } icon: { Image(uiImage: MarkActionIcon.templateUIImage(.duplicate, size: 17)) }
@@ -4686,6 +4921,12 @@ private struct EditorWorkspaceView: View {
                             Image(uiImage: ConvertToTextIconView.templateUIImage(size: 17))
                         }
                     }
+                }
+                Button {
+                    pendingLinkBounds = activeViewModel.selection?.bounds
+                    showingLinkPicker = true
+                } label: {
+                    Label("添加跳转链接…", systemImage: "link")
                 }
                 Divider()
                 Button { activeViewModel.duplicateSelection() } label: {
@@ -5386,12 +5627,13 @@ private struct EditorWorkspaceView: View {
                                     Text("\(page + 1)")
                                     let pTags = activeViewModel.ink.tags(for: page)
                                     if let firstTag = pTags.first {
+                                        let tagTint = tagColors.color(for: firstTag)
                                         Text("#\(firstTag)\(pTags.count > 1 ? " +\(pTags.count - 1)" : "")")
                                             .font(.system(size: 9, weight: .medium))
-                                            .foregroundStyle(Color.markAccent)
+                                            .foregroundStyle(tagTint)
                                             .padding(.horizontal, 5)
                                             .padding(.vertical, 1)
-                                            .background(Color.markAccent.opacity(0.14), in: Capsule())
+                                            .background(tagTint.opacity(0.16), in: Capsule())
                                             .lineLimit(1)
                                     }
                                 }
@@ -11431,6 +11673,106 @@ private struct CompactPopoverAdaptation: ViewModifier {
         } else {
             content
         }
+    }
+}
+
+private struct OpaqueSheetBackgroundModifier: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 16.4, *) {
+            content.presentationBackground(Color(uiColor: .systemGroupedBackground))
+        } else {
+            content
+        }
+    }
+}
+
+/// Eraser advanced settings popover (GoodNotes Scribble-to-Erase + Freenotes Pressure-Sensitive Eraser).
+private struct EraserSettingsPopover: View {
+    @Binding var settings: ToolSettings
+    @AppStorage("autoReturnPen") private var autoReturnPen = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 8) {
+                Image(systemName: "eraser.line.dashed")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Color.markAccent)
+                Text("橡皮擦高级设置")
+                    .font(.headline)
+                Spacer()
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 4) {
+                Toggle(isOn: $settings.scribbleToEraseEnabled) {
+                    Label("涂抹擦除", systemImage: "scribble")
+                        .font(.subheadline.weight(.medium))
+                }
+                .tint(Color.markAccent)
+                Text("使用笔工具时，在笔迹上快速来回涂抹即可直接擦除，无需切换橡皮擦。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 8) {
+                Toggle(isOn: $settings.pressureEraserEnabled) {
+                    Label("压感橡皮", systemImage: "pencil.tip.crop.circle")
+                        .font(.subheadline.weight(.medium))
+                }
+                .tint(Color.markAccent)
+                Text("书写时用力按压笔尖微停可临时变为橡皮擦，抬笔自动恢复原笔；橡皮模式下亦随压感动态调节粗细。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if settings.pressureEraserEnabled {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("压感灵敏度")
+                                .font(.caption.weight(.semibold))
+                            Spacer()
+                            Text("\(Int((settings.pressureEraserSensitivity * 100).rounded()))%")
+                                .font(.caption.monospacedDigit().weight(.semibold))
+                                .foregroundStyle(Color.markAccent)
+                        }
+                        Slider(value: $settings.pressureEraserSensitivity, in: 0...1, step: 0.05)
+                            .tint(Color.markAccent)
+                        HStack {
+                            Text("低（防误触）")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Text("高（轻压触发）")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(10)
+                    .background(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(Color.secondary.opacity(0.09))
+                    )
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+                }
+            }
+
+            Divider()
+
+            Toggle(isOn: $autoReturnPen) {
+                Label("擦完自动切回画笔", systemImage: "arrow.uturn.left")
+                    .font(.subheadline.weight(.medium))
+            }
+            .tint(Color.markAccent)
+        }
+        .padding(16)
+        .frame(width: 310)
+        .animation(.easeInOut(duration: 0.16), value: settings.pressureEraserEnabled)
+        .appLocaleScope()
+        .modifier(CompactPopoverAdaptation())
     }
 }
 

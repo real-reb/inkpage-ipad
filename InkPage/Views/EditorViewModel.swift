@@ -972,6 +972,73 @@ final class EditorViewModel: ObservableObject {
         persistInk()
     }
 
+    func addCustomLink(page: Int, rect: CGRect, label: String, target: InkLinkTarget, colorHex: String = "#0A5CFF", showBorder: Bool = true) {
+        pushUndo()
+        var current = ink.content(for: page)
+        let link = InkLinkAnnotation(
+            rect: rect,
+            label: label,
+            target: target,
+            colorHex: colorHex,
+            showBorder: showBorder,
+            layerID: ink.activeLayer.id
+        )
+        current.links.append(link)
+        ink.setContent(current, for: page)
+        bumpPageRevision(page)
+        inkVersion += 1
+        persistInk()
+    }
+
+    func deleteCustomLink(page: Int, id: UUID) {
+        var current = ink.content(for: page)
+        guard current.links.contains(where: { $0.id == id }) else { return }
+        pushUndo()
+        current.links.removeAll { $0.id == id }
+        ink.setContent(current, for: page)
+        bumpPageRevision(page)
+        inkVersion += 1
+        persistInk()
+    }
+
+    @MainActor
+    func navigateToLinkTarget(_ target: InkLinkTarget, fromPage: Int) {
+        switch target {
+        case .page(let targetIdx):
+            let clamped = min(max(0, targetIdx), max(0, pageCount - 1))
+            if clamped != fromPage {
+                LinkNavigationCoordinator.shared.recordJump(
+                    fromNoteID: item.id,
+                    title: item.title,
+                    page: fromPage,
+                    isCrossNote: false
+                )
+            }
+            goToPage(clamped)
+        case .note(let noteID, let pageIdx, let title):
+            if noteID == item.id {
+                navigateToLinkTarget(.page(pageIdx), fromPage: fromPage)
+                return
+            }
+            LinkNavigationCoordinator.shared.recordJump(
+                fromNoteID: item.id,
+                title: item.title,
+                page: fromPage,
+                isCrossNote: true
+            )
+            LinkNavigationCoordinator.shared.requestCrossNoteJump(
+                noteID: noteID,
+                pageIndex: pageIdx,
+                title: title
+            )
+        case .url(let raw):
+            let normalized = raw.contains("://") ? raw : "https://\(raw)"
+            if let url = URL(string: normalized) {
+                UIApplication.shared.open(url)
+            }
+        }
+    }
+
     private func changedPageIndices(from oldInk: DocumentInkData, to newInk: DocumentInkData) -> Set<Int>? {
         if oldInk.template != newInk.template
             || oldInk.paperStyle != newInk.paperStyle
@@ -989,6 +1056,7 @@ final class EditorViewModel: ObservableObject {
         collect(oldInk.imagePages, newInk.imagePages)
         collect(oldInk.tapePages, newInk.tapePages)
         collect(oldInk.markupPages, newInk.markupPages)
+        collect(oldInk.linkPages, newInk.linkPages)
         collect(oldInk.pagePaperStyles, newInk.pagePaperStyles)
         return changed
     }

@@ -720,6 +720,7 @@ final class MetalWhiteboardView: UIView {
         case text(TextAnnotation)
         case image(ImageAnnotation)
         case tape(TapeAnnotation)
+        case link(InkLinkAnnotation)
 
         var id: UUID {
             switch self {
@@ -727,6 +728,7 @@ final class MetalWhiteboardView: UIView {
             case .text(let t): return t.id
             case .image(let i): return i.id
             case .tape(let t): return t.id
+            case .link(let l): return l.id
             }
         }
 
@@ -743,6 +745,8 @@ final class MetalWhiteboardView: UIView {
             case .tape(let t):
                 let pad = max(12.0, t.width * 0.92)
                 return InkGeometry.bounds(of: t.points.map(\.cgPoint)).insetBy(dx: -pad, dy: -pad)
+            case .link(let l):
+                return l.rect.insetBy(dx: -10, dy: -10)
             }
         }
 
@@ -800,6 +804,9 @@ final class MetalWhiteboardView: UIView {
                         h.combine(Int(((m.x - f.x) * 100).rounded())); h.combine(Int(((m.y - f.y) * 100).rounded()))
                     }
                 }
+            case .link(let l):
+                h.combine(5); h.combine(l.label); h.combine(l.colorHex); h.combine(l.showBorder)
+                h.combine(Int(l.width * 10)); h.combine(Int(l.height * 10))
             }
             return h.finalize()
         }
@@ -853,6 +860,8 @@ final class MetalWhiteboardView: UIView {
             StrokeRenderer.drawImage(i, context: ctx)
         case .tape(let t):
             StrokeRenderer.drawTape(t, context: ctx)
+        case .link(let l):
+            StrokeRenderer.drawCustomLink(l, context: ctx)
         }
         UIGraphicsPopContext()
 
@@ -1564,6 +1573,17 @@ final class MetalWhiteboardView: UIView {
                         for step in lp.tapes { emitPlanStep(step) }
                         for step in lp.overImages { emitPlanStep(step) }
                     }
+                }
+            }
+            for link in scene.content.links {
+                let linkLayer = effectiveLayers.first { $0.id == owner(link.layerID) }
+                guard linkLayer?.visible != false else { continue }
+                let rect = RasterItem.link(link).worldRect
+                if rect.intersects(visibleWorld),
+                   let tex = cachedObjectTexture(for: .link(link), screenScale: screenScale, zoom: zoom,
+                                                 visibleWorld: visibleWorld, night: scene.night, isNavigating: scene.isNavigating && !handoff,
+                                                 device: device) {
+                    emitQuad(texture: tex, worldRect: rect, opacity: Float(linkLayer?.opacity ?? 1.0))
                 }
             }
         } else {

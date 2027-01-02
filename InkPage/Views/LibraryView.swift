@@ -179,6 +179,8 @@ struct LibraryView: View {
     @State private var renameFolderText = ""
     @State private var deleteFolderTarget: String?
     @State private var colorFolderTarget: String?
+    @ObservedObject private var privacyLock = PrivacyLockService.shared
+    @ObservedObject private var tagColors = TagColorStore.shared
 
     private var isOverlaySidebar: Bool { layoutWidth < 800 }
     private var isCompactHeader: Bool { layoutWidth < 560 }
@@ -1138,6 +1140,7 @@ struct LibraryView: View {
                     } else {
                         ForEach(tagSummaries) { summary in
                             let isTagActive = (selectedTag == summary.tag)
+                            let tagTint = tagColors.color(for: summary.tag)
                             Button {
                                 isHome = false
                                 selectedFolder = nil
@@ -1150,7 +1153,7 @@ struct LibraryView: View {
                                 HStack(spacing: 10) {
                                     Image(systemName: "number")
                                         .font(.caption.weight(.bold))
-                                        .foregroundStyle(Color.markAccent)
+                                        .foregroundStyle(tagTint)
                                         .frame(width: 22)
                                     Text(summary.tag)
                                         .font(.subheadline.weight(isTagActive ? .semibold : .regular))
@@ -1163,7 +1166,7 @@ struct LibraryView: View {
                                 .padding(.horizontal, 12)
                                 .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
                                 .background(
-                                    Color.markAccent.opacity(isTagActive ? 0.14 : 0),
+                                    tagTint.opacity(isTagActive ? 0.16 : 0),
                                     in: RoundedRectangle(cornerRadius: 10, style: .continuous)
                                 )
                                 .contentShape(Rectangle())
@@ -1340,6 +1343,11 @@ struct LibraryView: View {
                 .foregroundStyle(isColorfulSelected ? .white : .primary)
                 .lineLimit(1)
             Spacer()
+            if let path, privacyLock.isFolderProtected(path) {
+                Image(systemName: privacyLock.isFolderCurrentlyLocked(path) ? "lock.fill" : "lock.open.fill")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(isColorfulSelected ? Color.white.opacity(0.92) : .secondary)
+            }
             if count > 0 {
                 Text("\(count)")
                     .font(.subheadline.monospacedDigit())
@@ -1406,6 +1414,23 @@ struct LibraryView: View {
         .overlay { if let path { insertion(path) } }
         .modifier(FolderDragHandle(path:path,title:title,color:color,make:provider,types:[dragType],receiver:receiver))
         .onTapGesture {
+            if let path, privacyLock.isFolderCurrentlyLocked(path) {
+                Task { @MainActor in
+                    let ok = await privacyLock.unlockFolder(path)
+                    guard ok else { return }
+                    isHome = false
+                    selectedTag = nil
+                    selectedFolder = path
+                    InkDiagnostics.shared.recordAction("select_folder", detail: "folder_unlocked")
+                    if expandable, !expandedFolders.contains(path) {
+                        withAnimation(.spring(response: 0.34, dampingFraction: 0.84)) {
+                            expandedFolders.insert(path)
+                        }
+                    }
+                    dismissOverlaySidebarIfNeeded()
+                }
+                return
+            }
             isHome = false
             selectedTag = nil
             selectedFolder = path
@@ -1447,6 +1472,26 @@ struct LibraryView: View {
                     }
                 }
                 folderColorMenu(for: path)
+                let folderExplicitLocked = privacyLock.lockedFolders.contains(path)
+                Button {
+                    if folderExplicitLocked {
+                        Task { @MainActor in
+                            let ok = await privacyLock.authenticate(reason: L10n("验证以取消文件夹锁定"))
+                            if ok { privacyLock.setFolderLocked(false, path: path) }
+                        }
+                    } else {
+                        privacyLock.setFolderLocked(true, path: path)
+                        if selectedFolder == path || (selectedFolder?.hasPrefix(path + "/") == true) {
+                            selectedFolder = nil
+                            isHome = true
+                        }
+                    }
+                } label: {
+                    Label(
+                        LocalizedStringKey(folderExplicitLocked ? "取消文件夹锁定" : "面容 ID 锁定文件夹"),
+                        systemImage: folderExplicitLocked ? "lock.open" : privacyLock.biometrySystemImage
+                    )
+                }
                 Button {
                     renameFolderTarget = path
                     renameFolderText = path.components(separatedBy: "/").last ?? path
@@ -1968,9 +2013,19 @@ struct LibraryView: View {
                 } else if isListMode {
                     LazyVStack(spacing: 0) {
                         ForEach(notes) { entry in
+                            let isLocked = privacyLock.isNoteCurrentlyLocked(entry.item)
                             Button {
-                                remember(entry.item)
-                                openNew(entry.item, page: entry.firstHit?.pageIndex, searchQuery: trimmed, searchHits: entry.hits)
+                                if isLocked {
+                                    Task { @MainActor in
+                                        if await privacyLock.unlockNote(entry.item) {
+                                            remember(entry.item)
+                                            openNew(entry.item, page: entry.firstHit?.pageIndex, searchQuery: trimmed, searchHits: entry.hits)
+                                        }
+                                    }
+                                } else {
+                                    remember(entry.item)
+                                    openNew(entry.item, page: entry.firstHit?.pageIndex, searchQuery: trimmed, searchHits: entry.hits)
+                                }
                             } label: {
                                 HStack(spacing: isUltraNarrow ? 14 : 18) {
                                     LibraryCover(item: entry.item, store: store)
@@ -1984,7 +2039,14 @@ struct LibraryView: View {
                                             .lineLimit(2)
                                         HStack(spacing: 8) {
                                             FolderChip(store: store, path: entry.item.folder)
-                                            if let first = entry.firstHit {
+                                            if isLocked {
+                                                Label("已锁定笔记", systemImage: "lock.fill")
+                                                    .font(.caption2.weight(.semibold))
+                                                    .padding(.horizontal, 8)
+                                                    .padding(.vertical, 3)
+                                                    .background(Color.secondary.opacity(0.14), in: Capsule())
+                                                    .foregroundStyle(.secondary)
+                                            } else if let first = entry.firstHit {
                                                 Label(searchMatchBadgeText(for: entry), systemImage: first.kind.systemImage)
                                                     .font(.caption2.weight(.semibold))
                                                     .padding(.horizontal, 8)
@@ -1999,7 +2061,7 @@ struct LibraryView: View {
                                                     .foregroundStyle(.secondary)
                                             }
                                         }
-                                        if let snippet = entry.firstHit?.snippet, !snippet.isEmpty {
+                                        if !isLocked, let snippet = entry.firstHit?.snippet, !snippet.isEmpty {
                                             Text(snippet)
                                                 .font(.caption)
                                                 .foregroundStyle(.secondary)
@@ -2025,13 +2087,30 @@ struct LibraryView: View {
                 } else {
                     LazyVGrid(columns: columns, spacing: gridColumnSpacing) {
                         ForEach(notes) { entry in
+                            let isLocked = privacyLock.isNoteCurrentlyLocked(entry.item)
                             Button {
-                                remember(entry.item)
-                                openNew(entry.item, page: entry.firstHit?.pageIndex, searchQuery: trimmed, searchHits: entry.hits)
+                                if isLocked {
+                                    Task { @MainActor in
+                                        if await privacyLock.unlockNote(entry.item) {
+                                            remember(entry.item)
+                                            openNew(entry.item, page: entry.firstHit?.pageIndex, searchQuery: trimmed, searchHits: entry.hits)
+                                        }
+                                    }
+                                } else {
+                                    remember(entry.item)
+                                    openNew(entry.item, page: entry.firstHit?.pageIndex, searchQuery: trimmed, searchHits: entry.hits)
+                                }
                             } label: {
                                 VStack(alignment: .leading, spacing: 6) {
                                     DocumentCard(item: entry.item, selectionState: nil, store: store)
-                                    if let first = entry.firstHit {
+                                    if isLocked {
+                                        Label("已锁定笔记", systemImage: "lock.fill")
+                                            .font(.caption2.weight(.semibold))
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 3)
+                                            .background(Color.secondary.opacity(0.14), in: Capsule())
+                                            .foregroundStyle(.secondary)
+                                    } else if let first = entry.firstHit {
                                         HStack(spacing: 5) {
                                             Image(systemName: first.kind.systemImage)
                                                 .font(.caption2.weight(.semibold))
@@ -2087,12 +2166,35 @@ struct LibraryView: View {
                     ? [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)]
                     : [GridItem(.adaptive(minimum: 195, maximum: 250), spacing: 18)], spacing: isUltraNarrow ? 14 : 20) {
                     ForEach(refs) { ref in
+                        let locked = privacyLock.isNoteCurrentlyLocked(ref.item)
+                        let activeTagTint = tagColors.color(for: tag)
                         Button {
-                            openNew(ref.item, page: ref.pageIndex)
+                            if locked {
+                                Task { @MainActor in
+                                    if await privacyLock.unlockNote(ref.item) {
+                                        openNew(ref.item, page: ref.pageIndex)
+                                    }
+                                }
+                            } else {
+                                openNew(ref.item, page: ref.pageIndex)
+                            }
                         } label: {
                             VStack(alignment: .leading, spacing: 8) {
                                 TaggedPagePreviewImage(item: ref.item, pageIndex: ref.pageIndex, store: store)
                                     .frame(maxWidth: .infinity)
+                                    .blur(radius: locked ? 18 : 0)
+                                    .overlay {
+                                        if locked {
+                                            ZStack {
+                                                Color.black.opacity(0.18)
+                                                Image(systemName: "lock.fill")
+                                                    .font(.title3.weight(.semibold))
+                                                    .foregroundStyle(.white)
+                                                    .padding(12)
+                                                    .background(.ultraThinMaterial, in: Circle())
+                                            }
+                                        }
+                                    }
                                     .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                                     .overlay(
                                         RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -2117,8 +2219,8 @@ struct LibraryView: View {
                                         }
                                         Spacer()
                                         Text(ref.tags.prefix(2).map { "#\($0)" }.joined(separator: " "))
-                                            .font(.caption2)
-                                            .foregroundStyle(Color.markAccent)
+                                            .font(.caption2.weight(.medium))
+                                            .foregroundStyle(activeTagTint)
                                             .lineLimit(1)
                                     }
                                 }
@@ -2190,14 +2292,30 @@ struct LibraryView: View {
     private var folderLinks: some View {
         ForEach(children, id: \.self) { path in
             let tint = folderTint(path)
+            let isLockedFolder = privacyLock.isFolderCurrentlyLocked(path)
             Button {
-                selectedTag = nil
-                selectedFolder = path
-                expandedFolders.insert(path)
+                if isLockedFolder {
+                    Task { @MainActor in
+                        if await privacyLock.unlockFolder(path) {
+                            selectedTag = nil
+                            selectedFolder = path
+                            expandedFolders.insert(path)
+                        }
+                    }
+                } else {
+                    selectedTag = nil
+                    selectedFolder = path
+                    expandedFolders.insert(path)
+                }
             } label: {
                 HStack {
                     Image(systemName: "folder.fill").foregroundStyle(tint)
                     Text(path.components(separatedBy: "/").last ?? path).font(.headline)
+                    if privacyLock.isFolderProtected(path) {
+                        Image(systemName: isLockedFolder ? "lock.fill" : "lock.open.fill")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                     Spacer()
                     Text(String(store.count(in: path)))
                     Image(systemName: "chevron.right").font(.caption)
@@ -2433,6 +2551,17 @@ struct LibraryView: View {
                             .font(.title2).foregroundStyle(Color.markAccent).background(.white,in:Circle()).padding(6).allowsHitTesting(false)
                     }
                 }.buttonStyle(.plain)
+            } else if privacyLock.isNoteCurrentlyLocked(item) {
+                Button {
+                    Task { @MainActor in
+                        if await privacyLock.unlockNote(item) {
+                            InkDiagnostics.shared.recordAction("open_locked_note", detail: item.isWhiteboard ? "whiteboard" : "note", flushImmediately: true)
+                            remember(item)
+                            openNew(item)
+                        }
+                    }
+                } label: { label() }
+                    .buttonStyle(.plain).contextMenu { itemContextMenu(item) }
             } else {
                 NavigationLink {
                     EditorView(item:item,store:store).onAppear {
@@ -2549,6 +2678,22 @@ struct LibraryView: View {
             }
         } label: {
             Label("移动到主题", systemImage: "folder")
+        }
+        let isNoteLocked = item.isLocked || privacyLock.lockedNoteIDs.contains(item.id)
+        Button {
+            if isNoteLocked {
+                Task { @MainActor in
+                    let ok = await privacyLock.authenticate(reason: L10nFormat("验证以取消锁定「%@」", item.title))
+                    if ok { store.setLocked(false, for: item) }
+                }
+            } else {
+                store.setLocked(true, for: item)
+            }
+        } label: {
+            Label(
+                LocalizedStringKey(isNoteLocked ? "取消面容 ID 锁定" : "面容 ID 上锁"),
+                systemImage: isNoteLocked ? "lock.open" : privacyLock.biometrySystemImage
+            )
         }
         Button {
             runLibraryQuickExport(items: [item])
@@ -2721,16 +2866,44 @@ struct LibraryView: View {
 private struct LibraryCover: View {
     let item: LibraryItem
     let store: DocumentStore
+    @ObservedObject private var privacyLock = PrivacyLockService.shared
     @State private var image: UIImage?
     private static let queue = DispatchQueue(label: "InkPage.covers", qos: .userInitiated)
 
     var body: some View {
         let key = "\(item.id)-\(item.modifiedAt.timeIntervalSince1970)"
         let displayed = image ?? store.cachedThumbnailIfAvailable(for: item)
+        let isLocked = privacyLock.isNoteCurrentlyLocked(item)
         Color(uiColor: .secondarySystemGroupedBackground).overlay {
-            if let displayed { PaperPreview(source: displayed).scaledToFill().scaleEffect(1.015) }
-            else { Image(systemName: "doc").foregroundStyle(.secondary) }
-        }.clipped().task(id: key) {
+            if let displayed {
+                PaperPreview(source: displayed)
+                    .scaledToFill()
+                    .scaleEffect(isLocked ? 1.12 : 1.015)
+                    .blur(radius: isLocked ? 20 : 0)
+            } else {
+                Image(systemName: "doc").foregroundStyle(.secondary)
+            }
+        }
+        .overlay {
+            if isLocked {
+                ZStack {
+                    Color(uiColor: .systemBackground).opacity(0.32)
+                    VStack(spacing: 6) {
+                        Image(systemName: "lock.fill")
+                            .font(.system(size: 20, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .frame(width: 44, height: 44)
+                            .background(.ultraThinMaterial, in: Circle())
+                            .overlay(
+                                Circle()
+                                    .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.8)
+                            )
+                            .shadow(color: .black.opacity(0.12), radius: 6, y: 2)
+                    }
+                }
+            }
+        }
+        .clipped().task(id: key) {
             if let mem = store.cachedThumbnailIfAvailable(for: item) {
                 if image !== mem { image = mem }
                 return
@@ -2766,6 +2939,7 @@ private struct DocumentCard: View {
     /// `nil` = normal browse mode; `Bool` = selected state in batch selection mode.
     let selectionState: Bool?
     let store: DocumentStore
+    @ObservedObject private var privacyLock = PrivacyLockService.shared
 
     private let tealAccent = Color.markAccent
 
@@ -2784,10 +2958,17 @@ private struct DocumentCard: View {
             Divider()
 
             VStack(alignment: .leading, spacing: 3) {
-                Text(item.title)
-                    .font(.headline)
-                    .lineLimit(1)
-                    .foregroundStyle(.primary)
+                HStack(spacing: 5) {
+                    Text(item.title)
+                        .font(.headline)
+                        .lineLimit(1)
+                        .foregroundStyle(.primary)
+                    if PrivacyLockService.shared.isNoteProtected(item) {
+                        Image(systemName: PrivacyLockService.shared.isNoteCurrentlyLocked(item) ? "lock.fill" : "lock.open.fill")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                }
                 HStack(spacing: 6) {
                     Text(item.modifiedAt.formatted(.dateTime.year().month().day()))
                         .lineLimit(1)

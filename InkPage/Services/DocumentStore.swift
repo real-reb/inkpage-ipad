@@ -152,6 +152,9 @@ final class DocumentStore: ObservableObject {
             }
         }
         remapFolderColors(from: oldName, to: trimmed)
+        Task { @MainActor in
+            PrivacyLockService.shared.handleFolderRenamed(from: oldName, to: trimmed)
+        }
         saveFolders()
         saveIndex()
     }
@@ -1398,6 +1401,14 @@ final class DocumentStore: ObservableObject {
         copy.title = title
         copy.modifiedAt = Date()
         upsert(copy)
+    }
+
+    @MainActor
+    func setLocked(_ locked: Bool, for item: LibraryItem) {
+        var copy = item
+        copy.isLocked = locked
+        upsert(copy)
+        PrivacyLockService.shared.setNoteLocked(locked, itemID: item.id)
     }
 
     // MARK: Ink sidecar (with thread-safe in-memory LRU cache for instant re-opening)

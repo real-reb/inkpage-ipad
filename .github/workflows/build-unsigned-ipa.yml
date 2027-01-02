@@ -3,7 +3,7 @@ name: Build unsigned IPA
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches: [main, beta]
 
 permissions:
   contents: write
@@ -123,15 +123,22 @@ jobs:
         run: |
           set -euo pipefail
           BUILD_NUM=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' build/Payload/InkPage.app/Info.plist)
-          TAG="build-${BUILD_NUM}"
+          BRANCH_NAME="${GITHUB_REF_NAME:-main}"
+          if [ "$BRANCH_NAME" = "main" ]; then
+            TAG="build-${BUILD_NUM}"
+            REL_TITLE="Markable Build ${BUILD_NUM}"
+          else
+            TAG="${BRANCH_NAME}-build-${BUILD_NUM}"
+            REL_TITLE="Markable ${BRANCH_NAME} Build ${BUILD_NUM}"
+          fi
           SHA=$(awk '{print $1}' build/InkPage-unsigned.ipa.sha256)
-          NOTES="Markable Build ${BUILD_NUM} (\`${GITHUB_SHA::7}\`) unsigned IPA with iCloud Drive & InkPageWidget.appex.\n\nSHA-256: \`${SHA}\`"
+          NOTES="Markable ${BRANCH_NAME} Build ${BUILD_NUM} (\`${GITHUB_SHA::7}\`) unsigned IPA with iCloud Drive & InkPageWidget.appex.\n\nSHA-256: \`${SHA}\`"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" build/InkPage-unsigned.ipa build/InkPage-unsigned.ipa.sha256 --clobber
             gh release edit "$TAG" --notes "$(printf '%b' "$NOTES")"
           else
             gh release create "$TAG" build/InkPage-unsigned.ipa build/InkPage-unsigned.ipa.sha256 \
-              --title "Markable Build ${BUILD_NUM}" \
+              --title "$REL_TITLE" \
               --notes "$(printf '%b' "$NOTES")" \
               --prerelease
           fi

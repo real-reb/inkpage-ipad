@@ -666,6 +666,10 @@ enum StrokeRenderer {
                     }
                 }
                 flushTapeRun()
+                for link in content.links where inLayer(link.layerID) {
+                    if let visibleRect, !link.rect.insetBy(dx: -16, dy: -16).intersects(visibleRect) { continue }
+                    drawCustomLink(link, context: context)
+                }
                 context.restoreGState()
                 continue
             }
@@ -819,8 +823,70 @@ enum StrokeRenderer {
                 if let visibleRect, !imgRect.intersects(visibleRect) { continue }
                 drawImageWithLayerOpacity(image)
             }
+            for link in content.links where inLayer(link.layerID) {
+                if let visibleRect, !link.rect.insetBy(dx: -16, dy: -16).intersects(visibleRect) { continue }
+                drawCustomLink(link, context: context)
+            }
             context.restoreGState()
         }
+    }
+
+    static func drawCustomLink(_ link: InkLinkAnnotation, context: CGContext) {
+        let rect = link.rect
+        let tint = UIColor(hex: link.colorHex)
+        context.saveGState()
+
+        if link.showBorder {
+            let corner = min(10, min(rect.width, rect.height) * 0.28)
+            let path = UIBezierPath(roundedRect: rect, cornerRadius: corner)
+            context.setFillColor(tint.withAlphaComponent(0.08).cgColor)
+            context.addPath(path.cgPath)
+            context.fillPath()
+
+            context.setStrokeColor(tint.withAlphaComponent(0.55).cgColor)
+            context.setLineWidth(1.1)
+            context.setLineDash(phase: 0, lengths: [4, 3])
+            context.addPath(path.cgPath)
+            context.strokePath()
+            context.setLineDash(phase: 0, lengths: [])
+        }
+
+        // Draw crisp link pill or corner link badge so users clearly see it's interactive
+        let trimmedLabel = link.label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isStandaloneBadge = !trimmedLabel.isEmpty && rect.height <= 46
+        if isStandaloneBadge {
+            let font = UIFont.systemFont(ofSize: min(13, max(9.5, rect.height * 0.44)), weight: .semibold)
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: font,
+                .foregroundColor: tint,
+            ]
+            let display = "↗ \(trimmedLabel)" as NSString
+            let sz = display.size(withAttributes: attrs)
+            let drawPt = CGPoint(
+                x: rect.minX + max(6, (rect.width - sz.width) * 0.5),
+                y: rect.midY - sz.height * 0.5
+            )
+            UIGraphicsPushContext(context)
+            display.draw(in: CGRect(x: drawPt.x, y: drawPt.y, width: max(12, rect.width - 10), height: sz.height + 2), withAttributes: attrs)
+            UIGraphicsPopContext()
+        } else {
+            // Compact corner badge (top-right) for lasso-wrapped regions
+            let badgeSize: CGFloat = 18
+            let badgeRect = CGRect(x: rect.maxX - badgeSize + 4, y: rect.minY - 4, width: badgeSize, height: badgeSize)
+            context.setFillColor(tint.withAlphaComponent(0.90).cgColor)
+            context.fillEllipse(in: badgeRect)
+            let iconAttrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 10.5, weight: .bold),
+                .foregroundColor: UIColor.white,
+            ]
+            let arrow = "↗" as NSString
+            let sz = arrow.size(withAttributes: iconAttrs)
+            UIGraphicsPushContext(context)
+            arrow.draw(at: CGPoint(x: badgeRect.midX - sz.width * 0.5, y: badgeRect.midY - sz.height * 0.5), withAttributes: iconAttrs)
+            UIGraphicsPopContext()
+        }
+
+        context.restoreGState()
     }
 
     private static let imageCache: NSCache<NSString, UIImage> = {

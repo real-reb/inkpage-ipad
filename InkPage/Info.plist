@@ -112,6 +112,8 @@
 	<string>Markable 使用相机扫描纸质文档导入为笔记。</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>Markable 使用语音识别将录音转写为文字。</string>
+	<key>NSFaceIDUsageDescription</key>
+	<string>Markable 使用面容 ID 解锁受保护的私密笔记和文件夹。</string>
 	<key>UIFileSharingEnabled</key>
 	<true/>
 	<key>LSSupportsOpeningDocumentsInPlace</key>

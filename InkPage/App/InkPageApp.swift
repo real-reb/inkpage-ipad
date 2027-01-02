@@ -95,6 +95,7 @@ struct InkPageApp: App {
                     Self.applyAppearance(appearanceMode)
                     UIApplication.shared.isIdleTimerDisabled = keepAwake && phase == .active
                     cloudSync.attach(to: store)
+                    PrivacyLockService.shared.syncFromLibraryItems(store.items)
                 }
                 .onChange(of: appearanceMode) { mode in
                     Self.applyAppearance(mode)
@@ -102,6 +103,9 @@ struct InkPageApp: App {
                 .onChange(of:keepAwake) { enabled in UIApplication.shared.isIdleTimerDisabled = enabled && phase == .active }
                 .onChange(of:phase) { state in
                     InkDiagnostics.shared.handleScenePhaseChanged(isActive: state == .active, isBackground: state == .background)
+                    if state == .background {
+                        PrivacyLockService.shared.lockAllSessionItems()
+                    }
                     if state == .active {
                         Self.applyAppearance(appearanceMode)
                         // Defer foreground cloud/entitlement sync off SwiftUI's scenePhase transaction

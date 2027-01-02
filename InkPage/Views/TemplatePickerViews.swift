@@ -1036,6 +1036,7 @@ struct TemplateManagerSettingsView: View {
 
 struct PageTagsEditorSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var tagColors = TagColorStore.shared
     let pageNumber: Int
     let isWhiteboard: Bool
     @State var tags: [String]
@@ -1043,11 +1044,11 @@ struct PageTagsEditorSheet: View {
     let onSave: ([String]) -> Void
 
     @State private var newTagInput = ""
+    @State private var newTagColorHex: String = TagColorStore.paletteHexes.first ?? "#2563EB"
+    @State private var editingColorTag: String? = nil
 
-    private let builtInPresets = ["必考", "错题", "公式", "重点", "复习", "课堂", "待整理", "实验"]
-
-    private var allPresets: [String] {
-        var merged = builtInPresets
+    private var userExistingTags: [String] {
+        var merged: [String] = []
         for s in suggestedTags where !merged.contains(s) {
             merged.append(s)
         }
@@ -1059,19 +1060,50 @@ struct PageTagsEditorSheet: View {
             Form {
                 Section("当前已添加标签") {
                     if tags.isEmpty {
-                        Text("暂未添加标签，可在下方快捷点选或输入新标签。")
+                        Text("暂未添加标签，可在下方输入并自定义标签颜色。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     } else {
-                        FlowTagChips(tags: tags, removable: true) { tag in
-                            tags.removeAll { $0 == tag }
+                        VStack(alignment: .leading, spacing: 10) {
+                            FlowTagChips(
+                                tags: tags,
+                                removable: true,
+                                editingColorTag: editingColorTag,
+                                onTap: { tag in
+                                    tags.removeAll { $0 == tag }
+                                    if editingColorTag == tag { editingColorTag = nil }
+                                },
+                                onTapColor: { tag in
+                                    withAnimation(.easeInOut(duration: 0.16)) {
+                                        editingColorTag = (editingColorTag == tag) ? nil : tag
+                                    }
+                                }
+                            )
+                            if let targetTag = editingColorTag {
+                                TagColorInlineEditor(
+                                    title: L10nFormat("修改「#%@」颜色", targetTag),
+                                    selectedHex: Binding(
+                                        get: { tagColors.hex(for: targetTag) },
+                                        set: { tagColors.setHex($0, for: targetTag) }
+                                    ),
+                                    onDone: { editingColorTag = nil }
+                                )
+                                .transition(.opacity.combined(with: .move(edge: .top)))
+                            } else {
+                                Text("轻点标签左侧色点可修改该标签颜色")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                         .padding(.vertical, 4)
                     }
                 }
 
                 Section("新建标签") {
-                    HStack {
+                    HStack(spacing: 8) {
+                        Circle()
+                            .fill(Color(hex: newTagColorHex))
+                            .frame(width: 14, height: 14)
                         Text("#").foregroundStyle(.secondary)
                         TextField("输入标签名（如：高数、期中）", text: $newTagInput)
                             .submitLabel(.done)
@@ -1079,19 +1111,36 @@ struct PageTagsEditorSheet: View {
                         Button("添加", action: addInputTag)
                             .disabled(newTagInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
+                    TagColorSwatchRow(selectedHex: $newTagColorHex)
+                        .padding(.vertical, 2)
                 }
 
-                Section("常用学习标签") {
-                    FlowTagChips(tags: allPresets, selectedTags: Set(tags), removable: false) { tag in
-                        if let idx = tags.firstIndex(of: tag) {
-                            tags.remove(at: idx)
-                        } else {
-                            tags.append(tag)
-                        }
+                if !userExistingTags.isEmpty {
+                    Section("已创建的标签") {
+                        FlowTagChips(
+                            tags: userExistingTags,
+                            selectedTags: Set(tags),
+                            removable: false,
+                            editingColorTag: editingColorTag,
+                            onTap: { tag in
+                                if let idx = tags.firstIndex(of: tag) {
+                                    tags.remove(at: idx)
+                                } else {
+                                    tags.append(tag)
+                                }
+                            },
+                            onTapColor: { tag in
+                                withAnimation(.easeInOut(duration: 0.16)) {
+                                    editingColorTag = (editingColorTag == tag) ? nil : tag
+                                }
+                            }
+                        )
+                        .padding(.vertical, 4)
                     }
-                    .padding(.vertical, 4)
                 }
             }
+            .scrollContentBackground(.hidden)
+            .background(Color(uiColor: .systemGroupedBackground))
             .navigationTitle(isWhiteboard ? Text("白板标签") : Text("第 \(pageNumber) 页标签"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -1108,6 +1157,7 @@ struct PageTagsEditorSheet: View {
                 }
             }
         }
+        .background(Color(uiColor: .systemGroupedBackground))
         .tint(Color.markAccent)
     }
 
@@ -1116,6 +1166,7 @@ struct PageTagsEditorSheet: View {
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "#", with: "")
         guard !cleaned.isEmpty else { return }
+        tagColors.setHex(newTagColorHex, for: cleaned)
         if !tags.contains(cleaned) {
             tags.append(cleaned)
         }
@@ -1123,35 +1174,130 @@ struct PageTagsEditorSheet: View {
     }
 }
 
+private struct TagColorInlineEditor: View {
+    let title: String
+    @Binding var selectedHex: String
+    let onDone: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(title)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("完成", action: onDone)
+                    .font(.caption.weight(.semibold))
+            }
+            TagColorSwatchRow(selectedHex: $selectedHex)
+        }
+        .padding(10)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Color(uiColor: .tertiarySystemGroupedBackground))
+        )
+    }
+}
+
+private struct TagColorSwatchRow: View {
+    @Binding var selectedHex: String
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 10) {
+                ForEach(TagColorStore.paletteHexes, id: \.self) { hex in
+                    let active = selectedHex.caseInsensitiveCompare(hex) == .orderedSame
+                    Button {
+                        selectedHex = hex
+                    } label: {
+                        Circle()
+                            .fill(Color(hex: hex))
+                            .frame(width: 24, height: 24)
+                            .overlay(
+                                Circle()
+                                    .strokeBorder(.white, lineWidth: active ? 2 : 0)
+                            )
+                            .overlay(
+                                Circle()
+                                    .stroke(active ? Color(hex: hex) : Color.primary.opacity(0.12), lineWidth: active ? 2 : 0.8)
+                                    .padding(active ? -2 : 0)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+                ColorPicker(
+                    "",
+                    selection: Binding(
+                        get: { Color(hex: selectedHex) },
+                        set: { selectedHex = UIColor($0).hexString }
+                    ),
+                    supportsOpacity: false
+                )
+                .labelsHidden()
+                .frame(width: 28, height: 28)
+            }
+            .padding(.horizontal, 2)
+            .padding(.vertical, 3)
+        }
+    }
+}
+
 private struct FlowTagChips: View {
+    @ObservedObject private var tagColors = TagColorStore.shared
     let tags: [String]
     var selectedTags: Set<String> = []
     let removable: Bool
+    var editingColorTag: String? = nil
     let onTap: (String) -> Void
+    let onTapColor: (String) -> Void
 
     var body: some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 84), spacing: 8)], alignment: .leading, spacing: 8) {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 104), spacing: 8)], alignment: .leading, spacing: 8) {
             ForEach(tags, id: \.self) { tag in
                 let active = removable || selectedTags.contains(tag)
-                Button {
-                    onTap(tag)
-                } label: {
-                    HStack(spacing: 4) {
-                        Text("#\(tag)")
-                            .font(.caption.weight(.medium))
-                            .lineLimit(1)
-                        if removable {
-                            Image(systemName: "xmark")
-                                .font(.system(size: 9, weight: .bold))
+                let tint = tagColors.color(for: tag)
+                let isEditing = editingColorTag == tag
+                HStack(spacing: 4) {
+                    Button {
+                        onTapColor(tag)
+                    } label: {
+                        Circle()
+                            .fill(tint)
+                            .frame(width: 11, height: 11)
+                            .overlay(
+                                Circle()
+                                    .stroke(.white.opacity(0.9), lineWidth: isEditing ? 1.5 : 0.6)
+                            )
+                            .padding(3)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("修改标签颜色")
+
+                    Button {
+                        onTap(tag)
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text("#\(tag)")
+                                .font(.caption.weight(.medium))
+                                .lineLimit(1)
+                            if removable {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 9, weight: .bold))
+                            }
                         }
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(active ? Color.markAccent.opacity(0.16) : Color.secondary.opacity(0.10), in: Capsule())
-                    .overlay(Capsule().strokeBorder(active ? Color.markAccent.opacity(0.55) : Color.clear, lineWidth: 1))
-                    .foregroundStyle(active ? Color.markAccent : .primary)
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(active ? tint.opacity(0.16) : tint.opacity(0.08), in: Capsule())
+                .overlay(
+                    Capsule().strokeBorder(
+                        isEditing ? tint : (active ? tint.opacity(0.55) : tint.opacity(0.22)),
+                        lineWidth: isEditing ? 1.6 : 1
+                    )
+                )
+                .foregroundStyle(active ? tint : .primary)
             }
         }
     }

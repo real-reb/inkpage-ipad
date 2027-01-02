@@ -847,6 +847,66 @@ struct PDFTextMarkup: Codable, Identifiable, Equatable {
     }
 }
 
+/// Destination target for a custom internal, cross-note, or external hyperlink.
+enum InkLinkTarget: Codable, Equatable, Hashable {
+    case page(Int)
+    case note(noteID: UUID, page: Int, title: String)
+    case url(String)
+
+    var displaySubtitle: String {
+        switch self {
+        case .page(let p):
+            return L10nFormat("本笔记 · 第 %d 页", p + 1)
+        case .note(_, let p, let title):
+            let name = title.isEmpty ? L10n("笔记") : title
+            return L10nFormat("%@ · 第 %d 页", name, p + 1)
+        case .url(let raw):
+            return raw
+        }
+    }
+}
+
+/// Clickable custom link hotspot / badge placed on a page or wrapped around a lasso selection.
+struct InkLinkAnnotation: Codable, Identifiable, Equatable {
+    var id = UUID()
+    var x: Double
+    var y: Double
+    var width: Double
+    var height: Double
+    var label: String = ""
+    var target: InkLinkTarget
+    var colorHex: String = "#0A5CFF"
+    var showBorder: Bool = true
+    var layerID: UUID? = nil
+
+    var rect: CGRect {
+        CGRect(x: x, y: y, width: max(20, width), height: max(20, height))
+    }
+
+    init(id: UUID = UUID(), rect: CGRect, label: String = "", target: InkLinkTarget,
+         colorHex: String = "#0A5CFF", showBorder: Bool = true, layerID: UUID? = nil) {
+        self.id = id
+        self.x = rect.origin.x
+        self.y = rect.origin.y
+        self.width = max(20, rect.size.width)
+        self.height = max(20, rect.size.height)
+        self.label = label
+        self.target = target
+        self.colorHex = colorHex
+        self.showBorder = showBorder
+        self.layerID = layerID
+    }
+}
+
+/// Active precision measuring tool overlaid on the canvas.
+enum MeasuringToolKind: String, Codable, Equatable, CaseIterable, Identifiable {
+    case none
+    case ruler
+    case protractor
+
+    var id: String { rawValue }
+}
+
 /// Everything drawn on one page.
 struct PageContent: Equatable, Codable {
     var strokes: [InkStroke] = []
@@ -854,20 +914,22 @@ struct PageContent: Equatable, Codable {
     var images: [ImageAnnotation] = []
     var tapes: [TapeAnnotation] = []
     var pdfMarkups: [PDFTextMarkup] = []
-    var isEmpty: Bool { strokes.isEmpty && texts.isEmpty && images.isEmpty && tapes.isEmpty && pdfMarkups.isEmpty }
+    var links: [InkLinkAnnotation] = []
+    var isEmpty: Bool { strokes.isEmpty && texts.isEmpty && images.isEmpty && tapes.isEmpty && pdfMarkups.isEmpty && links.isEmpty }
 
     init(strokes: [InkStroke] = [], texts: [TextAnnotation] = [],
          images: [ImageAnnotation] = [], tapes: [TapeAnnotation] = [],
-         pdfMarkups: [PDFTextMarkup] = []) {
+         pdfMarkups: [PDFTextMarkup] = [], links: [InkLinkAnnotation] = []) {
         self.strokes = strokes
         self.texts = texts
         self.images = images
         self.tapes = tapes
         self.pdfMarkups = pdfMarkups
+        self.links = links
     }
 
     private enum CodingKeys: String, CodingKey {
-        case strokes, texts, images, tapes, pdfMarkups
+        case strokes, texts, images, tapes, pdfMarkups, links
     }
 
     init(from decoder: Decoder) throws {
@@ -877,6 +939,7 @@ struct PageContent: Equatable, Codable {
         images = try c.decodeIfPresent([ImageAnnotation].self, forKey: .images) ?? []
         tapes = try c.decodeIfPresent([TapeAnnotation].self, forKey: .tapes) ?? []
         pdfMarkups = try c.decodeIfPresent([PDFTextMarkup].self, forKey: .pdfMarkups) ?? []
+        links = try c.decodeIfPresent([InkLinkAnnotation].self, forKey: .links) ?? []
     }
 }
 
@@ -911,6 +974,7 @@ struct DocumentInkData: Codable, Equatable {
     var imagePages: [String: [ImageAnnotation]] = [:]
     var tapePages: [String: [TapeAnnotation]] = [:]
     var markupPages: [String: [PDFTextMarkup]] = [:]
+    var linkPages: [String: [InkLinkAnnotation]] = [:]
     var layers: [InkLayer] = [InkLayer(name: "图层 1")]
     var activeLayerID: UUID?
     var bookmarks: [PageBookmark] = []
@@ -927,7 +991,7 @@ struct DocumentInkData: Codable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case author, version, template, paperStyle, pagePaperStyles, pageTags, pages, textPages, imagePages, tapePages, markupPages, layers, activeLayerID, bookmarks, outline, lastEditedWorldRect
+        case author, version, template, paperStyle, pagePaperStyles, pageTags, pages, textPages, imagePages, tapePages, markupPages, linkPages, layers, activeLayerID, bookmarks, outline, lastEditedWorldRect
     }
 
     init(from decoder: Decoder) throws {
@@ -943,6 +1007,7 @@ struct DocumentInkData: Codable, Equatable {
         imagePages = try container.decodeIfPresent([String: [ImageAnnotation]].self, forKey: .imagePages) ?? [:]
         tapePages = try container.decodeIfPresent([String: [TapeAnnotation]].self, forKey: .tapePages) ?? [:]
         markupPages = try container.decodeIfPresent([String: [PDFTextMarkup]].self, forKey: .markupPages) ?? [:]
+        linkPages = try container.decodeIfPresent([String: [InkLinkAnnotation]].self, forKey: .linkPages) ?? [:]
         layers = try container.decodeIfPresent([InkLayer].self, forKey: .layers)
             ?? [InkLayer(name: "图层 1")]
         if layers.isEmpty { layers = [InkLayer(name: "图层 1")] }
@@ -1022,11 +1087,12 @@ struct DocumentInkData: Codable, Equatable {
     func images(for page: Int) -> [ImageAnnotation] { imagePages[String(page)] ?? [] }
     func tapes(for page: Int) -> [TapeAnnotation] { tapePages[String(page)] ?? [] }
     func pdfMarkups(for page: Int) -> [PDFTextMarkup] { markupPages[String(page)] ?? [] }
+    func links(for page: Int) -> [InkLinkAnnotation] { linkPages[String(page)] ?? [] }
 
     func content(for page: Int) -> PageContent {
         PageContent(strokes: strokes(for: page), texts: texts(for: page),
                     images: images(for: page), tapes: tapes(for: page),
-                    pdfMarkups: pdfMarkups(for: page))
+                    pdfMarkups: pdfMarkups(for: page), links: links(for: page))
     }
 
     mutating func setStrokes(_ strokes: [InkStroke], for page: Int) {
@@ -1044,6 +1110,8 @@ struct DocumentInkData: Codable, Equatable {
         else { tapePages[String(page)] = content.tapes }
         if content.pdfMarkups.isEmpty { markupPages.removeValue(forKey: String(page)) }
         else { markupPages[String(page)] = content.pdfMarkups }
+        if content.links.isEmpty { linkPages.removeValue(forKey: String(page)) }
+        else { linkPages[String(page)] = content.links }
     }
 
     private static func shifted<T>(_ dict: [String: [T]], insertAt index: Int) -> [String: [T]] {
@@ -1088,6 +1156,7 @@ struct DocumentInkData: Codable, Equatable {
         imagePages = Self.shifted(imagePages, insertAt: index)
         tapePages = Self.shifted(tapePages, insertAt: index)
         markupPages = Self.shifted(markupPages, insertAt: index)
+        linkPages = Self.shifted(linkPages, insertAt: index)
         pagePaperStyles = Self.shiftedScalar(pagePaperStyles, insertAt: index)
         pageTags = Self.shifted(pageTags, insertAt: index)
         bookmarks = bookmarks.map { var b = $0; if b.page >= index { b.page += 1 }; return b }
@@ -1100,6 +1169,7 @@ struct DocumentInkData: Codable, Equatable {
         imagePages = Self.shifted(imagePages, removeAt: index)
         tapePages = Self.shifted(tapePages, removeAt: index)
         markupPages = Self.shifted(markupPages, removeAt: index)
+        linkPages = Self.shifted(linkPages, removeAt: index)
         pagePaperStyles = Self.shiftedScalar(pagePaperStyles, removeAt: index)
         pageTags = Self.shifted(pageTags, removeAt: index)
         bookmarks = bookmarks.filter { $0.page != index }
@@ -1120,6 +1190,7 @@ struct DocumentInkData: Codable, Equatable {
         copy.images = content.images.map { var i = $0; i.id = UUID(); return i }
         copy.tapes = content.tapes.map { var t = $0; t.id = UUID(); return t }
         copy.pdfMarkups = content.pdfMarkups.map { var m = $0; m.id = UUID(); return m }
+        copy.links = content.links.map { var l = $0; l.id = UUID(); return l }
         setContent(copy, for: destination)
         if let sourcePaper { pagePaperStyles[String(destination)] = sourcePaper }
         if let sourceTags { pageTags[String(destination)] = sourceTags }
@@ -1177,6 +1248,9 @@ struct ToolSettings: Codable, Equatable {
     var velocityThinning: Bool = true
     var eraserMode: EraserMode = .partial
     var eraserHighlighterOnly: Bool = false
+    var scribbleToEraseEnabled: Bool = true
+    var pressureEraserEnabled: Bool = false
+    var pressureEraserSensitivity: Double = 0.55 // 0...1 (higher = lighter press triggers / stronger scaling)
     var excludedKinds: Set<String> = []
     var laserMode: LaserPointerMode = .trail
     var fingerDrawing: Bool = false        // default: finger scrolls, pencil draws
@@ -1347,7 +1421,7 @@ struct ToolSettings: Codable, Equatable {
         case selectedTool, colors, widths, widthPresets, activeWidthSlot, lineStyles
         case stabilization, pressureSensitivity
         case highlighterOpacity, highlighterStacking, highlighterBlendMode, followsPencil, rectangularLasso, tipSharpness, velocityThinning, eraserMode
-        case excludedKinds, eraserHighlighterOnly, laserMode, fingerDrawing, palmRejection, twoFingerUndoEnabled
+        case excludedKinds, eraserHighlighterOnly, scribbleToEraseEnabled, pressureEraserEnabled, pressureEraserSensitivity, laserMode, fingerDrawing, palmRejection, twoFingerUndoEnabled
         case shapeKind, shapeRoundedCorners, shapeSnapEnabled
         case textBold, favorites, tiltShading, minWidthFactor, recentColors, swatches, toolSwatches
         case pencilOpacity, pencilPressureSensitivity
@@ -1377,6 +1451,9 @@ struct ToolSettings: Codable, Equatable {
         velocityThinning = try c.decodeIfPresent(Bool.self, forKey: .velocityThinning) ?? true
         eraserMode = try c.decodeIfPresent(EraserMode.self, forKey: .eraserMode) ?? .partial
         eraserHighlighterOnly = try c.decodeIfPresent(Bool.self, forKey: .eraserHighlighterOnly) ?? false
+        scribbleToEraseEnabled = try c.decodeIfPresent(Bool.self, forKey: .scribbleToEraseEnabled) ?? true
+        pressureEraserEnabled = try c.decodeIfPresent(Bool.self, forKey: .pressureEraserEnabled) ?? false
+        pressureEraserSensitivity = try c.decodeIfPresent(Double.self, forKey: .pressureEraserSensitivity) ?? 0.55
         excludedKinds = try c.decodeIfPresent(Set<String>.self, forKey: .excludedKinds) ?? []
         laserMode = try c.decodeIfPresent(LaserPointerMode.self, forKey: .laserMode) ?? .trail
         fingerDrawing = try c.decodeIfPresent(Bool.self, forKey: .fingerDrawing) ?? false
@@ -1636,12 +1713,15 @@ struct LibraryItem: Codable, Identifiable, Equatable {
     var isQuickCreated: Bool? = nil
     /// Subject folder path, e.g. "电机学/电机学II".
     var folder: String = "未分类"
+    /// Face ID / passcode privacy lock state.
+    var isLocked: Bool = false
 
     init(id: UUID = UUID(), title: String, createdAt: Date = Date(),
          modifiedAt: Date = Date(), pageCount: Int = 1,
          isNotebook: Bool = false, isWhiteboard: Bool = false,
          isQuickCreated: Bool? = nil,
-         folder: String = "未分类") {
+         folder: String = "未分类",
+         isLocked: Bool = false) {
         self.id = id
         self.title = title
         self.createdAt = createdAt
@@ -1651,10 +1731,11 @@ struct LibraryItem: Codable, Identifiable, Equatable {
         self.isWhiteboard = isWhiteboard
         self.isQuickCreated = isQuickCreated
         self.folder = folder
+        self.isLocked = isLocked
     }
 
     private enum CodingKeys: String, CodingKey {
-        case author, deletedAt, id, title, createdAt, modifiedAt, pageCount, isNotebook, isWhiteboard, isQuickCreated, folder
+        case author, deletedAt, id, title, createdAt, modifiedAt, pageCount, isNotebook, isWhiteboard, isQuickCreated, folder, isLocked
     }
 
     init(from decoder: Decoder) throws {
@@ -1670,6 +1751,7 @@ struct LibraryItem: Codable, Identifiable, Equatable {
             ?? (title.hasPrefix("白板"))
         isQuickCreated = try container.decodeIfPresent(Bool.self, forKey: .isQuickCreated)
         folder = try container.decodeIfPresent(String.self, forKey: .folder) ?? "未分类"
+        isLocked = try container.decodeIfPresent(Bool.self, forKey: .isLocked) ?? false
         author = try container.decodeIfPresent(String.self, forKey: .author) ?? AuthorInfo.fileStamp
     }
 }
