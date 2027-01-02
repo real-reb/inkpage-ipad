@@ -7109,7 +7109,7 @@ final class InkCanvasView: UIView, UITextViewDelegate {
            let target = MarkableHyperlinkCodec.decode(URL.absoluteString),
            let model = textModel {
             alignHaptic.selectionChanged()
-            endText()
+            textView.resignFirstResponder()
             model.navigateToLinkTarget(target, fromPage: pageIndex)
             return false
         }

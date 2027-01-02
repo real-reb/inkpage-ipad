@@ -910,7 +910,7 @@ final class MetalWhiteboardView: UIView {
         let canCrop: Bool
         switch item {
         case .stroke, .tape: canCrop = true
-        case .text, .image: canCrop = false
+        case .text, .image, .link: canCrop = false
         }
         var rasterRect = fullRect
         var isCropped = false
@@ -1581,9 +1581,9 @@ final class MetalWhiteboardView: UIView {
                 let rect = RasterItem.link(link).worldRect
                 if rect.intersects(visibleWorld),
                    let tex = cachedObjectTexture(for: .link(link), screenScale: screenScale, zoom: zoom,
-                                                 visibleWorld: visibleWorld, night: scene.night, isNavigating: scene.isNavigating && !handoff,
-                                                 device: device) {
-                    emitQuad(texture: tex, worldRect: rect, opacity: Float(linkLayer?.opacity ?? 1.0))
+                                                 visibleWorld: visibleWorld, night: scene.night, isNavigating: scene.isNavigating,
+                                                 allowSync: handoff, device: res.device) {
+                    commands.append(.objectQuad(texture: tex.texture, rect: rect, alpha: Float(linkLayer?.opacity ?? 1.0), blendCode: 0.0))
                 }
             }
         } else {

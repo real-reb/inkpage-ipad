@@ -973,7 +973,7 @@ final class EditorViewModel: ObservableObject {
     }
 
     func addCustomLink(page: Int, rect: CGRect, label: String, target: InkLinkTarget, colorHex: String = "#0A5CFF", showBorder: Bool = true) {
-        pushUndo()
+        snapshotForUndo()
         var current = ink.content(for: page)
         let link = InkLinkAnnotation(
             rect: rect,
@@ -993,7 +993,7 @@ final class EditorViewModel: ObservableObject {
     func deleteCustomLink(page: Int, id: UUID) {
         var current = ink.content(for: page)
         guard current.links.contains(where: { $0.id == id }) else { return }
-        pushUndo()
+        snapshotForUndo()
         current.links.removeAll { $0.id == id }
         ink.setContent(current, for: page)
         bumpPageRevision(page)
